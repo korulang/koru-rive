@@ -5079,20 +5079,76 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     defer cps.deinit(alloc); defer cpsLine.deinit(alloc);
     var droppedTail = false;
     if (t_sizing == 2 and t_box_w > 0 and t_box_h > 0) {
-        var lx: f64 = 0;
-        var line: i64 = 0;
+        const wrapW = if (std.posix.getenv("RIVE_WRAP_W")) |wv| std.fmt.parseFloat(f64, wv) catch t_box_w else t_box_w;
+        var chars = std.ArrayList(u32).empty;
+        var advs = std.ArrayList(f64).empty;
+        defer chars.deinit(alloc); defer advs.deinit(alloc);
+        var prevGidW: ?u32 = null;
         for (text) |b| {
             if (b < 0x20) continue;
-            var a = @as(f64, hmtxAdvance(font, cmapGlyph(font, b))) * scale;
+            const gid = cmapGlyph(font, b);
+            var a = @as(f64, hmtxAdvance(font, gid)) * scale;
             if (advK != 1.0) a *= advK;
-            const wrapW = if (std.posix.getenv("RIVE_WRAP_W")) |wv| std.fmt.parseFloat(f64, wv) catch t_box_w else t_box_w;
-            if (lx > 0 and lx + a > wrapW) { line += 1; lx = 0; }
-            // per-line bottom vs box height (text.cpp ellipsis cap):
-            // line L's bottom ~ (L+1)*lineHeight must fit t_box_h
-            if (@as(f64, @floatFromInt(line + 1)) * lineHeight > t_box_h) { droppedTail = true; break; }
-            cps.append(alloc, b) catch {};
-            cpsLine.append(alloc, line) catch {};
-            lx += a;
+            // shaping precedes line breaking in Rive, so kern applies
+            // across what becomes a break — charge it to this char.
+            if (prevGidW) |pg| a += @as(f64, kernAt(font, pg, gid) + gposPairAdvance(font, pg, gid)) * scale;
+            prevGidW = gid;
+            chars.append(alloc, b) catch {};
+            advs.append(alloc, a) catch {};
+        }
+        // breakWord wrap (line_breaker.cpp BreakLines): break at word
+        // boundaries — a token is a non-space run plus its trailing
+        // spaces; a word that can't fit even alone splits per char
+        // (cluster segmentation is a named residual).
+        var lx: f64 = 0;
+        var line: i64 = 0;
+        var i: usize = 0;
+        wrap: while (i < chars.items.len) {
+            var j = i;
+            var wend = i;
+            if (chars.items[i] == 0x20) {
+                while (j < chars.items.len and chars.items[j] == 0x20) j += 1;
+            } else {
+                while (wend < chars.items.len and chars.items[wend] != 0x20) wend += 1;
+                j = wend;
+                while (j < chars.items.len and chars.items[j] == 0x20) j += 1;
+            }
+            var tw: f64 = 0;
+            for (advs.items[i..j]) |a| tw += a;
+            var ww: f64 = 0;
+            for (advs.items[i..wend]) |a| ww += a;
+            const overWide = ww > wrapW;
+            if (lx > 0 and lx + tw > wrapW) {
+                line += 1;
+                lx = 0;
+                // per-line bottom vs box height (text.cpp ellipsis cap):
+                // line L's bottom ~ (L+1)*lineHeight must fit t_box_h
+                if (@as(f64, @floatFromInt(line + 1)) * lineHeight > t_box_h) { droppedTail = true; break :wrap; }
+            }
+            if (overWide) {
+                for (chars.items[i..wend], advs.items[i..wend]) |c, a| {
+                    if (lx > 0 and lx + a > wrapW) {
+                        line += 1;
+                        lx = 0;
+                        if (@as(f64, @floatFromInt(line + 1)) * lineHeight > t_box_h) { droppedTail = true; break :wrap; }
+                    }
+                    cps.append(alloc, c) catch {};
+                    cpsLine.append(alloc, line) catch {};
+                    lx += a;
+                }
+                for (chars.items[wend..j], advs.items[wend..j]) |c, a| {
+                    cps.append(alloc, c) catch {};
+                    cpsLine.append(alloc, line) catch {};
+                    lx += a;
+                }
+            } else {
+                for (chars.items[i..j], advs.items[i..j]) |c, a| {
+                    cps.append(alloc, c) catch {};
+                    cpsLine.append(alloc, line) catch {};
+                    lx += a;
+                }
+            }
+            i = j;
         }
         if (droppedTail and propU(tobj.props, 287, 0) == 3) {
             cps.append(alloc, 0x2026) catch {};
