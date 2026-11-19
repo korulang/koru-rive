@@ -4369,9 +4369,55 @@ fn gposValueXAdvance(b: []const u8, v: usize, fmt: u32) f32 {
     return @floatFromInt(beS16(b, o));
 }
 
+fn gposClassOf(b: []const u8, cd: usize, gid: u32) u32 {
+    if (cd + 4 > b.len) return 0;
+    const fmt = be16(b, cd);
+    if (fmt == 1) {
+        const start = be16(b, cd + 2);
+        const n = be16(b, cd + 4);
+        if (gid < start or gid - start >= n) return 0;
+        const o = cd + 6 + (@as(usize, @intCast(gid)) - @as(usize, @intCast(start))) * 2;
+        if (o + 2 > b.len) return 0;
+        return be16(b, o);
+    }
+    if (fmt == 2) {
+        const n = be16(b, cd + 2);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const ro = cd + 4 + i * 6;
+            if (ro + 6 > b.len) return 0;
+            if (gid >= be16(b, ro) and gid <= be16(b, ro + 2)) return be16(b, ro + 4);
+        }
+    }
+    return 0;
+}
+
 fn gposPairSub(b: []const u8, sub: usize, left: u32, right: u32) f32 {
     if (sub + 10 > b.len) return 0;
-    if (be16(b, sub) != 1) return 0; // PairPos format 1
+    const posFmt = be16(b, sub);
+    if (posFmt == 2) {
+        // Class-based PairPos: coverage, vf1, vf2, classDef1, classDef2,
+        // class1Count, class2Count, then class1Count*class2Count records of
+        // (value1, value2). Inter's kern lookup is format 2 inside an
+        // ExtensionPos — format-1-only reading misses every adjustment.
+        const covOff = be16(b, sub + 2);
+        const vf1 = be16(b, sub + 4);
+        const vf2 = be16(b, sub + 6);
+        const cd1 = be16(b, sub + 8);
+        const cd2 = be16(b, sub + 10);
+        const c1n = be16(b, sub + 12);
+        const c2n = be16(b, sub + 14);
+        if (sub + 16 > b.len) return 0;
+        if (gposCovIndex(b, sub + covOff, left) == null) return 0;
+        const k1 = gposClassOf(b, sub + cd1, left);
+        const k2 = gposClassOf(b, sub + cd2, right);
+        if (k1 >= c1n or k2 >= c2n) return 0;
+        const recSize: usize = 2 * @as(usize, @popCount(vf1)) + 2 * @as(usize, @popCount(vf2));
+        const rec = sub + 16 + (@as(usize, @intCast(k1)) * @as(usize, @intCast(c2n)) + @as(usize, @intCast(k2))) * recSize;
+        if (rec + recSize > b.len) return 0;
+        return gposValueXAdvance(b, rec, vf1);
+    }
+    if (posFmt != 1) return 0; // PairPos format 1
     const covOff = be16(b, sub + 2);
     const vf1 = be16(b, sub + 4);
     const vf2 = be16(b, sub + 6);
