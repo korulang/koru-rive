@@ -5079,7 +5079,14 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     defer cps.deinit(alloc); defer cpsLine.deinit(alloc);
     var droppedTail = false;
     if (t_sizing == 2 and t_box_w > 0 and t_box_h > 0) {
-        const wrapW = if (std.posix.getenv("RIVE_WRAP_W")) |wv| std.fmt.parseFloat(f64, wv) catch t_box_w else t_box_w;
+        // Text.wrapValue (683): 0=wrap 1=noWrap; Text.wordBreakValue
+        // (446): 0=breakWord 1=normal 2=breakAll — authored values gate
+        // the break model, defaults keep breakWord.
+        const t_wrap = propU(tobj.props, 683, 0);
+        const t_wb = propU(tobj.props, 446, 0);
+        const wrapW = if (t_wrap == 1) std.math.inf(f64) else if (std.posix.getenv("RIVE_WRAP_W")) |wv| std.fmt.parseFloat(f64, wv) catch t_box_w else t_box_w;
+        const breakAll = t_wb == 2;
+        const neverSplit = t_wb == 1;
         var chars = std.ArrayList(u32).empty;
         var advs = std.ArrayList(f64).empty;
         defer chars.deinit(alloc); defer advs.deinit(alloc);
@@ -5106,7 +5113,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         wrap: while (i < chars.items.len) {
             var j = i;
             var wend = i;
-            if (chars.items[i] == 0x20) {
+            if (breakAll) {
+                j = i + 1;
+                wend = j;
+            } else if (chars.items[i] == 0x20) {
                 while (j < chars.items.len and chars.items[j] == 0x20) j += 1;
             } else {
                 while (wend < chars.items.len and chars.items[wend] != 0x20) wend += 1;
@@ -5117,7 +5127,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             for (advs.items[i..j]) |a| tw += a;
             var ww: f64 = 0;
             for (advs.items[i..wend]) |a| ww += a;
-            const overWide = ww > wrapW;
+            const overWide = ww > wrapW and !neverSplit;
             if (lx > 0 and lx + tw > wrapW) {
                 line += 1;
                 lx = 0;
