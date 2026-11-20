@@ -1,0 +1,97 @@
+# Working in this repo — handoff notes
+
+Read `AUTHORED_PARITY.md` for *what is true*; this page is *how to work here* without
+relearning the traps. Written at the end of a long session, for whoever picks up
+`BRIEF-layout-placement.md`.
+
+## Build and run a probe
+
+A probe is a `.k` file that imports `kr/rive` and pipes the handle through verbs:
+
+    import kr/rive
+    import std/io
+    kr/rive:open(path: "/abs/path/file.riv")
+    | loaded r |> kr/rive:opsdump(r, ab: 18, frame: 0) |> kr/rive:free(r)
+    | failed e |> std/io:print.ln("open failed")
+
+Build and run it:
+
+    KORU_BACKEND_LIBPATH=$HOME/src/oshun/canvas/koruos-darwin ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-global \
+      ~/src/koru/zig-out/bin/koruc build probe.k -o /tmp/unique_name
+    KORU_BACKEND_LIBPATH=$HOME/src/oshun/canvas/koruos-darwin /tmp/unique_name
+
+Always build to a **unique** output path. `koruc run` writes `./a.out` in the repo,
+and a concurrent build can replace it between compile and execution — that produced a
+measured data_viz probe that printed another fixture's artboards.
+
+The harness builds its own probes; you rarely need the above except to inspect
+internals. Delete probe files when done (untracked `.k` files inside a module path
+break unrelated builds with `KORU022`).
+
+## Verify with the harness, not by eye
+
+    python3 oracle/authored_parity.py FILE                 # dumper reference
+    python3 oracle/authored_parity.py FILE --golden        # rive's real render
+    python3 oracle/authored_parity.py FILE --all-artboards
+    python3 oracle/authored_parity.py FILE --attribute AB  # per-class draws + skip reasons
+
+Gates need the bundled python (numpy):
+
+    /Users/larsde/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3 \
+      oracle/run_gates.py
+
+Expect **33 gates: 32 PASS, 1 KNOWN (mesh), 0 FAIL**, plus `leaf self-test: PASS`.
+
+## Hazards
+
+- **Concurrent sessions.** `rive/index.kz` is edited by more than one session. A single
+  run is not trustworthy: one `--all-artboards` run reported Circles at 196 where a
+  re-run a minute later gave 44. Re-run anything surprising; check `git log` and
+  `git status` before and after a change; never assume HEAD is what you last saw.
+- **The dumper binds no data**, so data-bound lists render empty there. Use `--golden`
+  for those; the harness reports `ref-incomplete` when the reference is under half the
+  goldens. Our draw counts match the goldens exactly (17 and 29).
+- **`oracle/dump FILE <frames> <dt>`** — the second argument is a frame count, not an
+  artboard index. Getting this wrong produced a "ref 57 vs ours 29" phantom for days.
+- **`rive/index.kz` has two near-identical shape loops** (`collectOps` and
+  `collectArtboardOps`). Line-number or pattern-based edits land in the wrong one.
+  Anchor on a unique line inside the block you mean to change.
+- Rebuild the dumper with `oracle/build-dump.sh` (verified byte-identical output). It
+  gives ground truth for layout boxes and, with a `Shape::draw` patch, drawable ids.
+
+## Traps that cost real time here
+
+- **Do not pair draws by colour.** Text glyph outlines are 300+ point paths and share
+  colours with shapes; a whole "placement" investigation measured the distance between
+  our circle and the reference's *text label*. Identity is
+  `(composed CTM, colour, style)` — the harness prints an identity-set match for this.
+- **Counts of candidates are not counts of matches.** A trace printed before a filter
+  reported 176 shapes for one clipping component; the real matches formed 15 runs.
+- **A trace can lie about geometry.** `RIVE_TRACE_TRIS` once computed bounds with only
+  `ctm[1]*vy + ctm[5]`, so every triangle looked degenerate. Check the instrument.
+- **Averdict can be right for the wrong reason.** `component_list_1` matched on colour
+  only because the comparison dropped alpha.
+
+## Useful traces (all env-gated)
+
+`RIVE_TRACE_DRAW` (per-draw object/paint/colour/matrix), `RIVE_TRACE_SKIP` (cull
+reasons), `RIVE_TRACE_CS` (clipping-shape pipeline), `RIVE_TRACE_ROWS` (list rows),
+`RIVE_TRACE_GPOS` / `RIVE_TRACE_KERN` (text pair adjustments), `RIVE_TRACE_TRIS`
+(mesh triangles), `RIVE_TRACE_NEST` (nested expansion).
+
+## Where to start
+
+`BRIEF-layout-placement.md` v2. **Sizing first** (`layoutSizeOf`: scale types 655/656
+— fixed / fill / hug, and hug must include padding), **then** TransformConstraint
+(type 83, currently no code path at all). Reversed order makes positions worse.
+
+Acceptance is the identity-set, not the verdict: Circles 14/44 → 44/44, LineBars
+6/20 → 20/20, with joystick and `component_list_1 --golden` staying `op-identical` and
+the gate suite unchanged.
+
+## House rules
+
+Revert experiments that do not measure better; commit only what you verified, with the
+command you verified it with; keep the record in the same commit as the change. In the
+`omni` repo, commits carry `## World Model` and `## Membrane` (a belief change needs a
+staged concept under `concepts/`).
