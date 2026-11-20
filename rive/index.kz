@@ -2292,7 +2292,10 @@ fn animOwnerOf(r: *const Riv, objIdx: usize) i64 {
 }
 
 fn kfOwnerOk(r: *const Riv, keyedObjIdx: i64) bool {
-    return g_activeAnim < 0 or animOwnerOf(r, @intCast(keyedObjIdx)) == g_activeAnim;
+    // Strict playing-state gate: tracks apply only while their owning
+    // animation is the SM-resolved active one. No active animation =
+    // static props (ref: animations never auto-play).
+    return g_activeAnim >= 0 and animOwnerOf(r, @intCast(keyedObjIdx)) == g_activeAnim;
 }
 
 // ---- SM listener eval: input schedule + active-animation resolution ----
@@ -2501,6 +2504,14 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
                 }
                 if (!pass) curOk = false;
             }
+            // ViewModel/data-bind transition conditions (TransitionViewModel-
+            // Condition 482 + comparator/context helpers 479/484/473/447):
+            // ref evaluates them against the bound VM; with no VM data bound
+            // they cannot pass, so the transition fails closed. Ignoring them
+            // made every VM-gated transition look unconditional.
+            if (haveTrans and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 482 or so.type_key == 484)) {
+                curOk = false;
+            }
         }
         if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
         // resolve: first passing transition to an AnimationState
@@ -2526,12 +2537,9 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
         }
         g_blendFrom = blendFromAnim;
         g_blendT = blendT;
-        if (animId < 0) {
-            // resting state: first AnimationState in the SM
-            for (stateIsAnim.items, 0..) |isA, i| {
-                if (isA) { animId = stateAnimId.items[i]; break; }
-            }
-        }
+        // No passing transition = layer stays in EntryState: no animation
+        // plays (ref semantics — AnimationStates only run once transitioned
+        // into). No resting-state fallback.
         if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1; // EXPERIMENT
         if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("smActiveAnim ab={d} sm={d} animId={d}\n", .{ abIdx, smi, animId });
         if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
@@ -2594,7 +2602,7 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
         }
         if (inGroup) {
             const owner = animOwnerOf(r, @as(usize, @intCast(curObjIdx)));
-            const ok = active < 0 or owner == active;
+            const ok = active >= 0 and owner == active;
             if (ok) {
                 if (propByKey(o.props, 53)) |v| {
                     const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
