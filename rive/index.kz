@@ -6505,6 +6505,103 @@ fn computeScrubOverrides(r: *const Riv, abIdx: i64, frame: i64) void {
     }
 }
 
+// Ordered ClippingShape set covering objIdx: every type-42 whose parent_obj
+// is an ancestor-or-self of objIdx, in stream order, source resolvable in
+// abIdx — mirrors the shape pass's wantCs so text and shapes share clip
+// stack semantics (artboard.cpp: clips are stack-scoped across consecutive
+// drawables, not per-drawable).
+fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) std.ArrayList(usize) {
+    var want = std.ArrayList(usize).empty;
+    for (r.objects, 0..) |*cc, ci| {
+        if (cc.type_key != 42) continue;
+        var anc: i64 = @intCast(objIdx);
+        var isClipped = false;
+        var ad: usize = 0;
+        while (ad < 32) : (ad += 1) {
+            if (anc == cc.parent_obj) { isClipped = true; break; }
+            if (anc < 0) break;
+            anc = r.objects[@intCast(anc)].parent_obj;
+        }
+        if (!isClipped) continue;
+        const srcId = propU(cc.props, 92, -1);
+        if (srcId < 0) continue;
+        var found = false;
+        for (r.objects, 0..) |*so2, sj| {
+            if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { found = true; break; }
+        }
+        if (!found) continue;
+        want.append(alloc, ci) catch {};
+    }
+    return want;
+}
+
+// Emit one CS's clip block: open/path/matrix/clippush/popmat. Returns false
+// when the source yields no contour verbs (matches shape pass's skip).
+fn emitCsClip(r: *Riv, ccIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) bool {
+    const cc = &r.objects[ccIdx];
+    const srcId = propU(cc.props, 92, -1);
+    var srcIdx: usize = r.objects.len;
+    for (r.objects, 0..) |*so2, sj| {
+        if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { srcIdx = sj; break; }
+    }
+    if (srcIdx == r.objects.len) return false;
+    const ff = if (frame >= 0) frame else -1;
+        var sVerbs = std.ArrayList(u8).empty;
+        var sPts = std.ArrayList(V2).empty;
+        defer sVerbs.deinit(alloc); defer sPts.deinit(alloc);
+        for (r.objects, 0..) |*sc, sci| {
+            if (sci != srcIdx) {
+                var reach = false;
+                var mid16 = false;
+                var hops: usize = 0;
+                var cur = sc.parent_obj;
+                while (hops < 32) : (hops += 1) {
+                    if (cur < 0) break;
+                    if (cur == @as(i64, @intCast(srcIdx))) { reach = true; break; }
+                    if (r.objects[@intCast(cur)].type_key == 16) mid16 = true;
+                    cur = r.objects[@intCast(cur)].parent_obj;
+                }
+                if (!reach or mid16) continue;
+            }
+            if ((propU(sc.props, 128, 0) & 1) != 0) continue;
+            var cVs = std.ArrayList(PV).empty;
+            defer cVs.deinit(alloc);
+            var cClosed = false;
+            const scm2 = pathSpaceMat(r, sci, srcIdx, ff);
+            if (isVertexType(sc.type_key)) {
+                cVs.append(alloc, fileVert(r, sc, ff)) catch {};
+            } else if (sc.type_key == 16) {
+                for (r.objects) |*gv| {
+                    if (gv.parent_obj == @as(i64, @intCast(sci)) and isVertexType(gv.type_key)) {
+                        cVs.append(alloc, fileVert(r, gv, ff)) catch {};
+                    }
+                }
+            } else if (synthParametric(r, sc, &cVs, alloc, ff)) {
+                cClosed = true;
+            }
+            for (cVs.items) |*pv| xformPV(scm2, pv);
+            if (cVs.items.len >= 2) buildPath(cVs.items, cClosed, &sVerbs, &sPts, alloc);
+        }
+    if (sVerbs.items.len == 0) return false;
+    const sw = effectiveWorld(r, srcIdx, frame);
+        out.append(alloc, op0(0)) catch {};
+        var svp: usize = 0;
+        for (sVerbs.items) |v| {
+            const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
+            if (svp + np > sPts.items.len) break;
+            var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
+            if (v == 0 or v == 1) { o.x1 = sPts.items[svp].x; o.y1 = sPts.items[svp].y; }
+            if (v == 2 or v == 3) { o.x1 = sPts.items[svp].x; o.y1 = sPts.items[svp].y; o.x2 = sPts.items[svp + 1].x; o.y2 = sPts.items[svp + 1].y; }
+            if (v == 4) { o.x1 = sPts.items[svp].x; o.y1 = sPts.items[svp].y; o.x2 = sPts.items[svp + 1].x; o.y2 = sPts.items[svp + 1].y; o.x3 = sPts.items[svp + 2].x; o.y3 = sPts.items[svp + 2].y; }
+            out.append(alloc, o) catch {};
+            svp += np;
+        }
+        var scm = op0(6); scm.a = sw[0]; scm.b = sw[1]; scm.c = sw[2]; scm.d = sw[3]; scm.e = sw[4]; scm.g = sw[5]; out.append(alloc, scm) catch {};
+        var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
+        out.append(alloc, op0(7)) catch {};
+    return true;
+}
+
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
     const scrubBase = g_scrubOverrides.items.len;
     computeScrubOverrides(r, @as(i64, @intCast(abIdx)), frame);
@@ -7089,6 +7186,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // clip scope stays exactly the shapes it covered before.
     for (clipStack.items) |_| out.append(alloc, op0(10)) catch {};
     // Text objects: glyph outlines via textDrawPath (same gather as emitOps).
+    // Clip stack mirrors the shape pass: consecutive texts sharing a CS set
+    // share one clipPath bracket (artboard.cpp clipStart/clipEnd proxies).
+    var tclipStack = std.ArrayList(usize).empty;
+    defer tclipStack.deinit(alloc);
     for (r.objects, 0..) |to, ti| {
         if (to.type_key != 134) continue;
         if (owningArtboard(r, ti) != abIdx) continue;
@@ -7116,6 +7217,20 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 tcolor = (tcolor & 0x00FFFFFF) | (ta << 24);
             }
         }
+        // CS-ancestor clips wrap this drawable the way the shape pass does
+        // (car_widgets: golden clipPaths sit on text runs we emitted bare).
+        // Stack diff: close clips that stopped applying, open new ones —
+        // both before this drawable's path ops, matching clipStart/End
+        // proxy placement in ref's drawable list.
+        var wantCs = csListForObj(r, ti, abIdx, alloc);
+        defer wantCs.deinit(alloc);
+        var csCommon: usize = 0;
+        while (csCommon < tclipStack.items.len and csCommon < wantCs.items.len and tclipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
+        for (0..(tclipStack.items.len - csCommon)) |_| out.append(alloc, op0(10)) catch {};
+        tclipStack.items.len = csCommon;
+        for (wantCs.items[csCommon..]) |wci| {
+            if (emitCsClip(r, wci, abIdx, frame, alloc, out)) tclipStack.append(alloc, wci) catch {};
+        }
         const w = effectiveWorld(r, ti, frame);
         out.append(alloc, op0(0)) catch {};
         var vp: usize = 0;
@@ -7134,6 +7249,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         var dr = op0(8); dr.style = 1; dr.color = tcolor; dr.join = -1; dr.cap = -1; dr.eo = if (tfr == 1) 1 else 0; out.append(alloc, dr) catch {};
         out.append(alloc, op0(7)) catch {};
     }
+    for (tclipStack.items) |_| out.append(alloc, op0(10)) catch {};
     if (clipOn) out.append(alloc, op0(10)) catch {};
     // subtree.
     const noNested = std.posix.getenv("RIVE_NO_NESTED") != null;
