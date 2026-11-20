@@ -102,6 +102,14 @@ ColorGuide's 38 drawables are **identical** by (composed CTM, colour, style) and
 ordered differently. Stream, reversed, DFS pre-order and row-major orders all fail;
 ordering is material (703/703 draw pairs overlap on ColorGuide).
 
+**The dumper can be relinked** — `oracle/build-dump.sh` does it, and the result
+dumps byte-identically to the shipped binary, so it is the same runtime. The only
+objects missing from `librive.a` are `rive-cpp/utils/no_op_factory.cpp` and
+`rive-cpp/src/renderer.cpp`; the archive has no RTTI, so the link takes `-fno-rtti`.
+That makes a ground-truth probe possible: print `LayoutComponent` boxes, world
+transforms and `TransformConstraint::targetTransform`, and (with a `Shape::draw`
+patch) a stable drawable id per `drawPath`.
+
 Getting further needs a stable drawable id in the reference stream. **The dumper can
 be relinked** — an earlier note here said otherwise and was wrong: the undefined
 symbols are supplied by `rive-cpp/utils/no_op_factory.cpp` and

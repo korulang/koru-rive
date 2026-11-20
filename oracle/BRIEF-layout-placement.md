@@ -1,172 +1,120 @@
-# WITHDRAWN — the numbers below are mispaired
+# Brief: layout **sizing** (not placement) in authored Rive files — v2
 
-**Do not hand this to anyone.** A second-opinion review (2026-11-20) showed the
-evidence table is wrong, and the errors were reproduced here:
+Supersedes v1, which was withdrawn: its deltas paired our shape draws against the
+reference's *text-label* draws, so they measured the distance between different
+objects. Everything below was re-measured against the right drawables, most of it
+with ground truth from rive-cpp itself.
 
-| claim in this brief | what the data says |
+## Ground truth is now available
+
+`oracle/build-dump.sh` relinks `oracle/dump` against rive-cpp's own archives. The
+only objects missing from `librive.a` are `rive-cpp/utils/no_op_factory.cpp` and
+`rive-cpp/src/renderer.cpp`; `librive.a` has no RTTI, so the link takes `-fno-rtti`.
+The resulting binary dumps **byte-identically** to the shipped one, so it is the
+same runtime.
+
+With that link working, a probe can be built against rive-cpp that prints
+`LayoutComponent::layoutX/Y/Width/Height`, `worldTransform`, and
+`TransformConstraint::targetTransform` — the exact numbers a fix must hit. A source
+patch to `Shape::draw` can also stamp a stable drawable id, which is what draw
+ordering needs.
+
+## The defect, stated correctly
+
+**Container positions are already right. Sizes and sibling distribution are not.**
+
+| object | our size | rive's computed size | our offset | rive's offset |
+|---|---|---|---|---|
+| 2419 | 394 x 120 | **56.2857 x 113.1582** | (100, 0) ✓ | (100, 0) |
+| 2434 | 3.25 x 4.8409 | **594 x 6.8418** | (0, 120) | (0, 113.1582) |
+| 1385 | 240 x 70 | **40 x 106.0688** | (0, 0) | (0, 45.4581) |
+| 1430 | 5.6875 x 8.4716 | — | (0, 190) | (0, 171.5269) |
+
+The cause is in `layoutSizeOf`: it treats width/height units `607/608 == 3` as
+"fill the parent" and returns the **whole parent content box** for every such child.
+With seven fill siblings in a 394-wide row, each claims 394 — so positions compute
+correctly while sizes balloon and siblings stack wrongly.
+
+The decisive properties are **not** in the earlier key table:
+
+| key | meaning |
 |---|---|
-| Circles artboard is 260x190 | it is **594x120** (260x190 is VerticalBars/LineBars) |
-| reference white circles sit at `ty 113.1582` | those draws have **313 points** — they are **text labels**. The actual circles are `80ffffff`, **12 points**, at `ty 56.5791` |
-| our circles are 56.66 units too high | ours are at `ty 56.5`, i.e. **0.079 off** — essentially correct |
-| LineBars offset `+20/−118`, uniform | the pairing was again ours-circle against the reference's *text label*; the real deltas are order 0.1 |
-| `TransformConstraint` math and id resolution are fine | type 83 has **no code path at all** in `rive/index.kz` (only 165 FollowPath) |
-| the dumper cannot be relinked | it can: the missing symbols come from `rive-cpp/utils/no_op_factory.cpp` and `rive-cpp/src/renderer.cpp` |
-| Main's 0.9841 scale is a layout scale | it is the authored `Node.scaleX/Y` on six Text objects, and we already emit 0.984 |
+| **655 / 656** | layout width / height **scale type**: 0 fixed, 1 fill, 2 hug |
+| 607 / 608 | units: 1 point, 2 percent, 3 auto |
+| 598 | flex direction (0 col, 2 row; 1/3 reversed) |
+| 604 | wrap |
+| 630 / 631 / 632 | align / justify / stack alignment |
+| 179 / 180 | constraint source / dest space |
+| 512–515 / 516–519 | padding / margins |
 
-The one that matters most: **the placement defect is far smaller than this brief
-claims**, and it is in `layoutSizeOf` (no Yoga fill/grow distribution, scale-type
-keys 655/656), not in a missing translation solver. A corrected brief supersedes
-this file.
+Mapping (rive-cpp `src/layout_component.cpp:1236-1345`): a **fill** axis becomes
+`flexGrow = 1` with `flexBasis auto` on the parent's main axis, or `alignSelf =
+stretch` on the cross axis; **hug** uses the measured content size (**plus
+padding** — ours omits it, which is the 4.8409 vs 6.8418 gap); **fixed** uses the
+stored size. All stored sizes in these chains are overridden by that model — the
+"child wider than parent" oddity in v1 was simply every link being `fill`.
 
----
+## Second, separate defect: `TransformConstraint` is not implemented
 
-# Brief: layout placement in authored Rive files
+Type **83** has **no code path** in `rive/index.kz`: `hasConstraintChild` accepts
+only 165, and `constrainedWorld` implements only FollowPath. Constraint-driven
+positions therefore fall back to the authored `Node` transform, which happens to be
+close (0.079 off on Circles) and wrong elsewhere (LineBars' pitch is 39.5 instead of
+40 because six shapes constrained to inner boxes are placed at their authored
+offsets).
 
-A self-contained problem statement for an outside model. It assumes no repo access;
-everything needed to reason is here, plus file anchors for a model that does have it.
+rive's math (`src/constraints/transform_constraint.cpp:9-17`):
 
-## What the system is
+    targetTransform = target.world * translate(size.w * originX, size.h * originY)
+    // then decompose both, shortest-arc blend rotation, lerp x/y/sx/sy/skew by strength
 
-`koru-rive` decodes an authored `.riv` binary into a flat **op stream** (paths,
-matrices, clips, draws) that Koru/Omni replays. Correctness is measured by
-`oracle/authored_parity.py`, which diffs our stream against rive-cpp's recording
-renderer (and, for data-bound files, against rive's real render in
-`oracle/goldens/corpus/*.txt` via `--golden`).
+with `originX/Y` default 0, source/dest space at keys 179/180.
 
-Current standing: **two files op-identical** (joystick, component_list_1), gate suite
-32 PASS / 1 KNOWN / 0 FAIL (33 gates). Every remaining *count* divergence in the
-chart fixtures comes from one unsolved area: **layout placement**.
+## What a fix looks like
 
-## The ask
+**A. sizing (one conceptual change).** Solve each artboard's `LayoutComponent` tree
+top-down into a box table, then have `layoutOffsetOf`/`layoutSizeOf` read the table.
+Per container: content box = box − padding; main axis from 598; gap 498/499; per child
+base size from 655/656 + 607/608; distribute free main space to fill items, shrink
+when negative; align per 632/631; absolute (597 == 2) keeps the existing edge math.
+Fix the hug measure to add padding.
 
-Design and sketch the layout pass (a Yoga-compatible subset) that turns the stored
-layout data into the world positions rive uses, or show with evidence that the data
-encodes positions some other way. Precise acceptance tests are below.
+**B. Type 83** in `hasConstraintChild` + `constrainedWorld`, as above, keeping 165
+and 625 untouched.
 
-## Three consumers of the same missing computation
+Order matters: B alone would use the wrong sizes and make positions worse.
 
-1. **`ForegroundLayoutDrawable` (type 513)** — draws a rect from its parent
-   `LayoutComponent` (409) box. Sizes are stored; positions are computed.
-2. **`TransformConstraint` (83)** — positions an object at
-   `target.world * translate(bounds.left + w*originX, bounds.top + h*originY)`,
-   blended by strength. (rive-cpp: `src/constraints/transform_constraint.cpp`.)
-3. **Text clip rects** — rive clips a text run to its layout box; the rect is
-   computed, not stored.
+## Acceptance, stated so it cannot fool itself
 
-## Measured evidence
+Ground truth (from the relinked probe):
 
-All numbers are reference-vs-ours on frame 0, same file, same artboard.
+    layoutSizeOf(2419)  == 56.2857 x 113.1582 ±0.01   layoutOffsetOf(2419) == (100, 0)
+    effectiveWorld(2068) == (156.2857, 56.5791)
+    effectiveWorld(1262) == (30, 55.4581)
+    layoutSizeOf(2434)  == 594 x 6.8418               layoutOffsetOf(2434) == (0, 113.1582)
+    layoutSizeOf(1385)  == 40 x 106.0688              layoutOffsetOf(1430) == (0, 171.5269)
 
-### Circles (data_viz_demo, artboard object 2066, 260x190)
+Harness: `python3 oracle/authored_parity.py --all-artboards data_viz_demo.riv` —
+Circles' **identity-set** must go 14/44 → 44/44 and LineBars' 6/20 → 20/20.
 
-Six white circles. Our transform `(1.0, 0)` at `tx` 156.29, 212.57, …; reference is
-the same `tx` and `ty = 113.1582` where ours is `56.5`. **x already matches; only y
-is wrong** (delta `+56.66`).
+**Do not expect `op-identical`.** Draw counts already match (44 = 44, 20 = 20) and
+the remaining difference on those artboards is draw *order*, which is a separate
+blocker: `first_divergence` only reaches the bbox test when positional colours
+match, and the reference emits bottom-row labels before the circles. Quote the
+identity-set, not the verdict.
 
-### LineBars (same file, artboard 1166, 260x190)
+Regressions that must not happen: joystick `op-identical`; `component_list_1 --golden`
+`op-identical`; gate suite **32 PASS / 1 KNOWN / 0 FAIL**.
 
-Bars: reference `(10, 172), (50, 172), (90, 172) …` (step 40); ours
-`(30, 54), (69, 54), (109, 54) …`. A constant `(+20, −118)` offset, not a per-child
-layout difference.
+## Measurement hygiene
 
-### TransformConstraint, worked example
-
-Shape **2068** (Ellipse 3x3, Fill 2516 = `0x80ffffff`) owns
-`TransformConstraint 2071`: `targetId 326`, `originX 1.0`, `originY 0.5`, strength
-default 1.
-
-- `targetId 326` resolves through the per-artboard slot map to **LayoutComponent
-  2419**, size **25 x 110**, style 327.
-- rive's offset is `(w*originX, h*originY) = (25, 55)`.
-- The reference's constrained position is `(156.2857, 113.1582)`, so the target's
-  world must be **`(131.29, 58.16)`**.
-- We compute the target at **`(101.0, 0.5)`** — off by **`(30.29, 57.66)`**.
-
-So the constraint math and the id resolution are both fine; the *target's layout
-position* is wrong. That delta is the quantity to explain.
-
-### The chain around that target
-
-    2419  LayoutComponent  25 x 110      (style 327: alignment 7, flexDirection 0)
-    2418  LayoutComponent 144 x 117      (style: paddingLeft = 100, alignmentType 7)
-    2417  LayoutComponent 257 x 187      (style: flexDirection = 0, alignmentType 4)
-    2415  LayoutComponent  21 x 124.281
-    2066  Artboard        260 x 190
-
-Note the child is wider than its parent at 2417/2415 (257 inside 21). Either
-overflow is allowed with computed growth, or the parent links deserve a second look —
-worth checking before assuming a plain flexbox.
-
-### Scaling
-
-data_viz Main: reference draw transforms carry scale **0.9841**, ours **1.0**. That is
-a layout *scale* (width/height units + scale type), separate from translation.
-
-## What exists in the decoder today
-
-- `layoutOffsetOf(r, idx)` — handles **absolute** children only (positionType 597 == 2)
-  with margins; returns identity otherwise. This is the function to extend.
-- `layoutSizeOf(r, idx)` — stored width/height (keys 7, 8) with unit handling.
-- `effectiveWorld` / `effectiveWorldRaw` — compose ancestor `Node` transforms; a
-  `LayoutComponent` parent applies `layoutOffsetOf(child)`.
-- `artboardIntrinsicSize` — content bounds + padding for intrinsically sized artboards.
-
-## Property keys (schema names in `rive/index.kz`)
-
-| key | name |
-|---|---|
-| 7 / 8 | LayoutComponent.width / height |
-| 196 | LayoutComponent.clip |
-| 494 | LayoutComponent.styleId |
-| 597 | position type (2 = absolute) |
-| 599 | LayoutComponentStyle.flexDirectionValue |
-| 498 / 499 | gapHorizontal / gapVertical |
-| 512–515 | paddingLeft / Right / Top / Bottom |
-| 516–519 | marginLeft / Right / Top / Bottom |
-| 621–624 | margin units |
-| 607 / 608 | widthUnitsValue / heightUnitsValue (3 = fill parent) |
-| — | layoutAlignmentType, layoutWidthScaleType / HeightScaleType |
-| 173 / 372 / 373 / 172 | TransformConstraint targetId / originX / originY / strength |
-
-Object types: 1 Artboard, 3 Shape, 18 SolidColor, 20 Fill, 24 Stroke, 409
-LayoutComponent, 513 ForegroundLayoutDrawable, 83 TransformConstraint, 42
-ClippingShape, 559 ArtboardComponentList.
-
-## Ruled out (measured, do not repeat)
-
-- **Constant offset patching** — the offsets differ per consumer (`+20,−118` on
-  LineBars; `0,+56.66` on Circles; `30.29,57.66` on the constraint target).
-- **Artboard `Node.x/y`** — chart artboards carry `Node.x = −780` and per-artboard
-  `Node.y` (207, 2224, −29, 408). Applying it moves things by `−780/+408`, not by the
-  observed deltas.
-- **A single linear stacker over `LayoutComponent` children** — three positioning
-  regimes coexist in one artboard: explicit `Node.x` shapes, bone-attached content
-  (`RootBone` x −108.75…88.75), and nested layout components.
-- **Constraint target-id hypotheses** — `findBySlot(targetId)` gives `(101, 0.5)`;
-  treating `targetId` as an object index gives `(268.6, 493.2)`. Neither is
-  `(131.29, 58.16)`; the slot mapping is the correct one and the error is positional.
-
-## Acceptance tests (falsifiers)
-
-Run from the repo root:
-
-    python3 oracle/authored_parity.py --all-artboards rive-cpp/tests/unit_tests/assets/data_viz_demo.riv
-
-1. **Circles**: white-circle draws land at `ty = 113.1582` with `tx` unchanged
-   (156.2857, 212.5714, …); the artboard moves from `draw-order` to op-identical or
-   bbox-equal.
-2. **LineBars**: bars at `y = 172`, `x` from 10 step 40.
-3. **Transform target 2419**: world `(131.29, 58.16) ± 0.5`.
-4. **No regressions**: `joystick_databound_keyframe_test.riv` stays `op-identical`;
-   `component_list_1.riv --golden` stays `op-identical`; gate suite stays
-   **32 PASS / 1 KNOWN / 0 FAIL**.
-5. No artboard-specific constants, no new environment variables in the facade, no
-   changes to the op-stream encoding.
+This workspace is edited by more than one session at a time. A single
+`--all-artboards` run reported Circles ours = 196 against a baseline of 44; a re-run
+a minute later gave 44. **Do not trust one run** — repeat, and compare against
+`oracle/parity_baseline.json`.
 
 ## Deliverable
 
-Either (a) a design for the layout pass naming the exact Yoga subset required
-(flex direction/wrap, justify/align, padding/gap/margins, sizing units, absolute,
-scale types) plus a patch sketch against `layoutOffsetOf`/`effectiveWorld`, or (b) a
-demonstration that the positions are encoded differently in the `.riv` — with the
-numbers to prove it. A refutation with evidence is as useful as a patch.
+The sizing solver (A) plus type 83 (B), or a refutation with numbers from the
+relinked probe. A patch that hits the ground-truth boxes above is correct even if
+the harness verdict still reads `draw-order`.
