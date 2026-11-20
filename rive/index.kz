@@ -1176,6 +1176,20 @@ const Riv = struct {
     // pointer-keyed global map, which leaked on free and made the channel a
     // process-wide singleton keyed by address.
     ptr_log: PtrLog = .{ .events = std.ArrayList(PtrEvent).empty, .seeded = false },
+    // Solved layout boxes, one per object (BRIEF-layout-placement v2 A).
+    // Lazily filled on the first layout query; per handle, never global.
+    layout_boxes: []LayoutBox = &.{},
+    // Memoised hug content sizes; without this a deep chain of intrinsic
+    // containers recomputes its subtree exponentially (car_widgets took
+    // 60s/probe before the cache).
+    layout_content: []ContentSize = &.{},
+    // One-pass child/style indexes: the solver used to scan every object per
+    // container, which is O(n * containers) and made car_widgets a minute
+    // per probe. head/next preserve stream order.
+    kids_head: []i64 = &.{},
+    kids_next: []i64 = &.{},
+    style_of: []i64 = &.{},
+    layout_solving: bool = false,
 };
 
 fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
@@ -1449,7 +1463,7 @@ fn dumpPaths(r: *Riv) void {
 }
 
 
-const node_type_keys = [_]u64{1,2,3,4,7,8,12,13,15,16,51,52,92,100,110,134,147,409,451,452,508,513,559,569,570,571,572,574,575,603,619,620,637};
+const node_type_keys = [_]u64{1,2,3,4,7,8,12,13,15,16,38,39,40,41,51,52,92,100,110,134,147,409,451,452,508,513,559,569,570,571,572,574,575,603,619,620,637};
 
 fn isNodeType(key: u64) bool {
     var lo: usize = 0;
@@ -1485,8 +1499,11 @@ fn localMat(o: *const RivObj) Mat2 {
     const rot = propF(o.props, 15, 0);      // TransformComponent.rotation (rad)
     const sx = propF(o.props, 16, 1);       // scaleX
     const sy = propF(o.props, 17, 1);       // scaleY
-    const x = propF(o.props, 13, 0);        // Node.x
-    const y = propF(o.props, 14, 0);        // Node.y
+    // RootBone(41) overrides Node.x/y with its own keys 90/91.
+    const kx: u16 = if (o.type_key == 41) 90 else 13;
+    const ky: u16 = if (o.type_key == 41) 91 else 14;
+    const x = propF(o.props, kx, 0);        // Node.x / RootBone.x
+    const y = propF(o.props, ky, 0);        // Node.y / RootBone.y
     const c = @cos(rot);
     const s = @sin(rot);
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
@@ -1496,8 +1513,10 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     const rot = if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
     const sx = if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
     const sy = if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
-    const x = if (hasKeyframed(r, o.slot, 13)) @as(f32, keyframedValue(r, o.slot, 13, frame)) else propF(o.props, 13, 0);
-    const y = if (hasKeyframed(r, o.slot, 14)) @as(f32, keyframedValue(r, o.slot, 14, frame)) else propF(o.props, 14, 0);
+    const kx: u16 = if (o.type_key == 41) 90 else 13;
+    const ky: u16 = if (o.type_key == 41) 91 else 14;
+    const x = if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
+    const y = if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
     const c = @cos(rot);
     const s = @sin(rot);
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
@@ -3204,7 +3223,10 @@ fn pathStreamsFor(r: *const Riv, idx: usize, alloc: std.mem.Allocator) ?struct {
 
 fn hasConstraintChild(r: *const Riv, idx: usize) bool {
     for (r.objects) |*c| {
-        if (c.type_key == 165 and c.parent_obj == @as(i64, @intCast(idx))) return true;
+        if (c.parent_obj != @as(i64, @intCast(idx))) continue;
+        // 165 FollowPath, 83 TransformConstraint (constraints are children of
+        // the TransformComponent they constrain).
+        if (c.type_key == 165 or c.type_key == 83) return true;
     }
     return false;
 }
@@ -3221,7 +3243,7 @@ fn effectiveWorldRaw(r: *const Riv, idx: usize) Mat2 {
     // parent is the artboard is itself layout-positioned too.
     if (o.parent_obj >= 0) {
         const pt = r.objects[@intCast(o.parent_obj)].type_key;
-        if (pt == 409 or (o.type_key == 409 and pt == 1)) {
+        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
             acc = matMul(layoutOffsetOf(r, idx), acc);
         }
     }
@@ -3264,7 +3286,7 @@ fn effectiveWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
     var acc = if (isNodeType(o.type_key)) localMatA(r, o, frame) else matIdent();
     if (o.parent_obj >= 0) {
         const pt = r.objects[@intCast(o.parent_obj)].type_key;
-        if (pt == 409 or (o.type_key == 409 and pt == 1)) {
+        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
             acc = matMul(layoutOffsetOf(r, idx), acc);
         }
     }
@@ -3298,12 +3320,76 @@ fn effectiveWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
     return acc;
 }
 
+// Pre-constraint world: layout offsets applied, Node transforms applied, no
+// constraint eval. rive runs constraints on component->worldTransform()
+// after Yoga, and targetTransform() reads the target's post-layout world.
+fn worldNoConstraints(r: *const Riv, idx: usize, frame: i64) Mat2 {
+    const o = &r.objects[idx];
+    var acc = if (isNodeType(o.type_key)) localMatA(r, o, frame) else matIdent();
+    if (o.parent_obj >= 0) {
+        const pt = r.objects[@intCast(o.parent_obj)].type_key;
+        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
+            acc = matMul(layoutOffsetOf(r, idx), acc);
+        }
+    }
+    var p = o.parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &r.objects[@intCast(p)];
+        if (isNodeType(po.type_key)) {
+            if (po.type_key == 1) {
+                // artboard is the coordinate root
+            } else if (po.type_key == 409) {
+                acc = matMul(layoutOffsetOf(r, @intCast(p)), acc);
+            } else {
+                acc = matMul(localMatA(r, po, frame), acc);
+            }
+        }
+        p = po.parent_obj;
+    }
+    return acc;
+}
+
 fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
     const alloc = std.heap.page_allocator;
-    var world = shapeWorld(r, nodeIdx);
+    var world = worldNoConstraints(r, nodeIdx, frame);
     for (r.objects) |*c| {
-        if (c.type_key != 165) continue; // FollowPathConstraint
         if (c.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
+        if (c.type_key == 83) {
+            // TransformConstraint (constraints/transform_constraint.cpp):
+            // tB = targetWorld * translate(bounds + size*origin), then blend
+            // the decomposed transforms by strength (shortest-arc rotation).
+            const tgtSlot = propU(c.props, 173, -1);
+            if (tgtSlot < 0) continue;
+            const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
+            const tgtWorld = worldNoConstraints(r, tgtIdx, frame);
+            const ts = layoutSizeOf(r, tgtIdx);
+            const ox = propF(c.props, 372, 0);
+            const oy = propF(c.props, 373, 0);
+            const strength = propF(c.props, 172, 1.0);
+            var tB = matMul(tgtWorld, .{ 1, 0, 0, 1, ts.w * ox, ts.h * oy });
+            if (propU(c.props, 179, 0) == 1) {
+                if (matInverse(parentWorld(r, tgtIdx))) |inv| tB = matMul(inv, tB);
+            }
+            if (propU(c.props, 180, 0) == 1) tB = matMul(parentWorld(r, nodeIdx), tB);
+            const cA = matDecompose(world);
+            var cB = matDecompose(tB);
+            const tt = strength;
+            const ti = 1 - tt;
+            const pi: f32 = std.math.pi;
+            const aA = fmod2pi(cA.rot);
+            var diff = fmod2pi(cB.rot) - aA;
+            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
+            cB.rot = aA + diff * tt;
+            cB.x = cA.x * ti + cB.x * tt;
+            cB.y = cA.y * ti + cB.y * tt;
+            cB.sx = cA.sx * ti + cB.sx * tt;
+            cB.sy = cA.sy * ti + cB.sy * tt;
+            cB.skew = cA.skew * ti + cB.skew * tt;
+            world = matCompose(cB);
+            continue;
+        }
+        if (c.type_key != 165) continue; // FollowPathConstraint
         const tgtSlot = propU(c.props, 173, -1);
         if (tgtSlot < 0) continue;
         const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
@@ -3648,6 +3734,10 @@ fn artboardIntrinsicSize(r: *const Riv, abIdx: usize, aw: f32, ah: f32) Artboard
 // cl1 Item: Button(obj45) centers Label(obj47) -> text x~69 vs ref 66-128.
 
 fn layoutStyleOf(r: *const Riv, compIdx: usize) ?usize {
+    if (compIdx < r.style_of.len) {
+        const si = r.style_of[compIdx];
+        return if (si >= 0) @as(usize, @intCast(si)) else null;
+    }
     for (r.objects, 0..) |st, si| {
         if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(compIdx))) return si;
     }
@@ -3702,10 +3792,17 @@ fn measureTextSize(r: *const Riv, ti: usize) struct { w: f32, h: f32 } {
 // text children measured via the embedded font; nested 409s contribute
 // their laid-out size at origin (positions ignored — v1).
 fn layoutContentSize(r: *const Riv, idx: usize) struct { w: f32, h: f32 } {
+    if (idx < r.layout_content.len and r.layout_content[idx].valid) {
+        return .{ .w = r.layout_content[idx].w, .h = r.layout_content[idx].h };
+    }
     var maxX: f32 = 0;
     var maxY: f32 = 0;
-    for (r.objects, 0..) |c, ci| {
-        if (c.parent_obj != @as(i64, @intCast(idx))) continue;
+    var chi = if (idx < r.kids_head.len) r.kids_head[idx] else -1;
+    while (chi >= 0) {
+        const ci: usize = @intCast(chi);
+        const nxt = r.kids_next[ci];
+        chi = nxt;
+        const c = &r.objects[ci];
         if (c.type_key == 134) {
             const ts = measureTextSize(r, ci);
             if (ts.w > maxX) maxX = ts.w;
@@ -3731,53 +3828,310 @@ fn layoutContentSize(r: *const Riv, idx: usize) struct { w: f32, h: f32 } {
             }
         }
     }
+    const m = @constCast(r);
+    if (idx < m.layout_content.len) {
+        m.layout_content[idx] = .{ .w = maxX, .h = maxY, .valid = true };
+    }
     return .{ .w = maxX, .h = maxY };
 }
 
-fn layoutSizeOf(r: *const Riv, idx: usize) struct { w: f32, h: f32 } {
-    const node = &r.objects[idx];
-    var wu: i64 = 0; var hu: i64 = 0; var intrinsic = false;
+// ---- layout box table (BRIEF-layout-placement v2, part A) ----------------
+// rive lays each artboard's LayoutComponent tree out top-down with Yoga: a
+// parent's padding-inset content box constrains its children, and each
+// child's authored scale type (655 width / 656 height: 0 fixed, 1 fill,
+// 2 hug) decides whether it takes its stored size, a share of the free
+// main-axis space, or its measured content. Stored width/height are the
+// base, not the answer — the old code returned the whole parent content
+// box for every units==3 child, so seven fill siblings each claimed the
+// full row width and hug containers dropped their padding.
+const LayoutBox = struct { x: f32 = 0, y: f32 = 0, w: f32 = 0, h: f32 = 0, valid: bool = false };
+const ContentSize = struct { w: f32 = 0, h: f32 = 0, valid: bool = false };
+
+fn layoutPadOf(r: *const Riv, idx: usize, key: u16) f32 {
+    if (layoutStyleOf(r, idx)) |si| return propF(r.objects[si].props, key, 0);
+    return 0;
+}
+
+fn layoutIntrinsicOf(r: *const Riv, idx: usize) bool {
     if (layoutStyleOf(r, idx)) |si| {
-        const st = &r.objects[si];
-        wu = propU(st.props, 607, 0);
-        hu = propU(st.props, 608, 0);
-        intrinsic = if (propByKey(st.props, 606)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
+        if (propByKey(r.objects[si].props, 606)) |v| return switch (v) {
+            .boolean => |b| b,
+            .dbl => |x| x != 0,
+            else => false,
+        };
     }
-    var dw = propF(node.props, 7, 0);
-    var dh = propF(node.props, 8, 0);
-    if (wu == 3 or hu == 3) {
-        const p = node.parent_obj;
-        if (p >= 0) {
-            const ps = layoutAvailOf(r, @intCast(p));
-            if (wu == 3 and ps.w > 0) dw = ps.w;
-            if (hu == 3 and ps.h > 0) dh = ps.h;
+    return false;
+}
+
+// Scale type per axis. rive-cpp effectiveWidthScaleType:
+// an explicit 655/656 wins; absent + units(607/608)==auto means fill; and a
+// legacy file that marks neither axis hug but sets intrinsicallySized(606)
+// hugs BOTH axes (layout_component.cpp widthHugs/heightHugs fallback).
+fn layoutScaleTypesOf(r: *const Riv, idx: usize) struct { sx: u8, sy: u8 } {
+    const si = layoutStyleOf(r, idx) orelse return .{ .sx = 1, .sy = 1 };
+    const st = &r.objects[si];
+    const intrinsic = layoutIntrinsicOf(r, idx);
+    var sx: u8 = 0;
+    var sy: u8 = 0;
+    if (propU(st.props, 655, -1) >= 0) {
+        sx = @intCast(propU(st.props, 655, 0));
+    } else if (propU(st.props, 607, 1) == 3 and !intrinsic) {
+        sx = 1;
+    }
+    if (propU(st.props, 656, -1) >= 0) {
+        sy = @intCast(propU(st.props, 656, 0));
+    } else if (propU(st.props, 608, 1) == 3 and !intrinsic) {
+        sy = 1;
+    }
+    if (sx != 2 and sy != 2 and intrinsic) {
+        sx = 2;
+        sy = 2;
+    }
+    return .{ .sx = sx, .sy = sy };
+}
+
+// Stored size for a fixed axis; units 1=point, 2=percent of the parent's
+// content box, 3=auto (no contribution).
+fn layoutFixedAxis(r: *const Riv, idx: usize, axis: u8, parentContent: f32) f32 {
+    const node = &r.objects[idx];
+    const val = propF(node.props, if (axis == 0) 7 else 8, 0);
+    var units: i64 = 1;
+    if (layoutStyleOf(r, idx)) |si| units = propU(r.objects[si].props, if (axis == 0) 607 else 608, 1);
+    return switch (units) {
+        1 => val,
+        2 => parentContent * val / 100,
+        else => 0,
+    };
+}
+
+// Hug axis: measured content plus this component's own padding. Omitting
+// the padding was the 4.8409-vs-6.8418 gap on Circles' bottom row.
+fn layoutHugAxis(r: *const Riv, idx: usize, axis: u8) f32 {
+    const cs = layoutContentSize(r, idx);
+    const a = layoutPadOf(r, idx, if (axis == 0) 512 else 514);
+    const b = layoutPadOf(r, idx, if (axis == 0) 513 else 515);
+    return (if (axis == 0) cs.w else cs.h) + a + b;
+}
+
+const LayoutAlign = struct { main: u8, cross: u8 }; // main: 0 start 1 center 2 end 3 space-between
+
+// rive-cpp containerAlignment(layoutAlignmentType(632), isRow): the authored
+// 3x3 grid names screen directions, so a row takes the horizontal component
+// as main and a column takes the vertical; 9/10/11 are space-between.
+fn layoutAlignOf(t: i64, is_row: bool) LayoutAlign {
+    if (t == 9) return .{ .main = 3, .cross = 0 };
+    if (t == 10) return .{ .main = 3, .cross = 1 };
+    if (t == 11) return .{ .main = 3, .cross = 2 };
+    const clamped = @max(0, @min(8, t));
+    const cx: u8 = @intCast(@mod(clamped, 3));
+    const cy: u8 = @intCast(@divTrunc(clamped, 3));
+    return if (is_row) .{ .main = cx, .cross = cy } else .{ .main = cy, .cross = cx };
+}
+
+fn layoutBoxSet(r: *Riv, idx: usize, x: f32, y: f32, w: f32, h: f32) void {
+    if (idx >= r.layout_boxes.len) return;
+    r.layout_boxes[idx] = .{ .x = x, .y = y, .w = w, .h = h, .valid = true };
+}
+
+const LayoutKid = struct { idx: usize, m: f32, c: f32, sm: u8, sc: u8, w: f32 };
+
+// Solve one container's children into the table, then recurse. Assumes the
+// container's own box is already valid.
+fn solveLayoutChildren(r: *Riv, p: usize) void {
+    if (p >= r.layout_boxes.len or !r.layout_boxes[p].valid) return;
+    const alloc = std.heap.page_allocator;
+    const pb = r.layout_boxes[p];
+    var dir: i64 = 2;
+    var alignment: i64 = 0;
+    var padL: f32 = 0; var padR: f32 = 0; var padT: f32 = 0; var padB: f32 = 0;
+    var gapH: f32 = 0; var gapV: f32 = 0;
+    if (layoutStyleOf(r, p)) |si| {
+        const st = &r.objects[si];
+        dir = propU(st.props, 598, 2);
+        alignment = propU(st.props, 632, 0);
+        padL = propF(st.props, 512, 0); padR = propF(st.props, 513, 0);
+        padT = propF(st.props, 514, 0); padB = propF(st.props, 515, 0);
+        gapH = propF(st.props, 498, 0); gapV = propF(st.props, 499, 0);
+    }
+    const cw = @max(0, pb.w - padL - padR);
+    const ch = @max(0, pb.h - padT - padB);
+    const horiz = dir == 2 or dir == 3;
+    const reverse = dir == 1 or dir == 3;
+    const contentMain = if (horiz) cw else ch;
+    const contentCross = if (horiz) ch else cw;
+    const gap = if (horiz) gapH else gapV;
+
+    // Absolute children (positionType 597==2) position from the parent's
+    // border box, not the flex flow: keep the old edge math but in the table.
+    var abi = if (p < r.kids_head.len) r.kids_head[p] else -1;
+    while (abi >= 0) {
+        const i: usize = @intCast(abi);
+        abi = r.kids_next[i];
+        const o = &r.objects[i];
+        if (o.type_key != 409) continue;
+        const sti = layoutStyleOf(r, i) orelse continue;
+        const st = &r.objects[sti];
+        if (propU(st.props, 597, 0) != 2) continue;
+        const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
+        const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
+        const hasT = propByKey(st.props, 623) != null or propByKey(st.props, 518) != null;
+        const hasB = propByKey(st.props, 624) != null or propByKey(st.props, 519) != null;
+        var w = layoutFixedAxis(r, i, 0, cw);
+        var h = layoutFixedAxis(r, i, 1, ch);
+        if (hasL and hasR) w = @max(0, pb.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
+        if (hasT and hasB) h = @max(0, pb.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
+        const x = if (hasL) propF(st.props, 516, 0) else if (hasR) pb.w - propF(st.props, 517, 0) - w else 0;
+        const y = if (hasT) propF(st.props, 518, 0) else if (hasB) pb.h - propF(st.props, 519, 0) - h else 0;
+        layoutBoxSet(r, i, x, y, w, h);
+        solveLayoutChildren(r, i);
+    }
+
+    var kids = std.ArrayList(LayoutKid).empty;
+    defer kids.deinit(alloc);
+    var fki = if (p < r.kids_head.len) r.kids_head[p] else -1;
+    while (fki >= 0) {
+        const i: usize = @intCast(fki);
+        fki = r.kids_next[i];
+        const o = &r.objects[i];
+        if (o.type_key != 409) continue; // styles(420), text, shapes are not flex items here
+        if (layoutStyleOf(r, i)) |si| {
+            if (propU(r.objects[si].props, 597, 0) == 2) continue; // handled above
+        }
+        const st = layoutScaleTypesOf(r, i);
+        var m: f32 = 0;
+        if (st.sx == 0 and horiz) m = layoutFixedAxis(r, i, 0, contentMain)
+        else if (st.sy == 0 and !horiz) m = layoutFixedAxis(r, i, 1, contentMain)
+        else if (st.sx == 2 and horiz) m = layoutHugAxis(r, i, 0)
+        else if (st.sy == 2 and !horiz) m = layoutHugAxis(r, i, 1);
+        var c: f32 = 0;
+        if (st.sy == 0 and horiz) c = layoutFixedAxis(r, i, 1, contentCross)
+        else if (st.sx == 0 and !horiz) c = layoutFixedAxis(r, i, 0, contentCross)
+        else if (st.sy == 2 and horiz) c = layoutHugAxis(r, i, 1)
+        else if (st.sx == 2 and !horiz) c = layoutHugAxis(r, i, 0);
+        var wgt: f32 = 1;
+        if (layoutStyleOf(r, i)) |si| wgt = propF(r.objects[si].props, 1057, 1);
+        if (wgt <= 0) wgt = 1;
+        kids.append(alloc, .{
+            .idx = i, .m = m, .c = c,
+            .sm = if (horiz) st.sx else st.sy,
+            .sc = if (horiz) st.sy else st.sx,
+            .w = wgt,
+        }) catch return;
+    }
+    const n = kids.items.len;
+    if (n == 0) return;
+
+    var fixedSum: f32 = 0;
+    var weightSum: f32 = 0;
+    for (kids.items) |kd| {
+        if (kd.sm == 1) weightSum += kd.w else fixedSum += kd.m;
+    }
+    const free = contentMain - fixedSum - gap * @as(f32, @floatFromInt(n - 1));
+    const a = layoutAlignOf(alignment, horiz);
+    var start: f32 = 0;
+    var extraGap: f32 = 0;
+    if (weightSum <= 0) {
+        switch (a.main) {
+            1 => start = free / 2,
+            2 => start = free,
+            3 => if (n > 1) {
+                extraGap = free / @as(f32, @floatFromInt(n - 1));
+            },
+            else => {},
         }
     }
-    // intrinsicallySized wins over fill — Label(obj47) carries both
-    // units=3 and 606 and still hugs its text.
-    if (intrinsic) {
-        const cs = layoutContentSize(r, idx);
-        if (cs.w > 0) dw = cs.w;
-        if (cs.h > 0) dh = cs.h;
+    var run = start;
+    var order: usize = 0;
+    while (order < n) : (order += 1) {
+        const k = if (reverse) n - 1 - order else order;
+        const kd = kids.items[k];
+        const mSize = if (kd.sm == 1)
+            @max(0, if (weightSum > 0) free * kd.w / weightSum else 0)
+        else
+            kd.m;
+        const cSize = if (kd.sc == 1) contentCross else kd.c;
+        var cOff: f32 = 0;
+        if (kd.sc != 1) {
+            const freeC = contentCross - cSize;
+            cOff = switch (a.cross) {
+                1 => freeC / 2,
+                2 => freeC,
+                else => 0,
+            };
+        }
+        const x = padL + (if (horiz) run else cOff);
+        const y = padT + (if (horiz) cOff else run);
+        layoutBoxSet(r, kd.idx, x, y, if (horiz) mSize else cSize, if (horiz) cSize else mSize);
+        solveLayoutChildren(r, kd.idx);
+        run += mSize + gap + extraGap;
     }
-    // absolute stretch: positionType==2 with opposing edges set sizes
-    // the box to parent-full minus both offsets (clv Overlay 400x40).
-    if (layoutStyleOf(r, idx)) |si| {
-        const st = &r.objects[si];
-        if (propU(st.props, 597, 0) == 2) {
-            const p = node.parent_obj;
-            if (p >= 0 and (r.objects[@intCast(p)].type_key == 409 or r.objects[@intCast(p)].type_key == 1)) {
-                const pf = layoutSizeOf(r, @intCast(p));
-                const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
-                const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
-                const hasT = propByKey(st.props, 623) != null or propByKey(st.props, 518) != null;
-                const hasB = propByKey(st.props, 624) != null or propByKey(st.props, 519) != null;
-                if (hasL and hasR and pf.w > 0) dw = @max(0, pf.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
-                if (hasT and hasB and pf.h > 0) dh = @max(0, pf.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
+}
+
+// Solve every artboard once, lazily: the table is per handle, so two open
+// files cannot share boxes (LEAF_CONTRACT R1).
+fn ensureLayout(r: *const Riv) void {
+    if (r.layout_boxes.len == r.objects.len) return;
+    const m = @constCast(r);
+    if (m.layout_solving) return;
+    const t0 = std.time.milliTimestamp();
+    m.layout_solving = true;
+    defer m.layout_solving = false;
+    defer if (std.posix.getenv("RIVE_TRACE_LAYOUT_TIME") != null) std.debug.print("layout solve {d} ms\n", .{std.time.milliTimestamp() - t0});
+    m.layout_boxes = std.heap.page_allocator.alloc(LayoutBox, m.objects.len) catch return;
+    @memset(m.layout_boxes, LayoutBox{});
+    m.layout_content = std.heap.page_allocator.alloc(ContentSize, m.objects.len) catch &.{};
+    if (m.layout_content.len > 0) @memset(m.layout_content, ContentSize{});
+    m.kids_head = std.heap.page_allocator.alloc(i64, m.objects.len) catch &.{};
+    m.kids_next = std.heap.page_allocator.alloc(i64, m.objects.len) catch &.{};
+    m.style_of = std.heap.page_allocator.alloc(i64, m.objects.len) catch &.{};
+    if (m.kids_head.len != m.objects.len or m.kids_next.len != m.objects.len or m.style_of.len != m.objects.len) {
+        // OOM: leave the table empty so layoutSizeOf keeps the authored
+        // fallback rather than solving from a partial index.
+        if (m.layout_boxes.len > 0) std.heap.page_allocator.free(m.layout_boxes);
+        if (m.layout_content.len > 0) std.heap.page_allocator.free(m.layout_content);
+        m.layout_boxes = &.{};
+        m.layout_content = &.{};
+        return;
+    }
+    @memset(m.kids_head, -1);
+    @memset(m.kids_next, -1);
+    @memset(m.style_of, -1);
+    {
+        var ri: usize = m.objects.len;
+        while (ri > 0) {
+            ri -= 1;
+            const o = &m.objects[ri];
+            if (o.parent_obj >= 0 and @as(usize, @intCast(o.parent_obj)) < m.objects.len) {
+                const par: usize = @intCast(o.parent_obj);
+                m.kids_next[ri] = m.kids_head[par];
+                m.kids_head[par] = @intCast(ri);
+            }
+            if (o.type_key == 420 and o.parent_obj >= 0 and @as(usize, @intCast(o.parent_obj)) < m.objects.len) {
+                m.style_of[@intCast(o.parent_obj)] = @intCast(ri);
             }
         }
     }
-    return .{ .w = dw, .h = dh };
+    for (m.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        const es = artboardIntrinsicSize(m, i, propF(o.props, 7, 0), propF(o.props, 8, 0));
+        layoutBoxSet(m, i, 0, 0, es.w, es.h);
+        solveLayoutChildren(m, i);
+    }
+    if (std.posix.getenv("RIVE_TRACE_LAYOUT") != null) {
+        for (m.layout_boxes, 0..) |b, i| {
+            if (!b.valid) continue;
+            std.debug.print("LAY obj={d} slot={d} x={d:.4} y={d:.4} w={d:.4} h={d:.4}\n", .{ i, m.objects[i].slot, b.x, b.y, b.w, b.h });
+        }
+    }
+}
+
+fn layoutSizeOf(r: *const Riv, idx: usize) struct { w: f32, h: f32 } {
+    ensureLayout(r);
+    if (idx < r.layout_boxes.len and r.layout_boxes[idx].valid) {
+        return .{ .w = r.layout_boxes[idx].w, .h = r.layout_boxes[idx].h };
+    }
+    const node = &r.objects[idx];
+    return .{ .w = propF(node.props, 7, 0), .h = propF(node.props, 8, 0) };
 }
 
 // Parent's content-box size in its own local space (size minus padding).
@@ -3807,10 +4161,16 @@ fn layoutAvailOf(r: *const Riv, parentIdx: usize) struct { w: f32, h: f32 } {
 // clv Viewport at (100,100), Overlay stretched full-width at bottom.
 // Other alignments fall to top-left, named gap.
 fn layoutOffsetOf(r: *const Riv, idx: usize) Mat2 {
+    ensureLayout(r);
     const node = &r.objects[idx];
     const p = node.parent_obj;
     if (p < 0) return matIdent();
     const po = &r.objects[@intCast(p)];
+    if (idx < r.layout_boxes.len and r.layout_boxes[idx].valid and
+        (po.type_key == 409 or (node.type_key == 409 and po.type_key == 1)))
+    {
+        return .{ 1, 0, 0, 1, r.layout_boxes[idx].x, r.layout_boxes[idx].y };
+    }
     if (po.type_key != 409 and po.type_key != 1) return matIdent();
     const sz = layoutSizeOf(r, idx);
     if (layoutStyleOf(r, idx)) |si| {
@@ -3840,64 +4200,12 @@ fn layoutOffsetOf(r: *const Riv, idx: usize) Mat2 {
             return .{ 1, 0, 0, 1, ax, ay };
         }
     }
-    // Flex flow: parent LayoutComponent(409) with a 420 style carrying
-    // flexDirection(598)/gap(498/499) lays children out sequentially on
-    // the main axis — each item offsets by the sum of preceding siblings'
-    // main-axis extents + gaps. Guarded: only engages when the flex props
-    // are actually present (t4f spec — db_health e36->e755 target).
-    const noFlex = std.posix.getenv("RIVE_NO_FLEX") != null;
-    if (!noFlex and po.type_key == 409) {
-        if (layoutStyleOf(r, @intCast(p))) |fsi| {
-            const fst = &r.objects[fsi];
-            const hasFlex = propByKey(fst.props, 598) != null or propByKey(fst.props, 498) != null or propByKey(fst.props, 499) != null;
-            if (hasFlex) {
-                const dir = propU(fst.props, 598, 2);
-                const gapH = propF(fst.props, 498, 0);
-                const gapV = propF(fst.props, 499, 0);
-                const wrap = propU(fst.props, 604, 0);
-                const horiz = dir == 2 or dir == 3;
-                const gap = if (horiz) gapH else gapV;
-                const crossGap = if (horiz) gapV else gapH;
-                const availF = layoutAvailOf(r, @intCast(p));
-                const availMain = if (horiz) availF.w else availF.h;
-                const szSelf = layoutSizeOf(r, idx);
-                const selfCross = if (horiz) szSelf.h else szSelf.w;
-                var mainOff: f32 = 0;
-                var crossOff: f32 = 0;
-                var lineCross: f32 = 0;
-                var seenSelf = false;
-                for (r.objects, 0..) |co, ci| {
-                    if (co.parent_obj != p) continue;
-                    if (co.type_key == 420) continue; // style object, not a flex item
-                    const cs = layoutSizeOf(r, ci);
-                    const cMain = if (horiz) cs.w else cs.h;
-                    const cCross = if (horiz) cs.h else cs.w;
-                    const isSelf = ci == idx;
-                    if (wrap != 0 and availMain > 0 and mainOff > 0 and mainOff + cMain > availMain) {
-                        crossOff += lineCross + crossGap;
-                        lineCross = 0;
-                        mainOff = 0;
-                    }
-                    if (isSelf) { seenSelf = true; break; }
-                    mainOff += cMain + gap;
-                    if (cCross > lineCross) lineCross = cCross;
-                }
-                if (seenSelf) {
-                    if (selfCross > lineCross) lineCross = selfCross;
-                    const padL: f32 = propF(fst.props, 512, 0);
-                    const padT: f32 = propF(fst.props, 514, 0);
-                    if (horiz) return .{ 1, 0, 0, 1, padL + mainOff, padT + crossOff };
-                    return .{ 1, 0, 0, 1, padL + crossOff, padT + mainOff };
-                }
-            }
-        }
-    }
+    // Fallback for nodes outside the solved tree (text/shape children of a
+    // layout container): the old alignment path, now against computed boxes.
     const avail = layoutAvailOf(r, @intCast(p));
     if (avail.w <= 0 and avail.h <= 0) return matIdent();
     var palign: i64 = 0;
     if (layoutStyleOf(r, @intCast(p))) |psi| palign = propU(r.objects[psi].props, 632, 0);
-    // 3x3 alignment grid, row-major: 0=topLeft..2=topRight, 3=centerLeft..
-    // 4=center..5=centerRight, 6..8=bottom row (4==center — cl1 Label).
     const fx = [_]f32{ 0, 0.5, 1 };
     const fy = [_]f32{ 0, 0.5, 1 };
     const cx = @rem(palign, 3);
@@ -3908,7 +4216,6 @@ fn layoutOffsetOf(r: *const Riv, idx: usize) Mat2 {
         ax = (avail.w - sz.w) * fx[@intCast(cx)];
         ay = (avail.h - sz.h) * fy[@intCast(cy)];
     }
-    // padding origin: content box starts at parent's padL/padT
     var padL: f32 = 0; var padT: f32 = 0;
     if (po.type_key == 409) {
         if (layoutStyleOf(r, @intCast(p))) |psi| {
@@ -3922,6 +4229,14 @@ fn layoutOffsetOf(r: *const Riv, idx: usize) Mat2 {
 
 fn isLayoutParent(t: u64) bool {
     return t == 409 or t == 1;
+}
+
+// Yoga positions LayoutComponents and layout participants (Text, and shapes
+// that carry a LayoutParticipant child). A plain Shape inside a container
+// keeps its authored Node transform — LineBars obj1420 is drawn at the
+// artboard origin, not at the container's alignment cell.
+fn isLayoutPositioned(t: u64) bool {
+    return t == 409 or t == 134;
 }
 
 var g_trace: ?bool = null;
@@ -5506,6 +5821,11 @@ fn dumpGraph(r: *Riv) void {
     std.heap.page_allocator.free(rr.objects);
     std.heap.page_allocator.free(rr.bytes);
     rr.ptr_log.events.deinit(std.heap.page_allocator);
+    if (rr.layout_boxes.len > 0) std.heap.page_allocator.free(rr.layout_boxes);
+    if (rr.layout_content.len > 0) std.heap.page_allocator.free(rr.layout_content);
+    if (rr.kids_head.len > 0) std.heap.page_allocator.free(rr.kids_head);
+    if (rr.kids_next.len > 0) std.heap.page_allocator.free(rr.kids_next);
+    if (rr.style_of.len > 0) std.heap.page_allocator.free(rr.style_of);
     std.heap.page_allocator.destroy(rr);
 }
 
@@ -6732,8 +7052,22 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 out.append(alloc, o) catch {};
                 vp += np;
             }
-            var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
-            if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("DRAW obj={d} paint={d} style={d} color={x} m={d:.1},{d:.1},{d:.1} t={d:.1},{d:.1}\n", .{ si, pi, style, color, w[0], w[1], w[3], w[4], w[5] });
+            // Feather(533) on a paint: a non-inner feather in world space
+            // translates the paint by its authored offset before the shape
+            // transform (shape_paint.cpp:158-165) — Circles' black inner
+            // ring is offsetY=4, LineBars' first stroke offsetY=-1.
+            var fw = w;
+            for (r.objects) |*f| {
+                if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+                const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
+                if (!inner) {
+                    fw[4] += propF(f.props, 750, 0);
+                    fw[5] += propF(f.props, 751, 0);
+                }
+                break;
+            }
+            var pm = op0(6); pm.a = fw[0]; pm.b = fw[1]; pm.c = fw[2]; pm.d = fw[3]; pm.e = fw[4]; pm.g = fw[5]; out.append(alloc, pm) catch {};
+            if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("DRAW obj={d} paint={d} style={d} color={x} m={d:.1},{d:.1},{d:.1} t={d:.1},{d:.1}\n", .{ si, pi, style, color, fw[0], fw[1], fw[3], fw[4], fw[5] });
             var dr = op0(8); dr.style = style; dr.color = color; dr.thick = thick; dr.join = join; dr.cap = cap; dr.eo = if (fr == 1) 1 else 0;
             if (isStroke) { const dd = dashOf(r, pi); if (dd.len > 0) { dr.dash = dd.len; dr.dashOff = dd.off; } }
             out.append(alloc, dr) catch {};

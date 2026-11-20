@@ -15,7 +15,7 @@ Verdicts: `op-identical`, `divergent` (first layer named), `ref-unavailable`,
 This file is the state of record. Superseded findings were removed; git history
 holds them.
 
-## Current status (2026-11-19)
+## Current status (2026-11-20)
 
 | file | artboard | draws ref/ours | verdict | remaining cause |
 |---|---|---:|---|---|
@@ -28,10 +28,10 @@ holds them.
 | | HorizontalBars | 40/34 | divergent | −6, per-run text |
 | | ColorGuide | 38/38 | draw-order | order only (identity-set 38/38) |
 | | VerticalBars | 31/33 | divergent | +2 |
-| | LineBars | 20/20 | draw-order | order; positions within ~0.1 |
+| | LineBars | 20/20 | draw-order | order only (identity-set 20/20) |
 | | Data | 45/46 | divergent | +1 |
 | | Pie Chart | 16/16 | draw-order | order only, after text opacity landed |
-| | Circles | 44/44 | draw-order | order; positions within 0.08 |
+| | Circles | 44/44 | draw-order | order only (identity-set 44/44) |
 | jellyfish_test | Jellyfish | 2/1, 1/0 | divergent | mesh |
 | inventory_demo_test_v2 | — | — | ref-unavailable | importer assert (`file_asset_importer.cpp:25`) |
 | component_list_1 | Main | **17/17** golden | **op-identical (golden)** | — |
@@ -69,32 +69,45 @@ unresolved srcId matches — named residual, not yet chased). Verdict layer move
 to the pre-existing drawable-count +16 over-draw. No regressions on
 animated_clipping / clip_tests / nested_artboard_opacity.
 
-### 2. Layout **sizing**, not placement (corrected 2026-11-20)
+### 2. Layout **sizing** — LANDED, and TransformConstraint with it
 
-An earlier version of this item claimed large placement offsets (`+20/−118` on
-LineBars, `+56.66` on Circles, `(30.29, 57.66)` on a constraint target). **Those
-numbers were mispaired**: in both fixtures the colour used to match a reference draw
-belonged to a *text label* (313-point glyph outlines), not to the shape.
+`layoutSizeOf`/`layoutOffsetOf` now read a per-handle box table solved
+top-down per artboard (`ensureLayout`/`solveLayoutChildren`): 655/656 scale
+types (fixed / fill / hug), 607/608 units (point / percent / auto), fill
+distribution with fractionalWidth, hug = measured content **plus padding**,
+flex direction/gap/alignment (632), reverse and absolute children. Verified
+against the relinked `oracle/probe_yoga.cpp`:
 
-Re-measured against the right drawables:
+| object | ours | rive |
+|---|---|---|
+| 2419 | 56.2857 x 113.1591 @ (100, 0) | 56.2857 x 113.1582 @ (100, 0) |
+| 2434 | 594 x 6.8409 @ (0, 113.1591) | 594 x 6.8418 @ (0, 113.1582) |
+| 1385 | 40 x 106.0699 | 40 x 106.0688 |
+| 1430 | @ (0, 171.5284) | @ (0, 171.5269) |
 
-- Circles is **594x120** (not 260x190 — that is VerticalBars/LineBars). Its circles
-  are `80ffffff`, 12 points, at `ty 56.5791`; ours are at `56.5` — **0.079 off**.
-- LineBars' deltas are the same order (~0.1), not tens of units.
+Residual is <=0.0015 (text line-height measurement), inside the brief's
++/-0.01. The old "placement" deltas were the mispairing documented above:
+Circles' circles are 0.079 off, LineBars' ~0.1, not tens of units.
 
-What is actually missing is **sizing**: `layoutSizeOf` returns stored sizes with no
-Yoga fill/grow distribution, while rive computes a box (e.g. target 2419's computed
-box is 56.2857 x 113.1582 against a stored 25 x 110). The scale-type keys
-(**655** width, **656** height: fixed / fill / hug) decide this; stored width/height
-are the base, not the answer.
+Type 83 **TransformConstraint** also landed: `hasConstraintChild` accepts
+165 and 83; `constrainedWorld` implements
+`targetTransform = targetWorld * translate(size * origin)`, source/dest
+space, and the decomposed shortest-arc blend. Two ancillary fixes were
+required: Bone/SkeletalComponent/RootBone (38-41) are now TransformComponents
+in the ancestor walk, and RootBone reads its own x/y keys 90/91. Without
+them the constraints on RootBone 2093 were invisible and every gradient
+circle drew at the authored artboard centre.
 
-Also corrected: `TransformConstraint` (type 83) has **no code path** in
-`rive/index.kz` at all — only FollowPath (165) is handled. Constraint-driven
-positions therefore come from the ordinary transform chain, which is why they land
-close but not exact.
+Identity-set: **Circles 14/44 -> 44/44, LineBars 6/20 -> 20/20**. The last
+Circles draws were not layout: a non-inner `Feather(533)` paint offset
+(offsetY=4 on the black ring) adds a world translate
+(`shape_paint.cpp:158-165`); the LineBars residuals were a plain Shape child
+of a layout container, which is not a Yoga participant and keeps its authored
+transform, and the first stroke's `Feather` offsetY=-1.
 
-Next: implement fill/grow distribution in `layoutSizeOf` and add type-83 handling;
-verify against the relinked probe's Yoga output rather than against draw colours.
+Regressions checked with `oracle/check.sh`: joystick op-identical,
+`component_list_1 --golden` op-identical, 33 gates 32 PASS / 1 KNOWN / 0 FAIL,
+leaf self-test PASS.
 
 ### 3. Draw ordering — blocked on the reference
 
