@@ -59,6 +59,29 @@ Expect **33 gates: 32 PASS, 1 KNOWN (mesh), 0 FAIL**, plus `leaf self-test: PASS
 - Rebuild the dumper with `oracle/build-dump.sh` (verified byte-identical output). It
   gives ground truth for layout boxes and, with a `Shape::draw` patch, drawable ids.
 
+## Ground truth for layout: `oracle/probe_yoga.cpp`
+
+Before believing any layout number, ask rive's own Yoga. Build with the command in
+the file header (same libraries as `build-dump.sh`), then:
+
+    /tmp/probe_yoga FILE.riv Circles     # one artboard, by name
+    /tmp/probe_yoga -w FILE.riv Circles  # plus every TransformComponent's world
+
+It prints each `LayoutComponent`'s computed box `(l,t,w,h)`, its world matrix, and
+each `TransformConstraint`'s `targetTransform`, `tgtBounds` and origin. Verified
+2026-11-20: Circles is 594x120; the six constraint targets are
+`(156.2857 … 437.7143, 56.5791)` with bounds `(0,0,56.2857,113.1582)`.
+
+**Index mapping matters.** The probe's `idx`/`target` are rive runtime indices,
+which are the file's per-artboard **slot** — the `slot=` field from
+`kr/rive:inspect` — not the decoder's `obj[N]`. Slot 326 is `obj[2419]`.
+
+Provenance caveat: the *reference-side* numbers above come from this probe. The
+"ours" layout sizes/offsets quoted in the review (2419 = 394x120, 2434 = 3.25x4.84)
+came from a temporary instrumented copy of `rive/index.kz` and are **not**
+reproducible from the repo without re-adding those prints; the our-side op-stream
+positions (circles at 156.3,56.5) are.
+
 ## Traps that cost real time here
 
 - **Do not pair draws by colour.** Text glyph outlines are 300+ point paths and share
