@@ -7197,35 +7197,32 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         if (to.type_key != 134) continue;
         if (owningArtboard(r, ti) != abIdx) continue;
         if ((propU(to.props, 129, 0) & 1) != 0) continue;
-        var tverbs = std.ArrayList(u8).empty;
-        var tpts = std.ArrayList(V2).empty;
-        defer tverbs.deinit(alloc); defer tpts.deinit(alloc);
-        var tcolor: u32 = 0xFF000000;
-        var tfr: i64 = 2;
-        if (!textDrawPath(r, ti, frame, alloc, &tverbs, &tpts, &tcolor, &tfr, -1)) continue;
-        // Text opacity multiplies the run's colour alpha, the same way the shape
-        // path does it. Without this the reference's 0x66 (opacity 0.4) comes out
-        // opaque: Pie Chart's six labels, 66ffffff against our ffffffff.
-        {
-            var top: f32 = 1;
-            var tanc: i64 = @intCast(ti);
-            var thop: usize = 0;
-            while (tanc >= 0 and thop < 64) : (thop += 1) {
-                const tao = &r.objects[@intCast(tanc)];
-                top *= propF(tao.props, 18, 1);
-                if (tao.type_key == 1) break;
-                tanc = tao.parent_obj;
-            }
-            if (top < 1) {
-                const ta: u32 = @intFromFloat(@min(255, @as(f32, @floatFromInt((tcolor >> 24) & 0xFF)) * @max(top, 0)));
-                tcolor = (tcolor & 0x00FFFFFF) | (ta << 24);
-            }
+        // rive draws one path PER RUN — gather this text's tk135 runs up
+        // front (runOverride=-1 would silently keep only the first; the
+        // car_widgets 10881 texts each carry 2 runs = the -4 draw gap).
+        var runIdxs = std.ArrayList(usize).empty;
+        defer runIdxs.deinit(alloc);
+        for (r.objects, 0..) |rc, ri| {
+            if (rc.type_key == 135 and rc.parent_obj == @as(i64, @intCast(ti))) runIdxs.append(alloc, ri) catch {};
+        }
+        if (runIdxs.items.len == 0) continue;
+        // Text opacity multiplies each run's colour alpha, the same way the
+        // shape path does it — ancestor chain is text-level, compute once.
+        var top: f32 = 1;
+        var tanc: i64 = @intCast(ti);
+        var thop: usize = 0;
+        while (tanc >= 0 and thop < 64) : (thop += 1) {
+            const tao = &r.objects[@intCast(tanc)];
+            top *= propF(tao.props, 18, 1);
+            if (tao.type_key == 1) break;
+            tanc = tao.parent_obj;
         }
         // CS-ancestor clips wrap this drawable the way the shape pass does
         // (car_widgets: golden clipPaths sit on text runs we emitted bare).
         // Stack diff: close clips that stopped applying, open new ones —
         // both before this drawable's path ops, matching clipStart/End
-        // proxy placement in ref's drawable list.
+        // proxy placement in ref's drawable list. The bracket spans ALL of
+        // the text's runs — Text is one drawable in ref's clip registry.
         var wantCs = csListForObj(r, ti, abIdx, alloc);
         defer wantCs.deinit(alloc);
         var csCommon: usize = 0;
@@ -7236,22 +7233,34 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (emitCsClip(r, wci, abIdx, frame, alloc, out)) tclipStack.append(alloc, wci) catch {};
         }
         const w = effectiveWorld(r, ti, frame);
-        out.append(alloc, op0(0)) catch {};
-        var vp: usize = 0;
-        for (tverbs.items) |v| {
-            const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
-            if (vp + np > tpts.items.len) break;
-            var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
-            if (v == 0 or v == 1) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; }
-            if (v == 2 or v == 3) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; }
-            if (v == 4) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; o.x3 = tpts.items[vp + 2].x; o.y3 = tpts.items[vp + 2].y; }
-            out.append(alloc, o) catch {};
-            vp += np;
+        for (runIdxs.items) |ri| {
+            var tverbs = std.ArrayList(u8).empty;
+            var tpts = std.ArrayList(V2).empty;
+            defer tverbs.deinit(alloc); defer tpts.deinit(alloc);
+            var tcolor: u32 = 0xFF000000;
+            var tfr: i64 = 2;
+            if (!textDrawPath(r, ti, frame, alloc, &tverbs, &tpts, &tcolor, &tfr, @intCast(ri))) continue;
+            if (top < 1) {
+                const ta: u32 = @intFromFloat(@min(255, @as(f32, @floatFromInt((tcolor >> 24) & 0xFF)) * @max(top, 0)));
+                tcolor = (tcolor & 0x00FFFFFF) | (ta << 24);
+            }
+            out.append(alloc, op0(0)) catch {};
+            var vp: usize = 0;
+            for (tverbs.items) |v| {
+                const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
+                if (vp + np > tpts.items.len) break;
+                var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
+                if (v == 0 or v == 1) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; }
+                if (v == 2 or v == 3) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; }
+                if (v == 4) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; o.x3 = tpts.items[vp + 2].x; o.y3 = tpts.items[vp + 2].y; }
+                out.append(alloc, o) catch {};
+                vp += np;
+            }
+            var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
+            if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("TXT obj={d} run={d} color={x}\n", .{ ti, ri, tcolor });
+            var dr = op0(8); dr.style = 1; dr.color = tcolor; dr.join = -1; dr.cap = -1; dr.eo = if (tfr == 1) 1 else 0; out.append(alloc, dr) catch {};
+            out.append(alloc, op0(7)) catch {};
         }
-        var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
-        if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("TXT obj={d} color={x}\n", .{ ti, tcolor });
-        var dr = op0(8); dr.style = 1; dr.color = tcolor; dr.join = -1; dr.cap = -1; dr.eo = if (tfr == 1) 1 else 0; out.append(alloc, dr) catch {};
-        out.append(alloc, op0(7)) catch {};
     }
     for (tclipStack.items) |_| out.append(alloc, op0(10)) catch {};
     if (clipOn) out.append(alloc, op0(10)) catch {};
