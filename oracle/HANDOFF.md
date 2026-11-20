@@ -28,6 +28,12 @@ The harness builds its own probes; you rarely need the above except to inspect
 internals. Delete probe files when done (untracked `.k` files inside a module path
 break unrelated builds with `KORU022`).
 
+**One command for the invariants:** `./oracle/check.sh` (add `--full` for the whole
+scoreboard). It fails if joystick stops being op-identical, if `component_list_1`
+stops being op-identical against the goldens, if any gate FAILs, or if the leaf
+self-test breaks. Run it before every commit — a change that improves one number and
+breaks these is not a change.
+
 ## Verify with the harness, not by eye
 
     python3 oracle/authored_parity.py FILE                 # dumper reference
