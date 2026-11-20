@@ -130,6 +130,18 @@ symbols are supplied by `rive-cpp/utils/no_op_factory.cpp` and
 way can also ask rive's own Yoga for computed layout boxes, which is how the sizing
 item above was corrected.
 
+**Where the order comes from (source read, not yet measured).** rive does not simply
+walk its objects. `Artboard::updateDrawables` links drawables into a doubly-linked
+list and then sets `m_FirstDrawable = lastDrawable` (`rive-cpp/src/artboard.cpp:896`),
+and `drawDrawableRange` iterates `drawable = drawable->prev`
+(`artboard.cpp:3431`) — i.e. **reverse of insertion**. Two things break the naive
+"reverse the stream" fix already tried: clipping shapes are then interleaved between
+drawables that share clippings (`artboard.cpp:898`), and draw targets are spliced
+before/after a target drawable (`artboard.cpp:854-890`). So the permutation is a
+reversal *plus* splice operations, which is why stream / reversed / DFS pre-order all
+failed. A `Shape::draw` patch that prints the shape's runtime id (its slot) per paint
+would turn this into a measurable permutation instead of an inference.
+
 ### 4. Mesh
 
 The gate's headline failure is a **496-pixel magenta seam** along the artboard
