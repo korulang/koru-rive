@@ -100,23 +100,50 @@ positions (circles at 156.3,56.5) are.
   `ctm[1]*vy + ctm[5]`, so every triangle looked degenerate. Check the instrument.
 - **Averdict can be right for the wrong reason.** `component_list_1` matched on colour
   only because the comparison dropped alpha.
+- **A broken toolchain reads as a decoder failure.** `run_probe` built its env (with
+  `ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-global`) but passed it only to the compiled binary,
+  not to `koruc build`. On a sandbox that forbids writes to `~/.cache/zig`, a
+  cache-missing compile dies with `manifest_create PermissionDenied` and the harness
+  says `ours-unavailable`. Fixed: the build gets `env` too.
+- **`keyframedValue` returns 0 for an unkeyframed property** — it does not fall back
+  to the static prop. Guard with `hasKeyframed(...)` and read `propF` otherwise (the
+  Node path does). Reading it bare pinned every Pie Chart follow-path label at
+  `atPercentage(0)`.
+- **`shapeWorld` used to bake the artboard's own `Node.x/y`** into its children, so a
+  follow-path target in an artboard authored off-canvas resolved off-canvas.
+  `effectiveWorld` already treated an artboard as the coordinate root; `shapeWorld`
+  now does too.
 
 ## Useful traces (all env-gated)
 
 `RIVE_TRACE_DRAW` (per-draw object/paint/colour/matrix), `RIVE_TRACE_SKIP` (cull
 reasons), `RIVE_TRACE_CS` (clipping-shape pipeline), `RIVE_TRACE_ROWS` (list rows),
 `RIVE_TRACE_GPOS` / `RIVE_TRACE_KERN` (text pair adjustments), `RIVE_TRACE_TRIS`
-(mesh triangles), `RIVE_TRACE_NEST` (nested expansion).
+(mesh triangles), `RIVE_TRACE_NEST` (nested expansion), `RIVE_TRACE_FP` (follow-path:
+resolved target, distance, measured point and world).
 
 ## Where to start
 
-`BRIEF-layout-placement.md` v2. **Sizing first** (`layoutSizeOf`: scale types 655/656
-— fixed / fill / hug, and hug must include padding), **then** TransformConstraint
-(type 83, currently no code path at all). Reversed order makes positions worse.
+The layout work is **done** — `BRIEF-layout-placement.md` v2 shipped in `366a15c`
+(sizing box table, 655/656, hug+padding, type 83). `AUTHORED_PARITY.md` is the live
+scoreboard; this page is only how to work here. Verify the claim, don't redo it:
 
-Acceptance is the identity-set, not the verdict: Circles 14/44 → 44/44, LineBars
-6/20 → 20/20, with joystick and `component_list_1 --golden` staying `op-identical` and
-the gate suite unchanged.
+    python3 oracle/authored_parity.py --all-artboards \
+      rive-cpp/tests/unit_tests/assets/data_viz_demo.riv
+
+Circles identity-set 44/44, LineBars 20/20. Those are `draw-order` verdicts and
+stay so until draw ordering is solved.
+
+**Next real item is draw ordering** (`AUTHORED_PARITY.md` §3). It needs a stable
+drawable id in the reference stream, which the relinked dumper can supply with a
+`Shape::draw` patch. Do not "fix" ordering by matching positions: ColorGuide's 38
+drawables are already identical as a set.
+
+Two traps cost a session on 2026-11-20 and are now recorded in the table below:
+the harness passed the probe env to the binary but not to the build (a sandbox
+without `~/.cache/zig` write access then reads a broken toolchain as
+`ours-unavailable`), and Pie Chart's six labels are *data-bound text* — the dumper
+binds no data, so its text is placeholder glyphs and 16/16 is not reachable there.
 
 ## House rules
 

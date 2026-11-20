@@ -344,7 +344,11 @@ def run_probe(koruc, root, body, timeout, trace_env=()):
         env.setdefault("KORU_BACKEND_LIBPATH", os.path.expanduser("~/src/oshun/canvas/koruos-darwin"))
         for k in trace_env:
             env[k] = "1"
-        code, out, err = run([koruc, "build", probe, "-o", binary], timeout)
+        # `env` must go to the BUILD, not just to the binary: it carries
+        # ZIG_GLOBAL_CACHE_DIR, and the sandbox permits writes only inside the
+        # workspace. Without it a cache-missing compile dies in zig's cache
+        # ("manifest_create PermissionDenied") and reads as ours-unavailable.
+        code, out, err = run([koruc, "build", probe, "-o", binary], timeout, env)
         if code != 0 or not os.path.exists(binary):
             return out + "\n" + err, code or 1
         code, out, err = run([binary], timeout, env)

@@ -2171,7 +2171,13 @@ fn shapeWorld(r: *const Riv, idx: usize) Mat2 {
     var depth: usize = 0;
     while (p >= 0 and depth < 32) : (depth += 1) {
         const po = &r.objects[@intCast(p)];
-        if (isNodeType(po.type_key)) world = matMul(localMat(po), world);
+        // Artboard (type_key 1) is the coordinate root for its content: its
+        // authored Node.x/y is where the artboard sits on the editor canvas,
+        // not an offset its children see. Baking it put data_viz's Pie Chart
+        // shape at (-565, 1168) — its artboard is authored at (-780, 968) —
+        // and every follow-path label on top of that wrong target. Same rule
+        // as effectiveWorld.
+        if (isNodeType(po.type_key) and po.type_key != 1) world = matMul(localMat(po), world);
         p = po.parent_obj;
     }
     return world;
@@ -3396,12 +3402,16 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
         const tgtWorld = shapeWorld(r, tgtIdx);
         const strength = propF(c.props, 172, 1.0);
         const orient = if (propByKey(c.props, 364)) |v| switch (v) { .boolean => |b| b, else => true } else true;
-        const distance = keyframedValue(r, c.slot, 363, frame);
+        // distance() is a plain property unless the file keyframes it.
+        // keyframedValue returns 0 for an unkeyframed property, which pinned
+        // every Pie Chart label at the path start (atPercentage(0)).
+        const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
         const streams = pathStreamsFor(r, tgtIdx, alloc) orelse continue;
         var wpts = std.ArrayList(V2).empty;
         defer wpts.deinit(alloc);
         for (streams.pts) |p| wpts.append(alloc, matApply(tgtWorld, p)) catch {};
         const pm = pathMeasureAt(streams.verbs, wpts.items, distance);
+        if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FP node={d} slot={d} tgt={d} tgtSlot={d} dist={d:.3} npts={d} pm=({d:.2},{d:.2}) tw=({d:.2},{d:.2}) tgtW=({d:.2},{d:.2})\n", .{ nodeIdx, c.slot, tgtIdx, tgtSlot, distance, wpts.items.len, pm.pos.x, pm.pos.y, world[4], world[5], tgtWorld[4], tgtWorld[5] });
         var tB = tgtWorld;
         if (orient) {
             const tangentRot = std.math.atan2(pm.tan.y, pm.tan.x);
@@ -5214,7 +5224,7 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
         if (i > 0) total += @sqrt(@as(f32, @floatCast(v2dist2(p, wpts.items[i - 1]))));
     }
     if (total <= 0) return null;
-    const distance = keyframedValue(r, c.slot, 363, frame);
+    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
     const dEnd = propF(c.props, 888, 1.0);
     const dOff = propF(c.props, 889, 0.0);
     const startOffset = dOff + distance;
@@ -7278,7 +7288,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         const tgtSlot2 = propU(lc2.props, 173, -1);
                         if (tgtSlot2 < 0) continue;
                         const tgtIdx2 = findBySlot(r, li, tgtSlot2) orelse continue;
-                        const dist = if (frame >= 0) keyframedValue(r, lc2.slot, 363, frame) else propF(lc2.props, 363, 0);
+                        const dist = if (frame >= 0 and hasKeyframed(r, lc2.slot, 363)) keyframedValue(r, lc2.slot, 363, frame) else propF(lc2.props, 363, 0);
                         const distEnd = propF(lc2.props, 888, 1.0); // base default m_DistanceEnd = 1.0
                         const distOff = propF(lc2.props, 889, 0);
                         const nrows = items.len;

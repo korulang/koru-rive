@@ -30,7 +30,7 @@ holds them.
 | | VerticalBars | 31/33 | divergent | +2 |
 | | LineBars | 20/20 | draw-order | order only (identity-set 20/20) |
 | | Data | 45/46 | divergent | +1 |
-| | Pie Chart | 16/16 | draw-order | order only, after text opacity landed |
+| | Pie Chart | 16/16 | draw-order | identity-set 10/16, **not** order-only — see below |
 | | Circles | 44/44 | draw-order | order only (identity-set 44/44) |
 | jellyfish_test | Jellyfish | 2/1, 1/0 | divergent | mesh |
 | inventory_demo_test_v2 | — | — | ref-unavailable | importer assert (`file_asset_importer.cpp:25`) |
@@ -147,7 +147,25 @@ are correct. The remaining colour/coverage disagreements are separate and unreso
   `WorldTransformComponent.opacity` is 0.400; the text path never folded opacity into
   the colour, so the reference's `66ffffff` came out `ffffffff`. Text now multiplies
   its own and its ancestors' opacity into the run colour, the way the shape path
-  always did. The fixture moved from `paint` to `draw-order`.
+  always did. The fixture moved from `paint` to `draw-order`. **The colour is fixed,
+  but the residual is not order**: identity-set is 10/16, and the six misses are the
+  data-bound labels. The dumper binds no data, so its text draws carry 0–14 points of
+  placeholder glyphs; ours draws the default run (177 points) six times. There is no
+  golden for this artboard (`--golden` covers the first artboard only), so no
+  reference here adjudicates label *content*. Do not chase 16/16 against the dumper;
+  it is the `ref-incomplete` trap with equal draw counts.
+- **follow-path target world — RESOLVED (this commit)**: `shapeWorld` baked the
+  artboard's authored `Node.x/y` into its children. data_viz's Pie Chart artboard is
+  authored at `(-780, 968)`, so the pie target resolved to `(-565, 1168)` and every
+  constrained label sat at the path's start: all six drew at `(-565.0, 994.5)`.
+  `shapeWorld` now treats an artboard as the coordinate root, as `effectiveWorld`
+  already did. Separately, the FollowPath `distance` (key 363) was read with bare
+  `keyframedValue`, which returns 0 for an unkeyframed property — the labels'
+  authored `0.12 … 0.60` never arrived. Both now read the static property unless the
+  file keyframes it (`hasKeyframed`, the same pattern the Node path uses). Evidence
+  is the new `RIVE_TRACE_FP` line: `tgtW=(215.00,200.00)`, `dist=0.120 … 0.600`,
+  positions spread around the pie. The labels are still 6 identity misses because of
+  label content, above.
 - **G_Meter −3**: keyframe groups are matched by derived slot because the file
   carries no object ids.
 - **per-run text**: the reference's text-draw counts differ between artboards with
@@ -171,6 +189,7 @@ Every one of these was a way the harness lied; each changed a conclusion when fi
 | probes build to **unique paths** | `koruc run` writes a shared `./a.out`; a concurrent session swapped the measured binary |
 | `oracle/dump FILE <frames> <dt>` | the second argument is a frame count, not an artboard index |
 | the triangle trace used the **full affine** | it reported every triangle as a degenerate line |
+| the probe **build** must receive the probe's env | `run_probe` passed `env` (with `ZIG_GLOBAL_CACHE_DIR`) only to the binary, not to `koruc build`. Under a sandbox that forbids writes to `~/.cache/zig`, any cache-missing compile died with `manifest_create PermissionDenied` and read as `ours-unavailable`: both op-identical checks and the leaf self-test failed while the decoder was fine. `env` now goes to the build |
 
 Guards now in the harness: `ref-incomplete` fires only when the reference is under
 half the golden (so a regression that reduces our draws cannot hide behind it), and
