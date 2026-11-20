@@ -30,11 +30,11 @@ holds them.
 | | VerticalBars | 31/33 | divergent | +2 |
 | | LineBars | 20/20 | draw-order | placement |
 | | Data | 45/46 | divergent | +1 |
-| | Pie Chart | 16/16 | draw-order | placement |
+| | Pie Chart | 16/16 | paint | `66ffffff` x6 vs our `ffffffff` x6 (paint alpha) |
 | | Circles | 44/44 | draw-order | placement |
 | jellyfish_test | Jellyfish | 2/1, 1/0 | divergent | mesh |
 | inventory_demo_test_v2 | — | — | ref-unavailable | importer assert (`file_asset_importer.cpp:25`) |
-| component_list_1 | Main | **17/17** golden | geometry | text advance only |
+| component_list_1 | Main | **17/17** golden | **op-identical (golden)** | — |
 | component_list_follow_path | Main | **29/29** golden | draw-order | row colour + order |
 
 Gate suite: **33 gates, 32 PASS, 1 KNOWN (mesh), 0 FAIL**, plus the leaf
@@ -102,10 +102,13 @@ are correct. The remaining colour/coverage disagreements are separate and unreso
 
 ### Smaller, named
 
-- **text advance**: `component_list_1` drawable 4 is 0.73 units wider than the
-  golden. Not `kern` (the font has no such table) and not PairPos (every pair
-  adjustment for those glyphs traces zero). Next: single positioning or fractional
-  advances.
+- **text advance — RESOLVED (3631aa6)**: the 0.73-unit gap was GPOS **PairPos
+  format 2** (class-based records), not the format-1 lookup that had been
+  implemented, and not the `kern` table (the font has none). With it,
+  `component_list_1` is op-identical against the golden.
+- **paint alpha**: `Pie Chart` records `66ffffff` where we record `ffffffff` —
+  six draws, alpha 0x66 vs 0xff. Same class as the gradient-transparency fix but a
+  different source: the paint's own alpha is not reaching the recorded colour.
 - **G_Meter −3**: keyframe groups are matched by derived slot because the file
   carries no object ids.
 - **per-run text**: the reference's text-draw counts differ between artboards with
