@@ -1,3 +1,25 @@
+# WITHDRAWN — the numbers below are mispaired
+
+**Do not hand this to anyone.** A second-opinion review (2026-11-20) showed the
+evidence table is wrong, and the errors were reproduced here:
+
+| claim in this brief | what the data says |
+|---|---|
+| Circles artboard is 260x190 | it is **594x120** (260x190 is VerticalBars/LineBars) |
+| reference white circles sit at `ty 113.1582` | those draws have **313 points** — they are **text labels**. The actual circles are `80ffffff`, **12 points**, at `ty 56.5791` |
+| our circles are 56.66 units too high | ours are at `ty 56.5`, i.e. **0.079 off** — essentially correct |
+| LineBars offset `+20/−118`, uniform | the pairing was again ours-circle against the reference's *text label*; the real deltas are order 0.1 |
+| `TransformConstraint` math and id resolution are fine | type 83 has **no code path at all** in `rive/index.kz` (only 165 FollowPath) |
+| the dumper cannot be relinked | it can: the missing symbols come from `rive-cpp/utils/no_op_factory.cpp` and `rive-cpp/src/renderer.cpp` |
+| Main's 0.9841 scale is a layout scale | it is the authored `Node.scaleX/Y` on six Text objects, and we already emit 0.984 |
+
+The one that matters most: **the placement defect is far smaller than this brief
+claims**, and it is in `layoutSizeOf` (no Yoga fill/grow distribution, scale-type
+keys 655/656), not in a missing translation solver. A corrected brief supersedes
+this file.
+
+---
+
 # Brief: layout placement in authored Rive files
 
 A self-contained problem statement for an outside model. It assumes no repo access;
