@@ -30,7 +30,7 @@ holds them.
 | | VerticalBars | 31/33 | divergent | +2 |
 | | LineBars | 20/20 | draw-order | placement |
 | | Data | 45/46 | divergent | +1 |
-| | Pie Chart | 16/16 | paint | `66ffffff` x6 vs our `ffffffff` x6 (paint alpha) |
+| | Pie Chart | 16/16 | draw-order | order only, after text opacity landed |
 | | Circles | 44/44 | draw-order | placement |
 | jellyfish_test | Jellyfish | 2/1, 1/0 | divergent | mesh |
 | inventory_demo_test_v2 | — | — | ref-unavailable | importer assert (`file_asset_importer.cpp:25`) |
@@ -106,9 +106,11 @@ are correct. The remaining colour/coverage disagreements are separate and unreso
   format 2** (class-based records), not the format-1 lookup that had been
   implemented, and not the `kern` table (the font has none). With it,
   `component_list_1` is op-identical against the golden.
-- **paint alpha**: `Pie Chart` records `66ffffff` where we record `ffffffff` —
-  six draws, alpha 0x66 vs 0xff. Same class as the gradient-transparency fix but a
-  different source: the paint's own alpha is not reaching the recorded colour.
+- **paint alpha — RESOLVED**: `Pie Chart`'s six labels were text draws whose
+  `WorldTransformComponent.opacity` is 0.400; the text path never folded opacity into
+  the colour, so the reference's `66ffffff` came out `ffffffff`. Text now multiplies
+  its own and its ancestors' opacity into the run colour, the way the shape path
+  always did. The fixture moved from `paint` to `draw-order`.
 - **G_Meter −3**: keyframe groups are matched by derived slot because the file
   carries no object ids.
 - **per-run text**: the reference's text-draw counts differ between artboards with
