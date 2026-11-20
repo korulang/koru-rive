@@ -6604,6 +6604,72 @@ fn emitCsClip(r: *Riv, ccIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Al
     return true;
 }
 
+fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec), clipStack: *std.ArrayList(usize)) void {
+        // rive draws one path PER RUN — gather this text's tk135 runs up
+        // front (runOverride=-1 would silently keep only the first; the
+        // car_widgets 10881 texts each carry 2 runs = the -4 draw gap).
+        var runIdxs = std.ArrayList(usize).empty;
+        defer runIdxs.deinit(alloc);
+        for (r.objects, 0..) |rc, ri| {
+            if (rc.type_key == 135 and rc.parent_obj == @as(i64, @intCast(ti))) runIdxs.append(alloc, ri) catch {};
+        }
+        if (runIdxs.items.len == 0) return;
+        // Text opacity multiplies each run's colour alpha, the same way the
+        // shape path does it — ancestor chain is text-level, compute once.
+        var top: f32 = 1;
+        var tanc: i64 = @intCast(ti);
+        var thop: usize = 0;
+        while (tanc >= 0 and thop < 64) : (thop += 1) {
+            const tao = &r.objects[@intCast(tanc)];
+            top *= propF(tao.props, 18, 1);
+            if (tao.type_key == 1) break;
+            tanc = tao.parent_obj;
+        }
+        // CS-ancestor clips wrap this drawable the way the shape pass does
+        // (car_widgets: golden clipPaths sit on text runs we emitted bare).
+        // Stack diff: close clips that stopped applying, open new ones —
+        // both before this drawable's path ops, matching clipStart/End
+        // proxy placement in ref's drawable list. The bracket spans ALL of
+        // the text's runs — Text is one drawable in ref's clip registry.
+        var wantCs = csListForObj(r, ti, abIdx, alloc);
+        defer wantCs.deinit(alloc);
+        var csCommon: usize = 0;
+        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
+        for (0..(clipStack.items.len - csCommon)) |_| out.append(alloc, op0(10)) catch {};
+        clipStack.items.len = csCommon;
+        for (wantCs.items[csCommon..]) |wci| {
+            if (emitCsClip(r, wci, abIdx, frame, alloc, out)) clipStack.append(alloc, wci) catch {};
+        }
+        const w = effectiveWorld(r, ti, frame);
+        for (runIdxs.items) |ri| {
+            var tverbs = std.ArrayList(u8).empty;
+            var tpts = std.ArrayList(V2).empty;
+            defer tverbs.deinit(alloc); defer tpts.deinit(alloc);
+            var tcolor: u32 = 0xFF000000;
+            var tfr: i64 = 2;
+            if (!textDrawPath(r, ti, frame, alloc, &tverbs, &tpts, &tcolor, &tfr, @intCast(ri))) continue;
+            if (top < 1) {
+                const ta: u32 = @intFromFloat(@min(255, @as(f32, @floatFromInt((tcolor >> 24) & 0xFF)) * @max(top, 0)));
+                tcolor = (tcolor & 0x00FFFFFF) | (ta << 24);
+            }
+            out.append(alloc, op0(0)) catch {};
+            var vp: usize = 0;
+            for (tverbs.items) |v| {
+                const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
+                if (vp + np > tpts.items.len) break;
+                var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
+                if (v == 0 or v == 1) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; }
+                if (v == 2 or v == 3) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; }
+                if (v == 4) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; o.x3 = tpts.items[vp + 2].x; o.y3 = tpts.items[vp + 2].y; }
+                out.append(alloc, o) catch {};
+                vp += np;
+            }
+            var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
+            if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("TXT obj={d} run={d} color={x}\n", .{ ti, ri, tcolor });
+            var dr = op0(8); dr.style = 1; dr.color = tcolor; dr.join = -1; dr.cap = -1; dr.eo = if (tfr == 1) 1 else 0; out.append(alloc, dr) catch {};
+            out.append(alloc, op0(7)) catch {};
+        }
+}
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
     const scrubBase = g_scrubOverrides.items.len;
     computeScrubOverrides(r, @as(i64, @intCast(abIdx)), frame);
@@ -6908,6 +6974,73 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var fd = op0(8); fd.style = 1; fd.color = fcolor; fd.join = -1; fd.cap = -1; fd.eo = 0; out.append(alloc, fd) catch {};
             out.append(alloc, op0(7)) catch {};
         }
+    // subtree.
+    const noNested = std.posix.getenv("RIVE_NO_NESTED") != null;
+    // Nested siblings emit in REVERSE stream order — verified against
+    // component_stateful_vm_instance golden (frame-0 byte-exact) and
+    // clean on data_bind_artboard_input / nested_artboard_opacity /
+    // component_stateful_vm_instance_2 (op-stream identical).
+    var nstep: usize = 0;
+    while (nstep < r.objects.len) : (nstep += 1) {
+        const ni = r.objects.len - 1 - nstep;
+        const no = &r.objects[ni];
+        if (noNested) break;
+        if (no.type_key != 92 and no.type_key != 451 and no.type_key != 452) continue;
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest cand ni={d} type={d} owner={d} ab={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx });
+        if (owningArtboard(r, ni) != abIdx) continue;
+        if (g_abDepth >= 8) continue;
+        const aid = propU(no.props, 197, -1);
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest owned ni={d} aid={d}\n", .{ ni, aid });
+        if (aid < 0) continue;
+        var seen: i64 = 0;
+        var target: i64 = -1;
+        for (r.objects, 0..) |abo, abi| {
+            if (abo.type_key != 1) continue;
+            if (seen == aid) { target = @intCast(abi); break; }
+            seen += 1;
+        }
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
+        if (target < 0) continue;
+        if (target == @as(i64, @intCast(abIdx))) continue; // self-reference guard
+        var onPath = false;
+        for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; break; } }
+        if (onPath) continue; // cycle: target already on expansion path
+        const w = effectiveWorld(r, ni, frame);
+        if (std.posix.getenv("RIVE_TRACE_BIGE") != null and (w[4] > 1500 or w[5] > 1500 or w[4] < -1500 or w[5] < -1500)) std.debug.print("bige NEST ni={d} target={d} e={d:.1} g={d:.1}\n", .{ ni, target, w[4], w[5] });
+        var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
+        out.append(alloc, so) catch {};
+        const hostAnim = g_activeAnim;
+        const hostFrom = g_blendFrom;
+        const hostT = g_blendT;
+        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame);
+        const hostVmid = g_instVmid;
+        const hostInst = g_instObj;
+        // Restore on EVERY exit path. These are the per-leaf SM evaluation
+        // values; a future early return between save and restore would leak one
+        // artboard's SM state into the next, so the restore is a defer.
+        defer {
+            g_activeAnim = hostAnim;
+            g_blendFrom = hostFrom;
+            g_blendT = hostT;
+            g_instVmid = hostVmid;
+            g_instObj = hostInst;
+        }
+        g_instVmid = -1;
+        g_instObj = -1;
+        for (r.objects, 0..) |io, ii| {
+            if (io.type_key == 437 and io.parent_obj == @as(i64, @intCast(ni))) {
+                g_instObj = @intCast(ii);
+                g_instVmid = propU(io.props, 566, -1);
+                break;
+            }
+        }
+        g_abDepth += 1;
+        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
+        collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        g_abStackLen -%= 1;
+        g_abDepth -= 1;
+        out.append(alloc, op0(7)) catch {};
+    }
 
     // ClippingShape clip stack, held open across the shape pass — the
     // reference pushes one clip per component wrapping its subtree, so
@@ -6915,11 +7048,15 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     var clipStack = std.ArrayList(usize).empty;
     defer clipStack.deinit(alloc);
     for (r.objects, 0..) |so, si| {
-        if (so.type_key != 3) continue;
+        // Merged object-order pass: ref's drawable list is m_Objects order,
+        // type-agnostic (artboard.cpp) — shapes and texts interleave by index.
+        if (so.type_key != 3 and so.type_key != 134) continue;
         if (owningArtboard(r, si) != abIdx) continue;
-        // drawableFlags(129) bit0 = DrawableFlag::Hidden — ref's willDraw()
-        // culls these before the drawable list; we emitted them anyway.
         if ((propU(so.props, 129, 0) & 1) != 0) continue;
+        if (so.type_key == 134) {
+            emitTextDrawableOps(r, si, frame, abIdx, alloc, out, &clipStack);
+            continue;
+        }
         if (std.posix.getenv("RIVE_SKIP_TGT") != null and (si == 27 or si == 30)) continue;
         var pathVs = std.ArrayList(PV).empty;
         var verbs = std.ArrayList(u8).empty;
@@ -7184,153 +7321,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             out.append(alloc, op0(7)) catch {};
         }
     }
-    // Close any ClippingShape clips still held at the end of the shape
-    // pass — text objects and nested artboards emit outside them, so the
-    // clip scope stays exactly the shapes it covered before.
+    // Close clips still held at end of the merged drawable pass —
+    // shapes and texts share one stack now (ref: one clip chain).
     for (clipStack.items) |_| out.append(alloc, op0(10)) catch {};
-    // Text objects: glyph outlines via textDrawPath (same gather as emitOps).
-    // Clip stack mirrors the shape pass: consecutive texts sharing a CS set
-    // share one clipPath bracket (artboard.cpp clipStart/clipEnd proxies).
-    var tclipStack = std.ArrayList(usize).empty;
-    defer tclipStack.deinit(alloc);
-    for (r.objects, 0..) |to, ti| {
-        if (to.type_key != 134) continue;
-        if (owningArtboard(r, ti) != abIdx) continue;
-        if ((propU(to.props, 129, 0) & 1) != 0) continue;
-        // rive draws one path PER RUN — gather this text's tk135 runs up
-        // front (runOverride=-1 would silently keep only the first; the
-        // car_widgets 10881 texts each carry 2 runs = the -4 draw gap).
-        var runIdxs = std.ArrayList(usize).empty;
-        defer runIdxs.deinit(alloc);
-        for (r.objects, 0..) |rc, ri| {
-            if (rc.type_key == 135 and rc.parent_obj == @as(i64, @intCast(ti))) runIdxs.append(alloc, ri) catch {};
-        }
-        if (runIdxs.items.len == 0) continue;
-        // Text opacity multiplies each run's colour alpha, the same way the
-        // shape path does it — ancestor chain is text-level, compute once.
-        var top: f32 = 1;
-        var tanc: i64 = @intCast(ti);
-        var thop: usize = 0;
-        while (tanc >= 0 and thop < 64) : (thop += 1) {
-            const tao = &r.objects[@intCast(tanc)];
-            top *= propF(tao.props, 18, 1);
-            if (tao.type_key == 1) break;
-            tanc = tao.parent_obj;
-        }
-        // CS-ancestor clips wrap this drawable the way the shape pass does
-        // (car_widgets: golden clipPaths sit on text runs we emitted bare).
-        // Stack diff: close clips that stopped applying, open new ones —
-        // both before this drawable's path ops, matching clipStart/End
-        // proxy placement in ref's drawable list. The bracket spans ALL of
-        // the text's runs — Text is one drawable in ref's clip registry.
-        var wantCs = csListForObj(r, ti, abIdx, alloc);
-        defer wantCs.deinit(alloc);
-        var csCommon: usize = 0;
-        while (csCommon < tclipStack.items.len and csCommon < wantCs.items.len and tclipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
-        for (0..(tclipStack.items.len - csCommon)) |_| out.append(alloc, op0(10)) catch {};
-        tclipStack.items.len = csCommon;
-        for (wantCs.items[csCommon..]) |wci| {
-            if (emitCsClip(r, wci, abIdx, frame, alloc, out)) tclipStack.append(alloc, wci) catch {};
-        }
-        const w = effectiveWorld(r, ti, frame);
-        for (runIdxs.items) |ri| {
-            var tverbs = std.ArrayList(u8).empty;
-            var tpts = std.ArrayList(V2).empty;
-            defer tverbs.deinit(alloc); defer tpts.deinit(alloc);
-            var tcolor: u32 = 0xFF000000;
-            var tfr: i64 = 2;
-            if (!textDrawPath(r, ti, frame, alloc, &tverbs, &tpts, &tcolor, &tfr, @intCast(ri))) continue;
-            if (top < 1) {
-                const ta: u32 = @intFromFloat(@min(255, @as(f32, @floatFromInt((tcolor >> 24) & 0xFF)) * @max(top, 0)));
-                tcolor = (tcolor & 0x00FFFFFF) | (ta << 24);
-            }
-            out.append(alloc, op0(0)) catch {};
-            var vp: usize = 0;
-            for (tverbs.items) |v| {
-                const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
-                if (vp + np > tpts.items.len) break;
-                var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
-                if (v == 0 or v == 1) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; }
-                if (v == 2 or v == 3) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; }
-                if (v == 4) { o.x1 = tpts.items[vp].x; o.y1 = tpts.items[vp].y; o.x2 = tpts.items[vp + 1].x; o.y2 = tpts.items[vp + 1].y; o.x3 = tpts.items[vp + 2].x; o.y3 = tpts.items[vp + 2].y; }
-                out.append(alloc, o) catch {};
-                vp += np;
-            }
-            var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
-            if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("TXT obj={d} run={d} color={x}\n", .{ ti, ri, tcolor });
-            var dr = op0(8); dr.style = 1; dr.color = tcolor; dr.join = -1; dr.cap = -1; dr.eo = if (tfr == 1) 1 else 0; out.append(alloc, dr) catch {};
-            out.append(alloc, op0(7)) catch {};
-        }
-    }
-    for (tclipStack.items) |_| out.append(alloc, op0(10)) catch {};
     if (clipOn) out.append(alloc, op0(10)) catch {};
-    // subtree.
-    const noNested = std.posix.getenv("RIVE_NO_NESTED") != null;
-    // Nested siblings emit in REVERSE stream order — verified against
-    // component_stateful_vm_instance golden (frame-0 byte-exact) and
-    // clean on data_bind_artboard_input / nested_artboard_opacity /
-    // component_stateful_vm_instance_2 (op-stream identical).
-    var nstep: usize = 0;
-    while (nstep < r.objects.len) : (nstep += 1) {
-        const ni = r.objects.len - 1 - nstep;
-        const no = &r.objects[ni];
-        if (noNested) break;
-        if (no.type_key != 92 and no.type_key != 451 and no.type_key != 452) continue;
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest cand ni={d} type={d} owner={d} ab={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx });
-        if (owningArtboard(r, ni) != abIdx) continue;
-        if (g_abDepth >= 8) continue;
-        const aid = propU(no.props, 197, -1);
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest owned ni={d} aid={d}\n", .{ ni, aid });
-        if (aid < 0) continue;
-        var seen: i64 = 0;
-        var target: i64 = -1;
-        for (r.objects, 0..) |abo, abi| {
-            if (abo.type_key != 1) continue;
-            if (seen == aid) { target = @intCast(abi); break; }
-            seen += 1;
-        }
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
-        if (target < 0) continue;
-        if (target == @as(i64, @intCast(abIdx))) continue; // self-reference guard
-        var onPath = false;
-        for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; break; } }
-        if (onPath) continue; // cycle: target already on expansion path
-        const w = effectiveWorld(r, ni, frame);
-        if (std.posix.getenv("RIVE_TRACE_BIGE") != null and (w[4] > 1500 or w[5] > 1500 or w[4] < -1500 or w[5] < -1500)) std.debug.print("bige NEST ni={d} target={d} e={d:.1} g={d:.1}\n", .{ ni, target, w[4], w[5] });
-        var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
-        out.append(alloc, so) catch {};
-        const hostAnim = g_activeAnim;
-        const hostFrom = g_blendFrom;
-        const hostT = g_blendT;
-        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame);
-        const hostVmid = g_instVmid;
-        const hostInst = g_instObj;
-        // Restore on EVERY exit path. These are the per-leaf SM evaluation
-        // values; a future early return between save and restore would leak one
-        // artboard's SM state into the next, so the restore is a defer.
-        defer {
-            g_activeAnim = hostAnim;
-            g_blendFrom = hostFrom;
-            g_blendT = hostT;
-            g_instVmid = hostVmid;
-            g_instObj = hostInst;
-        }
-        g_instVmid = -1;
-        g_instObj = -1;
-        for (r.objects, 0..) |io, ii| {
-            if (io.type_key == 437 and io.parent_obj == @as(i64, @intCast(ni))) {
-                g_instObj = @intCast(ii);
-                g_instVmid = propU(io.props, 566, -1);
-                break;
-            }
-        }
-        g_abDepth += 1;
-        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
-        collectArtboardOps(r, @intCast(target), frame, alloc, out);
-        g_abStackLen -%= 1;
-        g_abDepth -= 1;
-        out.append(alloc, op0(7)) catch {};
-    }
     g_scrubOverrides.items.len = scrubBase;
     return;
 }
