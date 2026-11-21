@@ -54,11 +54,43 @@ below are the `5a502f8` baseline the delta measures against.
   solo_nested_artboard_leaf, stateful_bindable_host, text_input_event,
   text_style_global_list_item, viewmodel_image_reset,
   viewmodel_runtime_file.
-- 31 fixtures produce 0 compared frames (dump gaps/timeouts —
-  verdicts pending the HEAD re-dump).
+- 31 fixtures produce 0 compared frames — **classified below** (no
+  crashes/timeouts; all are comparator-coverage verdicts).
 - **Failing cluster:** state machines + ViewModels + nested artboards
   + animation blending — db_health_tracker, data_viz_demo, ball_test,
   component_list_*, joystick — the runtime-semantics layer.
+
+## The 31 zero-compared fixtures — verdicts
+
+`0/0` means the golden contributed no comparable draw/clip events
+(tier1 drops standalone `save`/`transform`/`restore`). Split:
+
+- **VACUOUS (8)** — golden frames contain only transforms AND ours
+  emits empty frames; nothing to compare, consistent: rotation_constraint_wrap,
+  scripted_interpolator_converter_inputs,
+  scripted_interpolator_transition_converter, scripted_string,
+  viewmodel_deep_chain, viewmodel_fan_out, viewmodel_instance_chain,
+  viewmodel_self_reference.
+- **CONSISTENT-EMPTY (7)** — golden drawless; ours emits
+  transform-only ops, zero `k=8` draws — same verdict: collapsed_nested_databind,
+  component_list_rtl_host, component_list_rtl_row, list_item_parent_trigger,
+  nested_artboard_cycle, script_input_artboard_cycle,
+  scripted_interpolator_layout_inherit.
+- **OVERDRAW (1, real divergence)** — **paintless_trim**: golden
+  drawless (0 drawPath) but ours emits 30 `k=8` draws — we draw
+  where native draws nothing. New residual `rive-paintless-draw`
+  (below).
+- **STATIC-GOLDEN uncompared (15)** — goldens carry a
+  `--- static t=0 ---` section with real `drawPath` events and no
+  `--- frame` sections; ours dumps real frames. tier1's frame-join
+  never reaches the static body → invisible to the map. Verdicts
+  require a static-side compare (ours frame-0 vs golden static):
+  circle_clips (11 golden draws), dependency_test (3),
+  distance_constraint (3), draw_rule_cycle (5),
+  draw_target_missing_drawable (5), drawable_custom_properties (7),
+  fix_rectangle (4), juice (20), long_name (2), off_road_car (106),
+  tape (1), text_style_keyed_font (1), trim_path_linear (3),
+  two_bone_ik (3), walle (1).
 
 | fixture | status | numbers |
 |---|---|---|
@@ -120,7 +152,18 @@ the closing plan, not a bug list:
    nested_artboard_opacity alpha, component_stateful_vm_instance_2
    identity — attributed to baseline `4147db1`, unrelated to SM gate.
 
-8. **Corpus segfaults** — two fixtures segfault `corpusdump`
+8. **`rive-paintless-draw`** — found by the 0-compared census:
+   `paintless_trim` golden contains zero `drawPath` events (native
+   draws nothing — a trim-path with no paint) while ours emits 30
+   `k=8` draws. We draw unpainted geometry native skips.
+
+9. **STATIC-GOLDEN comparator gap** — 15 fixtures' goldens carry only
+   `--- static t=0 ---` sections (draws present, no `--- frame`
+   sections); tier1's frame-join never compares them. A static-side
+   comparator (ours frame-0 vs golden static events) converts them
+   to real verdicts — comparator work, not eval work.
+
+10. **Corpus segfaults** — two fixtures segfault `corpusdump`
    (names land in `_fails.txt`/truncated `.txt` at sweep end);
    verdict CRASH, not silent pass.
 
