@@ -7092,6 +7092,10 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         // both before this drawable's path ops, matching clipStart/End
         // proxy placement in ref's drawable list. The bracket spans ALL of
         // the text's runs — Text is one drawable in ref's clip registry.
+        const csMark = out.items.len;
+        var savedCs = std.ArrayList(usize).empty;
+        defer savedCs.deinit(alloc);
+        savedCs.appendSlice(alloc, clipStack.items) catch {};
         var wantCs = csListForObj(r, ti, abIdx, alloc);
         defer wantCs.deinit(alloc);
         var csCommon: usize = 0;
@@ -7131,6 +7135,17 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             if (std.posix.getenv("RIVE_TAG") != null) { dr.x1 = @floatFromInt(r.objects[@intCast(ti)].type_key); dr.y1 = @floatFromInt(@as(i64, @intCast(ti))); }
             out.append(alloc, dr) catch {};
             out.append(alloc, op0(7)) catch {};
+        }
+        // emptyClips suppression — same rule as the shape pass: clip ops
+        // only stand if this text drawable produced a drawPath.
+        var drewAny = false;
+        for (out.items[csMark..]) |op| {
+            if (op.kind == 8) { drewAny = true; break; }
+        }
+        if (!drewAny) {
+            out.items.len = csMark;
+            clipStack.clearRetainingCapacity();
+            clipStack.appendSlice(alloc, savedCs.items) catch {};
         }
 }
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
@@ -7630,6 +7645,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
                     }
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
+                    g_ancKf = g_activeAnim >= 0;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
                     const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
@@ -7656,6 +7672,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         aea = propU(ao.props, 62, -1);
                     }
                     std.debug.print("nestanim ni={d} target={d} kind={d} animId={d} activeAnim={d} nt={d:.2} scale={d:.3} play={d} mix={d:.2} s199={d:.2} leafSpd={d:.2} paused={} | anim fps={d:.1} dur={d} loop={d} aspd={d:.2} ws={d} we={d} wa={d}\n", .{ ni, target, nKind, animId, g_activeAnim, g_nestedTicks, g_timeScale, dbgPlay, dbgMix, dbgS199, lspd, leafPaused, afps, adur, aloop, aspd, awsf, awef, aea });
+                    std.debug.print("  actives=[", .{});
+                    for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+                    std.debug.print("] ticks=[", .{});
+                    for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
+                    std.debug.print("]\n", .{});
                 }
             }
         for (r.objects, 0..) |io, ii| {
@@ -7884,7 +7905,18 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 // Ancestor opacity can itself be keyframed (nested-animation
                 // hides a whole subtree via a parent's opacity track).
                 const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18);
-                aop *= if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
+                const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
+                if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
+                    const sv = propF(ao.props, 18, 1);
+                    if (av != sv) {
+                        std.debug.print("AKF si={d} anc={d} slot={d} ab={d} static={d:.3} kf={d:.3} act={d} anims=[", .{ si, anc, ao.slot, owningArtboard(r, si), sv, av, g_activeAnim });
+                        for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+                        std.debug.print("] ticks=[", .{});
+                        for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
+                        std.debug.print("]\n", .{});
+                    }
+                }
+                aop *= av;
                 if (aop <= 0) break;
                 anc = ao.parent_obj;
             }
@@ -7937,7 +7969,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 break;
             }
-            if (featherInner) {
+            // useVerbs.len==0 (pathless feathered paint) would push a
+            // clippush with no path ops — hunter_x's six zero-verb clips.
+            if (featherInner and useVerbs.len > 0) {
                 out.append(alloc, op0(0)) catch {};
                 var cvp: usize = 0;
                 for (useVerbs) |v| {
