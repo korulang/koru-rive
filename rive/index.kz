@@ -2347,6 +2347,7 @@ var g_ancKf: bool = false;
 const NestInOvr = struct { idx: i64, val: bool };
 var g_nestInOvr = std.ArrayList(NestInOvr){};
 var g_nestInHits: usize = 0;
+var g_traceSm: bool = false;
 
 fn isKfClusterObj(o: *const RivObj) bool {
     if (o.type_key == 25 or o.type_key == 26) return true;
@@ -2630,6 +2631,13 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         var curOk = true;
         var haveTrans = false;
         var condEnd: usize = 0;
+        // Condition zone: opens at a transition(65), closes at the first
+        // state/layer boundary — conditions stream immediately after their
+        // transition, before the to-states. Stray VM-cluster objects only
+        // fail-close INSIDE this zone; artboard content that leaks into the
+        // loose section tail (DataBind 447/473/479/484 on text/shapes) must
+        // not kill real transitions.
+        var condZone = false;
         // stateToId indexes the OWNING layer's state list (57 boundaries),
         // not the SM's flat list — base = states seen before this layer.
         var curLayerBase: usize = 0;
@@ -2637,6 +2645,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         var si = smi + 1;
         while (si < end) : (si += 1) {
             const so = &r.objects[si];
+            if (g_traceSm and std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  smsec smi={d} si={d} type={d}\n", .{ smi, si, so.type_key });
             if (so.type_key == 59) {
                 if (propByKey(so.props, 138)) |v| switch (v) {
                     .bytes => |s| {
@@ -2650,10 +2659,12 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             if (isLayerStateType(so.type_key)) {
                 stateAnimId.append(std.heap.page_allocator, if (so.type_key == 61) propU(so.props, 149, -1) else -1) catch {};
                 stateIsAnim.append(std.heap.page_allocator, so.type_key == 61) catch {};
+                condZone = false;
                 continue;
             }
             if (so.type_key == 57) {
                 curLayerBase = stateAnimId.items.len;
+                condZone = false;
                 continue;
             }
             if (so.type_key == 65) {
@@ -2663,6 +2674,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 curTrig = -1;
                 curOk = true;
                 haveTrans = true;
+                condZone = true;
                 transBase = curLayerBase;
                 continue;
             }
@@ -2726,7 +2738,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             // VM-condition cluster objects (447/473/479/484) not consumed by
             // a 482 eval above still fail closed — a stray cluster means the
             // condition couldn't be evaluated at all.
-            if (haveTrans and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484)) {
+            if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484)) {
                 curOk = false;
             }
         }
@@ -7314,7 +7326,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         g_nestInOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
                     }
                     g_nestInHits = 0;
+                    g_traceSm = std.posix.getenv("RIVE_TRACE_NESTANIM") != null;
                     const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    g_traceSm = false;
                     if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
                         std.debug.print("  nestin ni={d} overrides={d} hits={d}\n", .{ ni, g_nestInOvr.items.len, g_nestInHits });
                         for (g_nestInOvr.items) |ov| std.debug.print("    ovr idx={d} val={}\n", .{ ov.idx, ov.val });
