@@ -14,19 +14,61 @@ hide.
 
 # Where we are (measured)
 
-Native `rive-cpp` output is the oracle. `oracle/authored_parity.py
---golden` compares our op stream against the corpus goldens.
+Native `rive-cpp` output is the oracle. `oracle/tier1_compare.py`
+demands byte-identical op-event sequences on all 30 frames of every
+artboard — the strictest bar that exists.
+
+## Corpus map — binary `5a502f8` (VM-condition eval + layer stateToId)
+
+**Caveat:** this dump predates HEAD `7ad7e47` — t53 landed
+`3e85b1e` (nested-anim playback), `19fa298` (NestedBool inputs),
+`8949049` (stray-cluster fail-close bound), `7ad7e47` (trigger
+conditions + NestedTrigger) plus 17 uncommitted lines after the
+binary was built. A HEAD-state re-dump is in flight; the numbers
+below are the `5a502f8` baseline the delta measures against.
+
+- 406/433 fixtures compared; **184 artboard-streams equal**,
+  5858/26314 frames equal (22.2%).
+- **58 fixtures fully pass** (every artboard, all 30 frames): static
+  design, simple bindings, script-driven, and trigger/color/enum
+  comparator content matches byte-for-byte — animascript_input_keyboard,
+  bidirectional_precedence, bindable_artboard_child,
+  component_list_row_click, component_list_virtualized_{ltr,rtl}_row,
+  custom_property_{enum,trigger}, data_bind_artboard_input,
+  data_binding_test_2, data_converter_interpolator_reset,
+  databind_{artboard,external_artboard_child,external_artboard_main},
+  early_exit_reversal, focusable_element, formula_random,
+  frozen_pose_rows, hosted_audio_file, image_listener_targets,
+  interpolation_zero_duration, keyboard_event_to_script,
+  legacy_script_hit_test, library_data_enum_test,
+  library_view_model_test, library_vmtest_1_host,
+  library_with_text_and_image, list_to_path, listener_input_values,
+  luau_shader_signed, quiet_nested_list_text, rapid_pointer_events,
+  rebind_with_nested_viewmodel, recursive_lists,
+  reset_shared_viewmodel_instance_test, scope_probe,
+  script_affects_has_changed, script_artboard_test,
+  script_color_data_test, script_inputs_test_1,
+  script_paths_{opacity_,}test, scripted_{boolean,color,enum,graph,
+  property_image,transition_condition}, scripting_linear_animation,
+  scripting_root_viewmodel, shared_viewmodel_instance, smi_test,
+  solo_nested_artboard_leaf, stateful_bindable_host, text_input_event,
+  text_style_global_list_item, viewmodel_image_reset,
+  viewmodel_runtime_file.
+- 31 fixtures produce 0 compared frames (dump gaps/timeouts —
+  verdicts pending the HEAD re-dump).
+- **Failing cluster:** state machines + ViewModels + nested artboards
+  + animation blending — db_health_tracker, data_viz_demo, ball_test,
+  component_list_*, joystick — the runtime-semantics layer.
 
 | fixture | status | numbers |
 |---|---|---|
-| car_widgets_v01 | floor | 579/612 signature-aligned, draws 612/612, clips 17 pushes vs 25 golden clipPaths — commit `1a10b1f` |
-| hunter_x_demo | divergent | ours 543 draws / 34 clips / ~6575 pts vs ref 316 / 130 / ~3175 — mechanism proven (below) |
+| car_widgets_v01 | floor | 579/612 signature-aligned, draws 612/612, clips 17 vs 25 golden — `5a502f8` Angle layer now resolves `animId=7` (was -1) |
+| hunter_x_demo | divergent | ours 543 draws / 34 clips / ~6575 pts vs ref 316 / 130 / ~3175 — SM conds resolve; gap is nested-anim (ported `3e85b1e`, unmeasured in this dump) |
 | text suite (ti125/ti131) | near | 2603 verbs vs golden 2569 — residuals named |
 | component_stateful_vm_instance | op-identical | ✓ |
-| joystick_databound_keyframe_test | op-identical | ✓ |
-| data_bind_artboard_input | op-identical | ✓ |
+| data_bind_artboard_input | op-identical | ✓ (full-pass) |
 | animated_clipping | divergent (pre-existing) | order-rotated 4 draws — predates SM gate |
-| nested_artboard_opacity | divergent (pre-existing) | alpha 0x54 vs 0xff on one draw — predates SM gate |
+| nested_artboard_opacity | divergent (pre-existing) | alpha 0x54 vs 0xff — predates SM gate |
 | component_stateful_vm_instance_2 | divergent (pre-existing) | order + identity 1/4 — predates SM gate |
 
 # Named residuals (the gap map)
@@ -34,35 +76,53 @@ Native `rive-cpp` output is the oracle. `oracle/authored_parity.py
 These are bounded, falsifiable, and recur across fixtures — they are
 the closing plan, not a bug list:
 
-1. **`rive-sm-vm-condition-eval`** — state-machine transition conditions
-   (types 447/473/479/482/484) are not truly evaluated. car_widgets
-   fail-closed approximation gained +22 aligned (557→579) but the badge
-   subtree's opacity track proves at least one animation legitimately
-   plays at frame-0. True eval = resolve comparators against bound
-   ViewModel data. Known suspects: animated VM values (boundStaticProp
-   resolves keyframed props; smVmCondOk read static only), findVmInstance
-   ord selection, multi-group AND/OR semantics, op source (opValue@650).
+1. **`rive-sm-vm-condition-eval`** — **CLOSED for numeric comparators**
+   at `5a502f8`: 482 clusters `[482(op), 473, 447(586+588), 479, 484(652)]`
+   evaluate `left OP right` via `findVmInstance`/`vmScalarOf`/
+   `boundStaticProp` honoring `hasKeyframedScoped`, with ord-0
+   auto-bind when the bound scope doesn't address the requested VM.
+   Verified: G_Meter Angle `0==0` fires → `animId=7`; Level `-20` vs
+   thresholds correctly fails. Remaining edges (fail-closed, not
+   guessed): color/string/bool/artboard comparator types, explicit
+   multi-instance ord selection beyond auto-bind.
 
-2. **`rive-nested-artboard-nested-anim`** — nested-artboard expansion
-   (`index.kz:6996-7054`) ignores `NestedStateMachine(95)`/
-   `NestedSimpleAnimation(96)` children that drive mounted-artboard
-   animations. hunter_x: artboard 4756 renders 69 draws/68 green
-   statically but 4 draws/0 green at frame-0 — its content is animated
-   hidden; we render it static → +198 draws. Port = decode the
-   95/96→animation mapping (importer-side) then evaluate at `frame`
-   inside `collectArtboardOps(target)`. Predicted hunter_x ≈318 vs 316.
+2. **`rive-sm-multi-layer`** — ref runs one animation per SM layer
+   simultaneously; our single-anim-per-SM model returns only the
+   first passing layer's anim. Simultaneous layer animations (e.g.
+   car_widgets Level+Angle both active) can't be represented yet.
 
-3. **Text residuals** — ~1 glyph on ti125/ti131, unimplemented
+3. **`rive-nested-artboard-nested-anim`** — ported at `3e85b1e` (t53):
+   NestedStateMachine(95)/NestedSimpleAnimation(96) children drive
+   mounted artboard anims; `19fa298`/`8949049`/`7ad7e47` added
+   NestedBool/NestedTrigger inputs + trigger conditions +
+   stray-cluster fail-close bound. Delta pending the HEAD re-dump —
+   hunter_x was 543/34 vs 316/130 at `5a502f8`.
+
+4. **`oshun-canvas-clip-atlas`** — rasterizer (not eval) residual:
+   `~/src/oshun/canvas/index.macos.kz` clip masks rasterize
+   union-bounds at device size into a 2048²→4096² path atlas.
+   Bounds-overflow half **fixed at `ea5678d`** (viewport-clamped);
+   accumulated-fill half open — shelf grows only at `beginFrame`,
+   mid-frame overflow still panics. Blocks ours-pixels on
+   clip-heavy fixtures (car_widgets, hunter_x), invisible to the
+   op-stream map.
+
+5. **Text residuals** — ~1 glyph on ti125/ti131, unimplemented
    `TextFollowPathModifier`, per-character cluster-splitting
    approximation, reduced UAX#14 opportunities.
 
-4. **Clip coverage** — car_widgets 17 pushes vs 25 golden clipPaths;
-   fingerprinted to badge-subtree coverage gated on residual (1).
-   hunter_x 34 vs 130 — same nested-content family as residual (2).
+6. **Clip coverage** — car_widgets 17 pushes vs 25 golden clipPaths
+   (badge visibility condition now evaluates; 17→25 unlock pending
+   `rive-sm-multi-layer` and/or later frames). hunter_x 34 vs 130 —
+   nested-content family, delta pending HEAD re-dump.
 
-5. **Pre-existing divergences** — animated_clipping order,
+7. **Pre-existing divergences** — animated_clipping order,
    nested_artboard_opacity alpha, component_stateful_vm_instance_2
    identity — attributed to baseline `4147db1`, unrelated to SM gate.
+
+8. **Corpus segfaults** — two fixtures segfault `corpusdump`
+   (names land in `_fails.txt`/truncated `.txt` at sweep end);
+   verdict CRASH, not silent pass.
 
 # The closing plan
 
