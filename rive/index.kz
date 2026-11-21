@@ -2622,7 +2622,12 @@ fn smArtboard(r: *const Riv, smIdx: usize) i64 {
 fn smSectionEnd(r: *const Riv, smIdx: usize) usize {
     var i = smIdx + 1;
     while (i < r.objects.len) : (i += 1) {
-        if (r.objects[i].type_key == 53) return i;
+        // An SM's section ends at the next SM *or* the next artboard —
+        // exporter groups [artboard content][animations][SM], so a type-1
+        // after the SM starts the following artboard's content. Without
+        // this bound the scan swallows that content (ParentArtboard's
+        // stray 447 DataBindContexts fail-closed its transition).
+        if (r.objects[i].type_key == 53 or r.objects[i].type_key == 1) return i;
     }
     return r.objects.len;
 }
@@ -6994,12 +6999,18 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         if (runIdxs.items.len == 0) return;
         // Text opacity multiplies each run's colour alpha, the same way the
         // shape path does it — ancestor chain is text-level, compute once.
+        // Ancestor opacity can be keyframed (nested-animation hides a subtree
+        // via a parent's opacity track) — same g_ancKf gate as the shape
+        // pass; without it text runs under a hidden container still emit
+        // (hunter_x 4756: +6 runs/eval).
         var top: f32 = 1;
         var tanc: i64 = @intCast(ti);
         var thop: usize = 0;
         while (tanc >= 0 and thop < 64) : (thop += 1) {
             const tao = &r.objects[@intCast(tanc)];
-            top *= propF(tao.props, 18, 1);
+            const takf = frame >= 0 and g_ancKf and hasKeyframed(r, tao.slot, 18);
+            top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
+            if (top <= 0) return;
             if (tao.type_key == 1) break;
             tanc = tao.parent_obj;
         }
