@@ -7225,6 +7225,21 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             break;
         }
         if (lw > 0 and lh > 0) {
+            // Ancestor-opacity gate, same as shapes/text/FLD: a LayoutComponent
+            // under a keyframed-hidden ancestor draws nothing (its fill AND
+            // stroke children). Multiply into the paint alpha below.
+            var lop: f32 = 1;
+            var lanc: i64 = @intCast(lci);
+            var lhop: usize = 0;
+            while (lanc >= 0 and lhop < 64) : (lhop += 1) {
+                const lao = &r.objects[@intCast(lanc)];
+                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18);
+                lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
+                if (lop <= 0) break;
+                if (lao.type_key == 1) break;
+                lanc = lao.parent_obj;
+            }
+            if (lop <= 0) continue;
             // Layout-managed boxes take their position from the layout
             // solve (absolute/fill/align), not Node.x/y — clv Overlay
             // sits at y=360 via positionBottom, Viewport clips at (100,100).
@@ -7238,6 +7253,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 var lcolor: u32 = 0;
                 for (r.objects) |*g| {
                     if (g.parent_obj == @as(i64, @intCast(pi)) and g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
+                }
+                if (lop < 1) {
+                    const la: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((lcolor >> 24) & 0xFF)) * lop))));
+                    lcolor = (lcolor & 0x00FFFFFF) | (la << 24);
                 }
                 if (((lcolor >> 24) & 0xFF) == 0) continue;
                 // Rounded-rect when the component's style carries corner
