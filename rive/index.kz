@@ -2348,6 +2348,11 @@ const NestInOvr = struct { idx: i64, val: bool };
 var g_nestInOvr = std.ArrayList(NestInOvr){};
 var g_nestInHits: usize = 0;
 var g_traceSm: bool = false;
+// NestedTrigger(122) children of a NestedStateMachine(95) fire the mounted
+// SM's trigger inputs each advance (NestedTrigger::applyValue -> SMITrigger
+// .fire). inputId(237) uses the same positional space as condition prop155.
+// g_nestTrig holds the fired input ids, live only during that SM's eval.
+var g_nestTrig = std.ArrayList(i64){};
 
 fn isKfClusterObj(o: *const RivObj) bool {
     if (o.type_key == 25 or o.type_key == 26) return true;
@@ -2698,6 +2703,19 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                     if (pass and curTrig < 0) curTrig = smInputEventFrame(r, nm, frame);
                 }
                 if (!pass) curOk = false;
+            }
+            // TransitionTriggerCondition(68): passes only while the bound
+            // trigger input is fired (and unconsumed by this layer). Fired
+            // state comes from NestedTrigger(122) children; with none, the
+            // trigger never fires and the condition fails closed.
+            if (so.type_key == 68 and haveTrans) {
+                const iid = propU(so.props, 155, -1);
+                var tpass = false;
+                for (g_nestTrig.items) |tid| {
+                    if (tid == @as(i64, @intCast(iid))) { tpass = true; break; }
+                }
+                if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  trigcond smi={d} iid={d} pass={}\n", .{ smi, iid, tpass });
+                if (!tpass) curOk = false;
             }
             // ViewModel transition condition (482, prop650 = comparison op).
             // Its cluster follows in stream order: 473 BindableProperty +
@@ -7316,8 +7334,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (nKind == 95) {
                     const smi = artboardSmAt(r, @intCast(target), animId);
                     g_nestInOvr.clearRetainingCapacity();
+                    g_nestTrig.clearRetainingCapacity();
                     for (r.objects) |ch| {
                         if (ch.parent_obj != nIdx) continue;
+                        if (ch.type_key == 122) {
+                            const iidx = propU(ch.props, 237, -1);
+                            if (iidx >= 0) g_nestTrig.append(std.heap.page_allocator, iidx) catch {};
+                            continue;
+                        }
                         if (ch.type_key != 123) continue;
                         const iidx = propU(ch.props, 237, -1);
                         if (iidx < 0) continue;
@@ -7334,6 +7358,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         for (g_nestInOvr.items) |ov| std.debug.print("    ovr idx={d} val={}\n", .{ ov.idx, ov.val });
                     }
                     g_nestInOvr.clearRetainingCapacity();
+                    g_nestTrig.clearRetainingCapacity();
                     g_activeAnim = resolved;
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
                 } else {
