@@ -2327,6 +2327,19 @@ var g_abStackLen: usize = 0;
 // blend from->to by progress (single-keyframe holds => exact lerp).
 var g_blendFrom: i64 = -1;
 var g_blendT: f32 = 0;
+// Nested-animation playback (NestedArtboard::advanceComponent): product of
+// ancestor leaf speed(907) multipliers — each nesting level's local elapsed
+// scales by its own speed, compounding down the expansion path.
+var g_timeScale: f32 = 1;
+// >=0 overrides keyframe eval time inside a nested expansion: the mounted
+// artboard's animations run on their own local clock (startTime + elapsed),
+// not the host frame.
+var g_nestedTicks: f32 = -1;
+// Ancestor-opacity keyframed eval is scoped to nested LINEAR-animation
+// playback (96/97/98): proven required for hunter_x's suppressed mounts,
+// but under NestedStateMachine(95) resolution it surfaces SM-state
+// divergence (car_widgets +42) that belongs to the SM-condition residual.
+var g_ancKf: bool = false;
 
 fn isKfClusterObj(o: *const RivObj) bool {
     if (o.type_key == 25 or o.type_key == 26) return true;
@@ -2471,6 +2484,85 @@ fn artboardAnimAt(r: *const Riv, abIdx: usize, animId: i64) i64 {
     return -1;
 }
 
+// Nth StateMachine (type 53) belonging to abIdx — NestedStateMachine's
+// animationId(198) indexes the artboard's state machine list, same
+// convention as artboardAnimAt for LinearAnimations.
+fn artboardSmAt(r: *const Riv, abIdx: usize, smId: i64) i64 {
+    var n: i64 = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 53) continue;
+        if (smArtboard(r, i) != @as(i64, @intCast(abIdx))) continue;
+        if (n == smId) return @intCast(i);
+        n += 1;
+    }
+    return -1;
+}
+
+fn posModF(x: f32, m: f32) f32 {
+    if (m <= 0) return x;
+    const r0 = @mod(x, m);
+    return if (r0 < 0) r0 + m else r0;
+}
+
+// Local keyframe-eval time (30fps ticks) for a NestedSimpleAnimation(96)/
+// NestedRemapAnimation(98) child at host `frame`, mirroring
+// LinearAnimationInstance: m_time starts at startTime() (workStart/fps when
+// the work area is enabled, else 0 — endTime when the animation's own
+// speed(58) is negative) and advances by frame*scale*speed199*speed58 while
+// isPlaying(201). apply(mix) runs every advance, so a non-playing child
+// still poses the artboard at startTime. mix(200)==0 skips apply entirely
+// (-1 sentinel). Loop(59): 0 oneShot clamps, 1 loops, 2 ping-pongs;
+// quantize(376) floors to animation frames.
+fn nestedAnimTicks(r: *const Riv, nIdx: i64, aidx: i64, frame: i64, scale: f32) f32 {
+    if (aidx < 0) return -1;
+    const na = &r.objects[@intCast(nIdx)];
+    if (propF(na.props, 200, 1) == 0) return -1;
+    const anim = &r.objects[@intCast(aidx)];
+    const fps = animFps(r, aidx);
+    const warea = propU(anim.props, 62, 0) != 0;
+    const loF = if (warea) propU(anim.props, 60, 0) else 0;
+    const hiF = if (warea) propU(anim.props, 61, 0) else propU(anim.props, 57, 0);
+    const aSpeed = propF(anim.props, 58, 1);
+    const k30 = 30.0 / fps;
+    const loT = @as(f32, @floatFromInt(loF)) * k30;
+    const hiT = @as(f32, @floatFromInt(hiF)) * k30;
+    const startT = if (aSpeed >= 0) loT else hiT;
+    var playing = false;
+    if (propByKey(na.props, 201)) |v| switch (v) {
+        .boolean => |b| playing = b,
+        .dbl => |x| playing = x != 0,
+        else => {},
+    };
+    var t = startT;
+    if (nIdx >= 0 and r.objects[@intCast(nIdx)].type_key == 98) {
+        // NestedRemapAnimation: fixed pose at time(202) fraction of the
+        // work range — globalToLocalSeconds(durationSeconds*time).
+        const frac = propF(na.props, 202, 0);
+        t = loT + frac * (hiT - loT);
+        playing = false;
+    } else {
+        const s199 = propF(na.props, 199, 1);
+        if (playing) t += @as(f32, @floatFromInt(frame)) * scale * s199 * aSpeed;
+    }
+    const rng = hiT - loT;
+    switch (propU(anim.props, 59, 0)) {
+        0 => t = @min(@max(t, @min(loT, hiT)), @max(loT, hiT)), // oneShot
+        1 => t = loT + posModF(t - loT, rng), // loop
+        2 => { // pingPong
+            if (rng > 0) {
+                const ph = posModF(t - loT, 2 * rng);
+                t = if (ph <= rng) loT + ph else hiT - (ph - rng);
+            }
+        },
+        else => {},
+    }
+    if (propByKey(anim.props, 376)) |v| {
+        const q = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false };
+        if (q) t = @floor(t * fps / 30.0) * 30.0 / fps;
+    }
+    return t;
+}
+
 // SM's artboard: the LinearAnimations between the previous StateMachine
 // and this one belong to it (exporter groups [content][anims][SM]).
 fn smArtboard(r: *const Riv, smIdx: usize) i64 {
@@ -2505,11 +2597,12 @@ fn isLayerStateType(t: u64) bool {
 // bool condition requires input==true, nonzero requires false (clfp
 // Item: obj105 opValue=1 -> idle green when Hover off; obj107 absent ->
 // hover dark when Hover on).
-fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
+fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
     g_blendFrom = -1;
     g_blendT = 0;
     for (r.objects, 0..) |o, smi| {
         if (o.type_key != 53) continue;
+        if (onlySm >= 0 and @as(i64, @intCast(smi)) != onlySm) continue;
         if (smArtboard(r, smi) != @as(i64, @intCast(abIdx))) continue;
         const end = smSectionEnd(r, smi);
         // input names: StateMachineBool(59) objects in section order
@@ -2694,7 +2787,7 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
     }
     const bf_save = g_blendFrom;
     const bt_save = g_blendT;
-    const active = smActiveAnimIdx(r, abIdx, frame);
+    const active = smActiveAnimIdx(r, abIdx, frame, -1);
     g_blendFrom = bf_save;
     g_blendT = bt_save;
     var inGroup = false;
@@ -2858,7 +2951,8 @@ fn animFps(r: *const Riv, animIdx: i64) f32 {
     return 60;
 }
 
-fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, t: f32, ignoreOwner: bool) f32 {
+fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool) f32 {
+    const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
     var kf = std.ArrayList(struct { f: f32, v: f32 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     var curSlot: i64 = -1;
@@ -2962,7 +3056,7 @@ fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
             const t = kf.items[j - 1]; kf.items[j - 1] = kf.items[j]; kf.items[j] = t;
         }
     }
-    const t = @as(f32, @floatFromInt(frame));
+    const t = if (g_nestedTicks >= 0) g_nestedTicks else @as(f32, @floatFromInt(frame));
     var v0 = kf.items[0].v;
     if (t <= kf.items[0].f) v0 = kf.items[0].v;
     if (t >= kf.items[kf.items.len - 1].f) v0 = kf.items[kf.items.len - 1].v;
@@ -7130,9 +7224,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         const hostAnim = g_activeAnim;
         const hostFrom = g_blendFrom;
         const hostT = g_blendT;
-        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame);
         const hostVmid = g_instVmid;
         const hostInst = g_instObj;
+        const hostScale = g_timeScale;
+        const hostNT = g_nestedTicks;
+        const hostAncKf = g_ancKf;
         // Restore on EVERY exit path. These are the per-leaf SM evaluation
         // values; a future early return between save and restore would leak one
         // artboard's SM state into the next, so the restore is a defer.
@@ -7142,9 +7238,80 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             g_blendT = hostT;
             g_instVmid = hostVmid;
             g_instObj = hostInst;
+            g_timeScale = hostScale;
+            g_nestedTicks = hostNT;
+            g_ancKf = hostAncKf;
         }
         g_instVmid = -1;
         g_instObj = -1;
+        // NestedAnimation children of this leaf (95 NestedStateMachine /
+        // 96 NestedSimpleAnimation / 97 NestedLinearAnimation /
+        // 98 NestedRemapAnimation, parented to the leaf) select WHICH
+        // animation plays inside the mounted artboard and on what local
+        // clock — rive-cpp NestedArtboard::advanceComponent advances
+        // m_NestedAnimations then advanceInternal(localElapsed). Leaf
+        // isPaused(895) freezes the whole subtree; speed(907, negative->1)
+        // scales local elapsed and compounds into g_timeScale.
+        const lspd = blk: {
+            const s = propF(no.props, 907, 1);
+            break :blk if (s >= 0) s else 1;
+        };
+        // isPaused(895) freezes the nested clock — the mounted artboard
+        // still applies its resolved animation/state at the frozen time
+        // (advanceComponent early-returns, so nested clocks never advance;
+        // apply still poses at startTime). Exists only on NestedArtboard(92);
+        // Leaf(451)/Layout(452) don't define it (nested_artboard_base.hpp).
+        const leafPaused = no.type_key == 92 and if (propByKey(no.props, 895)) |v| switch (v) {
+            .boolean => |b| b,
+            .dbl => |x| x != 0,
+            else => false,
+        } else false;
+        g_timeScale = if (leafPaused) 0 else hostScale * lspd;
+        g_nestedTicks = -1;
+        g_ancKf = false;
+        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
+            var nKind: u64 = 0;
+            var nIdx: i64 = -1;
+            for (r.objects, 0..) |ch, ci| {
+                if (ch.parent_obj != @as(i64, @intCast(ni))) continue;
+                if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
+                    nKind = ch.type_key;
+                    nIdx = @intCast(ci);
+                }
+            }
+            if (nIdx >= 0 and std.posix.getenv("RIVE_NO_NSCAN") == null) {
+                const na = &r.objects[@intCast(nIdx)];
+                const animId = propU(na.props, 198, -1);
+                if (nKind == 95) {
+                    const smi = artboardSmAt(r, @intCast(target), animId);
+                    g_activeAnim = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
+                } else {
+                    const aidx = artboardAnimAt(r, @intCast(target), animId);
+                    const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
+                    g_activeAnim = if (nt >= 0) aidx else -1;
+                    g_nestedTicks = nt;
+                    g_ancKf = nt >= 0;
+                }
+                if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) {
+                    var dbgPlay: i64 = -1; var dbgMix: f32 = -1; var dbgS199: f32 = -1;
+                    if (propByKey(na.props, 201)) |v| switch (v) { .boolean => |b| dbgPlay = @intFromBool(b), .dbl => |x| dbgMix = x, .uint => |u| dbgPlay = @intCast(u), else => {} };
+                    if (propByKey(na.props, 200)) |v| switch (v) { .dbl => |x| dbgMix = x, else => {} };
+                    dbgS199 = propF(na.props, 199, 1);
+                    var afps: f32 = 60; var adur: i64 = 0; var aloop: i64 = -1; var aspd: f32 = 1; var awsf: i64 = -999; var awef: i64 = -999; var aea: i64 = -1;
+                    if (g_activeAnim >= 0) {
+                        const ao = &r.objects[@intCast(g_activeAnim)];
+                        afps = animFps(r, @intCast(g_activeAnim));
+                        adur = propU(ao.props, 57, 0);
+                        aloop = propU(ao.props, 59, -1);
+                        aspd = propF(ao.props, 58, 1);
+                        awsf = propU(ao.props, 60, -1);
+                        awef = propU(ao.props, 61, -1);
+                        aea = propU(ao.props, 62, -1);
+                    }
+                    std.debug.print("nestanim ni={d} target={d} kind={d} animId={d} activeAnim={d} nt={d:.2} scale={d:.3} play={d} mix={d:.2} s199={d:.2} leafSpd={d:.2} paused={} | anim fps={d:.1} dur={d} loop={d} aspd={d:.2} ws={d} we={d} wa={d}\n", .{ ni, target, nKind, animId, g_activeAnim, g_nestedTicks, g_timeScale, dbgPlay, dbgMix, dbgS199, lspd, leafPaused, afps, adur, aloop, aspd, awsf, awef, aea });
+                }
+            }
         for (r.objects, 0..) |io, ii| {
             if (io.type_key == 437 and io.parent_obj == @as(i64, @intCast(ni))) {
                 g_instObj = @intCast(ii);
@@ -7358,7 +7525,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             while (anc >= 0 and ahop < 64) : (ahop += 1) {
                 const ao = &r.objects[@intCast(anc)];
                 if (ao.type_key == 1) break;
-                aop *= propF(ao.props, 18, 1);
+                // Ancestor opacity can itself be keyframed (nested-animation
+                // hides a whole subtree via a parent's opacity track).
+                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18);
+                aop *= if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
                 if (aop <= 0) break;
                 anc = ao.parent_obj;
             }
@@ -7449,7 +7619,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
 
 
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
-    g_activeAnim = smActiveAnimIdx(r, abIdx, frame);
+    g_activeAnim = smActiveAnimIdx(r, abIdx, frame, -1);
     if (std.posix.getenv("RIVE_TRACE_SM") != null) std.debug.print("sm ab={d} frame={d} activeAnim={d}\n", .{ abIdx, frame, g_activeAnim });
     g_abStackLen = 0;
     if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
@@ -7556,7 +7726,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const hostAnim = g_activeAnim;
                     const hostFrom = g_blendFrom;
                     const hostT = g_blendT;
-                    g_activeAnim = smActiveAnimIdx(r, ai2, frame);
+                    g_activeAnim = smActiveAnimIdx(r, ai2, frame, -1);
                     collectArtboardOps(r, ai2, -1, alloc, &out);
                     g_activeAnim = hostAnim;
                     g_blendFrom = hostFrom;
