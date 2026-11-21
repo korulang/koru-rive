@@ -235,6 +235,22 @@ public:
     char buf[64];
     snprintf(buf, sizeof(buf), "clipPath verbs=%zu pts=%zu", rp->rec.verbs.size(), rp->rec.pts.size() / 2);
     line(buf);
+    // geometry on following indented lines (same convention as drawPath) —
+    // clip-source identification needs the actual clip outline.
+    size_t p = 0;
+    for (int v : rp->rec.verbs)
+    {
+      int np = (int)rive::path_verb_to_point_count((rive::PathVerb)v);
+      std::string s = "V " + std::to_string(v);
+      for (int i = 0; i < np && p + 1 < rp->rec.pts.size(); i++)
+      {
+        char nb[64];
+        snprintf(nb, sizeof(nb), " %.4f %.4f", rp->rec.pts[p], rp->rec.pts[p + 1]);
+        s += nb;
+        p += 2;
+      }
+      line(s);
+    }
   }
   void drawPath(rive::RenderPath* path, rive::RenderPaint* paint) override
   {
