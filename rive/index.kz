@@ -1596,9 +1596,12 @@ fn vertInA(r: *const Riv, v: *const RivObj, frame: i64) V2 {
             break :blk .{ .x = p.x - @cos(rr) * d, .y = p.y - @sin(rr) * d };
         },
         6 => blk: {
+            // CubicDetachedVertex: ref adds in_vector to pos for BOTH in
+            // and out (cubic_detached_vertex.cpp:26-28) — unlike mirrored/
+            // asymmetric where in is pos - vec.
             const rr = propFAnim(r, v, 84, 0, frame);
             const d = propFAnim(r, v, 85, 0, frame);
-            break :blk .{ .x = p.x - @cos(rr) * d, .y = p.y - @sin(rr) * d };
+            break :blk .{ .x = p.x + @cos(rr) * d, .y = p.y + @sin(rr) * d };
         },
         else => p,
     };
@@ -1616,10 +1619,10 @@ fn vertIn(v: *const RivObj) V2 {
             const d = propF(v.props, 80, 0);
             break :blk .{ .x = p.x - @cos(r) * d, .y = p.y - @sin(r) * d };
         },
-        6 => blk: { // CubicDetachedVertex in
+        6 => blk: { // CubicDetachedVertex in — pos + in_vector (ref)
             const r = propF(v.props, 84, 0);
             const d = propF(v.props, 85, 0);
-            break :blk .{ .x = p.x - @cos(r) * d, .y = p.y - @sin(r) * d };
+            break :blk .{ .x = p.x + @cos(r) * d, .y = p.y + @sin(r) * d };
         },
         else => p, // plain CubicVertex: degenerate (documented gap)
     };
@@ -6691,6 +6694,7 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
                         pathVs.append(alloc, fileVert(r, gv, if (frame >= 0) frame else -1)) catch {};
                     }
                 }
+                closed = if (propByKey(c.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
             } else if (synthParametric(r, c, &pathVs, alloc, if (frame >= 0) frame else -1)) {
                 closed = true;
             }
@@ -7326,7 +7330,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             while (fanc >= 0 and fhop < 64) : (fhop += 1) {
                 const fao = &r.objects[@intCast(fanc)];
                 if (fao.type_key == 1) break;
-                faop *= propF(fao.props, 18, 1);
+                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18);
+                faop *= if (fakf) keyframedValue(r, fao.slot, 18, frame) else propF(fao.props, 18, 1);
                 if (faop <= 0) break;
                 fanc = fao.parent_obj;
             }
@@ -7613,6 +7618,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         pathVs.append(alloc, fileVert(r, gv, if (frame >= 0) frame else -1)) catch {};
                     }
                 }
+                closed = if (propByKey(c.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
             } else if (synthParametric(r, c, &pathVs, alloc, if (frame >= 0) frame else -1)) {
                 closed = true;
             }
