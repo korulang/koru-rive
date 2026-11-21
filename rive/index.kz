@@ -2340,6 +2340,13 @@ var g_nestedTicks: f32 = -1;
 // but under NestedStateMachine(95) resolution it surfaces SM-state
 // divergence (car_widgets +42) that belongs to the SM-condition residual.
 var g_ancKf: bool = false;
+// NestedBool(123) children of a NestedStateMachine(95) feed the mounted SM's
+// bool inputs: inputId(237) indexes the SM input list (same space as
+// TransitionBoolCondition prop155), nestedValue(238) is the value. Live only
+// while that mounted SM's transitions evaluate.
+const NestInOvr = struct { idx: i64, val: bool };
+var g_nestInOvr = std.ArrayList(NestInOvr){};
+var g_nestInHits: usize = 0;
 
 fn isKfClusterObj(o: *const RivObj) bool {
     if (o.type_key == 25 or o.type_key == 26) return true;
@@ -2632,7 +2639,10 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             const so = &r.objects[si];
             if (so.type_key == 59) {
                 if (propByKey(so.props, 138)) |v| switch (v) {
-                    .bytes => |s| inputNames.append(std.heap.page_allocator, s) catch {},
+                    .bytes => |s| {
+                        if (g_nestInOvr.items.len > 0 and std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  sminput smi={d} idx={d} slot={d} name={s}\n", .{ smi, inputNames.items.len, so.slot, s });
+                        inputNames.append(std.heap.page_allocator, s) catch {};
+                    },
                     else => {},
                 };
                 continue;
@@ -2662,7 +2672,16 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 var pass = false;
                 if (iid >= 0 and iid < @as(i64, @intCast(inputNames.items.len))) {
                     const nm = inputNames.items[@intCast(iid)];
-                    const val = smInputBoolAt(r, nm, frame);
+                    const val = blk: {
+                        for (g_nestInOvr.items) |ov| {
+                            if (ov.idx == iid) {
+                                g_nestInHits += 1;
+                                if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  nestin-hit smi={d} iid={d} val={}\n", .{ smi, iid, ov.val });
+                                break :blk ov.val;
+                            }
+                        }
+                        break :blk smInputBoolAt(r, nm, frame);
+                    };
                     pass = if (op == 0) val else !val;
                     if (pass and curTrig < 0) curTrig = smInputEventFrame(r, nm, frame);
                 }
@@ -7284,7 +7303,24 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 const animId = propU(na.props, 198, -1);
                 if (nKind == 95) {
                     const smi = artboardSmAt(r, @intCast(target), animId);
-                    g_activeAnim = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    g_nestInOvr.clearRetainingCapacity();
+                    for (r.objects) |ch| {
+                        if (ch.parent_obj != nIdx) continue;
+                        if (ch.type_key != 123) continue;
+                        const iidx = propU(ch.props, 237, -1);
+                        if (iidx < 0) continue;
+                        var bv = false;
+                        if (propByKey(ch.props, 238)) |v| switch (v) { .boolean => |b| bv = b, .dbl => |x| bv = x != 0, .uint => |u| bv = u != 0, else => {} };
+                        g_nestInOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
+                    }
+                    g_nestInHits = 0;
+                    const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
+                        std.debug.print("  nestin ni={d} overrides={d} hits={d}\n", .{ ni, g_nestInOvr.items.len, g_nestInHits });
+                        for (g_nestInOvr.items) |ov| std.debug.print("    ovr idx={d} val={}\n", .{ ov.idx, ov.val });
+                    }
+                    g_nestInOvr.clearRetainingCapacity();
+                    g_activeAnim = resolved;
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
