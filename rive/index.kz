@@ -2328,6 +2328,12 @@ var g_activeAnim: i64 = -1;
 // is the transient per-call result smActiveAnimIdx fills.
 var g_activeAnims = std.ArrayList(i64){};
 var g_smAnimList = std.ArrayList(i64){};
+// Per-layer animation timebases, parallel to g_activeAnims: each layer's
+// resolved animation has its own speed/work-area/loop, so local keyframe
+// time differs per layer even at the same host frame. Populated only on
+// the kind-95 nested-SM path via nestedAnimTicks; empty elsewhere (legacy
+// single-clock g_nestedTicks/tIn behavior).
+var g_activeAnimTicks = std.ArrayList(f32){};
 var g_abDepth: u8 = 0; // nested-artboard expansion depth guard
 var g_abStack: [24]usize = undefined; // expansion-path cycle guard
 var g_abStackLen: usize = 0;
@@ -2404,6 +2410,7 @@ fn kfOwnerOk(r: *const Riv, keyedObjIdx: i64) bool {
 fn syncActiveAnims() void {
     g_activeAnims.clearRetainingCapacity();
     g_activeAnims.appendSlice(std.heap.page_allocator, g_smAnimList.items) catch {};
+    g_activeAnimTicks.clearRetainingCapacity();
 }
 
 // ---- SM listener eval: input schedule + active-animation resolution ----
@@ -3080,24 +3087,34 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
     // (slot,key) — the topmost layer (last in g_activeAnims) wins, matching
     // ref's sequential layer application. ignoreOwner callers (scrub /
     // pending paths) keep the legacy unfiltered union.
+    var winOwnKF: i64 = -1;
     if (!ignoreOwner and g_activeAnims.items.len > 1 and kf.items.len > 0) {
         var winPos: usize = 0;
-        var winOwn: i64 = -1;
         var haveWin = false;
         for (kf.items) |e| {
             for (g_activeAnims.items, 0..) |a, ai| {
-                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwn = e.own; haveWin = true; }
+                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwnKF = e.own; haveWin = true; }
             }
         }
         if (haveWin) {
             var w: usize = 0;
             for (kf.items) |e| {
-                if (e.own == winOwn) { kf.items[w] = e; w += 1; }
+                if (e.own == winOwnKF) { kf.items[w] = e; w += 1; }
             }
             kf.items.len = w;
         }
     }
-    if (std.posix.getenv("RIVE_TRACE_KF") != null) std.debug.print("kf slot={d} key={d} t={d:.2} n={d} activeAnim={d}\n", .{ objSlot, propKey, t, kf.items.len, g_activeAnim });
+    // Per-layer timebase: the winning owner's animation may carry its own
+    // work-area/speed/loop local time (kind-95 nested SMs populate
+    // g_activeAnimTicks); otherwise the shared clock applies.
+    var teff = t;
+    if (!ignoreOwner and g_activeAnimTicks.items.len > 0) {
+        const eo = if (winOwnKF >= 0) winOwnKF else if (g_activeAnims.items.len == 1) g_activeAnims.items[0] else -1;
+        if (eo >= 0) for (g_activeAnims.items, 0..) |a, ai| {
+            if (a == eo and ai < g_activeAnimTicks.items.len) { teff = g_activeAnimTicks.items[ai]; break; }
+        };
+    }
+    if (std.posix.getenv("RIVE_TRACE_KF") != null) std.debug.print("kf slot={d} key={d} t={d:.2} teff={d:.2} n={d} activeAnim={d}\n", .{ objSlot, propKey, t, teff, kf.items.len, g_activeAnim });
     if (kf.items.len == 0) return 0;
     // insertion sort by frame (tiny n)
     for (kf.items, 0..) |*a, i| {
@@ -3106,18 +3123,18 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             const tmp = kf.items[j - 1]; kf.items[j - 1] = kf.items[j]; kf.items[j] = tmp;
         }
     }
-    if (t <= kf.items[0].f) return kf.items[0].v;
-    if (t >= kf.items[kf.items.len - 1].f) return kf.items[kf.items.len - 1].v;
+    if (teff <= kf.items[0].f) return kf.items[0].v;
+    if (teff >= kf.items[kf.items.len - 1].f) return kf.items[kf.items.len - 1].v;
     var lo: usize = 0;
     var hi: usize = kf.items.len - 1;
     while (hi - lo > 1) {
         const mid = (lo + hi) / 2;
-        if (kf.items[mid].f <= t) lo = mid else hi = mid;
+        if (kf.items[mid].f <= teff) lo = mid else hi = mid;
     }
     const t0 = kf.items[lo]; const t1 = kf.items[hi];
     const span = t1.f - t0.f;
     if (span <= 0) return t1.v;
-    const u = (t - t0.f) / span;
+    const u = (teff - t0.f) / span;
     return t0.v + (t1.v - t0.v) * u;
 }
 
@@ -3168,22 +3185,30 @@ fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
         };
     }
     // Multi-layer SMs: topmost layer wins shared tracks (see keyframedValueT).
+    var winOwnKC: i64 = -1;
     if (g_activeAnims.items.len > 1 and kf.items.len > 0) {
         var winPos: usize = 0;
-        var winOwn: i64 = -1;
         var haveWin = false;
         for (kf.items) |e| {
             for (g_activeAnims.items, 0..) |a, ai| {
-                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwn = e.own; haveWin = true; }
+                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwnKC = e.own; haveWin = true; }
             }
         }
         if (haveWin) {
             var w: usize = 0;
             for (kf.items) |e| {
-                if (e.own == winOwn) { kf.items[w] = e; w += 1; }
+                if (e.own == winOwnKC) { kf.items[w] = e; w += 1; }
             }
             kf.items.len = w;
         }
+    }
+    // Per-layer timebase (see keyframedValueT).
+    var teff = if (g_nestedTicks >= 0) g_nestedTicks else @as(f32, @floatFromInt(frame));
+    if (g_activeAnimTicks.items.len > 0) {
+        const eo = if (winOwnKC >= 0) winOwnKC else if (g_activeAnims.items.len == 1) g_activeAnims.items[0] else -1;
+        if (eo >= 0) for (g_activeAnims.items, 0..) |a, ai| {
+            if (a == eo and ai < g_activeAnimTicks.items.len) { teff = g_activeAnimTicks.items[ai]; break; }
+        };
     }
     if (kf.items.len == 0) return 0;
     for (kf.items, 0..) |*a, i| {
@@ -3192,16 +3217,15 @@ fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
             const t = kf.items[j - 1]; kf.items[j - 1] = kf.items[j]; kf.items[j] = t;
         }
     }
-    const t = if (g_nestedTicks >= 0) g_nestedTicks else @as(f32, @floatFromInt(frame));
     var v0 = kf.items[0].v;
-    if (t <= kf.items[0].f) v0 = kf.items[0].v;
-    if (t >= kf.items[kf.items.len - 1].f) v0 = kf.items[kf.items.len - 1].v;
-    if (t > kf.items[0].f and t < kf.items[kf.items.len - 1].f) {
+    if (teff <= kf.items[0].f) v0 = kf.items[0].v;
+    if (teff >= kf.items[kf.items.len - 1].f) v0 = kf.items[kf.items.len - 1].v;
+    if (teff > kf.items[0].f and teff < kf.items[kf.items.len - 1].f) {
         var lo: usize = 0; var hi: usize = kf.items.len - 1;
-        while (hi - lo > 1) { const mid = (lo + hi) / 2; if (kf.items[mid].f <= t) lo = mid else hi = mid; }
+        while (hi - lo > 1) { const mid = (lo + hi) / 2; if (kf.items[mid].f <= teff) lo = mid else hi = mid; }
         const t0 = kf.items[lo]; const t1 = kf.items[hi];
         const span = t1.f - t0.f;
-        const u = if (span <= 0) 0 else (t - t0.f) / span;
+        const u = if (span <= 0) 0 else (teff - t0.f) / span;
         // lerp each channel
         var outc: u32 = 0;
         var sh: usize = 0;
@@ -7381,7 +7405,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         const hostAncKf = g_ancKf;
         var hostAnims = std.ArrayList(i64).empty;
         hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+        var hostTicks = std.ArrayList(f32).empty;
+        hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
         defer hostAnims.deinit(std.heap.page_allocator);
+        defer hostTicks.deinit(std.heap.page_allocator);
         // Restore on EVERY exit path. These are the per-leaf SM evaluation
         // values; a future early return between save and restore would leak one
         // artboard's SM state into the next, so the restore is a defer.
@@ -7396,6 +7423,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             g_ancKf = hostAncKf;
             g_activeAnims.clearRetainingCapacity();
             g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
+            g_activeAnimTicks.clearRetainingCapacity();
+            g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
         }
         g_instVmid = -1;
         g_instObj = -1;
@@ -7468,12 +7497,35 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                     g_nestTrig.clearRetainingCapacity();
                     g_activeAnim = resolved;
                     syncActiveAnims();
+                    // Per-layer timebases: each winning animation gets its own
+                    // local ticks via the NSM child's clock params (work-area
+                    // start, speed, loop). Winners gated out (mix=0 etc.) drop
+                    // from BOTH lists so kfOwnerOk/tick lookup stay aligned.
+                    g_activeAnimTicks.clearRetainingCapacity();
+                    {
+                        var keptAnims = std.ArrayList(i64).empty;
+                        var keptTicks = std.ArrayList(f32).empty;
+                        defer keptAnims.deinit(std.heap.page_allocator);
+                        defer keptTicks.deinit(std.heap.page_allocator);
+                        for (g_smAnimList.items) |wa| {
+                            const nt2 = nestedAnimTicks(r, nIdx, wa, frame, g_timeScale);
+                            if (nt2 >= 0) {
+                                keptAnims.append(std.heap.page_allocator, wa) catch {};
+                                keptTicks.append(std.heap.page_allocator, nt2) catch {};
+                            }
+                        }
+                        g_activeAnims.clearRetainingCapacity();
+                        g_activeAnims.appendSlice(std.heap.page_allocator, keptAnims.items) catch {};
+                        g_activeAnimTicks.appendSlice(std.heap.page_allocator, keptTicks.items) catch {};
+                        g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
+                    }
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
                     const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
                     g_activeAnim = if (nt >= 0) aidx else -1;
                     g_activeAnims.clearRetainingCapacity();
+                    g_activeAnimTicks.clearRetainingCapacity();
                     g_nestedTicks = nt;
                     g_ancKf = nt >= 0;
                 }
@@ -7913,7 +7965,10 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const hostT = g_blendT;
                     var hostAnims = std.ArrayList(i64).empty;
                     hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+                    var hostTicks = std.ArrayList(f32).empty;
+                    hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
                     defer hostAnims.deinit(std.heap.page_allocator);
+                    defer hostTicks.deinit(std.heap.page_allocator);
                     g_activeAnim = smActiveAnimIdx(r, ai2, frame, -1);
                     syncActiveAnims();
                     collectArtboardOps(r, ai2, -1, alloc, &out);
@@ -7922,6 +7977,8 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     g_blendT = hostT;
                     g_activeAnims.clearRetainingCapacity();
                     g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
+                    g_activeAnimTicks.clearRetainingCapacity();
+                    g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
                     out.append(alloc, op0(7)) catch {};
                 }
             }
@@ -7941,6 +7998,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     // 583/Artboard.viewModelId matches by coincidence and expands the wrong
     g_activeAnim = -1;
     g_activeAnims.clearRetainingCapacity();
+    g_activeAnimTicks.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     return out.items;
