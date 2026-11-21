@@ -2338,6 +2338,11 @@ var g_smAnimList = std.ArrayList(i64){};
 // single-clock g_nestedTicks/tIn behavior).
 var g_activeAnimTicks = std.ArrayList(f32){};
 var g_abDepth: u8 = 0; // nested-artboard expansion depth guard
+// Clip coverage inherited through instance/nested hosts: ref stamps
+// Drawable::m_ClippingShapes at add-time over the EXPANDED subtree, so
+// drawables inside a nested artboard inherit every CS covering the
+// host node (CLIP_INSTANCE_COVERAGE.md). wantCs unions this stack.
+var g_clipHostStack = std.ArrayList(usize).empty;
 var g_abStack: [24]usize = undefined; // expansion-path cycle guard
 var g_abStackLen: usize = 0;
 // Transition crossfade: when an SM transition is mid-flight, colors
@@ -2827,6 +2832,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             if (!stateIsAnim.items[ti]) continue;
             resolvedBases.append(std.heap.page_allocator, t.base) catch {};
             g_smAnimList.append(std.heap.page_allocator, artboardAnimAt(r, abIdx, stateAnimId.items[ti])) catch {};
+            if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("LYR sm={d} ab={d} base={d} to={d} anim={d}\n", .{ smi, abIdx, t.base, t.to, stateAnimId.items[ti] });
             animId = stateAnimId.items[ti];
             winTi = ti;
             winDur = t.dur;
@@ -6374,7 +6380,7 @@ fn dumpGraph(r: *Riv) void {
                     for (r.objects, 0..) |to, ti| {
                         if (to.slot != curSlot) continue;
                         const ta = owningArtboard(r, ti);
-                        if (ta == 9504 or ta == 4756 or ta == 5840 or ta == 9482) { dumpGroup = true; grpAbs = ta; grpHit += 1; }
+                        if (ta == 9504 or ta == 4756 or ta == 5840 or ta == 9482 or ta == 1259 or ta == 10881 or ta == 6171) { dumpGroup = true; grpAbs = ta; grpHit += 1; }
                     }
                 }
                 continue;
@@ -6385,6 +6391,7 @@ fn dumpGraph(r: *Riv) void {
                 const fv: f32 = @floatFromInt(propU(o.props, 67, 0));
                 var val = if (propByKey(o.props, 70)) |vv| switch (vv) { .dbl => |x| x, else => 0 } else 0;
                 if (boundKfValue(r, oi)) |bv| val = bv;
+                if (dumpGroup and curKey == 18 and (curSlot == 18 or curSlot == 233 or curSlot == 476 or curSlot == 671 or curSlot == 912 or curSlot == 2366 or curSlot == 2440)) std.debug.print("kfval slot={d} f={d} v={d:.3} owner={d}\n", .{ curSlot, propU(o.props, 67, 0), val, animOwnerOf(r, @intCast(curObj)) });
                 kfN += 1;
                 if (fv < kfMinF) kfMinF = fv;
                 if (fv > kfMaxF) kfMaxF = fv;
@@ -6988,6 +6995,11 @@ fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) 
         }
         if (!found) continue;
         want.append(alloc, ci) catch {};
+    }
+    for (g_clipHostStack.items) |hci| {
+        var dup = false;
+        for (want.items) |w| { if (w == hci) { dup = true; break; } }
+        if (!dup) want.append(alloc, hci) catch {};
     }
     return want;
 }
@@ -7686,11 +7698,21 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 break;
             }
         }
+        // Instance-expanded clip coverage: drawables inside the nested
+        // artboard inherit every CS covering THIS host node — ref stamps
+        // m_ClippingShapes at add-time over the expanded subtree.
+        const hostCsBase = g_clipHostStack.items.len;
+        {
+            var hostCs = csListForObj(r, ni, abIdx, alloc);
+            defer hostCs.deinit(alloc);
+            g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
+        }
         g_abDepth += 1;
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
         g_abStackLen -%= 1;
         g_abDepth -= 1;
+        g_clipHostStack.items.len = hostCsBase;
         out.append(alloc, op0(7)) catch {};
     }
 
@@ -7769,11 +7791,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (srcId < 0) continue;
             var srcIdx: usize = r.objects.len;
             for (r.objects, 0..) |*so2, sj| {
-                if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { srcIdx = sj; break; }
+                if (so2.slot == srcId and owningArtboard(r, sj) == owningArtboard(r, ci)) { srcIdx = sj; break; }
             }
             if (std.posix.getenv("RIVE_TRACE_CS") != null) std.debug.print("cs src cc found={} srcIdx={d}\n", .{ srcIdx != r.objects.len, srcIdx });
             if (srcIdx == r.objects.len) continue;
             wantCs.append(alloc, ci) catch {};
+        }
+        for (g_clipHostStack.items) |hci| {
+            var dup = false;
+            for (wantCs.items) |w2| { if (w2 == hci) { dup = true; break; } }
+            if (!dup) wantCs.append(alloc, hci) catch {};
         }
         const csMark = out.items.len;
         var savedCs = std.ArrayList(usize).empty;
@@ -7788,7 +7815,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             const srcId = propU(cc.props, 92, -1);
             var srcIdx: usize = r.objects.len;
             for (r.objects, 0..) |*so2, sj| {
-                if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { srcIdx = sj; break; }
+                if (so2.slot == srcId and owningArtboard(r, sj) == owningArtboard(r, wci)) { srcIdx = sj; break; }
             }
             if (srcIdx == r.objects.len) continue;
             var sVerbs = std.ArrayList(u8).empty;
