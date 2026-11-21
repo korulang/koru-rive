@@ -66,7 +66,7 @@ def gold_events(body):
         if t:
             cur_trans=tuple(round(float(x),4) for x in t.groups()); continue
         if s.startswith('clipPath'):
-            pts=int(re.search(r'pts=(\d+)',s).group(1))
+            pts=int(re.search(r'verbs=(\d+)',s).group(1))
             evs.append(('clip',pts)); in_draw=False; continue
         d=re.match(r'drawPath style=(\d+) color=(\w+) thick=([\d.]+)',s)
         if d:
@@ -122,11 +122,11 @@ def compare_fixture(n):
     if not (os.path.exists(gpath) and os.path.exists(opath)): return None
     names,parts=golden_artboards(gpath)
     abs_,frames=parse_ops(opath)
-    if not abs_: return ('NO-OPS',0,0)
+    if not abs_: return [('-', 'NO-OPS', [])]
     results=[]
     for ai,gname in enumerate(names):
         ab=abs_.get(gname)
-        if ab is None: results.append((gname,'NO-AB')); continue
+        if ab is None: results.append((gname,'NO-AB',[])); continue
         body=parts[ai+1] if ai+1<len(parts) else ''
         secs=re.split(r'--- frame (\d+) t=[\d.]+ ---',body)
         gframes={'0':secs[0]}
