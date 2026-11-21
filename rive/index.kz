@@ -2320,6 +2320,14 @@ fn dumpKeyed(r: *Riv) void {
 // eval lands; clfp Item hover needs it to pick the dark-green hold
 // animation over the idle one on the same slot+prop.
 var g_activeAnim: i64 = -1;
+// Multi-layer SM resolution: a StateMachine can carry several independent
+// StateMachineLayers, each resolving its own AnimationState — ref plays ALL
+// of them (later layers override earlier for shared properties). g_activeAnims
+// holds every layer's winning animation object index in layer order (last =
+// topmost); empty falls back to single-anim g_activeAnim equality. g_smAnimList
+// is the transient per-call result smActiveAnimIdx fills.
+var g_activeAnims = std.ArrayList(i64){};
+var g_smAnimList = std.ArrayList(i64){};
 var g_abDepth: u8 = 0; // nested-artboard expansion depth guard
 var g_abStack: [24]usize = undefined; // expansion-path cycle guard
 var g_abStackLen: usize = 0;
@@ -2380,9 +2388,22 @@ fn animOwnerOf(r: *const Riv, objIdx: usize) i64 {
 
 fn kfOwnerOk(r: *const Riv, keyedObjIdx: i64) bool {
     // Strict playing-state gate: tracks apply only while their owning
-    // animation is the SM-resolved active one. No active animation =
+    // animation is SM-resolved active. Multi-layer SMs resolve one winner
+    // per layer — any of them may own the track. No active animation =
     // static props (ref: animations never auto-play).
-    return g_activeAnim >= 0 and animOwnerOf(r, @intCast(keyedObjIdx)) == g_activeAnim;
+    const owner = animOwnerOf(r, @intCast(keyedObjIdx));
+    if (g_activeAnims.items.len > 0) {
+        for (g_activeAnims.items) |a| {
+            if (a == owner) return true;
+        }
+        return false;
+    }
+    return g_activeAnim >= 0 and owner == g_activeAnim;
+}
+
+fn syncActiveAnims() void {
+    g_activeAnims.clearRetainingCapacity();
+    g_activeAnims.appendSlice(std.heap.page_allocator, g_smAnimList.items) catch {};
 }
 
 // ---- SM listener eval: input schedule + active-animation resolution ----
@@ -2611,6 +2632,7 @@ fn isLayerStateType(t: u64) bool {
 // Item: obj105 opValue=1 -> idle green when Hover off; obj107 absent ->
 // hover dark when Hover on).
 fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
+    g_smAnimList.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     for (r.objects, 0..) |o, smi| {
@@ -2762,26 +2784,47 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         }
         if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
         if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans ab={d} to={d} ok={} stAnim={}\n", .{ abIdx, t.to, t.ok, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
-        // resolve: first passing transition to an AnimationState
+        // resolve per layer: each StateMachineLayer is an independent state
+        // graph — the first passing transition in each layer selects that
+        // layer's AnimationState, and EVERY layer's animation plays
+        // simultaneously (rive-cpp advances all layer instances; later
+        // layers override earlier for shared properties — the keyframe eval
+        // picks the topmost owner). trans.base = the layer's state index
+        // base, so group winners by it in stream order.
+        g_smAnimList.clearRetainingCapacity();
+        var resolvedBases = std.ArrayList(usize).empty;
+        defer resolvedBases.deinit(std.heap.page_allocator);
         var animId: i64 = -1;
         var blendFromAnim: i64 = -1;
         var blendT: f32 = 1;
+        var winTi: usize = 0;
+        var winDur: i64 = 0;
+        var winTrig: i64 = -1;
+        var haveWin = false;
         for (trans.items) |t| {
             if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
+            var seen = false;
+            for (resolvedBases.items) |b| {
+                if (b == t.base) { seen = true; break; }
+            }
+            if (seen) continue;
             const ti: usize = t.base + @as(usize, @intCast(t.to));
             if (!stateIsAnim.items[ti]) continue;
+            resolvedBases.append(std.heap.page_allocator, t.base) catch {};
+            g_smAnimList.append(std.heap.page_allocator, artboardAnimAt(r, abIdx, stateAnimId.items[ti])) catch {};
             animId = stateAnimId.items[ti];
-            // crossfade: progress = elapsed since trigger / duration.
-            // duration is ms; our frame ticks are 1/30 s.
-            if (t.dur > 0 and t.trigFrame >= 0) {
-                const elapsedMs = @as(f32, @floatFromInt(frame - t.trigFrame)) * (1000.0 / 30.0);
-                blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(t.dur)), 0), 1);
-                // from-state = first AnimationState that isn't the target
-                for (stateIsAnim.items, 0..) |isA, fi2| {
-                    if (isA and fi2 != ti) { blendFromAnim = artboardAnimAt(r, abIdx, stateAnimId.items[fi2]); break; }
-                }
+            winTi = ti;
+            winDur = t.dur;
+            winTrig = t.trigFrame;
+            haveWin = true;
+        }
+        // crossfade applies to the topmost layer's winner only
+        if (haveWin and winDur > 0 and winTrig >= 0) {
+            const elapsedMs = @as(f32, @floatFromInt(frame - winTrig)) * (1000.0 / 30.0);
+            blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(winDur)), 0), 1);
+            for (stateIsAnim.items, 0..) |isA, fi2| {
+                if (isA and fi2 != winTi) { blendFromAnim = artboardAnimAt(r, abIdx, stateAnimId.items[fi2]); break; }
             }
-            break;
         }
         g_blendFrom = blendFromAnim;
         g_blendT = blendT;
@@ -2789,7 +2832,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // plays (ref semantics — AnimationStates only run once transitioned
         // into). No resting-state fallback.
         if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1; // EXPERIMENT
-        if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("smActiveAnim ab={d} sm={d} animId={d}\n", .{ abIdx, smi, animId });
+        if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("smActiveAnim ab={d} sm={d} animId={d} layers={d}\n", .{ abIdx, smi, animId, g_smAnimList.items.len });
         if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
         return -1;
     }
@@ -2850,7 +2893,12 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
         }
         if (inGroup) {
             const owner = animOwnerOf(r, @as(usize, @intCast(curObjIdx)));
-            const ok = active >= 0 and owner == active;
+            var ok = active >= 0 and owner == active;
+            if (!ok) {
+                for (g_smAnimList.items) |a| {
+                    if (a == owner) { ok = true; break; }
+                }
+            }
             if (ok) {
                 if (propByKey(o.props, 53)) |v| {
                     const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
@@ -3002,7 +3050,7 @@ fn animFps(r: *const Riv, animIdx: i64) f32 {
 
 fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool) f32 {
     const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
-    var kf = std.ArrayList(struct { f: f32, v: f32 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: f32, own: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     var curSlot: i64 = -1;
     var curKey: i64 = -1;
@@ -3025,7 +3073,28 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
             const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val }) catch {};
+            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner }) catch {};
+        }
+    }
+    // Multi-layer SMs: several active animations may track the same
+    // (slot,key) — the topmost layer (last in g_activeAnims) wins, matching
+    // ref's sequential layer application. ignoreOwner callers (scrub /
+    // pending paths) keep the legacy unfiltered union.
+    if (!ignoreOwner and g_activeAnims.items.len > 1 and kf.items.len > 0) {
+        var winPos: usize = 0;
+        var winOwn: i64 = -1;
+        var haveWin = false;
+        for (kf.items) |e| {
+            for (g_activeAnims.items, 0..) |a, ai| {
+                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwn = e.own; haveWin = true; }
+            }
+        }
+        if (haveWin) {
+            var w: usize = 0;
+            for (kf.items) |e| {
+                if (e.own == winOwn) { kf.items[w] = e; w += 1; }
+            }
+            kf.items.len = w;
         }
     }
     if (std.posix.getenv("RIVE_TRACE_KF") != null) std.debug.print("kf slot={d} key={d} t={d:.2} n={d} activeAnim={d}\n", .{ objSlot, propKey, t, kf.items.len, g_activeAnim });
@@ -3071,7 +3140,7 @@ fn keyframedValueF(r: *const Riv, objSlot: i64, propKey: u16, t: f32) f32 {
 }
 
 fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
-    var kf = std.ArrayList(struct { f: f32, v: u32 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: u32, own: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     var curSlot: i64 = -1;
     var curKey: i64 = -1;
@@ -3093,10 +3162,28 @@ fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
                 const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
                 const kfFps = animFps(r, kfOwner);
                 const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-                kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = c }) catch {};
+                kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = c, .own = kfOwner }) catch {};
             },
             else => {},
         };
+    }
+    // Multi-layer SMs: topmost layer wins shared tracks (see keyframedValueT).
+    if (g_activeAnims.items.len > 1 and kf.items.len > 0) {
+        var winPos: usize = 0;
+        var winOwn: i64 = -1;
+        var haveWin = false;
+        for (kf.items) |e| {
+            for (g_activeAnims.items, 0..) |a, ai| {
+                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwn = e.own; haveWin = true; }
+            }
+        }
+        if (haveWin) {
+            var w: usize = 0;
+            for (kf.items) |e| {
+                if (e.own == winOwn) { kf.items[w] = e; w += 1; }
+            }
+            kf.items.len = w;
+        }
     }
     if (kf.items.len == 0) return 0;
     for (kf.items, 0..) |*a, i| {
@@ -6835,7 +6922,7 @@ fn emitCsClip(r: *Riv, ccIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Al
             if ((propU(sc.props, 128, 0) & 1) != 0) continue;
             var cVs = std.ArrayList(PV).empty;
             defer cVs.deinit(alloc);
-            var cClosed = false;
+            var cClosed = true; // clip contours are closed fill regions
             const scm2 = pathSpaceMat(r, sci, srcIdx, ff);
             if (isVertexType(sc.type_key)) {
                 cVs.append(alloc, fileVert(r, sc, ff)) catch {};
@@ -7292,6 +7379,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         const hostScale = g_timeScale;
         const hostNT = g_nestedTicks;
         const hostAncKf = g_ancKf;
+        var hostAnims = std.ArrayList(i64).empty;
+        hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+        defer hostAnims.deinit(std.heap.page_allocator);
         // Restore on EVERY exit path. These are the per-leaf SM evaluation
         // values; a future early return between save and restore would leak one
         // artboard's SM state into the next, so the restore is a defer.
@@ -7304,6 +7394,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             g_timeScale = hostScale;
             g_nestedTicks = hostNT;
             g_ancKf = hostAncKf;
+            g_activeAnims.clearRetainingCapacity();
+            g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
         }
         g_instVmid = -1;
         g_instObj = -1;
@@ -7333,6 +7425,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         g_nestedTicks = -1;
         g_ancKf = false;
         g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
+        syncActiveAnims();
             var nKind: u64 = 0;
             var nIdx: i64 = -1;
             for (r.objects, 0..) |ch, ci| {
@@ -7374,11 +7467,13 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                     g_nestInOvr.clearRetainingCapacity();
                     g_nestTrig.clearRetainingCapacity();
                     g_activeAnim = resolved;
+                    syncActiveAnims();
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
                     const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
                     g_activeAnim = if (nt >= 0) aidx else -1;
+                    g_activeAnims.clearRetainingCapacity();
                     g_nestedTicks = nt;
                     g_ancKf = nt >= 0;
                 }
@@ -7535,7 +7630,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if ((propU(sc.props, 128, 0) & 1) != 0) continue;
                 var cVs = std.ArrayList(PV).empty;
                 defer cVs.deinit(alloc);
-                var cClosed = false;
+                var cClosed = true; // clip contours are closed fill regions
                 const scm2 = pathSpaceMat(r, sci, srcIdx, if (frame >= 0) frame else -1);
                 if (isVertexType(sc.type_key)) {
                     cVs.append(alloc, fileVert(r, sc, if (frame >= 0) frame else -1)) catch {};
@@ -7709,6 +7804,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
 
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
     g_activeAnim = smActiveAnimIdx(r, abIdx, frame, -1);
+    syncActiveAnims();
     if (std.posix.getenv("RIVE_TRACE_SM") != null) std.debug.print("sm ab={d} frame={d} activeAnim={d}\n", .{ abIdx, frame, g_activeAnim });
     g_abStackLen = 0;
     if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
@@ -7815,11 +7911,17 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const hostAnim = g_activeAnim;
                     const hostFrom = g_blendFrom;
                     const hostT = g_blendT;
+                    var hostAnims = std.ArrayList(i64).empty;
+                    hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+                    defer hostAnims.deinit(std.heap.page_allocator);
                     g_activeAnim = smActiveAnimIdx(r, ai2, frame, -1);
+                    syncActiveAnims();
                     collectArtboardOps(r, ai2, -1, alloc, &out);
                     g_activeAnim = hostAnim;
                     g_blendFrom = hostFrom;
                     g_blendT = hostT;
+                    g_activeAnims.clearRetainingCapacity();
+                    g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
                     out.append(alloc, op0(7)) catch {};
                 }
             }
@@ -7838,6 +7940,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     // File::artboard(size_t index)), NOT a ViewModel id: matching on
     // 583/Artboard.viewModelId matches by coincidence and expands the wrong
     g_activeAnim = -1;
+    g_activeAnims.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     return out.items;
