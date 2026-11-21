@@ -1833,6 +1833,67 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
     return null;
 }
 
+// SM-transition VM conditions (482 clusters): the condition's 473 bindable
+// resolves through the same 447 walk as drawable binds, but the state
+// machine sees the artboard's auto-bound ViewModelInstance — ref's
+// bindViewModelInstances at init binds the file's first instance even
+// when the harness made no vm.bind call. boundStaticProp returns null
+// without an explicit/instance bind, so this sibling falls back to
+// instance ord=0 for the requested vmId.
+fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32 {
+    if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return v;
+    var lastBindable: i64 = -1;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 446 or o.type_key == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                if (flags & 16 != 0) return null;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                const vmId = readVarU64(bytes, &pos) orelse return null;
+                const propId = readVarU64(bytes, &pos) orelse return null;
+                // boundStaticProp already consulted any bound scope; only
+                // fall back to the first instance when that scope cannot
+                // address this vmId at all.
+                if (g_instObj >= 0 and g_instVmid == @as(i64, @intCast(vmId))) return null;
+                if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) return null;
+                const ii = findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                var j = ii + 1;
+                while (j < r.objects.len) : (j += 1) {
+                    const vo = &r.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
+                    if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
+                        return keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
+                    }
+                    const scalar = vmScalarOf(vo) orelse return null;
+                    return switch (scalar) {
+                        .num => |x| @as(f32, @floatCast(x)),
+                        .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
+                        .enumv => |v| @as(f32, @floatFromInt(v)),
+                        else => null,
+                    };
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
 // Color-valued twin of boundStaticProp: same 447-walk + instance-scope
 // selection, but reads the VM color value's carrier (prop555 on
 // ViewModelInstanceColor, type 426) as u32. Used for binds like
@@ -2460,7 +2521,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
         var stateIsAnim = std.ArrayList(bool).empty;
         defer stateIsAnim.deinit(std.heap.page_allocator);
         // transitions: stateToId + following bool conditions
-        const Trans = struct { to: i64, ok: bool, dur: i64, trigFrame: i64 };
+        const Trans = struct { to: i64, base: usize, ok: bool, dur: i64, trigFrame: i64 };
         var trans = std.ArrayList(Trans).empty;
         defer trans.deinit(std.heap.page_allocator);
         var curTo: i64 = -1;
@@ -2468,6 +2529,11 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
         var curTrig: i64 = -1;
         var curOk = true;
         var haveTrans = false;
+        var condEnd: usize = 0;
+        // stateToId indexes the OWNING layer's state list (57 boundaries),
+        // not the SM's flat list — base = states seen before this layer.
+        var curLayerBase: usize = 0;
+        var transBase: usize = 0;
         var si = smi + 1;
         while (si < end) : (si += 1) {
             const so = &r.objects[si];
@@ -2483,13 +2549,18 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
                 stateIsAnim.append(std.heap.page_allocator, so.type_key == 61) catch {};
                 continue;
             }
+            if (so.type_key == 57) {
+                curLayerBase = stateAnimId.items.len;
+                continue;
+            }
             if (so.type_key == 65) {
-                if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
+                if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
                 curTo = propU(so.props, 151, -1);
                 curDur = propU(so.props, 158, 0);
                 curTrig = -1;
                 curOk = true;
                 haveTrans = true;
+                transBase = curLayerBase;
                 continue;
             }
             if (so.type_key == 71 and haveTrans) {
@@ -2504,23 +2575,58 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64) i64 {
                 }
                 if (!pass) curOk = false;
             }
-            // ViewModel/data-bind transition conditions (TransitionViewModel-
-            // Condition 482 + comparator/context helpers 479/484/473/447):
-            // ref evaluates them against the bound VM; with no VM data bound
-            // they cannot pass, so the transition fails closed. Ignoring them
-            // made every VM-gated transition look unconditional.
-            if (haveTrans and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 482 or so.type_key == 484)) {
+            // ViewModel transition condition (482, prop650 = comparison op).
+            // Its cluster follows in stream order: 473 BindableProperty +
+            // 447 DataBindContext → left = the bound VM value; 484 value
+            // comparator prop652 → right constant. Ref evaluates left OP
+            // right; unresolvable or missing operands fail closed. Cluster
+            // children are marked consumed via condEnd so the stray-type
+            // fail-close below doesn't double-count them.
+            if (so.type_key == 482 and haveTrans) {
+                const op = propU(so.props, 650, 0);
+                var left: ?f32 = null;
+                var right: ?f32 = null;
+                var ci = si + 1;
+                while (ci < end) : (ci += 1) {
+                    const co = &r.objects[ci];
+                    if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
+                    if (co.type_key == 473 and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+                        const pk = propU(r.objects[ci + 1].props, 586, 0);
+                        left = smCondVmValue(r, ci, @intCast(pk), frame);
+                    } else if (co.type_key == 484) {
+                        right = propF(co.props, 652, 0);
+                    }
+                }
+                condEnd = ci;
+                if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("cond482 ab={d} obj={d} op={d} left={d} right={d}\n", .{ abIdx, si, op, left orelse -999.0, right orelse -999.0 });
+                const pass = if (left != null and right != null) switch (op) {
+                    0 => left.? == right.?,
+                    1 => left.? != right.?,
+                    2 => left.? <= right.?,
+                    3 => left.? < right.?,
+                    4 => left.? >= right.?,
+                    5 => left.? > right.?,
+                    else => false,
+                } else false;
+                if (!pass) curOk = false;
+                continue;
+            }
+            // VM-condition cluster objects (447/473/479/484) not consumed by
+            // a 482 eval above still fail closed — a stray cluster means the
+            // condition couldn't be evaluated at all.
+            if (haveTrans and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484)) {
                 curOk = false;
             }
         }
-        if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
+        if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
+        if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans ab={d} to={d} ok={} stAnim={}\n", .{ abIdx, t.to, t.ok, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
         // resolve: first passing transition to an AnimationState
         var animId: i64 = -1;
         var blendFromAnim: i64 = -1;
         var blendT: f32 = 1;
         for (trans.items) |t| {
-            if (!t.ok or t.to < 0 or t.to >= @as(i64, @intCast(stateIsAnim.items.len))) continue;
-            const ti: usize = @intCast(t.to);
+            if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
+            const ti: usize = t.base + @as(usize, @intCast(t.to));
             if (!stateIsAnim.items[ti]) continue;
             animId = stateAnimId.items[ti];
             // crossfade: progress = elapsed since trigger / duration.
