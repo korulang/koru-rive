@@ -2683,16 +2683,27 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         defer stateAnimId.deinit(std.heap.page_allocator);
         var stateIsAnim = std.ArrayList(bool).empty;
         defer stateIsAnim.deinit(std.heap.page_allocator);
-        // transitions: stateToId + following bool conditions
-        const Trans = struct { to: i64, base: usize, ok: bool, dur: i64, trigFrame: i64 };
+        // transitions: stateToId + following bool conditions. Each
+        // transition belongs to the layer state that precedes it in the
+        // stream (LayerStateImporter::addTransition) — `from` is that
+        // state's index; only a state's own transitions may fire while
+        // it is current, and the layer opens on EntryState's.
+        const Trans = struct { to: i64, base: usize, from: i64, ok: bool, dur: i64, trigFrame: i64 };
         var trans = std.ArrayList(Trans).empty;
         defer trans.deinit(std.heap.page_allocator);
         var curTo: i64 = -1;
         var curDur: i64 = 0;
         var curTrig: i64 = -1;
+        var curFrom: i64 = -1;
         var curOk = true;
         var haveTrans = false;
         var condEnd: usize = 0;
+        // EntryState global index per layer base — the layer's opening
+        // transitions live on it (smi=10021: entry->'Idle' op18=0 must
+        // beat a later state's transition to 'In').
+        const EntryIdx = struct { base: usize, idx: i64 };
+        var entryIdxs = std.ArrayList(EntryIdx).empty;
+        defer entryIdxs.deinit(std.heap.page_allocator);
         // Condition zone: opens at a transition(65), closes at the first
         // state/layer boundary — conditions stream immediately after their
         // transition, before the to-states. Stray VM-cluster objects only
@@ -2719,6 +2730,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 continue;
             }
             if (isLayerStateType(so.type_key)) {
+                if (so.type_key == 63) entryIdxs.append(std.heap.page_allocator, .{ .base = curLayerBase, .idx = @intCast(stateAnimId.items.len) }) catch {};
                 stateAnimId.append(std.heap.page_allocator, if (so.type_key == 61) propU(so.props, 149, -1) else -1) catch {};
                 stateIsAnim.append(std.heap.page_allocator, so.type_key == 61) catch {};
                 condZone = false;
@@ -2730,10 +2742,11 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 continue;
             }
             if (so.type_key == 65) {
-                if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
+                if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
                 curTo = propU(so.props, 151, -1);
                 curDur = propU(so.props, 158, 0);
                 curTrig = -1;
+                curFrom = if (stateAnimId.items.len > 0) @as(i64, @intCast(stateAnimId.items.len - 1)) else -1;
                 curOk = true;
                 haveTrans = true;
                 condZone = true;
@@ -2818,8 +2831,8 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 curOk = false;
             }
         }
-        if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
-        if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans smi={d} ab={d} base={d} to={d} ok={} stAnim={}\n", .{ smi, abIdx, t.base, t.to, t.ok, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
+        if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig }) catch {};
+        if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans smi={d} ab={d} base={d} from={d} to={d} ok={} stAnim={}\n", .{ smi, abIdx, t.base, t.from, t.to, t.ok, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
         // resolve per layer: each StateMachineLayer is an independent state
         // graph — the first passing transition in each layer selects that
         // layer's AnimationState, and EVERY layer's animation plays
@@ -2837,6 +2850,36 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         var winDur: i64 = 0;
         var winTrig: i64 = -1;
         var haveWin = false;
+        // Pass 1: EntryState-owned transitions claim each layer's opening
+        // state — ref fires only the current state's outgoing set and a
+        // layer opens on EntryState, so a later state's transition must
+        // not preempt it (smi=10021: entry->'Idle' op18=0 beats state
+        // 10024's transition to 'In').
+        for (trans.items) |t| {
+            if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
+            var eidx: i64 = -1;
+            for (entryIdxs.items) |e| {
+                if (e.base == t.base) { eidx = e.idx; break; }
+            }
+            if (t.from != eidx) continue;
+            var seen = false;
+            for (resolvedBases.items) |b| {
+                if (b == t.base) { seen = true; break; }
+            }
+            if (seen) continue;
+            const ti: usize = t.base + @as(usize, @intCast(t.to));
+            if (!stateIsAnim.items[ti]) continue;
+            resolvedBases.append(std.heap.page_allocator, t.base) catch {};
+            g_smAnimList.append(std.heap.page_allocator, artboardAnimAt(r, abIdx, stateAnimId.items[ti])) catch {};
+            if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("LYR-ENTRY sm={d} ab={d} base={d} to={d} anim={d}\n", .{ smi, abIdx, t.base, t.to, stateAnimId.items[ti] });
+            animId = stateAnimId.items[ti];
+            winTi = ti;
+            winDur = t.dur;
+            winTrig = t.trigFrame;
+            haveWin = true;
+        }
+        // Pass 2: layers with no passing entry transition fall back to the
+        // first passing transition in stream order (steady-state heuristic).
         for (trans.items) |t| {
             if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
             var seen = false;
@@ -7192,7 +7235,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             const isSelf = tanc == @as(i64, @intCast(ti));
             // Ancestor propagation additionally requires a genuinely
             // animated group — bind-time constants (n=1 @frame0) stay local.
-            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (g_ancKf and hasAnimatedKeyframed(r, tao.slot, 18)));
+            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (g_ancKf and (tao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, tao.slot, 18))));
             top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
             if (top <= 0) return;
             if (tao.type_key == 1) break;
@@ -7438,7 +7481,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var lhop: usize = 0;
             while (lanc >= 0 and lhop < 64) : (lhop += 1) {
                 const lao = &r.objects[@intCast(lanc)];
-                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or hasAnimatedKeyframed(r, lao.slot, 18));
+                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
                 lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
                 if (lop <= 0) break;
                 if (lao.type_key == 1) break;
@@ -7555,7 +7598,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             while (fanc >= 0 and fhop < 64) : (fhop += 1) {
                 const fao = &r.objects[@intCast(fanc)];
                 if (fao.type_key == 1) break;
-                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18) and hasAnimatedKeyframed(r, fao.slot, 18);
+                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18) and (fao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, fao.slot, 18));
                 faop *= if (fakf) keyframedValue(r, fao.slot, 18, frame) else propF(fao.props, 18, 1);
                 if (faop <= 0) break;
                 fanc = fao.parent_obj;
@@ -8051,7 +8094,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (ao.type_key == 1) break;
                 // Ancestor opacity can itself be keyframed (nested-animation
                 // hides a whole subtree via a parent's opacity track).
-                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18) and hasAnimatedKeyframed(r, ao.slot, 18);
+                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18) and (ao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, ao.slot, 18));
                 const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
                 if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
                     const sv = propF(ao.props, 18, 1);
