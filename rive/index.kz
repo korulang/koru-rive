@@ -2587,6 +2587,7 @@ fn nestedAnimTicks(r: *const Riv, nIdx: i64, aidx: i64, frame: i64, scale: f32) 
         else => {},
     };
     var t = startT;
+    var quantized = false;
     if (nIdx >= 0 and r.objects[@intCast(nIdx)].type_key == 98) {
         // NestedRemapAnimation: fixed pose at time(202) fraction of the
         // work range — globalToLocalSeconds(durationSeconds*time).
@@ -2611,8 +2612,10 @@ fn nestedAnimTicks(r: *const Riv, nIdx: i64, aidx: i64, frame: i64, scale: f32) 
     }
     if (propByKey(anim.props, 376)) |v| {
         const q = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false };
+        quantized = q;
         if (q) t = @floor(t * fps / 30.0) * 30.0 / fps;
     }
+    if (std.posix.getenv("RIVE_TRACE_TICKS") != null) std.debug.print("nticks n={d} a={d} fr={d} t={d:.3} lo={d:.1} hi={d:.1} spd={d:.2} s199={d:.2} play={} wa={} loop={} q={}\n", .{ nIdx, aidx, frame, t, loT, hiT, aSpeed, propF(na.props, 199, 1), playing, warea, propU(anim.props, 59, 0), quantized });
     return t;
 }
 
@@ -7097,7 +7100,12 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         var thop: usize = 0;
         while (tanc >= 0 and thop < 64) : (thop += 1) {
             const tao = &r.objects[@intCast(tanc)];
-            const takf = frame >= 0 and g_ancKf and hasKeyframed(r, tao.slot, 18);
+            // Self opacity is the object's own animated property — the shape
+            // pass checks it ungated; only ancestor propagation needs g_ancKf.
+            // Gating self here left kind-95-mounted text (hunter_x 9510,
+            // winner-owned op18->0) drawing at static 1.0.
+            const isSelf = tanc == @as(i64, @intCast(ti));
+            const takf = frame >= 0 and (isSelf or g_ancKf) and hasKeyframed(r, tao.slot, 18);
             top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
             if (top <= 0) return;
             if (tao.type_key == 1) break;
@@ -7623,6 +7631,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         if (ch.type_key != 123) continue;
                         const iidx = propU(ch.props, 237, -1);
                         if (iidx < 0) continue;
+                        // Absent nestedValue = inherit/unbound, NOT false —
+                        // only an explicit k238 overrides the mounted input
+                        // (hunter_x 9504 NestedBools carry no value; forcing
+                        // false suppressed ButtonOn/'In' transitions).
+                        if (propByKey(ch.props, 238) == null) continue;
                         var bv = false;
                         if (propByKey(ch.props, 238)) |v| switch (v) { .boolean => |b| bv = b, .dbl => |x| bv = x != 0, .uint => |u| bv = u != 0, else => {} };
                         g_nestInOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
