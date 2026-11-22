@@ -3695,7 +3695,7 @@ fn findBySlot(r: *const Riv, constraintIdx: usize, slot: i64) ?usize {
 }
 
 // verbs+pts for a Shape or Path target
-fn pathStreamsFor(r: *const Riv, idx: usize, alloc: std.mem.Allocator) ?struct { verbs: []u8, pts: []V2 } {
+fn pathStreamsFor(r: *const Riv, idx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { verbs: []u8, pts: []V2 } {
     const o = &r.objects[idx];
     var pvs = std.ArrayList(PV).empty;
     defer pvs.deinit(alloc);
@@ -3708,13 +3708,13 @@ fn pathStreamsFor(r: *const Riv, idx: usize, alloc: std.mem.Allocator) ?struct {
         for (r.objects, 0..) |*c, ci| {
             if (c.parent_obj != @as(i64, @intCast(idx))) continue;
             if (isVertexType(c.type_key)) {
-                pvs.append(alloc, fileVert(r, c, 0)) catch {};
-            } else if (synthParametric(r, c, &pvs, alloc, 0)) {
+                pvs.append(alloc, fileVert(r, c, frame)) catch {};
+            } else if (synthParametric(r, c, &pvs, alloc, frame)) {
                 closed = true;
             } else if (c.type_key == 16) { // PointsPath container — verts are ITS children
                 for (r.objects) |*v| {
                     if (v.parent_obj == @as(i64, @intCast(ci)) and isVertexType(v.type_key)) {
-                        pvs.append(alloc, fileVert(r, v, 0)) catch {};
+                        pvs.append(alloc, fileVert(r, v, frame)) catch {};
                     }
                 }
                 closed = if (propByKey(c.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
@@ -3723,11 +3723,11 @@ fn pathStreamsFor(r: *const Riv, idx: usize, alloc: std.mem.Allocator) ?struct {
     } else if (o.type_key == 16) { // PointsPath — vertex children, isClosed prop 32
         for (r.objects) |*c| {
             if (c.parent_obj == @as(i64, @intCast(idx)) and isVertexType(c.type_key)) {
-                pvs.append(alloc, fileVert(r, c, 0)) catch {};
+                pvs.append(alloc, fileVert(r, c, frame)) catch {};
             }
         }
         closed = if (propByKey(o.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
-    } else if (synthParametric(r, o, &pvs, alloc, 0)) {
+    } else if (synthParametric(r, o, &pvs, alloc, frame)) {
         closed = true;
     } else {
         return null;
@@ -3919,7 +3919,7 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
         // keyframedValue returns 0 for an unkeyframed property, which pinned
         // every Pie Chart label at the path start (atPercentage(0)).
         const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
-        const streams = pathStreamsFor(r, tgtIdx, alloc) orelse continue;
+        const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse continue;
         var wpts = std.ArrayList(V2).empty;
         defer wpts.deinit(alloc);
         for (streams.pts) |p| wpts.append(alloc, matApply(tgtWorld, p)) catch {};
@@ -5726,7 +5726,7 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
     const tgtIdx = findBySlot(r, cIdx, tgtSlot) orelse return null;
     if (std.posix.getenv("RIVE_TRACE_LFP") != null) std.debug.print("lfp-target idx={d} type={d}\n", .{ tgtIdx, r.objects[tgtIdx].type_key });
     const alloc = std.heap.page_allocator;
-    const streams = pathStreamsFor(r, tgtIdx, alloc) orelse return null;
+    const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse return null;
     defer { alloc.free(streams.verbs); alloc.free(streams.pts); }
     var wpts = std.ArrayList(V2).empty;
     defer wpts.deinit(alloc);
@@ -8331,7 +8331,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         const span = distEnd - dist;
                         const step: f32 = if (nrows <= 1) 0 else span / @as(f32, @floatFromInt(nrows - 1));
                         const d = startOff + step * @as(f32, @floatFromInt(rowIdx));
-                        const streams2 = pathStreamsFor(r, tgtIdx2, alloc) orelse continue;
+                        const streams2 = pathStreamsFor(r, tgtIdx2, frame, alloc) orelse continue;
                         const tgtWorld2 = shapeWorld(r, tgtIdx2);
                         var wpts2 = std.ArrayList(V2).empty;
                         defer wpts2.deinit(alloc);
