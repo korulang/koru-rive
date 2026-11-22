@@ -40,11 +40,14 @@ static std::vector<uint8_t> readFile(const char* path)
 static void visit(void* ctx, Drawable* d, Renderer*)
 {
   auto* rr = static_cast<oracle::RecordingRenderer*>(ctx);
-  char buf[96];
-  snprintf(buf, sizeof(buf), "VISIT tk=%u %s\n", d->coreType(),
-           d->is<ClippingShape>() ? "(ClippingShape)" : "");
+  const char* mark = d->isClipStart() ? "CLIP-START" :
+                     d->isClipEnd() ? "CLIP-END" :
+                     d->isMaskStart() ? "MASK-START" :
+                     d->isMaskEnd() ? "MASK-END" : "DRAW";
+  char buf[160];
+  snprintf(buf, sizeof(buf), "VISIT %s tk=%u name=%s\n", mark, d->coreType(),
+           d->name().c_str());
   rr->out += buf;
-  fprintf(stderr, "VISIT-FIRED tk=%u\n", d->coreType());
 }
 
 int main(int argc, char** argv)
@@ -59,10 +62,15 @@ int main(int argc, char** argv)
 
   Artboard* ab = file->artboard(want);
   if (!ab) { fprintf(stderr, "no artboard %zu\n", want); return 1; }
-  printf("ARTBOARD %s\n", ab->name().c_str());
-  oracle::RecordingRenderer renderer;
-  ab->advance(0.0f);
-  ab->drawInternal(&renderer, visit, &renderer);
-  printf("%s", renderer.out.c_str());
+  printf("ARTBOARD %s drawables=%zu\n", ab->name().c_str(), ab->drawables().size());
+  size_t di = 0;
+  for (auto* d : ab->drawables()) {
+    const char* mark = d->isClipStart() ? "CLIP-START" :
+                       d->isClipEnd() ? "CLIP-END" :
+                       d->isMaskStart() ? "MASK-START" :
+                       d->isMaskEnd() ? "MASK-END" : "DRAW";
+    printf("D %04zu %s tk=%u name=%s hidden=%d\n", di++, mark, d->coreType(),
+           d->name().c_str(), (int)d->isHidden());
+  }
   return 0;
 }
