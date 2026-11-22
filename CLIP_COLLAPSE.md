@@ -1,73 +1,60 @@
-# Clip-contour residual: SM-collapse worldPath exclusion
+# Clip-contour findings: hunter_x src 6104 (objIdx 6077 family)
 
-Status: named mechanism, unimplemented. Not a clip bug — a different
-subsystem (state-machine collapse state).
+Status: union model CONFIRMED against ref runtime probe. Residual is one
+verb in one path's contour, plus the separate clip-count gap.
 
-## What is verified
+## Verified mechanism (oracle/csprobe on artboard 6 "Animation")
 
-- Ref clip contours come from `ClippingShape::update()` →
-  `m_Source->forAll(is<Shape>)` → each shape's
-  `pathComposer()->worldPath()` (`rive-cpp/src/shapes/clipping_shape.cpp`).
-- `worldPath` composes every registered `Path` (`m_Paths`, populated by
-  `Path::onAddedClean` walking to the nearest `Shape` ancestor —
-  `rive-cpp/src/shapes/path.cpp:89-95`) that is `!isHidden() &&
-  !isCollapsed()` (`rive-cpp/src/shapes/path_composer.cpp:237`).
-- `isHidden` = `pathFlags & 1`, prop 128 — verified against
-  `path_base.hpp:18` (`pathFlagsPropertyKey = 128`). Implemented.
-- Alternate path copies share prop5 ids; ref keeps one contour per id.
-  Implemented as prop5-dedup in the inline `wantCs` clip builder
-  (`collectArtboardOps`, commit `bbf6300`).
+For each of the four `srcId=264` ClippingShapes, ref's source subtree
+contains four Shapes with SIX registered paths total — ALL with
+`hidden=0 collapsed=0 flags=0x2`, non-empty rawPaths:
 
-## The residual (hunter_x, src 6104)
+| shape | paths | rawPath verbs |
+|-------|-------|---------------|
+| 6105  | 1     | 22            |
+| 6132  | 2     | 5 + 27        |
+| 6198  | 2     | 5 + 27        |
+| 6265  | 1     | 8             |
 
-Our clip emits 4 contours {6107, 6137, 6204, 6266} = 40 verbs; ref emits
-3 subpaths = 32 verbs. The delta is exactly path 6266's 8 verbs.
+`ClippingShape::update` unions every shape's `worldPath()` — all
+registered non-hidden non-collapsed paths — into `m_path`. Ref's clip
+for this source = 94 verbs = 22+5+27+5+27+8 **exactly** (the four
+94-verb clips in the golden stream are the four CS instance sites).
 
-Eliminated hypotheses (all verified against spec + ref dump):
+## What was falsified this arc
 
-- Membership: flat descendant walk is correct — every `Path` registers
-  to its nearest `Shape`; no per-shape scoping needed.
-- Hidden: prop128=2 on all six paths, bit0=0 — none hidden.
-- Degenerate geometry: 6266's triangle has real distinct vertices.
-- Visibility/culling: shape 6265 emits drawPaths in BOTH streams
-  (ref drawPath @5400/5448 match our contour verb-exact).
-- Direct-child structure: 468/478 tk16s are direct children of tk3 —
-  6266's structure is the norm, not the exception.
-- Layout collapse: no `LayoutComponent` (tk409) in 6265's ancestor
-  chain (6265→6104→5879→5877→5873→5840).
-- Transform degeneracy: `pathSpaceMat` det = 1.0 for all candidates
-  (path transforms bypass the Mat2 chain).
+- prop5-pair dedup (`bbf6300`, reverted `4b6ce0a`): the "duplicate"
+  paths are NOT duplicates — ref registers and composes all of them.
+  The earlier 32-verb-clip analysis belonged to a different source.
+- SM-collapse / `isCollapsed`: csprobe shows `collapsed=0` on every
+  clip-source path at frame 0 — not the driver here.
+- `isHidden` (prop128 bit0): all flags=0x2, none hidden.
+- Empty-rawPath: every path has real geometry (pts 8–62).
+- Degenerate transforms: `pathSpaceMat` det = 1.0 everywhere.
+- Shape-level `isEmpty`: all shapes have non-hidden paths.
 
-## Surviving mechanism
+## The actual residual
 
-`isCollapsed()` = `ComponentDirt::Collapsed` (`component.hpp:232`),
-set by `collapse(bool)` (`component.cpp:160`). Collapse ONLY gates
-`pathComposer->worldPath` composition — the path stays registered and
-the shape still draws its own render path. That is exactly the observed
-signature: 6265 draws normally but contributes nothing to clip contours.
+Our clip for this source: 93 verbs, six subpaths
+`[21,4,26,4,25,7]` vs ref's 94 `[21,4,26,4,26,7]` — **one verb missing
+in the fifth subpath = path 6214's contour** (the prop15=0.0-transform
+second path of shape 6198). Everything else matches verb-for-verb.
 
-Collapse sources in ref:
+Likely a single-segment decode detail in 6214's vertex chain — same
+family as the earlier CubicDetachedVertex fixes — not a structural
+clip bug.
 
-- `LayoutComponent::propagateCollapse` — `display:none` / parent-hides-
-  host (`layout_component.cpp:674`, `layout_participant.cpp:428`). Dead
-  for this specimen (no layout ancestor).
-- `scripted_transition.cpp` — SM "design" collapse for inactive state
-  variants (`:156-167`, `:481-491`). Surviving source: 6266 likely sits
-  in an SM-managed alternate path set collapsed at frame 0.
+## Clip-count gap (123 vs 130) is elsewhere
 
-## What implementing it needs
+The -7 clip delta was never this contour — it lives in coverage
+multiplicity (ref emits ~6 clips where we emit 4 in the mid-stream
+cluster) and the leading 5-verb clip. Separate investigation.
 
-Evaluate SM/scripted collapse state at the current frame and exclude
-collapsed paths from clip-contour composition — the same state the
-nested-SM expansion machinery (`g_instObj`, state machine instance)
-already partially models. The check belongs in the clip contour
-builder beside the existing `prop128 & 1` hidden filter, keyed on the
-path's collapse state rather than its geometry.
+## Tooling added
 
-## Verification state at handoff
-
-- `clip` pixel gate: PASS (clip_tests Hidden-Path-Visible-Path).
-- hunter_x: 123 clips / 329 draws; clip contours now per-shape
-  (93v→40v on src 6104). Ref: 130 clips / 316 draws.
-- car_widgets / coin / csvmi: unchanged by dedup (no prop5-paired
-  clip paths in those fixtures).
+- `oracle/csprobe.cpp` — dumps per-CS-source shape/path
+  hidden/collapsed/flags/rawPath sizes inside ref's runtime.
+  Build: same recipe as `oracle/build-dump.sh` (librive.a archives,
+  `-fno-rtti`), output `/tmp/csprobe <file.riv> <artboard-index>`.
+- `oracle/cliprobe.cpp` — VISIT marks clip/mask proxy boundaries
+  (commit `b6b5aa5`).
