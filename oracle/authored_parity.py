@@ -543,6 +543,14 @@ def attribute(path, artboard, koruc, root, timeout):
             "classes": classes, "skips": skips}, None
 
 
+# Fixtures whose oracle MUST be a VM-bound dump — ArtboardComponentList(559)
+# and other VM-bound-list content produces systematic false deltas against
+# unbound refs (clfp's 5.12x ink-mass was largely this).
+VM_BOUND = {
+    "component_list_1", "component_list_2", "component_list_follow_path",
+    "component_stateful_vm_instance", "component_stateful_vm_instance_2",
+    "component_list_default_state_machine",
+}
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*", help="authored .riv files (default: the demo set)")
@@ -550,7 +558,8 @@ def main():
     ap.add_argument("--dt", default="0.008335", help="reference seconds per step")
     ap.add_argument("--frame", type=int, default=0, help="our frame to compare against reference frame 0")
     ap.add_argument("--koruc", default=os.path.expanduser("~/src/koru/zig-out/bin/koruc"))
-    ap.add_argument("--dump", default=os.path.join(HERE, "dump"))
+    ap.add_argument("--dump", default=os.path.join(HERE, "dump"),
+                    help="oracle dump binary; VM-bound fixtures auto-route to dump_vmbound")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--golden", action="store_true",
                     help="compare against oracle/goldens/corpus rather than the dumper "
@@ -598,7 +607,13 @@ def main():
             artboards = [None]
             ref_err = None
         else:
-            blocks, artboards, ref_err = ref_blocks(path, args.frames, args.dt, args.dump, args.timeout)
+            # VM-bound fixtures (ArtboardComponentList 559 / VM-bound lists)
+            # measure against an unbound oracle otherwise — guaranteed
+            # false divergence (t4g). Route them to the binding dump.
+            dump_bin = args.dump
+            if os.path.basename(path)[:-4] in VM_BOUND and os.path.exists(os.path.join(HERE, "dump_vmbound")):
+                dump_bin = os.path.join(HERE, "dump_vmbound")
+            blocks, artboards, ref_err = ref_blocks(path, args.frames, args.dt, dump_bin, args.timeout)
         if ref_err:
             rec.update(status="ref-unavailable", detail=ref_err)
             results.append(rec)
