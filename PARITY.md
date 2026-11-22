@@ -29,6 +29,24 @@ below are the `5a502f8` baseline the delta measures against.
 
 - 406/433 fixtures compared; **184 artboard-streams equal**,
   5858/26314 frames equal (22.2%).
+
+## Delta row — binary `cc6a39f` (t53's five-commit port chain)
+
+| binary | ab-streams equal | full-pass fixtures | frames equal |
+|---|---|---|---|
+| `5a502f8` | 184 | 58 | 5858/26314 |
+| `cc6a39f` | **188** | **60** | **5975/26194** |
+
+Delta +4 streams, +2 full-pass (`component_stateful_vm_instance`,
+`state_machine_triggers`), +117 frames, 0 regressions — the
+nested-anim + input-feed + trigger ports landed measurable parity.
+
+**Binary-currency caveat stands:** `cc6a39f` itself predates
+`6bf77cd` — four more eval commits landed mid-dump (TransitionConditionOp
+3/4 swap, `896c65f` instance-expanded clip coverage, `a313764`
+emptyClips text, `7f468d0` clip-op suppression). A `6bf77cd`-state
+re-dump is in flight; its delta row lands next.
+
 - **58 fixtures fully pass** (every artboard, all 30 frames): static
   design, simple bindings, script-driven, and trigger/color/enum
   comparator content matches byte-for-byte — animascript_input_keyboard,
