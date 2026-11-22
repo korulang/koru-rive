@@ -75,6 +75,17 @@ component_list_*, joystick.
 4. **Clip coverage multiplicity** — hunter_x −7, car_widgets −8
    clips: ref emits ~6 clips in the mid-stream cluster where we
    emit 4 + a leading 5-verb clip. NOT the 6214 contour.
+
+4a. **CS stamp-vs-walk (ESCALATION CLASS)** — from t4j's stalled
+   investigation (`CLIP_COLLAPSE.md`, `oracle/csprobe.cpp`,
+   `oracle/cliprobe.cpp`): ref stamps `m_ClippingShapes` per-drawable
+   at add-time via CS-parent `forAll`; our file-order ancestor walk
+   misses CS parents on **instance-expanded** drawables (hunter_x
+   ab 5840 family). Divergence PROVEN — coverage is correct
+   everywhere except exactly on expanded shader draws — but the fix
+   needs an instance-boundary parent map our object model doesn't
+   have. This is not a local patch; it's the object-model gap the
+   next model should own first.
 5. **Path 6214 one-verb decode** — our clip = 93 verbs vs ref 94;
    the missing verb is in path 6214's fifth subpath
    (`[21,4,26,4,25,7]` vs `[21,4,26,4,26,7]`). Single-segment
