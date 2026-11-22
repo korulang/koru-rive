@@ -130,6 +130,19 @@ component_list_*, joystick.
 - Build recipe for C++ probes: `oracle/build-dump.sh` (librive.a,
   `-fno-rtti`); outputs land in `/tmp/`.
 
+## Provenance class: VM-bound vs unbound oracles (t4g)
+
+`authored_parity --dump` does **not** bind the ViewModel — VM-bound
+fixtures measured against unbound oracles produce systematic false
+deltas (clfp's 5.12× ink-mass was largely this). Any corpus row,
+delta table, or census that includes VM-bound fixtures is
+measuring **oracle deficiency**, not eval gap, unless the oracle
+side was bound. Before trusting a delta: check whether the fixture
+needs `bind=1` (the `render_browser.mjs` VM-binding path) and mark
+the row's provenance — `vmbound` vs `unbound` — in PARITY.md. A
+delta on an unbound ref is a named oracle defect to fix first
+(re-record the golden bound), never a residual.
+
 ## House rules
 
 - Verify before presenting; a build is not evidence — the op counts are.
