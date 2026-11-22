@@ -2049,7 +2049,10 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 const translation = v2scaleAdd(pos, toPrev, rr);
                 if (prevIsCubic) {
                     verbs.append(alloc, 4) catch {}; pts.append(alloc, out) catch {}; pts.append(alloc, translation) catch {}; pts.append(alloc, translation) catch {};
-                } else {
+                } else if (pts.items.len == 0 or !v2eq(pts.items[pts.items.len - 1], translation)) {
+                    // Zero-length connector: two consecutive rounded corners
+                    // whose clamped arcs meet emit line->same-point. Ref's
+                    // path builder drops it (hunter_x clip 8v->7v parity).
                     verbs.append(alloc, 1) catch {}; pts.append(alloc, translation) catch {};
                 }
                 var outPoint = v2scaleAdd(pos, toPrev, rr - ideal);
@@ -6399,7 +6402,10 @@ fn dumpGraph(r: *Riv) void {
         var fr: i64 = 0;
         while (fr < 60) : (fr += 1) {
             std.debug.print("=== frame {d} ===\n", .{fr});
-            const recs = $mod.collectOps(r, @intCast(ab), fr, std.heap.page_allocator);
+            // dump.cpp draws AFTER advanceAndApply: golden "frame N" sits at
+            // post-advance t=(N+1)/30. Evaluate one tick ahead so animated
+            // params (color/thickness/transform) land on the same values.
+            const recs = $mod.collectOps(r, @intCast(ab), fr + 1, std.heap.page_allocator);
             for (recs) |rec| {
                 std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff });
             }
@@ -6486,7 +6492,8 @@ fn dumpGraph(r: *Riv) void {
         if (dumpGroup and kfN > 0) std.debug.print("kfgrp tgt={d} key={d} owner={d} n={d} f=[{d:.1}..{d:.1}] v0={d:.3} abs={d}\n", .{ curSlot, curKey, animOwnerOf(r, @intCast(curObj)), kfN, kfMinF, kfMaxF, kfV0, grpAbs });
         std.debug.print("kfscan groups={d} hits={d}\n", .{ grpSeen, grpHit });
     }
-    const recs = $mod.collectOps(r, @intCast(ab), frame, std.heap.page_allocator);
+    // Post-advance alignment: golden frame N draws at t=(N+1)/30.
+    const recs = $mod.collectOps(r, @intCast(ab), frame + 1, std.heap.page_allocator);
     for (recs) |rec| {
         std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff });
     }
@@ -8373,6 +8380,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
 
 const Tri = struct { x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32 };
 
+fn v2eq(a: V2, b: V2) bool { return a.x == b.x and a.y == b.y; }
 fn v2dist2(a: V2, b: V2) f32 { const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy; }
 fn v2mid(a: V2, b: V2) V2 { return .{ .x = (a.x + b.x) * 0.5, .y = (a.y + b.y) * 0.5 }; }
 fn v2lerp(a: V2, b: V2, t: f32) V2 { return .{ .x = a.x + (b.x - a.x) * t, .y = a.y + (b.y - a.y) * t }; }
