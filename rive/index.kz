@@ -3160,6 +3160,66 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
     return t0.v + (t1.v - t0.v) * u;
 }
 
+// Ancestor-propagation qualifier: a (slot,key) group only counts as
+// "animated" when the winning owner's surviving keyframes span time
+// (n>1) or start after frame 0. Single-keyframe-at-0 groups are
+// bind-time constants (car_widgets' gauge-state opacity ladder) that
+// must not hide subtrees the way a real ramp does (hunter_x 9509's
+// ButtonDefault op18 track f2-14). Mirrors keyframedValueT's owner
+// filtering + topmost-layer collapse; frame/timing don't matter here.
+fn hasAnimatedKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
+    var kf = std.ArrayList(struct { f: f32, own: i64 }).empty;
+    defer kf.deinit(std.heap.page_allocator);
+    var curSlot: i64 = -1;
+    var curKey: i64 = -1;
+    var curObjIdx: i64 = -1;
+    for (r.objects, 0..) |o, oi| {
+        if (propByKey(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            curKey = -1;
+            curObjIdx = @intCast(oi);
+            continue;
+        }
+        if (propByKey(o.props, 53)) |v| {
+            curKey = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            continue;
+        }
+        if (curSlot != objSlot or curKey != @as(i64, propKey) or !kfOwnerOk(r, curObjIdx)) continue;
+        if (propByKey(o.props, 67) != null or propByKey(o.props, 68) != null or propByKey(o.props, 70) != null) {
+            const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
+            const kfFps = animFps(r, kfOwner);
+            const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
+            kf.append(std.heap.page_allocator, .{ .f = fTicks, .own = kfOwner }) catch {};
+        }
+    }
+    if (kf.items.len == 0) return false;
+    if (g_activeAnims.items.len > 1) {
+        var winOwnKF: i64 = -1;
+        var winPos: usize = 0;
+        var haveWin = false;
+        for (kf.items) |e| {
+            for (g_activeAnims.items, 0..) |a, ai| {
+                if (a == e.own and (!haveWin or ai >= winPos)) { winPos = ai; winOwnKF = e.own; haveWin = true; }
+            }
+        }
+        if (haveWin) {
+            var w: usize = 0;
+            for (kf.items) |e| {
+                if (e.own == winOwnKF) { kf.items[w] = e; w += 1; }
+            }
+            kf.items.len = w;
+        }
+    }
+    if (kf.items.len == 0) return false;
+    for (kf.items, 0..) |*a, i| {
+        var j = i;
+        while (j > 0 and kf.items[j - 1].f > a.f) : (j -= 1) {
+            const tmp = kf.items[j - 1]; kf.items[j - 1] = kf.items[j]; kf.items[j] = tmp;
+        }
+    }
+    return kf.items.len > 1 or kf.items[0].f > 0;
+}
+
 
 // Joystick.apply scrub overrides (INPUT_STACK.md): (slot,key)->value
 // computed from the joystick's normalized axis at this frame. Consulted
@@ -7105,7 +7165,9 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             // Gating self here left kind-95-mounted text (hunter_x 9510,
             // winner-owned op18->0) drawing at static 1.0.
             const isSelf = tanc == @as(i64, @intCast(ti));
-            const takf = frame >= 0 and (isSelf or g_ancKf) and hasKeyframed(r, tao.slot, 18);
+            // Ancestor propagation additionally requires a genuinely
+            // animated group — bind-time constants (n=1 @frame0) stay local.
+            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (g_ancKf and hasAnimatedKeyframed(r, tao.slot, 18)));
             top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
             if (top <= 0) return;
             if (tao.type_key == 1) break;
@@ -7345,7 +7407,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var lhop: usize = 0;
             while (lanc >= 0 and lhop < 64) : (lhop += 1) {
                 const lao = &r.objects[@intCast(lanc)];
-                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18);
+                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or hasAnimatedKeyframed(r, lao.slot, 18));
                 lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
                 if (lop <= 0) break;
                 if (lao.type_key == 1) break;
@@ -7462,7 +7524,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             while (fanc >= 0 and fhop < 64) : (fhop += 1) {
                 const fao = &r.objects[@intCast(fanc)];
                 if (fao.type_key == 1) break;
-                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18);
+                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18) and hasAnimatedKeyframed(r, fao.slot, 18);
                 faop *= if (fakf) keyframedValue(r, fao.slot, 18, frame) else propF(fao.props, 18, 1);
                 if (faop <= 0) break;
                 fanc = fao.parent_obj;
@@ -7674,6 +7736,12 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         g_activeAnimTicks.appendSlice(std.heap.page_allocator, keptTicks.items) catch {};
                         g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
                     }
+                    // SM mounts propagate ancestor keyframed opacity too —
+                    // the gated walks additionally require a genuinely
+                    // animated group (hasAnimatedKeyframed), so bind-time
+                    // constant tracks (car_widgets gauge states) stay local
+                    // while real ramps (hunter_x 9509) still hide subtrees.
+                    g_ancKf = g_activeAnims.items.len > 0;
                     g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
@@ -7948,7 +8016,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (ao.type_key == 1) break;
                 // Ancestor opacity can itself be keyframed (nested-animation
                 // hides a whole subtree via a parent's opacity track).
-                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18);
+                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18) and hasAnimatedKeyframed(r, ao.slot, 18);
                 const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
                 if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
                     const sv = propF(ao.props, 18, 1);
