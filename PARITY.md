@@ -59,14 +59,19 @@ chain compounding. Caveat: dump predates `021350e`+`e6e4f01`
 ## Underdraw census — `2f8dc76` (k=8 ours vs drawPath golden)
 
 **TRUNCATED at 300s (15 — instrument artifact, NOT eval):**
-layoutstest_8-planets-grid -58.5k, hunter_x -52.4k,
-db_health_tracker -39.8k, car_widgets -16.8k, echo_show -13.6k,
-superbowl, joel_signed, zombie_skins, joel_v3, death_knight,
-rewards_demo, bidirectional_binding_source, bullet_man,
-bindable_focus_tree_swap (partial), bindable_focus_tree_swap.
-Headline deltas invalid until re-dumped at larger timeout or
-per-artboard probed — `ours=0` means the dump never reached the
-frames.
+1200s re-dump verdicts — car_widgets COMPLETE (120 fr): **-1162
+real** (34860 vs 36022, not -16.8k); hunter_x still truncates but
+per-frame reality is **overdraw** (543 vs 316 fr0), not underdraw;
+layoutstest **unmeasurable** — 1200s corpus dump → 18 lines,
+900s single-frame probe on `TestScroll` (its only draw-bearing
+artboard, golden 2151 fr0 draws) produced zero output →
+**eval-cost divergence**: a frame doesn't eval in 15min
+(layout eval pathology, mechanism class `rive-eval-cost-layouts`).
+Remaining fixtures (db_health_tracker, echo_show, superbowl,
+joel_signed, zombie_skins, joel_v3, death_knight, rewards_demo,
+bidirectional_binding_source, bullet_man, bindable_focus_tree_swap)
+re-dumping at 1200s cap; numbers land per-fixture or get the same
+eval-cost verdict.
 
 **Real underdraw (complete dumps):**
 - `data_binding_test` -2260 (2700 vs 4960) — data-bound draws missing
