@@ -41,11 +41,46 @@ Delta +4 streams, +2 full-pass (`component_stateful_vm_instance`,
 `state_machine_triggers`), +117 frames, 0 regressions — the
 nested-anim + input-feed + trigger ports landed measurable parity.
 
-**Binary-currency caveat stands:** `cc6a39f` itself predates
-`6bf77cd` — four more eval commits landed mid-dump (TransitionConditionOp
-3/4 swap, `896c65f` instance-expanded clip coverage, `a313764`
-emptyClips text, `7f468d0` clip-op suppression). A `6bf77cd`-state
-re-dump is in flight; its delta row lands next.
+## Post-unification row — binary `2f8dc76`
+
+| binary | ab-streams equal | full-pass fixtures | frames equal |
+|---|---|---|---|
+| `5a502f8` | 184 | 58 | 5858/26314 |
+| `cc6a39f` | 188 | 60 | 5975/26194 |
+| `2f8dc76` | **221** | **74** | **6901/26314** |
+
++33 streams / +14 full-pass / +943 frames vs cc6a39f — the
+op-swap fix (`6bf77cd`), clip coverage (`896c65f`), clip
+suppression (`7f468d0`/`a313764`), kf scoping (`2f224df`),
+rows-pass clip (`1bed9fe`), and post-advance eval (`2a54058`)
+chain compounding. Caveat: dump predates `021350e`+`e6e4f01`
+(SM-transition ownership, isPaused on mounts).
+
+## Underdraw census — `2f8dc76` (k=8 ours vs drawPath golden)
+
+**TRUNCATED at 300s (15 — instrument artifact, NOT eval):**
+layoutstest_8-planets-grid -58.5k, hunter_x -52.4k,
+db_health_tracker -39.8k, car_widgets -16.8k, echo_show -13.6k,
+superbowl, joel_signed, zombie_skins, joel_v3, death_knight,
+rewards_demo, bidirectional_binding_source, bullet_man,
+bindable_focus_tree_swap (partial), bindable_focus_tree_swap.
+Headline deltas invalid until re-dumped at larger timeout or
+per-artboard probed — `ours=0` means the dump never reached the
+frames.
+
+**Real underdraw (complete dumps):**
+- `data_binding_test` -2260 (2700 vs 4960) — data-bound draws missing
+- `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
+- `text_style_global_sharing` -496, **ours=0 on a COMPLETE dump** —
+  zero-output divergence (text/VM family)
+- `text_input_tray` -456, `global_variables_test` -310,
+  `global_viewmodels_test` -221
+
+**Real overdraw (complete dumps):**
+game_menu_ad_police_files +6748, collapsing_elements +3598,
+virtualized_row_hover_exit +3597, component_list_virtualized +1774,
+data_viz_demo +1547, hit_test_test +1367 — mounted/list expansion
+we emit where ref gates.
 
 - **58 fixtures fully pass** (every artboard, all 30 frames): static
   design, simple bindings, script-driven, and trigger/color/enum
