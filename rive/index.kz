@@ -3016,9 +3016,29 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
 // kfOwnerOk rejects every track they own (car_widgets: 379 prop37 color
 // tracks -> static colors, ~29 missing pink draws).
 fn appendLinearAutoPlay(r: *const Riv, abIdx: usize) void {
+    // Animations referenced by a StateMachine AnimationState(61) are
+    // SM-driven, not auto-play: car_widgets' turn-signal anims (gn_On,
+    // FR_Red_Loop…) must stay gated or they draw in every state.
+    var smRefs = std.AutoHashMap(i64, void).init(std.heap.page_allocator);
+    defer smRefs.deinit();
+    for (r.objects) |so| {
+        if (so.type_key != 61) continue;
+        var smIdx: i64 = -1;
+        var c = so.parent_obj;
+        while (c >= 0) : (c = r.objects[@intCast(c)].parent_obj) {
+            if (r.objects[@intCast(c)].type_key == 53) { smIdx = c; break; }
+        }
+        if (smIdx < 0 or smArtboard(r, @intCast(smIdx)) != @as(i64, @intCast(abIdx))) continue;
+        const aid = propU(so.props, 149, -1);
+        if (aid >= 0) {
+            const ai = artboardAnimAt(r, abIdx, aid);
+            if (ai >= 0) smRefs.put(ai, {}) catch {};
+        }
+    }
     for (r.objects, 0..) |ao, ai| {
         if (ao.type_key != 31) continue;
         if (animArtboard(r, ai) != @as(i64, @intCast(abIdx))) continue;
+        if (smRefs.contains(@as(i64, @intCast(ai)))) continue;
         var dup = false;
         for (g_smAnimList.items) |a| {
             if (a == @as(i64, @intCast(ai))) { dup = true; break; }
@@ -8522,6 +8542,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (cc2.parent_obj != @as(i64, @intCast(si))) continue;
                 nch += 1;
                 std.debug.print("  child ci={d} tk={d} slot={d} p128={d}\n", .{ ci2, cc2.type_key, cc2.slot, propU(cc2.props, 128, -1) });
+                if (cc2.type_key == 16 or cc2.type_key == 24) {
+                    for (cc2.props) |cp2| { std.debug.print("    cprop k={d} f={d} ={s}\n", .{ cp2.key, cp2.field, fmtValue(alloc, cp2.value) }); }
+                }
+                if (cc2.type_key == 24) {
+                    for (r.objects, 0..) |*sc2, si3| {
+                        if (sc2.parent_obj != @as(i64, @intCast(ci2))) continue;
+                        std.debug.print("    sc gi={d} tk={d} slot={d}\n", .{ si3, sc2.type_key, sc2.slot });
+                        for (sc2.props) |sp2| { std.debug.print("      sprop k={d} f={d} ={s}\n", .{ sp2.key, sp2.field, fmtValue(alloc, sp2.value) }); }
+                    }
+                }
                 if (cc2.type_key == 16) {
                     for (r.objects, 0..) |*gc, gi2| {
                         if (gc.parent_obj != @as(i64, @intCast(ci2))) continue;
@@ -8781,15 +8811,17 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 for (r.objects) |*tp| {
                     if (tp.parent_obj != @as(i64, @intCast(pi)) or tp.type_key != 47) continue;
                     const tmode = propU(tp.props, 117, 1);
-                    if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, propF(tp.props, 114, 0), propF(tp.props, 115, 1), propF(tp.props, 116, 0), tmode });
+                    if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, propF(tp.props, 114, 0), propF(tp.props, 115, 0), propF(tp.props, 116, 0), tmode });
                     const tstart: f32 = @floatCast(propF(tp.props, 114, 0));
-                    const tend: f32 = @floatCast(propF(tp.props, 115, 1));
+                    const tend: f32 = @floatCast(propF(tp.props, 115, 0));
                     const toff: f32 = @floatCast(propF(tp.props, 116, 0));
                     // identity trim: emit the original cubic verbs — flattening
                     // to 0.25-tol lines loses verb parity (curve-guide draw5).
+                    // end defaults to 0 like ref's m_End — an absent end trims
+                    // to empty, not full (trim.riv: modeValue-only TrimPath).
                     if (tstart != 0 or tend != 1 or toff != 0) {
                         trimPathVerbsCubic(verbs.items, pts.items, tstart, tend, toff, tmode == 2, alloc, &tverbs, &tpts);
-                        if (tverbs.items.len > 0) { useVerbs = tverbs.items; usePts = tpts.items; }
+                        useVerbs = tverbs.items; usePts = tpts.items;
                     }
                     break;
                 }
