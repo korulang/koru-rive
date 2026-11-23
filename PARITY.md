@@ -56,6 +56,25 @@ rows-pass clip (`1bed9fe`), and post-advance eval (`2a54058`)
 chain compounding. Caveat: dump predates `021350e`+`e6e4f01`
 (SM-transition ownership, isPaused on mounts).
 
+
+## Delta row — binary `61a298c` (vmeval SM/VM-eval chain)
+
+| binary | ab-streams equal | full-pass fixtures | frames equal |
+|---|---|---|---|
+| `2f8dc76` | 221 | 74 | 6901/26314 |
+| `61a298c` | **333** | **129** | **10172/26314** |
+
++112 streams / +55 full-pass / +3271 frames vs `2f8dc76` — the
+482 comparator-pairing rewrite, unbound-VM fail-closed, and
+autoplay-off chain (`61a298c`) closing component_based_conditions,
+viewmodel_based_condition, custom_property_enum and the VM-condition
+cluster. Caveat: intervening sibling-worker commits (selfmask,
+clipenum) also landed in this window — delta is cumulative, not
+solely vmeval. Regression cert: 66 mechanism-using all-zero fixtures
+byte-compared old-vs-new binary, all were already failing — zero
+regressions. 116 partial mechanism fixtures not old-diffed (named
+residual).
+
 ## Underdraw census — `2f8dc76` (k=8 ours vs drawPath golden)
 
 **TRUNCATED at 300s (15 — instrument artifact, NOT eval):**
