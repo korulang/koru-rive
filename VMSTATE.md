@@ -88,3 +88,25 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - Our VM resolution: vmId=1 propId=0 → inst=13 → 0. Verify against ref's auto-bind choice (bindViewModelInstances picks file's first instance — maybe NOT inst13; findVmInstanceLocal heuristic may pick wrong instance).
 - Uncommitted work in index.kz: full 482 comparator-pairing rewrite (builds green, no regressions on 6 VM fixtures tested; cbc/csvmi2 unchanged-fail).
 - Dumps: /tmp/corpus_ops_vmeval/ has fresh dumps; /tmp/corpus_ops/ has copies for tier1. Big-cluster dumps (db_health_tracker, data_viz_demo, car_widgets) may still be running/partial — check before corpus claims.
+
+## UPDATE 13 (cbc FIXED; custom_property_enum regressed — enum condition semantics)
+- COMMITTED d8513a2 (VMSTATE). UNCOMMITTED index.kz: 482 comparator-pairing rewrite + autoplay flip.
+- BREAKTHROUGH: cbc 30/30 BOTH artboards after flipping autoplay default OFF (RIVE_AUTOPLAY env now ENABLES for probing; was RIVE_NO_AUTOPLAY disabling). Phantom winners [23,55] were standalone LinearAnimations autoplaying → tinted fill ffc100a8 vs golden ff747474. animId0(obj23) IS referenced by layer-2 state146 → smRefs missed it OR ref gates differently.
+- REGRESSION: custom_property_enum 30/30→0/30. All 5 anims SM-referenced (autoplay no-op for it) → cause is my 482 rewrite making enum conditions PASS that ref fails. Old code: 485 unhandled→right=null→all fail→static=golden. New: VM enumv=0==485 literal 0→fires→anim plays→ffd20000 vs golden ff747474.
+- Enum semantics (ref): ViewModelInstanceEnum.m_PropertyValue is **Id** type (default 0); ConditionComparandEnumBindable reads bindableInstance->propertyValue() (uint32) vs 485's value; obj9 instance UNSET (no prop560). DataEnumCustom 'enum-b' values red/green/blue/yellow (objs2-5, key strings).
+- OPEN: why ref's ==0 enum condition fails — hypotheses: (a) bindablePropertyInstance null→but value()=0 still equals; (b) enum Id space ≠ index space (unset Id=0 vs literal index→DataEnumValue id); (c) from-state gating — transition not candidate in ref.
+- Trace: cpe layer base=0 trans from=2→to=1 ok=true stAnim=true; base=4 from=5→to=2 ok=true stAnim=false + 3 fails. Winners=[41,37].
+
+## UPDATE 14 — BREAKTHROUGH: all 8 target fixtures 30/30 (16/16 streams)
+- custom_property_enum 30/30 (fail-closed unbound fixed regression), component_based_conditions 30/30 BOTH, **viewmodel_based_condition 30/30** (was 0/30 — 483/485/486+unbound-failclosed landed it), component_stateful_vm_instance 30/30, scripted_transition_condition 30/30, state_machine_triggers 30/30, data_bind_artboard_input 30/30×3, transition_self_comparator_test 30/30×5.
+- TWO mechanisms landed together: (1) autoplay default OFF (RIVE_AUTOPLAY env enables) — phantom standalone-anim winners tinted cbc; (2) unbound VM conditions fail closed — removed findVmInstanceLocal file-ord0 fallback in smCondVmScalar instance resolution (ref bindablePropertyInstance=null unbound → kind-intersection empty → ConditionComparisonNone → false). custom_property_enum golden PROVEN unbound: /tmp/dump_unbound == golden byte-identical; /tmp/dump_vmbound gives ffd20000 (red) ≠ golden.
+- dump_vmbound/dump_unbound built at /tmp (main checkout libs). Goldens = unbound oracle output.
+- REGRESSION SWEEP PENDING: autoplay-off may break fixtures whose standalone anims ref DOES play (car_widgets comment claimed pink anims); fail-closed may break nested-VM fixtures relying on findVmInstanceLocal mount-scope (csvmi2, component_stateful_vm_instance_2). Need corpus-wide tier1 re-run vs 60-fixture pass list.
+- UNCOMMITTED index.kz: 482 rewrite + autoplay flip + unbound fail-closed. Ready to commit after sweep.
+
+## UPDATE 15 (regression sweep in progress)
+- Spot checks PASS: collapsed_databinds_test 30/30×3, bindable_focus_tree_swap 30/30×3 (nested VM databinds + focus-tree survive fail-closed).
+- 0/30 (baseline-failing, NOT confirmed regressions): component_list_2, component_list_virtualized, car_widgets_v01, component_stateful_vm_instance_2 — all were named failing/pre-existing-divergent in PARITY.md.
+- car_widgets_v01: NEW binary ABORTS mid-dump (fr13 of ab90, 23MB partial). OLD binary still running at last check — crash-vs-divergence TBD. csvmi2 crash already proven PRE-EXISTING (stashed-HEAD binary crashes identically, textDrawPath free-alignment).
+- Full corpus dump running: /tmp/dump_all.sh → /tmp/corpus_ops/*.txt (433 fixtures, ~40 done at last check). tier1_compare over all after.
+- dump_vmbound + dump_unbound built at /tmp via main-checkout libs (worktree has no rive-cpp dir — it's main-only).

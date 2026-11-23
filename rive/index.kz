@@ -1880,8 +1880,8 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
 // when the harness made no vm.bind call. boundStaticProp returns null
 // without an explicit/instance bind, so this sibling falls back to
 // instance ord=0 for the requested vmId.
-fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?f32 {
-    if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return v;
+fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?VmScalar {
+    if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return .{ .num = @floatCast(v) };
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
@@ -1915,9 +1915,14 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abId
                     if (findVmInstance(r, @intCast(vmId), g_rowInstOrd)) |fi| resolved = @intCast(fi);
                 } else if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) {
                     if (findVmInstance(r, @intCast(vmId), r.vm_inst)) |fi| resolved = @intCast(fi);
-                } else if (findVmInstanceLocal(r, @intCast(vmId), abIdx)) |fi| {
-                    resolved = @intCast(fi);
                 }
+                // No bound scope -> unbound oracle semantics: ref's
+                // bindablePropertyInstance() is null without
+                // bindViewModelInstance, so VM-side conditions fail closed
+                // (custom_property_enum golden = unbound dump, static).
+                // findVmInstanceLocal's file-ord0 fallback is disabled here;
+                // mount-scoped resolution still flows through the scoped
+                // bind paths above when a harness actually binds.
                 if (resolved < 0) {
                     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} stage=findinst\n", .{ targetIdx, propKey, vmId });
                     return null;
@@ -1944,17 +1949,11 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abId
                     if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
                         const kv = keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
                         if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
-                        return kv;
+                        return .{ .num = @floatCast(kv) };
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
-                    const rv: ?f32 = switch (scalar) {
-                        .num => |x| @as(f32, @floatCast(x)),
-                        .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
-                        .enumv => |v| @as(f32, @floatFromInt(v)),
-                        else => null,
-                    };
-                    if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, rv orelse -999.0 });
-                    return rv;
+                    if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, scalar });
+                    return scalar;
                 }
                 if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} propId={d} inst={d} stage=no-value-obj\n", .{ targetIdx, propKey, vmId, propId, ii });
                 return null;
@@ -1965,6 +1964,142 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abId
     }
     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=no-447\n", .{ targetIdx, propKey });
     return null;
+}
+
+// f32 view of smCondVmScalar for non-condition callers (font-size binds).
+fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?f32 {
+    const s = smCondVmScalar(r, targetIdx, propKey, frame, abIdx) orelse return null;
+    return switch (s) {
+        .num => |x| @as(f32, @floatCast(x)),
+        .boolean => |b| if (b) 1.0 else 0.0,
+        .enumv => |v| @as(f32, @floatFromInt(v)),
+        else => null,
+    };
+}
+
+// SM VM-condition (482) comparand values — mirrors rive-cpp's typed
+// ConditionComparand slots: each side resolves to a typed value and the
+// comparison only runs when both kinds intersect. Unresolvable operands
+// fail closed (null).
+const SmCondVal = union(enum) {
+    num: f64,
+    boolean: bool,
+    str: []const u8,
+    color: u32,
+    enumv: i64,
+};
+
+// TransitionComparator descendants (core_registry typeKeys). 497
+// TransitionArtboardCondition is a condition type, not a comparator.
+fn isSmComparatorType(t: u64) bool {
+    return t == 477 or t == 478 or t == 479 or t == 481 or t == 483 or
+        t == 484 or t == 485 or t == 486 or t == 496 or t == 505 or
+        t == 593 or t == 601 or t == 602 or t == 630 or t == 667;
+}
+
+// BindableProperty family — the 479 comparator's VM side resolves through
+// the nearest preceding bindable + its 447 DataBindContext (importStack's
+// latest<BindablePropertyImporter> semantics).
+fn isSmBindableType(t: u64) bool {
+    return t == 471 or t == 472 or t == 473 or t == 474 or t == 475 or
+        t == 503 or t == 567 or t == 588 or t == 590 or t == 596 or
+        t == 597 or t == 662;
+}
+
+// 667 TransitionPropertyComponentComparator: reads a live core property
+// off artboard->resolve(objectId) — our artboardObjAt rank maps the same
+// m_Objects index space. Keyframed props eval through the active-animation
+// owner scope; absent props return the core defaults (transform family).
+fn smCondComponentValue(r: *const Riv, compIdx: usize, abIdx: usize, frame: i64) ?SmCondVal {
+    const co = &r.objects[compIdx];
+    const oid = propU(co.props, 977, -1);
+    const pkey = propU(co.props, 978, -1);
+    if (oid < 0 or pkey < 0 or pkey > 65535) return null;
+    const tidx = artboardObjAt(r, abIdx, oid);
+    if (tidx < 0) return null;
+    const to = &r.objects[@intCast(tidx)];
+    const pk: u16 = @intCast(pkey);
+    if (frame >= 0 and hasKeyframed(r, to.slot, pk)) {
+        return .{ .num = @floatCast(keyframedValue(r, to.slot, pk, frame)) };
+    }
+    if (propByKey(to.props, pk)) |pv| {
+        return switch (pv) {
+            .dbl => |x| .{ .num = @floatCast(x) },
+            .uint => |u| .{ .num = @floatFromInt(u) },
+            .boolean => |b| .{ .boolean = b },
+            .color => |c| .{ .color = c },
+            .bytes => |b| .{ .str = b },
+        };
+    }
+    // CoreRegistry defaults for absent transform props (the common 667
+    // targets); other absent props stay unresolvable.
+    return switch (pk) {
+        13, 14, 15 => .{ .num = 0 },
+        16, 17, 18 => .{ .num = 1 },
+        else => null,
+    };
+}
+
+fn smCondComparatorValue(r: *const Riv, compIdx: usize, bindIdx: ?usize, bindPk: i64, abIdx: usize, frame: i64) ?SmCondVal {
+    const co = &r.objects[compIdx];
+    return switch (co.type_key) {
+        479 => blk: {
+            const bi = bindIdx orelse break :blk null;
+            const s = smCondVmScalar(r, bi, @intCast(bindPk), frame, abIdx) orelse break :blk null;
+            break :blk switch (s) {
+                .num => |x| .{ .num = x },
+                .boolean => |b| .{ .boolean = b },
+                .enumv => |v| .{ .enumv = @intCast(v) },
+                .str => |b| .{ .str = b },
+                .color => |c| .{ .color = c },
+                .symbol => null,
+            };
+        },
+        667 => smCondComponentValue(r, compIdx, abIdx, frame),
+        481 => .{ .boolean = if (propByKey(co.props, 647)) |v| switch (v) {
+            .boolean => |b| b,
+            .dbl => |x| x != 0,
+            .uint => |u| u != 0,
+            else => false,
+        } else false },
+        483 => .{ .color = propColor(co.props, 651) },
+        484 => .{ .num = @floatCast(propF(co.props, 652, 0)) },
+        485 => .{ .enumv = @intCast(propU(co.props, 653, 0)) },
+        486 => if (propByKey(co.props, 654)) |v| switch (v) { .bytes => |b| .{ .str = b }, else => null } else null,
+        else => null,
+    };
+}
+
+// Typed equality: null = kind mismatch (ref intersects comparand kinds —
+// mismatched kinds build ConditionComparisonNone -> false for every op).
+fn smCondKindEq(l: SmCondVal, r: SmCondVal) ?bool {
+    return switch (l) {
+        .num => |a| switch (r) { .num => |b| a == b, else => null },
+        .boolean => |a| switch (r) { .boolean => |b| a == b, else => null },
+        .str => |a| switch (r) { .str => |b| std.mem.eql(u8, a, b), else => null },
+        .color => |a| switch (r) { .color => |b| a == b, else => null },
+        .enumv => |a| switch (r) { .enumv => |b| a == b, else => null },
+    };
+}
+
+fn smCondKindOrd(l: SmCondVal, r: SmCondVal) ?i8 {
+    return switch (l) {
+        .num => |a| switch (r) { .num => |b| if (a < b) @as(?i8, -1) else if (a > b) @as(?i8, 1) else @as(?i8, 0), else => null },
+        .enumv => |a| switch (r) { .enumv => |b| if (a < b) @as(?i8, -1) else if (a > b) @as(?i8, 1) else @as(?i8, 0), else => null },
+        else => null,
+    };
+}
+
+fn smCondCompare(op: i64, l: SmCondVal, r: SmCondVal) bool {
+    return switch (op) {
+        0 => smCondKindEq(l, r) orelse false,
+        1 => if (smCondKindEq(l, r)) |e| !e else false,
+        2 => if (smCondKindOrd(l, r)) |o| o <= 0 else false,
+        3 => if (smCondKindOrd(l, r)) |o| o >= 0 else false,
+        4 => if (smCondKindOrd(l, r)) |o| o < 0 else false,
+        5 => if (smCondKindOrd(l, r)) |o| o > 0 else false,
+        else => false,
+    };
 }
 
 // Color-valued twin of boundStaticProp: same 447-walk + instance-scope
@@ -2874,54 +3009,42 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 if (!tpass) curOk = false;
             }
             // ViewModel transition condition (482, prop650 = comparison op).
-            // Its cluster follows in stream order: 473 BindableProperty +
-            // 447 DataBindContext → left = the bound VM value; 484 value
-            // comparator prop652 → right constant. Ref evaluates left OP
-            // right; unresolvable or missing operands fail closed. Cluster
-            // children are marked consumed via condEnd so the stray-type
-            // fail-close below doesn't double-count them.
+            // ref pairs exactly two TransitionComparator children left/right
+            // in file order (comparator() fills left then right; a third
+            // overwrites right). Bindable chains (bindable + 447
+            // DataBindContext) are NOT comparators — the nearest preceding
+            // pair resolves a 479's VM side (importStack.latest semantics).
+            // Cluster children are marked consumed via condEnd so the
+            // stray-type fail-close below doesn't double-count them.
             if (so.type_key == 482 and haveTrans) {
                 const op = propU(so.props, 650, 0);
-                var left: ?f32 = null;
-                var right: ?f32 = null;
+                var left: ?SmCondVal = null;
+                var right: ?SmCondVal = null;
+                var bindIdx: ?usize = null;
+                var bindPk: i64 = 0;
                 var ci = si + 1;
                 while (ci < end) : (ci += 1) {
                     const co = &r.objects[ci];
                     if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
-                    if ((co.type_key == 473 or co.type_key == 472) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
-                        const pk = propU(r.objects[ci + 1].props, 586, 0);
-                        left = smCondVmValue(r, ci, @intCast(pk), frame, abIdx);
-                    } else if (co.type_key == 484) {
-                        right = propF(co.props, 652, 0);
-                    } else if (co.type_key == 481) {
-                        // TransitionValueBooleanComparator(481): prop647
-                        // holds the constant boolean; absent = false.
-                        right = if (propByKey(co.props, 647)) |v| switch (v) {
-                            .boolean => |b| if (b) 1.0 else 0.0,
-                            .dbl => |x| x,
-                            .uint => |u| @floatFromInt(u),
-                            else => 0.0,
-                        } else 0.0;
+                    if (isSmBindableType(co.type_key) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+                        bindIdx = ci;
+                        bindPk = propU(r.objects[ci + 1].props, 586, 0);
+                        continue;
                     }
+                    if (!isSmComparatorType(co.type_key)) continue;
+                    const v = smCondComparatorValue(r, ci, bindIdx, bindPk, abIdx, frame);
+                    if (left == null) left = v else right = v;
                 }
                 condEnd = ci;
-                if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("cond482 ab={d} obj={d} op={d} left={d} right={d}\n", .{ abIdx, si, op, left orelse -999.0, right orelse -999.0 });
-                const pass = if (left != null and right != null) switch (op) {
-                    0 => left.? == right.?,
-                    1 => left.? != right.?,
-                    2 => left.? <= right.?,
-                    3 => left.? >= right.?,
-                    4 => left.? < right.?,
-                    5 => left.? > right.?,
-                    else => false,
-                } else false;
+                if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("cond482 ab={d} obj={d} op={d} left={} right={}\n", .{ abIdx, si, op, left != null, right != null });
+                const pass = if (left != null and right != null) smCondCompare(op, left.?, right.?) else false;
                 if (!pass) curOk = false;
                 continue;
             }
             // VM-condition cluster objects (447/473/479/484) not consumed by
             // a 482 eval above still fail closed — a stray cluster means the
             // condition couldn't be evaluated at all.
-            if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484)) {
+            if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484 or so.type_key == 667 or so.type_key == 483 or so.type_key == 485 or so.type_key == 486 or so.type_key == 481 or so.type_key == 505 or so.type_key == 593 or so.type_key == 496 or so.type_key == 601 or so.type_key == 602 or so.type_key == 630)) {
                 curOk = false;
             }
         }
@@ -3006,7 +3129,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // plays (ref semantics — AnimationStates only run once transitioned
         // into). No resting-state fallback.
         if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1; // EXPERIMENT
-        if (std.posix.getenv("RIVE_NO_AUTOPLAY") == null) appendLinearAutoPlay(r, abIdx);
+        if (std.posix.getenv("RIVE_AUTOPLAY") != null) appendLinearAutoPlay(r, abIdx); // EXPERIMENT: ref does not autoplay standalone LinearAnimations under the SM oracle
         if (std.posix.getenv("RIVE_TRACE") != null) {
             std.debug.print("smActiveAnim ab={d} sm={d} animId={d} layers={d} winners=[", .{ abIdx, smi, animId, g_smAnimList.items.len });
             for (g_smAnimList.items) |wa| std.debug.print("{d} ", .{wa});
@@ -3015,7 +3138,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
         return -1;
     }
-    if (std.posix.getenv("RIVE_NO_AUTOPLAY") == null) appendLinearAutoPlay(r, abIdx);
+    if (std.posix.getenv("RIVE_AUTOPLAY") != null) appendLinearAutoPlay(r, abIdx); // EXPERIMENT: ref does not autoplay standalone LinearAnimations under the SM oracle
     return -1;
 }
 
