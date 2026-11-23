@@ -88,7 +88,11 @@ from `/tmp/redump_trunc.log`):
   eval-speed work, not truncation artifacts.
 
 **Real underdraw (complete dumps):**
-- `data_binding_test` -2260 (2700 vs 4960) — data-bound draws missing
+- `data_binding_test` -2260 → **concentrates in `artboard-5`**
+  (fr0 probe: ours 72 vs golden 142, the other 4 abs exact) —
+  ~half the bound rows/instances emit draws; mechanism class
+  `rive-databound-half-emission` (VM-bound row duplication or
+  per-instance drawable emission at half rate)
 - `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
 - `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
   dump** — probes show the op skeleton emits (save/transform/clip
