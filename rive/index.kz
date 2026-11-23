@@ -1843,7 +1843,7 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
 // when the harness made no vm.bind call. boundStaticProp returns null
 // without an explicit/instance bind, so this sibling falls back to
 // instance ord=0 for the requested vmId.
-fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32 {
+fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?f32 {
     if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return v;
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
@@ -1858,17 +1858,34 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
                 }
                 if (pk != propKey) continue;
-                if (flags & 16 != 0) return null;
+                if (flags & 16 != 0) { if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=flags16\n", .{ targetIdx, propKey }); return null; }
                 const bytes = pb orelse continue;
                 var pos: usize = 0;
-                const vmId = readVarU64(bytes, &pos) orelse return null;
-                const propId = readVarU64(bytes, &pos) orelse return null;
+                const vmId = readVarU64(bytes, &pos) orelse { if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=vmId-read\n", .{ targetIdx, propKey }); return null; };
+                const propId = readVarU64(bytes, &pos) orelse { if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=propId-read\n", .{ targetIdx, propKey }); return null; };
                 // boundStaticProp already consulted any bound scope; only
                 // fall back to the first instance when that scope cannot
                 // address this vmId at all.
-                if (g_instObj >= 0 and g_instVmid == @as(i64, @intCast(vmId))) return null;
-                if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) return null;
-                const ii = findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                if (g_instObj >= 0 and g_instVmid == @as(i64, @intCast(vmId))) { if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} stage=instscope\n", .{ targetIdx, propKey, vmId }); return null; }
+                if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) { if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} stage=vmbound\n", .{ targetIdx, propKey, vmId }); return null; }
+                // Instance selection: explicit bound scopes (row bind /
+                // vm.bind) win; otherwise the auto-bind prefers the
+                // instance riding a mount into THIS artboard (csvmi2:
+                // inst22 'Instance copy' parented to the NestedArtboard
+                // that mounts the condition's artboard) over file-ord0.
+                var resolved: i64 = -1;
+                if (g_rowInstOrd >= 0 and g_rowVmid == @as(i64, @intCast(vmId))) {
+                    if (findVmInstance(r, @intCast(vmId), g_rowInstOrd)) |fi| resolved = @intCast(fi);
+                } else if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) {
+                    if (findVmInstance(r, @intCast(vmId), r.vm_inst)) |fi| resolved = @intCast(fi);
+                } else if (findVmInstanceLocal(r, @intCast(vmId), targetIdx)) |fi| {
+                    resolved = @intCast(fi);
+                }
+                if (resolved < 0) {
+                    if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} stage=findinst\n", .{ targetIdx, propKey, vmId });
+                    return null;
+                }
+                const ii: usize = @intCast(resolved);
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
                     const vo = &r.objects[j];
@@ -1877,6 +1894,12 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32
                         break;
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
+                    // Value objects must belong to the resolved instance's
+                    // scope (parented to the instance or its mount carrier) —
+                    // otherwise a same-propId value from another instance or
+                    // artboard scope collides (csvmi2: ord0's scan read
+                    // artboard-20's obj15 for a vmId=0 query).
+                    if (vo.parent_obj != @as(i64, @intCast(ii)) and vo.parent_obj != r.objects[ii].parent_obj) continue;
                     if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
                         const kv = keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
                         if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
@@ -1892,12 +1915,14 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32
                     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, rv orelse -999.0 });
                     return rv;
                 }
+                if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} propId={d} inst={d} stage=no-value-obj\n", .{ targetIdx, propKey, vmId, propId, ii });
                 return null;
             }
             continue;
         }
         lastBindable = @as(i64, @intCast(i));
     }
+    if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=no-447\n", .{ targetIdx, propKey });
     return null;
 }
 
@@ -2808,11 +2833,20 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 while (ci < end) : (ci += 1) {
                     const co = &r.objects[ci];
                     if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
-                    if (co.type_key == 473 and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+                    if ((co.type_key == 473 or co.type_key == 472) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
                         const pk = propU(r.objects[ci + 1].props, 586, 0);
-                        left = smCondVmValue(r, ci, @intCast(pk), frame);
+                        left = smCondVmValue(r, ci, @intCast(pk), frame, abIdx);
                     } else if (co.type_key == 484) {
                         right = propF(co.props, 652, 0);
+                    } else if (co.type_key == 481) {
+                        // TransitionValueBooleanComparator(481): prop647
+                        // holds the constant boolean; absent = false.
+                        right = if (propByKey(co.props, 647)) |v| switch (v) {
+                            .boolean => |b| if (b) 1.0 else 0.0,
+                            .dbl => |x| x,
+                            .uint => |u| @floatFromInt(u),
+                            else => 0.0,
+                        } else 0.0;
                     }
                 }
                 condEnd = ci;
@@ -5309,6 +5343,76 @@ fn gposPairLookup(b: []const u8, lookList: usize, lookupIdx: u32, left: u32, rig
 
 var g_gposProbe = false;
 var g_gposPairs: u32 = 0;
+
+// ---- GPOS SinglePos (type 1, incl. type-9 extension wrappers) ----------
+// Per-glyph xPlacement/xAdvance in font units. Inter's GPOS carries a
+// SinglePos fmt1 lookup (xPla=16, xAdv=+32 over 38 ranges) that our
+// pair-only path never read — the ~0.1px/glyph advance drift.
+fn be16s(b: []const u8, o: usize) i32 {
+    const v = be16(b, o);
+    if (v >= 32768) return @as(i32, @intCast(v)) - 65536;
+    return @as(i32, @intCast(v));
+}
+
+// valueFormat low byte: bits 0..3 = xPla,yPla,xAdv,yAdv (int16 each);
+// bits 4..7 = device-table offsets (uint16, skipped). Record byte size =
+// popcount(low byte) * 2.
+fn singleRecSize(vfmt: u32) usize {
+    return @popCount(vfmt & 0xFF) * 2;
+}
+
+fn valueRecordXY(b: []const u8, off: usize, vfmt: u32) [2]f32 {
+    var o = off;
+    var xPla: f32 = 0;
+    var xAdv: f32 = 0;
+    if ((vfmt & 1) != 0) { xPla = @floatFromInt(be16s(b, o)); o += 2; }
+    if ((vfmt & 2) != 0) { o += 2; }
+    if ((vfmt & 4) != 0) { xAdv = @floatFromInt(be16s(b, o)); o += 2; }
+    return .{ xPla, xAdv };
+}
+
+// returns [xPlacement, xAdvance] in font units; [0,0] when uncovered.
+fn gposSinglePos(b: []const u8, gid: u32) [2]f32 {
+    const zero: [2]f32 = .{ 0, 0 };
+    const gp = sfntFind(b, tag4("GPOS")) orelse return zero;
+    const base: usize = @intCast(gp.off);
+    if (base + 10 > b.len) return zero;
+    const ll = base + be16(b, base + 8);
+    if (ll + 2 > b.len) return zero;
+    const lc = be16(b, ll);
+    for (0..lc) |k| {
+        const lo = ll + be16(b, ll + 2 + k * 2);
+        if (lo + 6 > b.len) continue;
+        const ltype = be16(b, lo);
+        const sc = be16(b, lo + 4);
+        for (0..sc) |s| {
+            var sub = lo + be16(b, lo + 6 + s * 2);
+            var isSingle = ltype == 1;
+            if (ltype == 9) {
+                if (sub + 8 > b.len) continue;
+                const extType = be16(b, sub + 2);
+                sub += be32(b, sub + 4);
+                isSingle = extType == 1;
+            }
+            if (!isSingle or sub + 6 > b.len) continue;
+            const pf = be16(b, sub);
+            const cov = sub + be16(b, sub + 2);
+            const vfmt = be16(b, sub + 4);
+            if (pf == 1) {
+                if (gposCovIndex(b, cov, gid) == null) continue;
+                return valueRecordXY(b, sub + 6, vfmt);
+            }
+            if (pf == 2) {
+                const cnt = be16(b, sub + 6);
+                const idx = gposCovIndex(b, cov, gid) orelse continue;
+                if (idx >= cnt) continue;
+                return valueRecordXY(b, sub + 8 + idx * singleRecSize(vfmt), vfmt);
+            }
+        }
+    }
+    return zero;
+}
+
 fn gposPairAdvance(b: []const u8, left: u32, right: u32) f32 {
     const gp = sfntFind(b, tag4("GPOS")) orelse return 0;
     const base: usize = @intCast(gp.off);
@@ -5469,6 +5573,37 @@ fn findVmInstance(r: *const Riv, vmId: i64, ord: i64) ?usize {
         }
     }
     return null;
+}
+
+// Auto-bind instance resolution for unbound scopes: prefer the instance
+// parented to a nested mount (92/451/452) whose artboardId resolves to the
+// target's owning artboard — that instance was mounted INTO this artboard
+// and is its VM scope (csvmi2 obj22 rides the NestedArtboard mounting the
+// condition's artboard). Falls back to file-ord0 when no mount-local
+// instance exists.
+fn findVmInstanceLocal(r: *const Riv, vmId: i64, targetAb: usize) ?usize {
+    var ord0: i64 = -1;
+    for (r.objects, 0..) |cand, ci| {
+        if (cand.type_key != 437 or propU(cand.props, 566, -1) != vmId) continue;
+        if (ord0 < 0) ord0 = @intCast(ci);
+        const par = cand.parent_obj;
+        if (par < 0) continue;
+        const po = &r.objects[@intCast(par)];
+        if (po.type_key != 92 and po.type_key != 451 and po.type_key != 452) continue;
+        const aid = propU(po.props, 197, -1);
+        if (aid < 0) continue;
+        var aseen: i64 = 0;
+        for (r.objects, 0..) |abo, abi| {
+            if (abo.type_key != 1) continue;
+            if (aseen == aid) {
+                if (abi == targetAb) return ci;
+                break;
+            }
+            aseen += 1;
+        }
+    }
+    if (ord0 < 0) return null;
+    return @as(usize, @intCast(ord0));
 }
 
 fn vmScalarOf(o: *const RivObj) ?VmScalar {
@@ -6065,6 +6200,13 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (cl != curLine) { curLine = cl; pen = 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
         if (ch < 0x20) continue;
         const gid = cmapGlyph(font, ch);
+        const penStart = pen;
+        // GPOS SinglePos: per-glyph xAdvance (advance delta). Inter's
+        // lookup0 fmt1: +32 units ≈ +0.09px/glyph — the follow-path drift
+        // AND the ti125 width-source. xPlacement is NOT applied: golden
+        // coords show ref leaves ink unshifted for this lookup.
+        const sp = gposSinglePos(font, gid);
+        const xAdvU = sp[1];
         if (prevGid) |pg| {
             const adj = gposPairAdvance(font, pg, gid);
             if (std.posix.getenv("RIVE_TRACE_GPOS") != null and g_gposPairs < 6) {
@@ -6078,7 +6220,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         const gp = glyfGlyph(font, gid, &ends, alloc);
         var on_cnt: usize = 0;
         for (gp) |q| { if (q.on) on_cnt += 1; }
-        if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale; continue; }
+        if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale; continue; }
         const fpPM = pts.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
         var cstart: usize = 0;
@@ -6143,9 +6285,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         // follow-path: ref measures at the glyph CENTER — text.cpp:962
         // centerX = advance/2, originPosition = curPos + centerX — and
         // rotates around that same anchor. Distance = pen + adv/2; local
-        // offset measured from (pen + adv/2, baseY).
+        // offset measured from (pen + adv/2, baseY). adv includes the
+        // SinglePos xAdvance (shaped advance = hmtx + GPOS deltas).
         if (fpActive and pts.items.len > fpPM) {
-            const fpAdv = @as(f64, hmtxAdvance(font, gid)) * scale;
+            const fpAdv = @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale;
             const fpAnchorX = pen + fpAdv * 0.5;
             const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
             const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
@@ -6158,7 +6301,8 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca);
             }
         }
-        pen += @as(f64, hmtxAdvance(font, gid)) * scale;
+        pen += @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale;
+        if (fpActive and std.posix.getenv("RIVE_TRACE_ADV") != null) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
     // Horizontal/vertical placement inside the authored text box. The
     // glyph path is built from the box's top-left, so offset it by the
