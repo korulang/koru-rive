@@ -67,11 +67,21 @@ layoutstest **unmeasurable** — 1200s corpus dump → 18 lines,
 artboard, golden 2151 fr0 draws) produced zero output →
 **eval-cost divergence**: a frame doesn't eval in 15min
 (layout eval pathology, mechanism class `rive-eval-cost-layouts`).
-Remaining fixtures (db_health_tracker, echo_show, superbowl,
-joel_signed, zombie_skins, joel_v3, death_knight, rewards_demo,
-bidirectional_binding_source, bullet_man, bindable_focus_tree_swap)
-re-dumping at 1200s cap; numbers land per-fixture or get the same
-eval-cost verdict.
+1200s re-dump outcomes (files wiped by sibling sweep — rates
+from `/tmp/redump_trunc.log`):
+- **hunter_x** 25752 ln / k8=1316 truncated — per-frame overdraw
+  already measured (543 vs 316), NOT underdraw
+- **db_health_tracker** 60312 ln / k8=2420 truncated — rate-deficit
+  confirmed vs golden ~1376/fr; true underdraw, magnitude
+  unmeasurable at corpus grain
+- **layoutstest** unmeasurable — eval-cost (see above)
+- **car_widgets** COMPLETE: -1162 real
+- **Remaining (echo_show, superbowl, joel_signed, zombie_skins,
+  joel_v3, death_knight, rewards_demo, bidirectional_binding_source,
+  bullet_man, bindable_focus_tree_swap): eval-cost class** — the
+  1200s cap kills these fixtures mid-dump; honest verdict is
+  `rive-eval-cost` unmeasurable-at-corpus-grain, numbers pending
+  eval-speed work, not truncation artifacts.
 
 **Real underdraw (complete dumps):**
 - `data_binding_test` -2260 (2700 vs 4960) — data-bound draws missing
