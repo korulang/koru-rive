@@ -3021,18 +3021,21 @@ fn appendLinearAutoPlay(r: *const Riv, abIdx: usize) void {
     // FR_Red_Loop…) must stay gated or they draw in every state.
     var smRefs = std.AutoHashMap(i64, void).init(std.heap.page_allocator);
     defer smRefs.deinit();
-    for (r.objects) |so| {
-        if (so.type_key != 61) continue;
-        var smIdx: i64 = -1;
-        var c = so.parent_obj;
-        while (c >= 0) : (c = r.objects[@intCast(c)].parent_obj) {
-            if (r.objects[@intCast(c)].type_key == 53) { smIdx = c; break; }
-        }
-        if (smIdx < 0 or smArtboard(r, @intCast(smIdx)) != @as(i64, @intCast(abIdx))) continue;
-        const aid = propU(so.props, 149, -1);
-        if (aid >= 0) {
-            const ai = artboardAnimAt(r, abIdx, aid);
-            if (ai >= 0) smRefs.put(ai, {}) catch {};
+    // SM contents are a flat stream section after the tk53 marker
+    // (smSectionEnd bounds it) — states are not parent-linked.
+    for (r.objects, 0..) |so, si| {
+        if (so.type_key != 53) continue;
+        if (smArtboard(r, si) != @as(i64, @intCast(abIdx))) continue;
+        const end = smSectionEnd(r, si);
+        var j = si + 1;
+        while (j < end) : (j += 1) {
+            const st = &r.objects[j];
+            if (st.type_key != 61) continue;
+            const aid = propU(st.props, 149, -1);
+            if (aid >= 0) {
+                const ai = artboardAnimAt(r, abIdx, aid);
+                if (ai >= 0) smRefs.put(ai, {}) catch {};
+            }
         }
     }
     for (r.objects, 0..) |ao, ai| {
@@ -7882,7 +7885,12 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
     if (std.posix.getenv("RIVE_NO_NESTED") != null) return;
         const no = &r.objects[ni];
         if (no.type_key != 92 and no.type_key != 451 and no.type_key != 452) return;
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest cand ni={d} type={d} owner={d} ab={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx });
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) {
+            var ptk: i64 = -1;
+            if (no.parent_obj >= 0) ptk = @intCast(r.objects[@intCast(no.parent_obj)].type_key);
+            std.debug.print("nest cand ni={d} type={d} owner={d} ab={d} pobj={d} ptk={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx, no.parent_obj, ptk });
+            for (no.props) |np| { std.debug.print("  nprop k={d} f={d} ={s}\n", .{ np.key, np.field, fmtValue(alloc, np.value) }); }
+        }
         if (owningArtboard(r, ni) != abIdx) return;
         if (g_abDepth >= 8) return;
         const aid = propU(no.props, 197, -1);
