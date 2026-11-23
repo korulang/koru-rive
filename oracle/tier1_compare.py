@@ -6,6 +6,10 @@ Usage: tier1_compare.py <fixture> [<fixture>...]  (run from koru-rive root)
 """
 import re, os, sys
 
+def opk(s):
+    m=re.match(r'OP k=(\d+)',s)
+    return int(m.group(1)) if m else -1
+
 def parse_ops(path):
     abs_={}; frames={}; cur=None
     for line in open(path,errors='replace'):
@@ -27,7 +31,7 @@ def our_events(ops):
         nonlocal pend
         trans=None; v=[]
         for p in pend:
-            k=int(p[5])
+            k=opk(p)
             if k==6:
                 g=re.search(r'a=([-\d.e]+) b=([-\d.e]+) c=([-\d.e]+) d=([-\d.e]+) e=([-\d.e]+) g=([-\d.e]+)',p)
                 if g: trans=tuple(round(float(g.group(i)),4) for i in range(1,7))
@@ -40,21 +44,23 @@ def our_events(ops):
         evs.append(('draw',trans,tuple(v),(st.group(1),st.group(2).lower(),round(float(st.group(3)),4)) if st else None))
         pend=[]
     for o in ops:
-        k=int(o[5])
+        k=opk(o)
         pend.append(o)
         if k==8: flush_draw()
         elif k==9:
             # clip record: path ops since last marker + k=9
             v=[]
             for p in pend:
-                pk=int(p[5])
+                pk=opk(p)
                 if 1<=pk<=5:
                     c=re.search(r'x1=([-\d.e]+) y1=([-\d.e]+) x2=([-\d.e]+) y2=([-\d.e]+) x3=([-\d.e]+) y3=([-\d.e]+)',p)
                     if c: v.append(tuple(round(float(c.group(i)),4) for i in range(1,7)))
             evs.append(('clip',len(v)))
             pend=[]
         elif k==10:
-            evs.append(('clippop',)); pend=[]
+            # clippop is our internal clip-scope bookkeeping; the golden
+            # stream scopes clips implicitly, so it is not an event.
+            pend=[]
     # standalone transforms not consumed by a draw (e.g. artboard-level)
     return evs
 
