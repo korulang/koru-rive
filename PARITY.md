@@ -96,8 +96,13 @@ from `/tmp/redump_trunc.log`):
   looked at siblings. Fix: FLD pass now enumerates paint children
   too and emits per-paint (style/thick/join/cap from the stroke) →
   **ab=381 now 142/142 k8 exact**. `rive-databound-second-paint`
-  → fixed at frame-0 grain; full-frame verdict pending corpus
-  re-dump at this pin.
+  → fixed at frame-0 grain; **full-frame at `d36ee22`: 2700→4800
+  vs golden 4960** (-160 remains). FLD-regression check: sampled
+  `data_bind_test_cmdq` (+389 vs golden — all style=1, zero
+  stroke-children emitted → pre-existing overdraw, NOT the fix),
+  `component_list_1` -19, `collapsing_elements` +3598 (matches
+  pre-existing census number). No stroke-overdraw regressions —
+  fix fires only where type-24 children sit under FLDs.
 - `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
 - `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
   dump** — probes show the op skeleton emits (save/transform/clip
