@@ -123,15 +123,15 @@ from `/tmp/redump_trunc.log`):
   the live `fontSize`(575). Main fr0 **0→11 vs golden 13**; 2
   residual draws (styleId slots not file-unique — first-match
   scan misresolves duplicates across artboards)
-- `text_input_tray` -456 → `rive-text-input-caret` — **PORTED at
-  fr0**: artboard-scoped styleId resolution (slots are per-artboard —
-  every artboard repeats 8/15/41 on its 137s; 'Steps' matched
-  artboard-147's style → fontSize=0 → drop) + `TextStyle`(573)
-  fontSize fallback + `TextInputCursor`(571)/`TextInputText`(572)
-  emit as empty-path draws (save/transform/drawPath(verbs=0)/
-  restore, Fill→SolidColor colors, opacity(18) keyframes scale
-  alpha). ab31 fr0 **8/8 count-exact**; residual: caret alpha
-  `ff` vs golden `80` (blink-state modulation source TBD)
+- `text_input_tray` -456 → **AT PARITY**: artboard-scoped styleId
+  resolution (slots are per-artboard — every artboard repeats
+  8/15/41 on its 137s; 'Steps' matched artboard-147's style →
+  fontSize=0 → drop) + `TextStyle`(573) fontSize fallback +
+  `TextInputCursor`(571)/`TextInputText`(572) emit as empty-path
+  draws. All 4 artboards fr0-exact (8/8/8/12); full dump 1080 vs
+  golden 1116 — delta **−36 = the preamble static-pose pass**
+  (same artifact class as car_widgets); residual: caret alpha
+  `ff` vs `80` (blink-state source TBD)
 - `global_variables_test` -310, `global_viewmodels_test` -221
 
 **Real overdraw (complete dumps):**
