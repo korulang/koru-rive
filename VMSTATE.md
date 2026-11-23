@@ -45,3 +45,46 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - ConditionComparand* classes resolve operand values from the SM instance: property comparators (479 VM-property, 667 component-property) vs value comparators (484 number/485 enum/486 string/483 color/505 trigger/593 self/602 asset/630 artboard) vs bindable comparators (473 etc).
 - STILL TO READ: rest of transition_viewmodel_condition.cpp (comparand classes + how 667 objectId/propertyKey resolve — likely artboard object property via DataBind or direct prop read), transition_property_viewmodel_comparator.cpp, transition_property_comparator.cpp, transition_comparator.cpp eval path.
 - Our side: index.kz ~2883-2920 482-cluster scan handles 473/472+447 left via smCondVmValue, 484/481 right only; 479/667 left-property comparators and all non-numeric right comparators unhandled → fail closed.
+
+## UPDATE 5 (667 semantics decoded)
+- rive-cpp transition_viewmodel_condition.cpp: 667 TransitionPropertyComponentComparator = comparand reading a CORE property off an artboard object: `artboard->resolve(comp->objectId())` → Core* target; requires `CoreRegistry::objectSupportsProperty(target, propertyKey)`; value via `CoreRegistry::getDouble/getUint/getBool/getString/getColor(target, propertyKey)` (ConditionComparandComponentCore{Number,UintAsNumber,Boolean,String,Color} classes ~line 1253+). objectId resolves within the artboard (id space TBD — likely object index/id prop, NOT slot).
+- 479 TransitionPropertyViewModelComparator = comparand reading a VM property (the left side in our current code path via smCondVmValue).
+- Condition = left comparand vs right comparand + ConditionOperation (482's opValue=4/5 = comparison ops).
+- cbc: objectId=1 propKey 15/16/17 — need artboard->resolve(1) target + prop meaning (15/16/17 on that object type).
+
+## UPDATE 6 (667 resolve path)
+- rive-cpp: `resolveComponentTarget` = `artboard->resolve(comp->objectId())` → Core*; gated by `CoreRegistry::objectSupportsProperty(target, propertyKey)`; `describeComponentSide` maps propertyKey→CoreRegistry field type (CoreDoubleType/Bool/String/Color/Enum/Trigger/Asset/Artboard/ViewModel ids) choosing comparand kind.
+- OPEN: artboard->resolve(objectId) id-space (object id vs index vs slot); propKey 15/16/17 meaning for the resolved object; ConditionOperation enum for 482 opValue 4/5.
+
+## UPDATE 7 (objectId space + cbc structure)
+- artboard->resolve(objectId) runtime = m_Objects[objectId] — index into the ARTBOARD's own object list (m_Objects[0]=Artboard itself likely). cbc objectId=1 → 2nd artboard object (probably Shape obj16 or the Rectangle). propKey 15/16/17 = rotation/scaleX/scaleY per our transform-prop convention (index.kz ~1516).
+- cbc condition clusters have NO 484/485/486 value comparator — pairs are VM-property (479→473/447→VM prop636 path{1,0}) vs component-property (667→obj1.prop15/16/17). 482 opValue=4/5 = ConditionOperation (enum TBD).
+- Comparator objects carry props=0 mostly; pairing is positional/structural within the 482 cluster (condStart..condEnd scan).
+
+## UPDATE 8 (comparand slot model)
+- rive-cpp condition eval: each 482 has a ComparisonShape (Number/Boolean/String/Color/Enum/Trigger/Asset/Artboard/ViewModel) + typed comparand SLOTS (slot->number/boolean/string/...); children scanned and each comparator fills a slot by kind: 479→bindable VM comparand (via its bindableProperty), 484-486/505/etc→literal value comparand, 667→component/core property comparand, 473-family→bindable comparand.
+- Pairing left/right TBD — read assembly ~line 380-500 + 1140-1260 next.
+
+## UPDATE 9 (pairing rule + eval model — IMPLEMENTATION SPEC)
+- rive-cpp: TransitionViewModelCondition.comparator(v) fills m_leftComparator FIRST then m_rightComparator — comparators pair LEFT/RIGHT in FILE ORDER within the 482 cluster (TransitionComparator-typed children only; 473/447 bindable chains are NOT comparators, they're the VM-resolution path the 479 references).
+- Special cases: right=593 Self→ConditionComparisonSelf(left bindable); left=479-bindable-trigger + right=505→Self. Else: intersect comparator kinds→ComparisonShape→typed comparands→ConditionOperation(op).
+- Comparand values: 479→VM property via bindable chain (= our smCondVmValue path); 667→artboard->resolve(objectId)=m_Objects[idx] core prop via CoreRegistry::get*(propertyKey) — LIVE evaluated value (animation-posed, not static); 484-486→literal prop values; 481→literal bool.
+- cbc: per-condition left/right order VARIES (cond@60: 479 then 667; cond@73: 667 then 479) — must preserve file order.
+
+## UPDATE 10 (op enum + compare semantics)
+- TransitionConditionOp (uint8): enum TransitionConditionOp:uint8 = equal0 notEqual1 lessThanOrEqual2 greaterThanOrEqual3 lessThan4 greaterThan5 (transition_condition_op.hpp). cbc opValue 4=lessThan, 5=greaterThan. Compare typed: float/bool/string/int/uint32/color; enums as ints.
+- Compare is typed: float/bool/string/int/uint32/color via ConditionOperation subclasses; enums compare as ints.
+
+## UPDATE 11 (482 impl landed — build green, cbc still dark)
+- IMPLEMENTED in index.kz (~1979-2098 helpers, ~3014-3038 482 block): SmCondVal typed union (num/boolean/str/color/enumv), isSmComparatorType {477,478,479,481,483,484,485,486,496,505,593,601,602,630,667}, isSmBindableType family, smCondComponentValue (667: artboardObjAt rank + live kf-aware prop read + transform defaults 13-15→0,16-18→1), smCondComparatorValue (479→smCondVmScalar via nearest preceding bindable+447; literals 481→647,483→651,484→652,485→653,486→654), smCondKindEq/Ord/Compare (kind-mismatch→false). smCondVmValue kept as f32 wrapper (fontSize caller @6358 unaffected). Stray-type list extended with comparator types.
+- Build green. component_stateful_vm_instance_2 crash = PRE-EXISTING (verified: stashed HEAD binary crashes identically — textDrawPath free alignment, unrelated).
+- TRACE cbc: all 4 conditions resolve BOTH operands (vmval→num 0, component→transform props) but ALL fail → all transitions ok=false → EntryState → static draw. Golden ab0 frames are literally EMPTY (parts[1] fr0 body len 0).
+- OPEN: why ref draws NOTHING on cbc ab0 — hypotheses: (a) ref layer initial state ≠ EntryState (starts in an AnimationState whose anim hides content); (b) ref fires a transition our eval misses (VM value/instance wrong — ours resolved vmId=1 propId=0 inst=13=0); (c) static-pose invisibility (opacity/hidden) we don't honor.
+- NEXT: check rive-cpp StateMachineLayerInstance initial state + whether ref's auto-bound VM value differs (findVmInstanceLocal picked inst13).
+
+## UPDATE 12 (investigation state at context limit)
+- StateMachineLayerInstance lives inside state_machine_instance.cpp (no separate file). Still need: layer initial-state semantics — does ref start layers in EntryState or first AnimationState? Check state_machine_instance.cpp for layer reset/entry logic.
+- cbc ab0: ALL our conditions fail (VM=0 vs component transforms) → EntryState → static visible. Golden frames EMPTY → ref either fires a transition (different VM value/instance or component prop) or starts in a hiding AnimationState.
+- Our VM resolution: vmId=1 propId=0 → inst=13 → 0. Verify against ref's auto-bind choice (bindViewModelInstances picks file's first instance — maybe NOT inst13; findVmInstanceLocal heuristic may pick wrong instance).
+- Uncommitted work in index.kz: full 482 comparator-pairing rewrite (builds green, no regressions on 6 VM fixtures tested; cbc/csvmi2 unchanged-fail).
+- Dumps: /tmp/corpus_ops_vmeval/ has fresh dumps; /tmp/corpus_ops/ has copies for tier1. Big-cluster dumps (db_health_tracker, data_viz_demo, car_widgets) may still be running/partial — check before corpus claims.
