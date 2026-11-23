@@ -103,7 +103,12 @@ from `/tmp/redump_trunc.log`):
   `component_list_1` -19, `collapsing_elements` +3598 (matches
   pre-existing census number). No stroke-overdraw regressions —
   fix fires only where type-24 children sit under FLDs.
-- `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
+- `text_feather_falloff` -2011 (120 vs 2131) — **feather expansion
+  not emitted**: golden fr0 carries 87 draws including verb=518
+  and verb=926 mega-contours (per-glyph falloff layers) vs ours
+  ~4/frame (base glyph only) → `rive-feather-ops` — the feather
+  effect's concentric contour expansion is a named feature gap,
+  not a count discrepancy
 - `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
   dump** — probes show the op skeleton emits (save/transform/clip
   records, 22 ops on Main fr0) but every drawable produces zero
