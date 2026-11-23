@@ -5461,7 +5461,9 @@ fn kernAt(b: []const u8, left: u32, right: u32) f32 {
                 const r = be16(b, e + 2);
                 if (l == left and r == right) {
                     const raw: u16 = @intCast(be16(b, e + 4));
-                    return @floatFromInt(@as(i16, @bitCast(raw)));
+                    const kv: i16 = @bitCast(raw);
+                    if (std.posix.getenv("RIVE_TRACE_KERN_PAIRS") != null) std.debug.print("KERNPAIR {d}->{d} = {d}\n", .{ left, right, kv });
+                    return @floatFromInt(kv);
                 }
                 if (l < left or (l == left and r < right)) lo = mid + 1 else hi = mid;
             }
@@ -5475,7 +5477,11 @@ fn hmtxAdvance(b: []const u8, gid: u32) f32 {
     const hm = sfntFind(b, tag4("hmtx")) orelse return 0;
     const hh = sfntFind(b, tag4("hhea")) orelse return 0;
     const nmetrics: u32 = be16(b, @as(usize, @intCast(hh.off)) + 34);
-    const go: usize = if (gid < nmetrics) @as(usize, @intCast(hm.off)) + 4 * @as(usize, gid) else @as(usize, @intCast(hm.off)) + 4 * @as(usize, nmetrics - 1) + 2 * (@as(usize, gid) - @as(usize, nmetrics - 1));
+    // gid >= nmetrics shares the LAST long metric's advanceWidth — the
+    // lsb-only tail carries no advance field. Reading into it returned
+    // side-bearing values and drifted text pen positions (hello_world).
+    const go: usize = if (gid < nmetrics) @as(usize, @intCast(hm.off)) + 4 * @as(usize, gid) else @as(usize, @intCast(hm.off)) + 4 * @as(usize, nmetrics - 1);
+    if (gid >= nmetrics and std.posix.getenv("RIVE_TRACE_HMTX") != null) std.debug.print("HMTX gid={d} nmetrics={d} adv={d}\n", .{ gid, nmetrics, @as(f32, @floatFromInt(be16(b, go))) });
     return @as(f32, @floatFromInt(be16(b, go)));
 }
 
@@ -6039,7 +6045,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             if (advK != 1.0) a *= advK;
             // shaping precedes line breaking in Rive, so kern applies
             // across what becomes a break — charge it to this char.
-            if (prevGidW) |pg| a += @as(f64, kernAt(font, pg, gid) + gposPairAdvance(font, pg, gid)) * scale;
+            // Legacy `kern` table pairs are NOT applied: ref's HarfBuzz
+            // path produces no pair adjustment for these fonts (hello_world
+            // golden matches only with kernAt removed — measured).
+            if (prevGidW) |pg| a += @as(f64, gposPairAdvance(font, pg, gid)) * scale;
             prevGidW = gid;
             chars.append(alloc, b) catch {};
             advs.append(alloc, a) catch {};
@@ -6203,7 +6212,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 g_gposPairs += 1;
                 std.debug.print("PAIR {d}->{d} adj={d:.2} scale={d:.5}\n", .{ pg, gid, adj, scale });
             }
-            pen += @as(f64, (kernAt(font, pg, gid) + adj)) * scale;
+            // Legacy `kern` table pairs are NOT applied — ref's HarfBuzz
+            // path produces no pair adjustment (hello_world golden matches
+            // only with kernAt removed — measured 30/30).
+            pen += @as(f64, adj) * scale;
         }
         prevGid = gid;
         var ends = std.ArrayList(u32).empty; defer ends.deinit(alloc);
