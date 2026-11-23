@@ -3003,7 +3003,11 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // into). No resting-state fallback.
         if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1; // EXPERIMENT
         appendLinearAutoPlay(r, abIdx);
-        if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("smActiveAnim ab={d} sm={d} animId={d} layers={d}\n", .{ abIdx, smi, animId, g_smAnimList.items.len });
+        if (std.posix.getenv("RIVE_TRACE") != null) {
+            std.debug.print("smActiveAnim ab={d} sm={d} animId={d} layers={d} winners=[", .{ abIdx, smi, animId, g_smAnimList.items.len });
+            for (g_smAnimList.items) |wa| std.debug.print("{d} ", .{wa});
+            std.debug.print("]\n", .{});
+        }
         if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
         return -1;
     }
@@ -4119,6 +4123,19 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
 // ancestor Solo/ST holds a non-active solo-set-member child on its path
 // (ref Solo::propagateCollapse — collapsing_elements). Containers propagate
 // collapse downward, so a single ancestor walk catches inherited collapse.
+// activeComponentId is a per-artboard m_Objects index (ref idOf/resolve).
+// Map it to the global object index: the acid-th object owned by the Solo's
+// artboard in decode order.
+fn artboardObjAt(r: *const Riv, abObj: usize, rank: i64) i64 {
+    var count: i64 = 0;
+    for (r.objects, 0..) |_, j| {
+        if (owningArtboard(r, j) == abObj) {
+            if (count == rank) return @intCast(j);
+            count += 1;
+        }
+    }
+    return -1;
+}
 fn objCollapsed(r: *const Riv, idx: usize) bool {
     var cur: i64 = @intCast(idx);
     var hop: usize = 0;
@@ -4130,9 +4147,9 @@ fn objCollapsed(r: *const Riv, idx: usize) bool {
         if (po.type_key == 1) return false;
         if (po.type_key == 147 or po.type_key == 110) {
             const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
-            // activeComponentId is the active child's m_Objects INDEX; the
-            // path-child collapses iff its own index differs (non-members
-            // inherit the Solo's collapse, handled by continuing upward).
+            // solo-set members collapse when they aren't the active child;
+            // non-members (constraints/clipping/layerMask/focus/semantic)
+            // inherit the Solo's own collapse, handled by continuing upward.
             const member = co.type_key != 42 and co.type_key != 154 and
                 co.type_key != 653 and co.type_key != 668 and
                 !(co.type_key >= 79 and co.type_key <= 83);
@@ -4155,6 +4172,17 @@ fn owningArtboard(r: *const Riv, idx: usize) usize {
 }
 
 fn dumpDrawOps(r: *Riv, frame: i64) void {
+    if (std.posix.getenv("RIVE_TRACE_SOLO") != null) {
+        for (r.objects, 0..) |so, si| {
+            if (so.type_key != 147 and so.type_key != 110) continue;
+            const acid = propU(so.props, if (so.type_key == 147) 296 else 273, -1);
+            std.debug.print("SOLO si={d} tk={d} ab={d} acid={d} kids:", .{ si, so.type_key, owningArtboard(r, si), acid });
+            for (r.objects, 0..) |co, ci| {
+                if (co.parent_obj == @as(i64, @intCast(si))) std.debug.print(" {d}(tk{d},slot{d})", .{ ci, co.type_key, co.slot });
+            }
+            std.debug.print("\n", .{});
+        }
+    }
     if (std.posix.getenv("DUMP_SECTIONS") != null) {
         // golden layout (dump.cpp): per artboard -> static + per owned
         // SM x 30 frames; label = SM index within the artboard. SMs are
@@ -7354,6 +7382,22 @@ fn materializeGraph(spec: []const u8) ?*Riv {
             if (p.key == 4) switch (p.value) { .bytes => |b| nm = b, else => {} };
         }
         std.debug.print("AB idx={d} name='{s}'\n", .{ i, nm });
+    }
+    if (std.posix.getenv("RIVE_TRACE_SOLO") != null) {
+        for (r.objects, 0..) |so, si| {
+            if (so.type_key != 147 and so.type_key != 110) continue;
+            const acid = propU(so.props, if (so.type_key == 147) 296 else 273, -1);
+            const ao = if (acid >= 0) artboardObjAt(r, owningArtboard(r, si), acid) else -1;
+            var aotk: i64 = -9;
+            var pptk: i64 = -1;
+            if (ao >= 0) aotk = @intCast(r.objects[@intCast(ao)].type_key);
+            if (so.parent_obj >= 0) pptk = @intCast(r.objects[@intCast(so.parent_obj)].type_key);
+            std.debug.print("SOLO si={d} tk={d} ab={d} acid={d} pobj={d} pptk={d} activeObj={d} aotk={d} kids:", .{ si, so.type_key, owningArtboard(r, si), acid, so.parent_obj, pptk, ao, aotk });
+            for (r.objects, 0..) |co, ci| {
+                if (co.parent_obj == @as(i64, @intCast(si))) std.debug.print(" {d}(tk{d},slot{d})", .{ ci, co.type_key, co.slot });
+            }
+            std.debug.print("\n", .{});
+        }
     }
     // per artboard x frame ops
     for (r.objects, 0..) |o, abi| {
