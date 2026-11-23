@@ -8387,13 +8387,19 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         var verbs = std.ArrayList(u8).empty;
         var pts = std.ArrayList(V2).empty;
         defer pathVs.deinit(alloc); defer verbs.deinit(alloc); defer pts.deinit(alloc);
-        var closed = false; var pathFR: i64 = -1;
+        var pathFR: i64 = -1;
+        // Each contributing child is its own contour — ref keeps shape->paths()
+        // as separate RawPaths (move verbs preserved), so merge would collapse
+        // subpaths and under-count verbs (ti=73: 2 rects = 12v not 10v).
         for (r.objects, 0..) |*c, ci| {
             if (c.parent_obj != @as(i64, @intCast(si))) continue;
-            collectShapePaths(r, ci, si, frame, alloc, &pathVs, &closed, &pathFR, 0);
+            var cpvs = std.ArrayList(PV).empty;
+            var cclosed = false;
+            collectShapePaths(r, ci, si, frame, alloc, &cpvs, &cclosed, &pathFR, 0);
+            if (cpvs.items.len >= 2) buildPath(cpvs.items, cclosed, &verbs, &pts, alloc);
+            cpvs.deinit(alloc);
         }
-        if (tracing()) std.debug.print("shape si={d} slot={d} ab={d} pts={d} closed={}\n", .{ si, so.slot, owningArtboard(r, si), pathVs.items.len, closed });
-        buildPath(pathVs.items, closed, &verbs, &pts, alloc);
+        if (tracing()) std.debug.print("shape si={d} slot={d} ab={d} pts={d}\n", .{ si, so.slot, owningArtboard(r, si), pts.items.len });
         const w = effectiveWorld(r, si, frame);
         // ClippingShape (type 42): the reference pushes ONE clip per
         // component wrapping its drawable subtree — consecutive shapes
