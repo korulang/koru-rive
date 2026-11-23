@@ -5826,7 +5826,6 @@ fn listRowSlot(r: *const Riv, loIdx: usize, itemArtIdx: usize, rowIdx: usize, ro
 }
 
 fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64) bool {
-    _ = frame;
     // A Text holds one or more TextValueRun children, each with its own style
     // and text; rive draws one path PER RUN. runOverride selects one run;
     // -1 falls back to the first (callers that still want one draw).
@@ -5907,7 +5906,6 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     const t_box_w = propF(tobj.props, 285, 0);
     const t_box_h = propF(tobj.props, 286, 0);
     const t_valign = propU(tobj.props, 685, 0);
-    _ = frame;
     var pen: f64 = 0;
     var prevGid: ?u32 = null;
 
@@ -6022,6 +6020,45 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             di += 1;
         }
     }
+    // TextFollowPathModifier(547): glyph origins ride the target path
+    // (text_target_modifier / follow-path text). Chain: Text -> run ->
+    // TextModifierGroup(159) -> TextModifierRange(158) -> 547 whose
+    // k778 targetId is slot-space (findBySlot, same as constraint
+    // targetId). Path points are brought into the text's local space via
+    // rel = inv(textWorld) * pathWorld so they share units with pen.
+    var fpVerbs: []u8 = &.{};
+    var fpWpts: []V2 = &.{};
+    var fpTotal: f64 = 0;
+    defer {
+        if (fpVerbs.len > 0) alloc.free(fpVerbs);
+        if (fpWpts.len > 0) alloc.free(fpWpts);
+    }
+    for (r.objects, 0..) |*mo, mi| {
+        if (mo.type_key != 547) continue;
+        var anc = mo.parent_obj;
+        var hops: usize = 0;
+        var onText = false;
+        while (anc >= 0 and hops < 10) : (hops += 1) {
+            if (anc == @as(i64, @intCast(textIdx))) { onText = true; break; }
+            anc = r.objects[@intCast(anc)].parent_obj;
+        }
+        if (!onText) continue;
+        const tid = propU(mo.props, 778, -1);
+        if (tid < 0) continue;
+        const tgtIdx = findBySlot(r, mi, tid) orelse continue;
+        const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse continue;
+        fpVerbs = streams.verbs;
+        defer alloc.free(streams.pts);
+        const tw = effectiveWorld(r, tgtIdx, frame);
+        const tt = effectiveWorld(r, textIdx, frame);
+        const tinv = matInverse(tt) orelse continue;
+        const rel = matMul(tinv, tw);
+        fpWpts = alloc.alloc(V2, streams.pts.len) catch &.{};
+        for (streams.pts, 0..) |p, pi2| fpWpts[pi2] = matApply(rel, p);
+        fpTotal = @floatCast(pathMeasureAt(fpVerbs, fpWpts, 0).total);
+        break;
+    }
+    const fpActive = fpVerbs.len > 0 and fpTotal > 0;
     var curLine: i64 = -1;
     var baseY: f64 = asc;
     for (cps.items, cpsLine.items) |ch, cl| {
@@ -6042,6 +6079,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         var on_cnt: usize = 0;
         for (gp) |q| { if (q.on) on_cnt += 1; }
         if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale; continue; }
+        const fpPM = pts.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
         var cstart: usize = 0;
         for (ends.items) |e| {
@@ -6101,6 +6139,24 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 curIdx = ni;
             }
             cstart = cend;
+        }
+        // follow-path: ref measures at the glyph CENTER — text.cpp:962
+        // centerX = advance/2, originPosition = curPos + centerX — and
+        // rotates around that same anchor. Distance = pen + adv/2; local
+        // offset measured from (pen + adv/2, baseY).
+        if (fpActive and pts.items.len > fpPM) {
+            const fpAdv = @as(f64, hmtxAdvance(font, gid)) * scale;
+            const fpAnchorX = pen + fpAdv * 0.5;
+            const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
+            const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
+            const ga = std.math.atan2(@as(f64, @floatCast(pm.tan.y)), @as(f64, @floatCast(pm.tan.x)));
+            const gca = @cos(ga); const gsa = @sin(ga);
+            for (pts.items[fpPM..]) |*p| {
+                const lx = @as(f64, @floatCast(p.x)) - fpAnchorX;
+                const ly = @as(f64, @floatCast(p.y)) - baseY;
+                p.x = @floatCast(@as(f64, @floatCast(pm.pos.x)) + lx * gca - ly * gsa);
+                p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca);
+            }
         }
         pen += @as(f64, hmtxAdvance(font, gid)) * scale;
     }
