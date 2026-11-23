@@ -5571,6 +5571,82 @@ fn findVmInstanceLocal(r: *const Riv, vmId: i64, targetAb: usize) ?usize {
     return @as(usize, @intCast(ord0));
 }
 
+fn isVmPropertyType(t: u64) bool {
+    return t == 430 or t == 431 or t == 434 or t == 436 or t == 439 or t == 440 or
+        t == 443 or t == 448 or t == 502 or t == 509 or t == 511 or t == 563 or
+        t == 564 or t == 584 or t == 585 or t == 598 or t == 1034 or t == 1043;
+}
+
+// nth type-435 ViewModel in stream order (vmId == ordinal).
+fn vmObjectAt(r: *const Riv, vmId: i64) ?usize {
+    var ord: i64 = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 435) continue;
+        if (ord == vmId) return i;
+        ord += 1;
+    }
+    return null;
+}
+
+// nth ViewModelProperty* object belonging to the ViewModel at vmObjIdx —
+// properties are flat in the stream between this ViewModel and the next.
+fn vmPropertyAt(r: *const Riv, vmObjIdx: usize, pid: i64) ?usize {
+    var ord: i64 = 0;
+    var inVm = false;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 435) {
+            if (i == vmObjIdx) { inVm = true; continue; }
+            if (inVm) break;
+        }
+        if (!inVm or !isVmPropertyType(o.type_key)) continue;
+        if (ord == pid) return i;
+        ord += 1;
+    }
+    return null;
+}
+
+// NestedArtboard.dataBindPathIds(582): varint path into the host
+// artboard's bound ViewModelInstance graph — [rootInstanceOrd,
+// viewModelPropertyId, ...]. Each property id resolves through the
+// instance's 444 ViewModelInstanceViewModel value (propertyValue 577 =
+// ordinal into the referenced vmId's instance list). focus_collapsing:
+// mounts carry {0,3}/{0,4}/{0,5} -> child1/child2/child3 instances.
+fn mountVmInstance(r: *const Riv, mountIdx: usize, hostAbIdx: usize) ?usize {
+    const mo = &r.objects[mountIdx];
+    const pb = propByKey(mo.props, 582) orelse return null;
+    const bytes = switch (pb) { .bytes => |b| b, else => return null };
+    var pos: usize = 0;
+    var path = std.ArrayList(u64).empty;
+    defer path.deinit(std.heap.page_allocator);
+    while (pos < bytes.len) {
+        const v = readVarU64(bytes, &pos) orelse return null;
+        path.append(std.heap.page_allocator, v) catch return null;
+    }
+    if (path.items.len < 2) return null;
+    const hab = &r.objects[hostAbIdx];
+    const hvm = propU(hab.props, 583, -1);
+    if (hvm < 0) return null;
+    var cur = findVmInstance(r, hvm, @intCast(path.items[0])) orelse return null;
+    for (path.items[1..]) |pid| {
+        var nextOrd: i64 = -1;
+        for (r.objects) |vo| {
+            if (vo.type_key != 444) continue;
+            if (propU(vo.props, 554, -1) != @as(i64, @intCast(pid))) continue;
+            nextOrd = propU(vo.props, 577, -1);
+            break;
+        }
+        if (nextOrd < 0) return null;
+        const cvm = propU(r.objects[cur].props, 566, -1);
+        if (cvm < 0) return null;
+        const vmObj = vmObjectAt(r, cvm) orelse return null;
+        const po = vmPropertyAt(r, vmObj, @intCast(pid)) orelse return null;
+        const nextVm = propU(r.objects[po].props, 565, -1);
+        if (nextVm < 0) return null;
+        cur = findVmInstance(r, nextVm, nextOrd) orelse return null;
+    }
+    return cur;
+}
+
 fn vmScalarOf(o: *const RivObj) ?VmScalar {
     return switch (o.type_key) {
         442 => .{ .num = @floatCast(propF(o.props, 575, 0)) },
@@ -7535,7 +7611,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; return; } }
         if (onPath) return; // cycle: target already on expansion path
         const w = effectiveWorld(r, ni, frame);
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest xf ni={d} target={d} e={d:.1} g={d:.1}\n", .{ ni, target, w[4], w[5] });
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest xf ni={d} target={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1}\n", .{ ni, target, w[0], w[1], w[2], w[3], w[4], w[5] });
         var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
         out.append(alloc, so) catch {};
         const hostAnim = g_activeAnim;
@@ -7571,6 +7647,13 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         }
         g_instVmid = -1;
         g_instObj = -1;
+        // dataBindPathIds scopes this mount's nested SM/binds to a specific
+        // ViewModelInstance (focus_collapsing: each 452 mount binds a
+        // different Child instance -> different collapse state).
+        if (mountVmInstance(r, ni, abIdx)) |mi| {
+            g_instObj = @intCast(mi);
+            g_instVmid = propU(r.objects[mi].props, 566, -1);
+        }
         // NestedAnimation children of this leaf (95 NestedStateMachine /
         // 96 NestedSimpleAnimation / 97 NestedLinearAnimation /
         // 98 NestedRemapAnimation, parented to the leaf) select WHICH
@@ -7724,6 +7807,31 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             defer hostCs.deinit(alloc);
             g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
         }
+        // Collapse gate: a bound/static opacity of 0 on the mount or any
+        // ancestor (focus_collapsing: DataBind writes opacity onto the
+        // LayoutComponent parent of the collapsed 452 mount) hides the whole
+        // mounted subtree — ref's isCollapsed()->isHidden() draw skip.
+        // Evaluated in the mount's resolved VM-instance scope so the bind
+        // reads the right Child instance's value.
+        var mop: f32 = 1;
+        var manc: i64 = @intCast(ni);
+        var mhop: usize = 0;
+        while (manc >= 0 and mhop < 64) : (mhop += 1) {
+            const mao = &r.objects[@intCast(manc)];
+            if (mao.type_key == 1) break;
+            const mkf = frame >= 0 and hasKeyframed(r, mao.slot, 18);
+            const mv: f32 = if (mkf) keyframedValue(r, mao.slot, 18, frame)
+                else if (boundStaticProp(r, @intCast(manc), 18, frame)) |bv| bv
+                else propF(mao.props, 18, 1);
+            mop *= mv;
+            if (mop <= 0) break;
+            manc = mao.parent_obj;
+        }
+        if (mop <= 0) {
+            if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed ni={d} mop={d:.3}\n", .{ ni, mop });
+            out.append(alloc, op0(7)) catch {};
+            return;
+        }
         g_abDepth += 1;
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
@@ -7786,7 +7894,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // Root artboards are not clipped: the golden for component_list_1 draws the
     // artboard background and then ONE clipPath — the layout/scroll clip — never
     // an artboard-bounds clip. Nested instances still clip to their box.
-    if (clipOn and g_abDepth > 0) {
+    if (clipOn) {
         out.append(alloc, op0(0)) catch {};
         var c0 = op0(1); c0.x1 = 0; c0.y1 = 0; out.append(alloc, c0) catch {};
         var c1 = op0(2); c1.x1 = @floatCast(aw0); c1.y1 = 0; out.append(alloc, c1) catch {};
@@ -8432,7 +8540,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // Close clips still held at end of the merged drawable pass —
     // shapes and texts share one stack now (ref: one clip chain).
     for (clipStack.items) |_| out.append(alloc, op0(10)) catch {};
-    if (clipOn and g_abDepth > 0) out.append(alloc, op0(10)) catch {};
+    if (clipOn) out.append(alloc, op0(10)) catch {};
     g_scrubOverrides.items.len = scrubBase;
     return;
 }
