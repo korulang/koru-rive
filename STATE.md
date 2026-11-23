@@ -31,13 +31,6 @@ browser-vacuous SM-input) or feature-limitation (image decode now closed;
 formula eval/VM binding = t4f lane). `component_list_1` list-binding/layout
 solving remains the primary unverified gap.
 
-**2026-11-24 update (t5w):** that gap is CLOSED — `component_list_1` measures
-**op-identical against the golden** (17/17 draws). It was masked by a SIGABRT:
-`vmScalarToString` returned borrowed `.str`/`.boolean` slices that
-`boundRunText` callers freed (fixed `cba2f3a`, `alloc.dupe`). Live frontier is
-now **draw ordering** (ColorGuide/LineBars/Circles/clfp `draw-order` verdicts)
-plus a newly-measured **data_viz_demo draw-count drift** (see §6.6).
-
 ---
 
 ## 2. What the oracle is
@@ -143,10 +136,10 @@ layout is ever solved: no positions, no flex stacking, no clipping, and sizing
 only works where the base pose already carries it. This is what blocks:
 multi-row lists, row placement, and correct clipping.
 
-**3. `component_list_1` overall.** SUPERSEDED 2026-11-24: **op-identical
-(golden), 17/17 draws** — list binding, VM-bound rows, sizing units, and GPOS
-PairPos format-2 advance all landed in the Nov-20..23 arc. The §6.1/§6.2 gaps
-(ViewModel list binding, layout solving) are closed on master.
+**3. `component_list_1` overall.** Rive draws 47,557 green px over
+x[0..199] y[0..289]; ours draws 9,761 px confined to a single 200×50 box. The
+box size is now *correct* (validating "sizing units 3 = fill parent"), but all 24
+wrong-count rows land at the origin. **Not verified, visibly different.**
 
 **4. Gallery at GUI level.** SUPERSEDED 2026-11-16: the component now lives on
 `omni/rough/gallery_live.k` (real `libs/canvas` window, `fr: world.frame`) —
@@ -155,22 +148,6 @@ fallback pixels, ~1,200 frames stable. The old `canvas/tests/gallery.k`
 surface is retired. Tier-1 at frame 0: transforms/styles/colors/V-coords
 match the clfp golden (draw order of the two strokes swapped — cosmetic,
 non-overlapping).
-
-**6. `data_viz_demo` draw-count drift (ADJUDICATED 2026-11-24, t5w —
-`oracle/probe_paints` ground truth).** Ours vs unbound dumper ref: Main 262
-vs 199 (+63). probe_paints recurses `NestedArtboard` mounts and prints real
-`m_ShapePaints`/run census:
-- **FLD +30 = REAL over-emission.** All ~60 data_viz FLDs have EMPTY
-  `m_ShapePaints` → `FLD::draw` emits nothing; our pass fabricates draws from
-  sibling paints that belong to `LayoutComponent::drawProxy`. Correct rule:
-  FLD emits only paints parented to itself. data_binding_test's 70 FLDs all
-  have own children — that case is real, sibling enum was the bug (f16fc5e).
-- **TXT +36 = NOT drift.** 45 Texts/83 runs all nonempty; `Text::draw` emits
-  per `m_drawCommands` — our 81 ≈ correct. `2904087` per-run was right; the
-  Nov-20 baseline predates it.
-- Residual after FLD fix (measured): Main +9, HorizontalBars −12,
-  VerticalBars −4 — LAYPAINT/drawProxy coverage gaps, next leg.
-Fix scope: FLD own-children only + widen LAYPAINT to drawProxy coverage.
 
 **5. Other fixtures.** SUPERSEDED 2026-11-17: corpus sweep + Tier-2 gates
 classified the viable set — 9 pixel-PASS + clip_tests PASS; the rest are
@@ -232,18 +209,15 @@ Documented rather than hidden:
 
 1. **Vendor the harness dependencies** (or add a setup script). Until then no one
    else can reproduce any of the above.
-2. ~~**ViewModel instance binding**~~ DONE — `component_list_1` op-identical
-   (golden) as of `cba2f3a` (2026-11-24).
-3. ~~**Layout solver**~~ DONE — sizing box table + TransformConstraint shipped
-   (`366a15c`); see AUTHORED_PARITY.md §2.
-4. **Draw ordering** — `m_FirstDrawable = lastDrawable` + prev-iteration +
-   DrawTarget splices + clip-proxy interleave (artboard.cpp:844-896, 3431).
-   Needs the `Shape::draw`-id patch on the relinked dumper for ground truth.
-5. **data_viz draw drift** — FLD `m_ShapePaints` membership + TXT empty-run
-   skips (§6.6); bisect pinned, membership probe is the next instrument.
-6. ~~**Re-check the gallery at GUI level**~~ DONE 2026-11-16 — gallery_live.k
+2. **ViewModel instance binding** for component-list rows — decide which 427
+   items belong to the bound instance. Without this the rows pass renders the
+   wrong *set* no matter how good the layout is.
+3. **Layout solver** for `LayoutComponent`: positions, flex stacking, clipping.
+   This unblocks multi-row lists and generalises the round-6 row sizing beyond
+   the base-pose case.
+4. ~~**Re-check the gallery at GUI level**~~ DONE 2026-11-16 — gallery_live.k
    live-verified (see §6.4).
-7. **Widen fixture coverage** — run the band check across the other
+5. **Widen fixture coverage** — run the band check across the other
    component-list fixtures as a batch.
 
 ---
@@ -530,3 +504,246 @@ because its command buffer was erroring. `knm_cl1` AA 0.88, ink-colour
 ink-colour 0.0010. A 3×3/1px blur experiment was tested and rejected:
 it bought AA at the cost of local-fidelity/ink-colour. Only `mesh`
 (NOTE) remains.
+
+## wt/draw-order unified drawable list — LANDED + REBASED (2026-11-23)
+
+Branch `wt/draw-order` on `e6e4f01`: `80947e8` O(N²)+kf-index, `434f368`
+paintless cull, `8b36b20` unified reverse-order drawable list
+(`buildDrawOrder` models rive-cpp m_Drawables incl. DrawRules/DrawTarget
+splice + layout proxies; `syncClipStack` set-membership clip diff;
+per-type emit*DrawableOps). Rebase conflict: isPaused(895) ported into
+emitNestedDrawableOps — verified (paused child holds e=24 all frames).
+
+Corpus gate 433 goldens: ab_any 225→239 (all strict), full-pass 75→83,
+frames 7385/22486, reo 120→0, ZERO regressions. csvmi 30/30 both abs.
+car_widgets f0: 425/612 exact draws (was 42). planets-grid ops 918→160MB.
+
+RESIDUALS (all named): car_widgets ~187 draws are position deltas on
+identical a-d matrices (+30/+30 draw@2 obj3833, @71 obj10263; +13/+70
+obj3797/93; +5y obj8351; +8y obj6378/74/69; bigger obj6363/58) — layout
+-solve signature, NOT order. Next step: parentage check on
+{3833 3797 3793 10263 8351 6378 6374 6369 6363 6358} vs LayoutComponent(409).
+hunter_x +2 draws. 4 pre-existing smActiveAnimIdx stack-overflow segfaults
+(identical pre-refactor). 2 giant-output timeouts at 60s. 14 huge-op
+fixtures skipped in eval (>40MB). Reported to t42 (turns 1166/1167).
+Tagged dump: /tmp/cw_tagged.txt; eval script: /tmp/eval_corpus.py;
+dumps: /tmp/corpus_ops_wt_{pl,uni}/.
+
+## car_widgets residual — CORRECTED classification (2026-11-23, post-rebase)
+
+Parentage + multiset analysis REVERSED the layout-solve call:
+mismatch objects (3833 3797 3793 10263 8351 6378 6374 6369 6363 6358)
+are Shape/Text under plain Node chains — zero LayoutComponent(409)
+ancestors. Multiset diff on Main_Artboard f0 transforms: counts
+preserved (no swaps → NOT order); most diffs are ±0.0001 float noise
+below comparator eps; REAL residual is uniform shared-ancestor
+translation deltas inside mounted gauges (TIRE PRESSURE 1259, COMPASS
+6171, G_Meter 10881): +8y on ~15 draws @0.8201 (COMPASS), +30/+30
+(obj3833 TIRE via Node1263@800,802.5), +70y, +108y, +76/+47 on texts,
++5y/+20y/+30y @2.3461. Uniform delta across many drawables under one
+ancestor = nested-artboard keyframed-ancestor eval residual, NOT
+layout, NOT order, NOT mount-compose (standalone==nested on BOTH
+sides: ours 830,832.5 vs gold 800,802.5 for obj3833).
+Next: find the shared ancestor carrying the delta (likely a keyframed
+Node inside each gauge artboard evaluated at different tick/pose).
+
+## Root cause direction — nested-SM pose resolution (2026-11-23)
+
+RIVE_TRACE_NESTANIM on car_widgets: mounts resolve kind-95 anims
+TIRE→5774, COMPASS→10756, GMeter→11907, nt advancing, scale=1.
+But TIRE PRESSURE (ab 1259) has 14 LinearAnimations + ONE
+StateMachine(6098) with FOUR layers (6099 6117 6135 6153), and
+artboards are viewModel-bound (vmId=3/2/1). Residual deltas are
+uniform shared-ancestor translations = the mounted SM poses
+ancestor Nodes differently than native — most likely we apply
+a single winning animation where native's 4-layer SM composes
+multiple animations/inputs (data-bound gauge values). Verify:
+does anim 5774 keyframe slot-4 (Node1263) x/y to 830 vs static 800,
+and do the other 3 layers carry the corrective tracks?
+
+## Root cause CONFIRMED direction — VM-input-gated SM states (2026-11-23)
+
+probe_cw inspect: car_widgets SMs gate their AnimationStates via
+TransitionViewModelCondition on propertyKey 636 (VM number), comparator
+values -1..12 — the mounted gauge pose is selected by a DATA-BOUND
+input, not by time. Uniform ancestor deltas (+8y/+30/+108y) inside
+TIRE(1259)/COMPASS(6171)/GMeter(10881) = our nested SM resolves a
+different VM-number -> different AnimationState -> different pose.
+Candidate fixes: (a) VM number property resolution inside mounted
+artboard VM instances; (b) multi-layer SM composition (t4j's
+sm-multi-layer mechanism — 4 layers on TIRE's SM6098).
+
+## car_widgets — elimination table (2026-11-23)
+
+Systematically eliminated for the ~40 real f0 mismatches:
+- draw order (multiset counts preserved, no swaps)
+- mount-compose (ours standalone == ours nested; gold same)
+- layout/409 (zero LayoutComponent ancestors on all 10 mismatch objs)
+- keyframes on ancestors AND leaves (no KeyedObject targets
+  1263/3833/3797/3793/10263/8351/6363/6358 anywhere in file)
+- databind on transforms (zero binds on keys 13/14 in file; nearby
+  DataBindContext binds text key 268 only)
+- nested mounts inside gauge artboards (none: no type 92/95/451/452
+  in ranges 1260-6170, 6172-10880)
+- animation tick offset (deltas constant across all 30 frames)
+Residual is now precisely: constant per-cluster translation deltas
+(+30/+30, +13/+70, +8y, +108y, +76/+47) on fully-static unkeyed
+unbound Node chains inside three VM-bound mounted gauge artboards.
+Remaining suspects: (1) constraint objects (TransformSpace/
+translation constraints) not yet enumerated; (2) effectiveWorld
+compose subtlety for mounted artboards — we may apply a mount-space
+correction native doesn't; (3) pathSpaceMat for Shape draws.
+
+## car_widgets compose-diff verdict (2026-11-23)
+
+Two halves, both falsifiable:
+- Text(134) cluster (+8y uniform, +76/+77): second factor IS
+  text-layout origin (line/metrics offsets) — a text-layout metrics
+  residual inside mounted artboards, not transform eval.
+- Shape(3) cluster (+30/+30, +5y, +108y): pathTransform is identity
+  for plain shapes — residual lives in effectiveWorld for mounted
+  children. Chain 1263(800,802.5)->1264(+1)->3833(-1) sums to 800
+  statically; we emit 830. All input mechanisms eliminated;
+  remaining branch = parent/slot resolution or a mount-space term
+  folded into child-local eval. Also mounts emit child-LOCAL space
+  (mount at -810,-800 yet gold shows 802.5) so stream contract is
+  local frames + mount transform push.
+Next: probe-print effectiveWorld for obj3833 inside TIRE (ab 1259)
+standalone; if 830 there too, walk our parent resolution vs rive-cpp
+onComponentAdded — if 800, the delta enters in the nested mount path.
+
+## car_widgets ROOT CAUSE named — unscoped (slot,key) kf lookup (2026-11-23)
+
+Lines 1518-1524 (local transform eval) use UNSCOPED
+hasKeyframed(r,o.slot,key)/keyframedValue(r,o.slot,key,frame).
+Slots are artboard-local; every artboard has a slot 4 (TIRE=obj1263,
+COMPASS=obj6175, GMeter=obj10885, Main=obj94). If r.kf_entries is
+file-global keyed by (slot,propKey), a foreign artboard's animation
+track on ITS slot-4 leaks a constant value into TIRE's slot-4 eval —
+constant delta across frames, zero keyframes on the object itself,
+per-object deltas tracking different slot collisions, only mounted
+artboards affected. Explains +30/+30 (1263 slot4), +13/+70
+(3797/3793 other slots), +8y COMPASS cluster.
+Verify: does any animation in file keyframe (slot4,key13/14) for a
+foreign artboard; check whether keyframedValueT scopes by animIdx.
+Fix direction: route transform eval through hasKeyframedScoped/
+active-anim check, or key kf_entries by (animIdx,slot,key).
+
+## car_widgets ROOT CAUSE CONFIRMED — VM-input SM state resolution in nested mounts (2026-11-23)
+
+COMPASS mechanism proven end-to-end:
+- SM 10768 single layer; all transitions are
+  TransitionViewModelCondition on VM-number key 636 (path {2,1}),
+  thresholds -89/-45/45/... = heading-bucket lookup.
+- Entry AnimationState(10771) -> animationId 4 -> LinearAnimation
+  10756 -> single keyframe obj6236.y = 824.
+- Our mount resolved activeAnim=10756 (entry state), applies y=824.
+- Gold evaluates 816 (static) => native's SM TRANSITIONED on the VM
+  input at f0; ours stayed in entry state.
+=> Residual = nested-mount SM never fired the VM-bound transition:
+   the dataBindPathIds-fed input (key 636) resolves wrong or isn't
+   fed into the nested SM instance. Territory: VM-bind/number eval.
+   Multi-layer (option b) ELIMINATED for this fixture (one layer).
+kf-scan correction: transform kf leak eliminated — no transform
+tracks on any mismatch chain except slot63, which is the actual
+mechanism (single-key pose anims, not leaked foreign tracks).
+TIRE +30/+30 +13/+70: same class likely — its SM (6098, 4 layers)
+transition table will show the same VM-636 gating; slots 4/5/2555
+carry no tracks because the posed ancestor differs per state.
+Next: trace our resolved SM state + VM input for each gauge mount
+(RIVE_TRACE_COND/RIVE_TRACE_SM) and compare against the transition
+table; fix = feed/resolve VM-bound inputs in nested SM instances.
+
+## car_widgets — input fed but resolves wrong: COMPASS scalar=0 (2026-11-23)
+
+RIVE_TRACE_COND on car_widgets:
+- COMPASS ab6171 inst69: key636 input resolves scalar=0.000 on ALL
+  conditions -> every threshold cond fails -> SM parks in ENTRY
+  state -> anim 10756 -> obj6236.y=824 (single-key pose).
+  Gold ~808 requires a DIFFERENT state — unreachable at input 0.
+- TIRE ab1259 inst78: scalar=30/34 (fed, nonzero).
+- GMeter ab10881 inst87: scalar=-20 (fed, nonzero).
+Discrimination result: input machinery feeds (vmval fires), but
+COMPASS's bound input resolves to 0 — the mount's
+dataBindPathIds (obj1088 k582=0102) is not propagating the parent
+VM property into the nested instance's key-636 input (or resolves
+to default). Native's pose implies a nonzero input firing a real
+transition. Fix site: dataBindPathIds -> nested-SM input
+propagation in mount eval (5a502f8 VM-bind territory).
+
+## k582 analysis — propagation alone won't move COMPASS (2026-11-23)
+
+Path arithmetic: mount k582={1,2} -> parent vm1 propId2 (obj64,
+type-444 VMI-ref, propertyValue=0) -> ord0 of vmId-2 -> inst69 =
+the SAME instance already resolved. Every decode route ends at
+authored 0. => input=0 is likely CORRECT for COMPASS.
+Sharper hypothesis: at input 0, a VM-conditioned transition SHOULD
+fire (cond op=3 ==0 inside stateToId=6 cluster) -> non-entry state
+-> gold ~808 pose. Our cond482 trace shows conditions EVALUATED but
+the SM stays in entry state (anim 10756, entry animationId 4).
+=> Live bug likely = nested-SM transition COMMIT (AnyState/state
+   transitions evaluated but never applied inside mounted SMs),
+   not input resolution. k582 still a real unconsumed-prop gap for
+   nonzero-input fixtures, but for car_widgets the fix site is the
+   transition-commit path in smActiveAnimIdx for nested instances.
+
+## VERIFIED: nested-SM transition never commits (2026-11-23)
+
+RIVE_TRACE_SM on car_widgets: sm ab=6171 activeAnim=10756 for ALL
+30 frames — entry state never yields despite cond482 evaluations
+(input 0 vs thresholds, incl. op3 ==0 which passes). No `trans`
+commit line for mounted SMs. => transition-eval runs but the
+winning transition never COMMITS inside nested SM instances.
+Bug site: smActiveAnimIdx's transition-commit for mount scope —
+state stays entry forever; the VM-conditioned pose never applies.
+Fix: apply the fired transition's target state inside mount scope
+(same semantics as top-level SM advance). k582 propagation stays
+queued as a separate unconsumed-prop gap.
+
+## car_widgets — CORRECTION: transition-commit WORKS (2026-11-23)
+
+Earlier claim "never commits" was WRONG. Full anim list shows
+animId5 -> obj10756: the AnyState transition (from=5 to=6 ok=true)
+DOES commit; activeAnim=10756 is state-6's anim, not entry's.
+Entry animId4 -> obj10752 never runs.
+At input=0 the [0,45) window legitimately passes -> fire to-6 ->
+6236.y=824. Gold holds g=1584.3611 static across ALL frames =>
+native applies NO pose anim to 6236: either native's bound input
+isn't 0 (k582 propagation gap — still real, still unconsumed) or
+native's nested SMs don't advance in the dump context.
+COMPASS cluster fully explained. TIRE +30/+30 +13/+70 STILL OPEN:
+chain slots 4/5/2514/2555/2556 have zero kf groups file-wide, no
+databinds, no constraints, path children carry no x/y — static
+chain provably sums to 800,802.5 yet emit shows 830,832.5.
+Next: print effectiveWorld(r,3833,0) in a probe — if it's 830,
+localMatA honored a phantom track (kf-namespace bug lives); if
+it's 800, the +30 enters in the draw-record emit below.
+
+## car_widgets — PROBE VERDICT: effectiveWorld correct, +30 enters in nested emit (2026-11-23)
+
+RIVE_TRACE_W probe (si=3833/3825/3793/3797):
+  effectiveWorld(3833) = (1.023, 1.0175, 800.0000, 802.5000) all 30
+  frames = CORRECT static. 3793/3797 = (799.5, 795.0) also correct.
+  Only ONE W line per object per frame => nested draws do NOT route
+  through emitShapeDrawableOps.
+=> +30/+30 enters ONLY in the nested-mount emit path (emitNested-
+   DrawableOps @7926 / the ab=90 section compose) — the child draw
+   transform is composed with an extra mount-space term there,
+   NOT in effectiveWorld/localMatA. Transform eval exonerated.
+   Next: read emitNestedDrawableOps' child-transform compose —
+   the extra term is +30 on e/g (pure translate, matrix unscaled).
+
+## car_widgets — ROOT CAUSE LANDED + FIX: feather offsets folded into draw transforms (2026-11-23)
+
+emitShapeDrawableOps folded Feather(533).offsetX/Y (k750/k751) into the
+draw transform record (fw[4]/fw[5] += offset). csprobe's stream does NOT
+carry feather offsets in the matrix — they're paint-effect geometry.
+Bit-for-bit confirmation: obj3838 Feather(off 30,30) under obj3833's
+Fill -> our 830,832.5 vs gold 800,802.5. obj3796/3800 Feather(off 13,70)
+-> the +13/+70 cluster.
+FIX: draw transform = shape worldTransform only (index.kz:8260).
+Post-fix fr0 multiset: +30/+30 and +13/+70 clusters GONE. Remaining
+residuals: COMPASS +8y x48 records (nested-SM pose 6236.y=824 vs static
+816 — real, separate); 0.57-scale +77/+47 x16 (likely G_Meter SM pose);
+2.3-scale gauge-needle transforms x20 (same family); 22 zero-matrix
+pushes we emit that gold doesn't; ~30 small-identity records.
