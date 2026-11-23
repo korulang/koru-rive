@@ -109,12 +109,13 @@ from `/tmp/redump_trunc.log`):
   ~4/frame (base glyph only) → `rive-feather-ops` — the feather
   effect's concentric contour expansion is a named feature gap,
   not a count discrepancy
-- `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
-  dump** — probes show the op skeleton emits (save/transform/clip
-  records, 22 ops on Main fr0) but every drawable produces zero
-  `k=8` draws on every frame; `text_input_event` passes full, so
-  this is specific to the global-style-sharing binding path →
-  named residual `rive-text-global-style-zero-draw`
+- `text_style_global_sharing` -496 → **PORTED**: `styleId` resolves
+  through `TextStyleGlobal`(1101) — `artboardId`(493) names the
+  artboard owning the real type-137 style; the 1101's own
+  `ViewModelInstance`(437)→`ViewModelInstanceNumber`(442) carries
+  the live `fontSize`(575). Main fr0 **0→11 vs golden 13**; 2
+  residual draws (styleId slots not file-unique — first-match
+  scan misresolves duplicates across artboards)
 - `text_input_tray` -456, `global_variables_test` -310,
   `global_viewmodels_test` -221
 
