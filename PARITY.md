@@ -89,10 +89,12 @@ from `/tmp/redump_trunc.log`):
 
 **Real underdraw (complete dumps):**
 - `data_binding_test` -2260 → **concentrates in `artboard-5`**
-  (fr0 probe: ours 72 vs golden 142, the other 4 abs exact) —
-  ~half the bound rows/instances emit draws; mechanism class
-  `rive-databound-half-emission` (VM-bound row duplication or
-  per-instance drawable emission at half rate)
+  (fr0: ours 72 vs golden 142, other 4 abs exact). Stream diff
+  PROVES per-instance halving, not row-skipping: golden = ours'
+  identical 72 (70× `ffffffff` style=1 + 2 accents) **plus 70×
+  `ff040404` style=0** — every bound row emits a second paint
+  pass we never emit → `rive-databound-second-paint` (per-drawable
+  second paint not emitted on bound instances)
 - `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
 - `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
   dump** — probes show the op skeleton emits (save/transform/clip
