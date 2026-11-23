@@ -5344,75 +5344,6 @@ fn gposPairLookup(b: []const u8, lookList: usize, lookupIdx: u32, left: u32, rig
 var g_gposProbe = false;
 var g_gposPairs: u32 = 0;
 
-// ---- GPOS SinglePos (type 1, incl. type-9 extension wrappers) ----------
-// Per-glyph xPlacement/xAdvance in font units. Inter's GPOS carries a
-// SinglePos fmt1 lookup (xPla=16, xAdv=+32 over 38 ranges) that our
-// pair-only path never read — the ~0.1px/glyph advance drift.
-fn be16s(b: []const u8, o: usize) i32 {
-    const v = be16(b, o);
-    if (v >= 32768) return @as(i32, @intCast(v)) - 65536;
-    return @as(i32, @intCast(v));
-}
-
-// valueFormat low byte: bits 0..3 = xPla,yPla,xAdv,yAdv (int16 each);
-// bits 4..7 = device-table offsets (uint16, skipped). Record byte size =
-// popcount(low byte) * 2.
-fn singleRecSize(vfmt: u32) usize {
-    return @popCount(vfmt & 0xFF) * 2;
-}
-
-fn valueRecordXY(b: []const u8, off: usize, vfmt: u32) [2]f32 {
-    var o = off;
-    var xPla: f32 = 0;
-    var xAdv: f32 = 0;
-    if ((vfmt & 1) != 0) { xPla = @floatFromInt(be16s(b, o)); o += 2; }
-    if ((vfmt & 2) != 0) { o += 2; }
-    if ((vfmt & 4) != 0) { xAdv = @floatFromInt(be16s(b, o)); o += 2; }
-    return .{ xPla, xAdv };
-}
-
-// returns [xPlacement, xAdvance] in font units; [0,0] when uncovered.
-fn gposSinglePos(b: []const u8, gid: u32) [2]f32 {
-    const zero: [2]f32 = .{ 0, 0 };
-    const gp = sfntFind(b, tag4("GPOS")) orelse return zero;
-    const base: usize = @intCast(gp.off);
-    if (base + 10 > b.len) return zero;
-    const ll = base + be16(b, base + 8);
-    if (ll + 2 > b.len) return zero;
-    const lc = be16(b, ll);
-    for (0..lc) |k| {
-        const lo = ll + be16(b, ll + 2 + k * 2);
-        if (lo + 6 > b.len) continue;
-        const ltype = be16(b, lo);
-        const sc = be16(b, lo + 4);
-        for (0..sc) |s| {
-            var sub = lo + be16(b, lo + 6 + s * 2);
-            var isSingle = ltype == 1;
-            if (ltype == 9) {
-                if (sub + 8 > b.len) continue;
-                const extType = be16(b, sub + 2);
-                sub += be32(b, sub + 4);
-                isSingle = extType == 1;
-            }
-            if (!isSingle or sub + 6 > b.len) continue;
-            const pf = be16(b, sub);
-            const cov = sub + be16(b, sub + 2);
-            const vfmt = be16(b, sub + 4);
-            if (pf == 1) {
-                if (gposCovIndex(b, cov, gid) == null) continue;
-                return valueRecordXY(b, sub + 6, vfmt);
-            }
-            if (pf == 2) {
-                const cnt = be16(b, sub + 6);
-                const idx = gposCovIndex(b, cov, gid) orelse continue;
-                if (idx >= cnt) continue;
-                return valueRecordXY(b, sub + 8 + idx * singleRecSize(vfmt), vfmt);
-            }
-        }
-    }
-    return zero;
-}
-
 fn gposPairAdvance(b: []const u8, left: u32, right: u32) f32 {
     const gp = sfntFind(b, tag4("GPOS")) orelse return 0;
     const base: usize = @intCast(gp.off);
@@ -6201,12 +6132,6 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (ch < 0x20) continue;
         const gid = cmapGlyph(font, ch);
         const penStart = pen;
-        // GPOS SinglePos: per-glyph xAdvance (advance delta). Inter's
-        // lookup0 fmt1: +32 units ≈ +0.09px/glyph — the follow-path drift
-        // AND the ti125 width-source. xPlacement is NOT applied: golden
-        // coords show ref leaves ink unshifted for this lookup.
-        const sp = gposSinglePos(font, gid);
-        const xAdvU = sp[1];
         if (prevGid) |pg| {
             const adj = gposPairAdvance(font, pg, gid);
             if (std.posix.getenv("RIVE_TRACE_GPOS") != null and g_gposPairs < 6) {
@@ -6220,7 +6145,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         const gp = glyfGlyph(font, gid, &ends, alloc);
         var on_cnt: usize = 0;
         for (gp) |q| { if (q.on) on_cnt += 1; }
-        if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale; continue; }
+        if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale; continue; }
         const fpPM = pts.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
         var cstart: usize = 0;
@@ -6285,10 +6210,9 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         // follow-path: ref measures at the glyph CENTER — text.cpp:962
         // centerX = advance/2, originPosition = curPos + centerX — and
         // rotates around that same anchor. Distance = pen + adv/2; local
-        // offset measured from (pen + adv/2, baseY). adv includes the
-        // SinglePos xAdvance (shaped advance = hmtx + GPOS deltas).
+        // offset measured from (pen + adv/2, baseY).
         if (fpActive and pts.items.len > fpPM) {
-            const fpAdv = @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale;
+            const fpAdv = @as(f64, hmtxAdvance(font, gid)) * scale;
             const fpAnchorX = pen + fpAdv * 0.5;
             const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
             const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
@@ -6301,7 +6225,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca);
             }
         }
-        pen += @as(f64, hmtxAdvance(font, gid) + xAdvU) * scale;
+        pen += @as(f64, hmtxAdvance(font, gid)) * scale;
         if (fpActive and std.posix.getenv("RIVE_TRACE_ADV") != null) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
     // Horizontal/vertical placement inside the authored text box. The
@@ -8378,6 +8302,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 break;
             }
+            if (std.posix.getenv("RIVE_TRACE_FTH") != null) std.debug.print("fth si={d} pi={d} inner={} uv={d}\n", .{ si, pi, featherInner, useVerbs.len });
             // useVerbs.len==0 (pathless feathered paint) would push a
             // clippush with no path ops — hunter_x's six zero-verb clips.
             if (featherInner and useVerbs.len > 0) {
