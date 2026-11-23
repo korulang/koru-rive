@@ -123,14 +123,15 @@ from `/tmp/redump_trunc.log`):
   the live `fontSize`(575). Main fr0 **0→11 vs golden 13**; 2
   residual draws (styleId slots not file-unique — first-match
   scan misresolves duplicates across artboards)
-- `text_input_tray` -456 → `rive-text-input-caret` — uniform
-  **−3 per artboard** (ours 5/5/5/7 vs golden 8/8/8/12 fr0):
-  `TextInputCursor`(type 571) decodes (comp+node keys) but never
-  reaches the drawable pass — dispatch at ~8550 admits only
-  Shape(3)/Text(134)/NestedArtboard(92/451/452). Missing draws:
-  `80ffa41c` caret fill (SolidColor ffffa41c child of the 571)
-  + one Text pass (three Texts 'Title'/'Hint'/'Steps', one
-  unemitted — likely the bound-'Steps' run or a visibility gate)
+- `text_input_tray` -456 → `rive-text-input-caret` — **partial
+  port**: styleId resolution now scoped to the run's artboard
+  (slots are per-artboard; 'Steps' had been matching artboard-147's
+  slot-41 style → fontSize=0 → drop) + paint-only styles fall back
+  to the TextInput's `TextStyle`(573) fontSize. ab31 fr0 **5→6/8**.
+  Remaining −2: `TextInputText`(572) entered-text pass (ffffffff)
+  and `TextInputCursor`(571) caret pass (80ffa41c) — neither type
+  reaches the drawable pass (dispatch admits 3/134/92/451/452);
+  caret needs the ref caret-rect geometry + blink alpha
 - `global_variables_test` -310, `global_viewmodels_test` -221
 
 **Real overdraw (complete dumps):**
