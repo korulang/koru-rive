@@ -222,3 +222,19 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - RESULT car_widgets_v01: ab90 Main_Artboard winners=[1251]='Timeline 1' (single); ab1259 TIRE/ab6171 COMPASS/ab10881 G_Meter winners=[] ALL FRAMES. Only ONE winner total, no multi-layer simultaneous anims.
 - IMPLICATION: multi-layer winner-COLLECTION works (g_smAnimList per-layer), but car_widgets' widget artboards resolve ZERO — their SM transitions/conditions (VM-bound: G_Meter/TIRE PSI/COMPASS ViewModelComponents) fail → no AnimationState entered → no anim. Divergence is in SM CONDITION/VM-BINDING eval, not winner mechanics. "Level"/"Angle" not found as LinearAnimation names — likely NestedAnimation or widget-internal anims gated by VM conditions.
 - NEXT: trace WHY widget artboards resolve empty — RIVE_TRACE_TRANS/COND on ab1259/6171/10881 to see failing transition conditions (VM binds unbound → fail-closed per native, OR conditions evaluating wrong).
+
+## UPDATE 33 (EXACT failing condition named: findVmInstance vmId=3 -> null)
+- RIVE_TRACE_TRANS/COND on car_widgets widget artboards: EVERY transition fails identically.
+- Pattern: `vmval-fail tgt=<obj> pk=636 vmId=3 stage=findinst` then `cond482 ab=1259 obj=<cond> op=4|5 left=true right=false`.
+- MECHANISM: 482 conditions compare left(component value=true) vs right(VM value). Right operand = smCondVmScalar -> boundStaticProp ok? no -> findVmInstance(r, vmId=3, wantOrd) returns NULL -> right=false -> op fails -> transition blocked -> no AnimationState -> winners=[].
+- vmId=3 = the widget artboard's ViewModelInstance (G_Meter/TIRE PSI/COMPASS are VM-bound ViewModelComponents). findVmInstance can't locate it — either instance not created for these artboards, or vmId→instance index mapping wrong, or artboard-scope isolation.
+- This is the "unbound-VM/comparator edge" cluster — but car_widgets IS VM-bound so instance SHOULD resolve. NOT a legit fail-closed (that'd be unbound fixtures); it's a VM-instance-resolution gap.
+- propKey=636 = VM property being compared. op=4/5 = comparator ops (likely !=/== variants).
+- NEXT: inspect findVmInstance + how ViewModelInstances are instantiated per artboard for car_widgets — does ab1259/6171/10881 get a VM instance bound? vmId=3 resolution path.
+
+## UPDATE 34 (RESOLVED: id-mapping works; gap = mounted-artboard VM auto-bind)
+- type-437 ViewModelInstances in car_widgets: obj62 vmId=1, obj69 vmId=2, obj78 vmId=3, obj87 vmId=4 — ALL parent=-1 top-level. vmId=3 EXISTS (obj78) → findVmInstance(3,0) WOULD return it. ID-MAPPING IS NOT THE GAP.
+- NestedArtboards obj1086/1088/1090 (parent_obj=1085) carry artboardId=3/2/1 → mount the widget artboards. Widget artboards have ViewModelComponents.
+- smCondVmScalar resolution (2078-2094): resolved stays -1 unless g_rowInstOrd OR r.vm_bound set for that vmId → falls to stage=findinst fail-closed. findVmInstanceLocal's mount-scoping + file-ord0 fallback is DISABLED here (comment 2088: unbound oracle semantics).
+- ROOT CAUSE: for car_widgets widget artboards mounted via NestedArtboard, ref AUTO-BINDS the mounted artboard's ViewModelInstance (viewModelId match) to that artboard's VM scope. Our harness sets no row-bind/vm.bind for nested mounts → conditions fail closed → winners=[]. It's a MOUNT-SCOPE AUTO-BIND gap, NOT id-mapping, NOT legit unbound-fail-closed (file HAS the instances + mounts).
+- FIX DIRECTION: when evaluating SM conditions for an artboard reached via NestedArtboard mount, auto-resolve ViewModelInstance by viewModelId through findVmInstanceLocal mount-parentage (infra exists: mountVmInstance/vmInstanceOrdinal/vmValueInScope). Needs the mounted-artboard→instance binding wired into the SM eval scope.
