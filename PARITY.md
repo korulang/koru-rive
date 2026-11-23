@@ -69,11 +69,15 @@ artboard, golden 2151 fr0 draws) produced zero output →
 (layout eval pathology, mechanism class `rive-eval-cost-layouts`).
 1200s re-dump outcomes (files wiped by sibling sweep — rates
 from `/tmp/redump_trunc.log`):
-- **hunter_x** 25752 ln / k8=1316 truncated — per-frame overdraw
-  already measured (543 vs 316), NOT underdraw
-- **db_health_tracker** 60312 ln / k8=2420 truncated — rate-deficit
-  confirmed vs golden ~1376/fr; true underdraw, magnitude
-  unmeasurable at corpus grain
+- **hunter_x exits underdraw: +82 net overdraw at fr0** (per-artboard
+  probe, all 11 abs) — FUI_nested +56, Light Effect +11, button_DB
+  +7, rest ±3; the -52k was truncation+stale-state, NOT underdraw
+- **db_health_tracker exits underdraw: +26 net overdraw at fr0**
+  (per-artboard probe, all 11 abs) — Artboard +14, Module Sleep +9,
+  rest ±2; the -40k was the same artifact class
+- The per-frame-rate "underdraw" narrative is dead for both —
+  where frames land, we're within ~2% of golden; where they don't,
+  it's `rive-eval-cost`, not missing content
 - **layoutstest** unmeasurable — eval-cost (see above)
 - **car_widgets** COMPLETE: -1162 real
 - **Remaining (echo_show, superbowl, joel_signed, zombie_skins,
