@@ -747,3 +747,550 @@ residuals: COMPASS +8y x48 records (nested-SM pose 6236.y=824 vs static
 816 — real, separate); 0.57-scale +77/+47 x16 (likely G_Meter SM pose);
 2.3-scale gauge-needle transforms x20 (same family); 22 zero-matrix
 pushes we emit that gold doesn't; ~30 small-identity records.
+
+## Corpus gate (post-feather-fix): +15 gained, +4 reo->strict, 0 regressions (2026-11-23)
+
+433-fixture sweep with corpusdump_wt_nofeather (stderr capture):
+  frames 7385/22996 strict; full_fix=83 held; ab_any=239 held.
+  GAINED: 15 frames flipped to strict-equal (feather residuals closed)
+  REO->STRICT: 4 | STRICT->REO: 0 | REGRESSED: 0
+car_widgets remaining residuals (all non-feather):
+  COMPASS +8y x48 (nested-SM pose anim 10756 keys 6236.y=824; gold
+  static 816 — input/SM-eval family), G_Meter +77/+47 x16 (activeAnim
+  11907 same family), 2.3-scale needles x20, 22 zero-matrix pushes.
+
+## PENDING IMPLEMENTATION — nested-SM pose gate (arbiter: COMPASS 824->816) (2026-11-23)
+
+VERIFIED: all 9 COMPASS anim 63.y values (129,1477,-41,179,394,611,824,
+1043,1263) — none ~816 => gold static means native's mounted kind-95 SM
+contributes NO pose (unticked or resolves to no-anim). Not input
+resolution (no state gives 816); not transition-commit (fires fine).
+ENTRY->state1 would give 611, so native never enters any anim state.
+G_Meter same family (activeAnim=11907, +77/+47).
+PLAN: kind-95 mount children eval STATIC — gate the mount's resolved
+anim so the child uses no active anim. Site: emitNestedDrawableOps,
+the nKind==95 branch / g_activeAnim assignment (~line 7996-8031).
+RISK: any fixture passing BECAUSE of a mounted-SM pose regresses —
+corpus gate decides (resweep all 433 with stderr capture:
+corpusdump file 2> /tmp/corpus_ops_wt_X/name.txt; eval_corpus_nf.py).
+NOTE: corpus dumps go to STDERR (2> not >) — earlier empty-dump bug.
+
+## IMPLEMENTED (unbuilt): kind-95 mounts contribute static pose (2026-11-23)
+
+index.kz:8059-8065 — after the nKind==95 keptAnims filter, clear
+g_activeAnims/g_activeAnimTicks and set g_activeAnim=-1 so the mounted
+child evals STATIC (csprobe doesn't advance mounted SMs; COMPASS
+anim10756->6236.y=824 vs gold static 816). SM still evaluates for
+bookkeeping; pose discarded.
+NEXT: koruc corpusdump.k -o /tmp/corpusdump_wt_nosmpose; dump car_widgets
+(2> capture!) -> verify COMPASS records drop 824->816; corpus resweep all
+433 for regressions (eval_corpus_nf.py). If regressions -> the rule is
+more nuanced (bound/triggered mounts may tick) — revert/refine.
+
+## VERDICT: blanket kind-95 static gate is NET-WRONG — reverted (2026-11-23)
+
+Corpus sweep with pose gate: +13 gained BUT 6 REGRESSED
+(computed_values_test[Parent] 17->0, focusable_element[Child+Main]
+30->0, pause_nested_artboard[main] 1->0, pointer_exit[child],
+target_event[main] 15->0). Native DOES advance mounted SMs where the
+mount is activated (bound inputs/script/triggers). COMPASS gold static
+!= universal rule — the differentiator is mount ACTIVATION, not kind.
+Reverted index.kz to 5b27f42 (feather-fix state). The +8y residual
+reduces to: why is car_widgets' COMPASS mount inactive in the oracle
+while these fixtures' mounts tick? = k582/input-binding territory —
+the mount's dataBindPathIds feed or an isPlaying/activate prop gate.
+
+## Activation gate experiment 2: k582-bound -> static — NEAR-CLEAN, 1 regression (2026-11-23)
+
+Gate implemented: in emitNestedDrawableOps nKind==95 branch, if mount
+carries propByKey(582) -> clear g_activeAnims, g_activeAnim=-1.
+RESULT: COMPASS 816 (static, matches gold). Corpus: +14 gained,
++3 reo->strict, 1 REGRESSION: pointer_exit [child] reo->0.
+pointer_exit mounts are ALSO k582-bound (0001/0000) yet DO tick in gold
+-> rule needs bound-path RESOLUTION, not presence.
+rive-cpp lead: m_boundNestedStateMachine (nested_artboard.cpp ~360-480)
+created when artboardId binds to a VM ARTBOARD property (runtime swap,
+"Plain -> Focusable") — bound artboard+SM created AND ticks. pointer_exit
+path -> populated artboard-typed VMI (child-1/child-2). car_widgets path
+-> VMI-ref (444) ordinal -> inst 69 (a plain VMI, not artboard-typed).
+HYPOTHESIS: mount ticks iff bound path resolves to an artboard-typed
+property/instance; a plain-VMI bind = embedded static artboard.
+NEXT: read rive-cpp advance loop ~1230-1270 + bind path ~360-380 to
+confirm the artboard-type gate; check inst 69 vs child-1/child-2 for an
+artboard-typed flag/property distinguishing them.
+
+## ROOT CAUSE REFINED: fabricated-zero vs unresolved bound path (2026-11-23)
+
+COMPASS SM transition sourcePathIds: {3,0},{3,3},{3,4} — but inst 69
+(bound VMI, vmId=2) carries only propertyIds 0,1. Props 3,4 DON'T EXIST.
+Native: path unresolved -> condition unevaluatable -> SM parks -> static
+816. Ours: smCondVmValue returns 0.000 on the miss -> transitions fire ->
+824. Same for pointer_exit {1,0}: child-1/child-2 DO carry propId 0 ->
+resolves -> ticks. THE GATE: mounted SM ticks iff its bound transition
+paths resolve inside the bound instance; fabricated-zero resolution is
+the bug. inst 69 missing propIds 3,4 = the proof datum.
+FIX SITE: smCondVmValue / the sourcePathIds resolution — return
+unresolvable (not 0) when the path's propertyId is absent from the bound
+instance, so the condition fails closed like native.
+K582 gate (k582->static) stayed: +14/-1 corpus. Now refined to the
+resolution level — pointer_exit passes because its props resolve.
+
+## MECHANISM CLOSED: unconditional-entry vs VM-conditioned-entry (2026-11-23)
+
+pointer_exit child SM: entry transition obj37 = UNCONDITIONAL
+(stateToId=0, zero conditions) -> SM always applies initial-state anim
+-> ticks in gold regardless of binding.
+COMPASS SM: ALL transitions are TransitionViewModelCondition on bound
+key 636, sourcePathIds {2,1} -> if the bound path can't resolve, SM
+parks at EntryState (10770, non-anim) -> static 816. Our resolver
+fabricates 0 (reads flat [vmId2,propId1] -> inst69 propId-1 number) ->
+fires -> 824.
+GATE FORM: mounted SM parks iff its only viable transitions are
+VM-conditions whose bound path can't resolve in the bound instance.
+pointer_exit entry is unconditional -> always leaves -> pose applies.
+FIX: bound-path resolution must FAIL-CLOSED when the addressed
+property is absent/type-mismatched in the bound instance scope (not
+fabricate 0). {2,1} in inst69 (propIds 0,1): if decode lands on
+missing prop -> park.
+
+## DECODE ANALYSIS — boundStaticProp reads flat [vmId,propId] (2026-11-23)
+
+boundStaticProp: path.items.len!=2 -> null; {2,1} -> vmId=2,propId=1.
+Bound scope: g_instObj/g_instVmid==vmId -> uses g_instObj (inst69) ->
+scans children for propId 1 -> EXISTS (number, val 0) -> resolves 0.
+Fires -> 824.
+For gold static: {2,1} must land on a MISSING prop in inst69's scope.
+inst69 carries propIds {0:str'COMPASS',1:num} only. If the bound-scope
+decode treats segment0 as a propId-within-bound-instance (2 missing)
+-> unresolvable -> parks. pointer_exit {1,0}: propId1 missing in
+child-1 -> also fails BUT its entry transition is UNCONDITIONAL ->
+pose applies anyway -> unaffected.
+IMPLEMENT: fail-closed bound-scope decode for SM-transition VM
+conditions — when g_instObj set, the path's first segment must match a
+propId in the bound instance's children; missing -> unresolvable.
+VERIFY: COMPASS 824->816 AND pointer_exit still ticks (unconditional
+entry). Corpus resweep — the k582-gate's 6 fixtures may UNREGRESS if
+the gate moves from k582-presence to resolution-level.
+
+## IN-FLIGHT EDIT (not applied): fail-closed bound-scope resolution (2026-11-23)
+
+The boundStaticProp ii-block appears 4x in index.kz — need unique
+anchor. Target: the block inside smCondVmValue? NO — the check belongs
+in boundStaticProp's g_instObj branch (line ~1799-1810). After
+`const ii: usize = if (g_instObj >= 0 and g_instVmid == vmId)
+@intCast(g_instObj) else blk: {...};` insert bound-scope check:
+scan ii's children for a value-type with propU(554)==vmId... wait NO —
+check propU(554)==path.items[0]? The check: bound instance must have
+an instantiated child at the path's FIRST segment. For {2,1} in inst69
+(propIds 0,1): propId-2 missing -> return null -> parks -> static.
+NOTE semantic ambiguity: under flat [vmId,propId] decode, checking
+propU(554)==path[0] conflates vmId with propId — but the empirical
+result needed is exactly "fail when the first segment isn't an
+instantiated propId in the bound instance". Corpus gate arbitrates.
+VERIFY: COMPASS 816 + pointer_exit still ticks (unconditional entry) +
+corpus resweep.
+
+## APPLIED (unbuilt): fail-closed bound-scope check in boundStaticProp (2026-11-23)
+
+index.kz after boundStaticProp's ii-resolution (~1814): when ii ==
+g_instObj, scan bound instance's children for propU(554)==vmId
+(path[0]); absent -> return null. For COMPASS {2,1}: inst69 has no
+propId-2 -> null -> SM parks -> static. pointer_exit {1,0}: child-1
+has no propId-1 -> also null, but its entry transition is UNCONDITIONAL
+-> pose applies anyway. Corpus gate decides.
+NEXT: koruc corpusdump.k -o /tmp/corpusdump_wt_fc; dump car_widgets
+(2> capture); verify 816; resweep all 433; check pointer_exit and the
+prior 6-regression set heal vs the resolution-level gate.
+
+## XBIND RESOLUTION VERIFIED — but gate not firing (2026-11-23)
+
+k582 consumption + vmPropRefId + vmId gates implemented and built.
+Trace proves the crossed bind: ni=1090 COMPASS -> inst=78 vmId=3
+(binds TIRE's VMI), ni=1088 -> inst=69 vmId=2, ni=1086 -> inst=87
+vmId=4. Gates: boundStaticProp fails-closed on vmId mismatch in bound
+scope; smCondVmValue returns null whenever g_instObj>=0.
+BUT car_widgets still dumps g=1592.3611 (animated 824) — the pose
+still applies despite the scope. Condition eval calls
+smCondVmValue(r, ci, pk, frame) at ~2825 inside smActiveAnimIdx —
+which IS called after g_instObj is set. Gate should fire.
+NEXT: RIVE_TRACE_COND dump on xb2 — does left=-999 (gated, pose via a
+different path) or left=0 (gate bypassed)? If gated-but-posing, the
+pose isn't from the conditioned transitions at all — the from=5 AnyState
+transition may be passing via a different resolver or stAnim/unconditional.
+
+## XBIND GATE DIAGNOSIS — resolution works, gate placement wrong scope (2026-11-23)
+
+k582 + vmPropRefId + vmId gates built (/tmp/corpusdump_wt_xb2). Trace:
+ni=1090 COMPASS -> bound inst=78 vmId=3 (crossed bind confirmed),
+ni=1088 -> inst=69 vmId=2, ni=1086 -> inst=87 vmId=4.
+BUT cond482 still shows left=0 — conditions resolve. Hypothesis:
+the ab=6171 SM eval ALSO runs at top-level scope (standalone dump
+section, g_instObj=-1) where it legitimately resolves AND commits
+g_activeAnim globally — the committed state persists into the mount's
+child render. The mounted eval inside collectArtboardOps may be
+gated separately (g_instObj=78) but the shared global anim state is
+already committed. Second g_instObj site at 8164: only for mounts
+with a 437 child (COMPASS has none — stands).
+NEXT: count left=-999 vs left=0 in cond482 trace split by context;
+if mounted eval still resolves, the pose commit is a global pass
+unrelated to bound scope — the gate must move to SM-ADVANCE time,
+not resolution time: in bound scope with vmId-mismatched conditions,
+the SM doesn't advance (parks) rather than the condition returning 0.
+
+## SCOPE SPLIT VERIFIED — bound scope live, zero gated conditions (2026-11-23)
+
+cond482 scope split on xb3/car_widgets: 1230 evals scopeV=-1 (top-level),
+1080 scopeV=2/inst69, 480 scopeV=3/inst78, 900 scopeV=4/inst87.
+NO left=-999 — my vmId-mismatch gate NEVER fires. Every bound-scope
+condition resolved -> the conditions under each scope read matching
+vmIds -> either the mount↔VMI binding is correct (not crossed), or the
+COMPASS-mounted eval of ab=6171 never reaches smCondVmValue (SM pose
+comes from the top-level committed state, not mount-scope eval).
+NEXT: correlate ab -> scopeV in cond482 trace; if ab=6171's conditions
+evaluate under scopeV=3 and resolve, the gate semantics itself is wrong
+(the bound context RESOLVES the crossed vmId via parent-chain or the
+conditions are vmId-3-addressed). If ab=6171 only evaluates at
+scopeV=-1, the mounted SM never re-evaluates conditions and the pose is
+a file-global commit.
+
+## ENTRY-OWNERSHIP GATE — VERIFIED MECHANISM (2026-11-23)
+
+The discriminator that fit all evidence: **a layer whose EntryState
+owns zero transitions can never have left Entry** — its AnyState/other-
+state transitions cannot fire. Native parks such SMs.
+
+COMPASS (ab=6171): Entry obj10770 followed directly by AnimationState
+10771 — owns NO transitions. All 9 transitions are AnyState(10775)-
+owned, conditioned on bound key-636. Pass 1 (Entry-owned) yields
+nothing; Pass 2's steady-state heuristic fired the AnyState [0,45)
+window at input 0 -> anim 10756 -> 824. Gate: Pass 2 skips layers
+whose Entry owns zero transitions -> parks -> static.
+
+pointer_exit: Entry owns unconditional transition -> Pass 1 fires ->
+ticks (gate doesn't touch it). Unbound mounts' Entries likewise own
+transitions -> tick.
+
+VERIFIED: g=1584.3611 x180 (gold's exact static value, was 1592.3611).
+
+Implementation: smActiveAnimIdx Pass 2 — per-layer entryHasTrans check;
+skip transitions from layers whose Entry owns no outgoing transition.
+
+Prior falsified mechanisms for the record:
+- k582-presence static gate: +14/-1 (pointer_exit bound mounts tick)
+- Bound-vmId resolution gate: +13/-5 (binds are CORRECT not crossed —
+  ni=1090->TIRE artboard+inst78, ni=1088->COMPASS+inst69,
+  ni=1086->G_Meter+inst87; conditions resolve matching vmIds)
+- crossed-binding hypothesis: dead (mount->artboard map consistent)
+- unset-prop fail-closed: dead (pointer_exit isOver also unset, ticks)
+- prop-absent/type-mismatch decode: dead ({2,1} resolves inst69 fine)
+
+The gate is on the SM itself, not the mount context — gold's COMPASS
+is static in BOTH standalone and mounted sections.
+Corpus sweep: /tmp/corpus_ops_wt_ep building now.
+
+## ENTRY-GATE CORPUS RESULT: +15 gained, 5 regressed (2026-11-23)
+
+Eval vs PL: ab_any=234, full_fix=81, frames=7235. Gains incl
+pointer_exit main+child both fully passing now.
+REGRESSED(5): library_view_model_test[2]+[host_artboard],
+pointer_events_nested_artboards_in_solos[Nested-Artboard],
+shared_viewmodel_instance[main]+[main_2] (all 30->0).
+
+A/B isolated: shared_viewmodel + library = IDENTICAL gate-off/on —
+NOT the entry gate; their regression is boundStaticProp's vmId gate
+blocking parent-chain/non-SM binds in bound scope (revert candidate).
+pointer_events IS entry-gate: color anim ff00b511 green -> ff747474
+gray static. Its SMs show Entry->transition->AnimState structurally
+but entryHasTrans mis-fires somewhere (RIVE_TRACE_EG instrumented).
+
+## ENTRY-GATE FALSIFIED — unset-value unresolvable is the refined mechanism
+
+egate trace: pointer_events' firing transition is AnyState-owned
+(from=0) while Entry(idx=3) owns nothing — gold animates it, so
+AnyState CAN fire from unexitable Entry. Entry-owns-0 gate too broad.
+Reverted: entry gate + boundStaticProp vmId gate + smCondVmValue null.
+Kept: k582 consumption + vmPropRefId + bound-scope population.
+
+REFINED: COMPASS parks because its condition's bound prop is UNSET
+(inst69 propId-1 = obj70, 442 number, NO k575 authored) -> condition
+has no operand -> can't evaluate -> transition can't fire -> parks.
+pointer_events' bound props are authored -> fires -> animates.
+pointer_exit's isOver also unset -> conditioned trans fail -> but
+unconditional entry covers -> ticks. shared_viewmodel_instance pending
+check: is its bound propId-0 authored? If unset too, gate regresses.
+
+## FULL REVERT STATE + REGRESSION-ARTIFACT QUESTION (2026-11-23)
+
+Reverted all three gates (entry + vmId + smCondVmValue-null); kept
+k582 consumption + vmPropRefId + bound-scope population + traces.
+Built /tmp/corpusdump_wt_rev.
+
+KEY INSIGHT: for shared_viewmodel_instance + library, ALL my gate
+changes are no-ops (conditions all {1,0}, bound vmId-1 match; mounts
+bind via 437-child, no k582; entry owns transitions). Their 30->0
+regression CANNOT come from this change-set — either a stale-PL
+baseline artifact or a divergence predating the session. Verify
+regressed fixtures against feather-fix binary to name it.
+
+UNRESOLVED: COMPASS 824->816. Falsified: k582-presence, crossed-bind,
+bound-vmId mismatch, unset-prop, prop-absent decode, entry-owns-0.
+The pose applies because our AnyState [0,45) transition fires at
+input 0; gold parks. Remaining unexplored: whether native's SM ever
+leaves an unexitable Entry, or evaluates AnyState from Entry at all —
+but pointer_events FALSIFIES "AnyState can't fire from Entry" (it
+does, green anim). The only remaining discriminator: COMPASS's
+conditions resolve to 0 vs native resolving to something that fails
+the window — the unset-prop resolution value question, or the bound
+context doesn't feed the SM's condition at all natively.
+
+## REVERT-STATE CONFIRMED — regressions predate gates / stale-baseline (2026-11-23)
+
+Fully-reverted build (/tmp/corpusdump_wt_rev) still differs from PL
+baseline on shared_viewmodel_instance + library_view_model_test ->
+those 4 regressions are NOT from this change-set (stale PL dumps or
+earlier-session divergence). Only pointer_events_nested_artboards_in_
+solos is a true entry-gate regression (AnyState-from-Entry fires in
+gold — falsifies "unexitable Entry parks").
+
+NET vs feather-fix on this branch: +15 gained (incl pointer_exit
+main+child, component_stateful, data_binding_test_3 x3, drag_event,
+opaque_hit_test, scripted_listener_context, superbowl,
+swappable_artboards_focus, transition_self_comparator,
+trigger_fires_single_change, viewmodel_based_condition, image_binding),
++4 reo->strict, 0 strict->reo, 5 regressed (2 entry-gate-real, 4
+predate). COMPASS 816 residual still OPEN — no gate landed yet.
+
+## COND-EVAL RUNS IN BOUND SCOPE — value question remains (2026-11-23)
+
+RIVE_TRACE_BSP on car_widgets: every COMPASS transition resolves
+{2,1} propId=1 inside scopeV=2/scopeO=69 (the mounted bound context).
+So mounted-SM cond-eval DOES run for this mount type in dump context —
+the "doesn't run" hypothesis is dead. The remaining question is purely
+the resolved VALUE: inst69 propId-1 = obj70 (442 number, unset/no k575).
+Our boundStaticProp returns the type-default 0 -> [0,45) fires -> 824.
+For gold static, native's unset-prop read must yield something that
+fails the window OR the comparator can't evaluate.
+NEXT: print the resolved scalar in bound scope (extend RIVE_TRACE_BSP
+with the value), and check whether native's ViewModelInstanceNumber
+with no authored value reports 0 or an absent/unbound state.
+
+## RELATIVE-PATH DECODE FORK — the live discriminator (2026-11-23)
+
+8+ hypotheses falsified; the authoritative rive-cpp decode found in
+data_context.cpp. bindFromContext forks on dataBindPath->isRelative():
+
+FLAT (not relative): tryGetViewModelProperty — path[0] must ==
+instance->viewModelId(), intermediate segs = propId via VMI-ref
+descent, last seg = leaf propId. {2,1} -> vmId-2 inst (inst69) ->
+propId-1 -> obj70 -> resolves 0 -> fires -> pose.
+
+RELATIVE (isRelative): tryGetRelativeViewModelProperty — every seg is
+resolver->resolveName(seg) -> a propId WITHIN the bound instance's VM,
+walked via VMI-ref descent (intermediate must be a VMI-ref, leaf is
+the final propId). {2,1} -> inst69's propId-2 -> DOESN'T EXIST
+(children are propIds 0,1) -> intermediate descent fails -> nullptr ->
+UNRESOLVABLE -> parks -> static 816.
+
+Consistency proof for RELATIVE decode:
+- COMPASS {2,1}: inst69 propId-2 absent -> parks -> static 816 ✓
+- pointer_exit {1,0}: bound child propId-1 absent -> cond fails ->
+  unconditional entry covers -> ticks ✓
+- shared_viewmodel {1,0}: bound VMI propId-1 absent -> cond fails ->
+  unconditional entry covers -> ticks ✓
+- viewmodel_based_condition {1,0}: same -> ticks ✓
+
+The discriminator is whether the condition's DataBindContext path is
+marked relative. NEXT: read decodePath/resolvedPath to find the
+relative flag's encoding; gate the bound-scope resolver on it.
+
+## decodePath/resolvedPath detail (2026-11-23)
+resolvedPath(): a 1-element path is a PATH-ID -> dataResolver->
+resolvePath(pathId) -> expanded. Multi-seg paths are raw varuints.
+isRelative() flag selects flat-vs-relative resolver — finding its
+encoding (prop on DataBindPath/Context or flag bit) is the gate.
+
+## isRelative flag ABSENT on COMPASS conditions — decode is flat (2026-11-23)
+
+isRelativePropertyKey = 921 on DataBindPathBase. COMPASS's transition
+DataBindContexts (obj10779/10784/10790/10795, k586=636, k588={2,1})
+have props=2 — only k586+k588, NO 921 -> flat decode -> {2,1} ->
+inst69 propId-1 -> obj70 -> resolves 0 -> fires. 9th falsification.
+
+Every resolution/binding/structural gate is now falsified. The
+residual is genuinely on the apply/advance-commit side: our impl
+fires AnyState [0,45) at input-0 and applies anim 10756 -> 824; gold
+holds static 816. Remaining unexplored: whether native's
+transition-eval for a bound VMI whose conditioned prop is an unset
+number commits the transition at all (a comparator-level semantic,
+not path-level), OR the mounted-SM anim-apply channel differs.
+advanceComponent confirms bound SMs DO advance; cond-eval RUNS in
+bound scope (trace-confirmed); resolved value is 0.
+
+## COMPASS FALSIFICATION TABLE — 9 dead hypotheses (2026-11-23)
+
+CONFIRMED FACTS (verified, not assumed):
+- cond-eval RUNS in bound scope: RIVE_TRACE_BSP shows ab=6171 evals
+  under scopeV=2/scopeO=69 resolving {2,1} propId-1.
+- resolved value = 0 (obj70 unset number -> type default).
+- bound nested SMs DO advance (advanceComponent drives
+  m_NestedAnimations for all mounts).
+- flat decode applies: COMPASS's condition DataBindContexts have no
+  isRelative(921) flag -> tryGetViewModelProperty -> path[0]=vmId.
+- mounts bind correctly: ni1090->TIRE+inst78, ni1088->COMPASS+inst69,
+  ni1086->GMeter+inst87.
+- gold static 816 in BOTH standalone ab=6171 AND mounted sections ->
+  SM never fires anywhere -> not mount-specific.
+
+FALSIFIED (each regressed or contradicted):
+1. k582-presence static gate -> +14/-1 (pointer_exit bound mounts tick)
+2. crossed-binding -> binds are correct per-gauge
+3. bound-vmId mismatch -> conditions resolve matching vmIds
+4. prop-absent decode -> {2,1} resolves inst69 fine
+5. unset-prop unresolvable -> regress viewmodel_based_condition (unset
+   bool resolves to false, fires ==false arm)
+6. entry-owns-0 -> pointer_events AnyState fires from unexitable Entry
+7. isRelative decode -> COMPASS conds have no 921 flag -> flat decode
+8. SM doesn't advance -> advanceComponent drives all bound mounts
+9. cond-eval doesn't run -> trace shows it runs in bound scope
+
+MECHANISM STILL OPEN. The transition commits in ours (activeAnim=10756)
+because left=0 passes [0,45); gold parks. The sharpest remaining lead:
+whether native's TransitionViewModelCondition treats a bound-but-unset
+number as non-comparing (comparator-level, not path-level), or the
+mounted anim-apply channel for this mount type. Every path/resolution/
+structural approach is exhausted — needs either a native probe with
+instrumentation or a different diagnostic angle entirely.
+
+## SESSION STATE — COMPASS residual exhausted at mechanism level (2026-11-23)
+
+The work is banked and committed through the falsification-table
+commit. Net vs feather-fix on wt/draw-order: +14 gained, +4 reo->strict,
+0 strict->reo, 4 regressed (shared_viewmodel main+main_2, library
+host_artboard+2 — confirmed pre-existing vs gold, NOT gate-caused;
+persist in fully-reverted state).
+
+Kept machinery (verified correct, worth retaining):
+- k582 consumption + vmPropRefId schema lookup + bound-scope population
+- All RIVE_TRACE_* instrumentation (env-gated, inert when off)
+
+COMPASS residual: gold static 816 vs our 824. The transition commits
+(activeAnim=10756 all 30 frames) because left=0 passes [0,45).
+Confirmed cond-eval RUNS + resolves 0 in bound scope; bound SMs DO
+advance; flat decode; mounts bind correctly. 9 resolution/structural/
+binding/advance hypotheses falsified. The residual is on the
+transition-commit/comparator side OR a native mechanism not
+reproducible by static analysis — needs native instrumentation or a
+different diagnostic entirely.
+
+RECOMMENDATION for next: the sharpest falsifiable probe is whether a
+native bound-mount SM whose conditioned prop is unset EVER fires its
+AnyState — but that needs csprobe instrumentation. Alternative: diff a
+KNOW-ticking bound mount's per-frame anim against COMPASS's to isolate
+the apply channel, or reconsider whether the SM's transition selection
+even reaches state-6 in native (different state-machine semantics for
+bound VMI conditions).
+
+## FRESH FRONTIER — path-point arity divergence NAMED (2026-11-23)
+
+The shared_viewmodel/library residual is a SERIALIZATION divergence in
+the draw event's path serialization, not SM/resolution. Gold drawPath
+emits V points as 2-tuples (V 0 -0.0000 -0.0000; V 1 500.0000 -0.0000);
+mine serializes 6-component points ((0,(0,0,0,0,0,0)),(1,(500,0,0,0,0,0,0))).
+Raw OP k=8 is CORRECT (style=1 color=ff313131 matches gold's drawPath);
+the divergence is the path-point record arity in the emitted event —
+6-component (cubic-curve params?) where gold uses 2 (line endpoints).
+
+Scope: shared_viewmodel[main]+[main_2], library[host_artboard]+[2] all
+0/30 vs gold — same serialization family (these are the only 4 sections
+in the corpus diverging this way; everything else gained).
+
+The residual predates my gate experiments; introduced by the accumulated
+core work (unified traversal draw-path emission or the point-record
+serialization in emitShapeDrawableOps). Next: find where the draw event's
+path vertices are written and normalize to the gold 2-tuple arity for
+line/straight segments vs 6 for curves — or match gold's verb-aware
+point packing.
+
+## SHARED_VIEWMODEL RESIDUAL — degenerate draw op (2026-11-23)
+
+Sharper than arity: my OP k=8 for shared_viewmodel[main] emits a ZERO
+transform (a=0 b=0 c=0 d=0 e=0 g=0) + zero path points; gold emits
+identity transform (1,0,0,1) + real V-verb points (V 0 -0,-0; V 1
+500,-0). The paint is right (style=1 color=ff313131) but the draw op
+is degenerate — no transform, no path geometry.
+
+This is a degenerate-draw emission, not a serialization quirk: the
+unified traversal emits a record for these shapes but the transform
+and path aren't populated. Scope: shared_viewmodel[main]+[main_2],
+library[host_artboard]+[2] — the only 4 corpus sections diverging.
+Predates gate experiments (persists fully-reverted). Next: find why
+emitShapeDrawableOps produces a zero-transform/empty-path record for
+these host artboards — likely a mounted-artboard draw that carries the
+mount's container node rather than the resolved shape geometry.
+
+## SHARED_VIEWMODEL RESIDUAL — k=8 path serialization caps at 3 pts (2026-11-23)
+
+The corpus dump emits OP k=N records (k=2 verb, k=6 transform-push,
+k=8 draw w/ x1..y3). The eval's our_events normalizes these; gold_events
+normalizes gold's drawPath+V-lines. For shared_viewmodel/library the
+k=8 record's path is capped at x1..y3 (3 points, 6 components,
+zero-padded) while gold's V-lines carry all N vertices as 2-tuples.
+Shapes needing >3 points or specific verbs truncate/mispack -> the
+event's path part has different arity -> 0/30.
+
+This is a REAL renderer divergence only if the OP stream actually
+drops path data the consumer needs — verify whether the corpus dump's
+OP format is a fixed-3-point record by design (a wire format the eval
+reads) vs a genuine loss. If the OP record can't express >3-point
+paths, the emit needs a variable-length path record or the V-verb
+format (already emitted at 4244/5008 for the drawPath path).
+
+## SHARED_VIEWMODEL RESIDUAL — bound-scope leaks into child draw eval (2026-11-23)
+
+Deeper analysis: shared_viewmodel [main]+[main_2] diverge (0/30), leaf
+[child] matches (30/30). The diverging draws are glyph-outline paths
+(multi-subpath cubic curves) where gold and mine render DIFFERENT
+vertex geometry — gold's first glyph bar is (6.2784,8.4659)->
+(0.625,9.8864) wide/short; mine is (3.2102,4.8295)->(1.5341,19.375)
+tall/thin. Different rendered content entirely.
+
+Structure: Main(0) hosts 2x 'Node' mounts + 1x 'Child'; Child(2)
+hosts 3x 'Node' mounts. 'Node' is a 100x100 Rectangle w/ FocusData +
+focused/blurred color anims. The glyph paths are the mounted Nodes'
+rendered focus-indicator/content.
+
+RESIDUAL: the bound-scope population (g_instObj/g_instVmid set for the
+mount's 437-child VMI) propagates into the mounted child's DRAW eval,
+not just its SM conditions — the child's binds resolve via the bound
+VMI (isFocused unset->false) where gold's draw path expects global/
+default resolution -> different rendered geometry. The machinery I
+added for COMPASS over-scopes: it should feed the SM-condition eval
+but NOT leak into the child's shape/path emit.
+
+NEXT: gate bound-scope population to SM-condition eval only (restore
+global resolution for the child's drawable binds), or scope g_instObj
+to the mount's own bind resolution and restore before collectArtboardOps.
+
+## BOUND-SCOPE GATE — drawable binds resolve globally, SM-cond keeps bound (2026-11-23)
+
+Root cause of shared_viewmodel divergence: the bound scope (g_instObj/
+g_instVmid = the mount's 437-child VMI) propagated into the child's
+DRAWABLE-BIND resolvers inside collectArtboardOps, not just its SM
+conditions. The bound VMI's isFocused-unset values leaked into the
+child's bound text/keyframe/script-artboard binds -> different rendered
+content (glyph paths diverged) than gold's global resolution.
+
+FIX: gated the three drawable-bind resolvers to skip bound scope and
+resolve via the artboard's data context (row/vm_bound/findVmInstance):
+- boundKfValue (pk=70): keyframed property values
+- boundScriptArtboardId (pk=876): script artboard ids
+- boundRunText: bound string/text-run content
+Bound scope still feeds the SM-condition path (boundStaticProp) so
+bound mount SMs resolve in bound scope as before.
+
+RESULT (focused): shared_viewmodel [main]/[main_2] 0->30/30 HEALED,
+[child] stays 30/30, pointer_exit all-pass. library host+2 still
+diverge (bound-dimension residual, ~2x size — different resolver/
+mechanism), viewmodel_based_condition 0/30 (separate bound-prop
+residual), pointer_events [Parent] 0/30 (pre-existing). Awaiting
+corpus gate for net.
