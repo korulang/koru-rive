@@ -1669,13 +1669,17 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     if (std.posix.getenv("RIVE_TRACE_BONE") != null and o.slot == 16) {
         std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o.slot, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o.slot, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
     }
-    const rot = if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
-    const sx = if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
-    const sy = if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
+    // A VM-bound transform prop resolves through boundStaticProp (the bind
+    // applies post-apply — csv2's mounted star rotates because its
+    // Node.rotation binds to the mounted VMI's keyframed 'rotation' value).
+    const oi: usize = @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
+    const rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
+    const sx = if (boundStaticProp(r, oi, 16, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
+    const sy = if (boundStaticProp(r, oi, 17, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
     const kx: u16 = if (o.type_key == 41) 90 else 13;
     const ky: u16 = if (o.type_key == 41) 91 else 14;
-    const x = if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
-    const y = if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
+    const x = if (boundStaticProp(r, oi, kx, frame)) |bv| bv else if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
+    const y = if (boundStaticProp(r, oi, ky, frame)) |bv| bv else if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
     const c = @cos(rot);
     const s = @sin(rot);
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
@@ -6884,7 +6888,14 @@ fn boundRunText(r: *const Riv, targetIdx: usize, alloc: std.mem.Allocator) ?[]co
                 // via the data context, not the mount's bound scope.
                 var instIdx: usize = 0;
                 var haveInst = false;
-                {
+                if (g_instObj >= 0 and g_instVmid == @as(i64, @intCast(vmId))) {
+                    // Mounted-component scope: the NestedArtboard's bound VMI
+                    // (ginstO) resolves the component's binds — csv2's
+                    // Component label renders its mounted 'Star', not the
+                    // artboard's standalone instance-0.
+                    instIdx = @intCast(g_instObj);
+                    haveInst = true;
+                } else {
                     var wantOrd: i64 = -1;
                     if (g_rowInstOrd >= 0) {
                         if (g_rowVmid == @as(i64, @intCast(vmId))) wantOrd = g_rowInstOrd;
