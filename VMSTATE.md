@@ -132,3 +132,80 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - Full-pass count: 129 now vs 60 baseline (mechanism fixes gained; 8-fixture targeted set all 30/30).
 - RESIDUAL (named, not hidden): 116 partial-pass fixtures with mechanism census hits were NOT old-dump-diffed — most are known-failing cluster/complex features, but a fixture that was full-pass→partial via autoplay/fail-closed can't be excluded without old dumps for all. Recommend follow-up old-dump sweep of the 116 if seat wants airtight certification.
 - coin bone13 VM-bind falsifier QUEUED next (obj24 prop91→-0.25 check, then bone transform bound coverage).
+
+## UPDATE 20 (coin bone13 falsifier — partial)
+- Property key map CONFIRMED: RootBone.y=91 (root_bone_base.hpp:18), TransformComponent.rotation=15, Node.x=13/y=14, scaleX=16/scaleY=17, Joystick.y=300.
+- coin has EXACTLY 2 DataBindContexts: obj22 (propertyKey=15=rotation, srcPathIds{0,1}, converterId=0) and obj84 (propertyKey=300=Joystick.y, srcPathIds{0,0}, converterId=2). NEITHER binds bone y=91 directly.
+- obj24 = RootBone (Bone.length=89, parent obj23 Node). bone13 = obj24 presumably.
+- OPEN: -0.25 source not yet located — candidates: (a) anim-track keyframe on bone y=91 sampled at f0 (keyframe arc, not databind); (b) rotation bind obj22 feeding parent transform that composes into bone world-y; (c) a 446 bindable I haven't found (grep only showed 447s — bindables may be other type keys). Next: check coin's LinearAnimation keyframes targeting prop91, and whether obj22's rotation bind is on a bone ancestor.
+- boundStaticProp 446/447-adjacency + boneWorldMat static localMat remain the suspected gaps per t5n.
+
+## UPDATE 21 (coin bone13 = ANIM TRACK on skinned bone + FULL SKINNING SPEC)
+- FALSIFIER RESOLVED: NOT a databind. LinearAnimation 'Vertical' (obj93) → KeyedObject objectId=16 → KeyedProperty prop91 (RootBone.y): keyframes f0=0.5, f60=-16. prop17 (scaleY): f0=1.0, f60=0.0922. boneId=16 in Tendons = the animated bone. -0.25 = ref bone world-y at advance(0) (keyed local + parent composition).
+- ROOT GAP: our runtime has ZERO bone-skinning. Skin(43)/Tendon(44)/CubicWeight(46) props NAMED but never read — vertices emit REST pose. Affects bad_skin(39), bullet_man(147), coin(14), zombie_skins(121) CubicWeights — 4 fixtures.
+- REF MATH (skin.cpp/vertex.cpp/weight.cpp/cubic_vertex.cpp):
+  * Skin::deform → per-tendon boneTransform[i] = tendon->bone()->worldTransform() * tendon->inverseBind() (6 floats Mat2D); buffer[0]=identity.
+  * tendon->bone() via Tendon.boneId(95); tendon->inverseBind() = Tendon props 96-101 (xx,yx,xy,yy,tx,ty).
+  * Skin world = Skin(43) props 104-109 (xx,yy,tx,ty) + its own transform chain.
+  * Vertex::deform: Weight::deform(bindPos, indices, weights, skinWorld, boneTransforms).
+  * Weight::deform: 4 slots, byte i of values(u32,prop102)/weights & indices(u32,prop103); weight=byte/255, boneIdx=byte; sum boneTransform[boneIdx*6..+6]*w → blended Mat2D; result = blended × (skinWorld × bindPos).
+  * CubicVertex: also deforms inPoint/outPoint via CubicWeight inValues(110)/inIndices(111)/outValues(112)/outIndices(113) + base values(102)/indices(103) for pos.
+  * Vertex→Weight link: CubicWeight parent_obj = vertex object. Vertex→Skin: via PointsPath skin() (TBD resolution).
+- bone worldTransform must be ANIMATED (localMatA path) — this is why prop91/17 keyframes matter.
+
+## UPDATE 22 (skinning impl landed, debugging transform space)
+- Implemented 2D bone skinning in index.kz (~150 lines after matMul): matInvert, boneWorldMat (localMatA up parent_obj chain, EXCLUDES artboard type-1 x/y=scene placement), slotToIndex (boneId/objectId==slot), skinBindMat (Skin props 104-109→Mat2 {p104,p106,p105,p107,p108,p109}), tendonInvBind (Tendon props 96-101 bind→matInvert; bind={p96,p98,p97,p99,p100,p101}), skinBoneTransforms ([identity]+per-tendon boneWorld×invBind), weightDeformPoint (4 slots, byte-packed values/indices u32, /255 weights), deformSkinnedVert (pos via 102/103, in via 110/111, out via 112/113), pathSkin (Skin type43 parent_obj==pathIdx).
+- Hooked into collectShapePaths type-16 branch: pathSkin detect → deformSkinnedVert per vertex child, fallback fileVert.
+- BUG FOUND+FIXED: boneWorldMat included artboard Node.x=2332/y=1047 → bt.tx=2316 explosion. Artboard transform is scene placement NOT applied to children world → excluded type-1 from chain. Rebuilding+retesting coin.
+- coin still 0/30 pre-fix; skinning IS reached (4332 diff lines vs old). Other fileVert call sites (2409,5229,7744,8027) may need same treatment later.
+
+## UPDATE 23 (skinning transforms sane, space mismatch remains)
+- Artboard-exclusion FIX worked: bt now tx=-15.5 ty=-17.4/11.6 (was 2316). bone16 scaleY=0.546 (keyframed deform active). coin still 0/30 but verts now in plausible range.
+- SPACE MISMATCH: golden verts centered ~(0,0) r~21; ours centered ~(46,56) r~45 — offset+~2x scale. Deformed pos = blended×(skinBind×bindPos) lands in bone-world space; pathSpaceMat(cm) then applies path→shape ancestors → DOUBLE-APPLIES shared ancestors (bones+path share shape→artboard chain). For skinned paths ref pathTransform=identity; need to determine correct residual transform (likely cm should be identity or shape-only, not full ancestor chain).
+- NEXT: check ref mesh/points_path render — does shape worldTransform apply on top of deformed verts? Likely deformed verts are already in drawable space → skip cm or reduce to shape-local.
+
+## UPDATE 24 (skinning ~90% — X exact, Y residual = bone scaleY/y keyframe bug)
+- invPathWorld fix: deformed verts now path-local. X coords match golden EXACTLY (11.7559, 21.2859, 21.2860). Y close but compressed: golden y range -21.29..20.57 (~42), ours -11.73..20.68 (~32) — vertical scale too small.
+- ROOT of Y residual = the predicted "bone16 keyframed-scaleY f0 bug": boneTransform yy=0.546 but prop17 scaleY keyframe f0=1.0 (f60=0.0922). Our keyframedValue(slot16,17,f0) likely returning wrong value OR bone's static scaleY composing wrong. prop91 y keyframe f0=0.5 also suspect.
+- This IS the coin bone13 y(91) residual — skinning pipeline correct, animated bone props mis-sampled.
+- NEXT: verify keyframedValue(16,17,0) and (16,91,0) return 1.0/0.5; check animOwnerOf scoping for bone slot16 (animation obj93 'Vertical' may not be the active owner at f0, or owner resolution picks wrong anim).
+
+## UPDATE 25 (skinning X-exact; Y residual isolated to bone animated props)
+- coin verts now path-local, X exact vs golden. Y compressed (range 32 vs 42). bt.yy=0.546 — need to determine if that's ancestor-scale (correct) or mis-sampled keyframed scaleY.
+- OPEN: does hasKeyframed/keyframedValue resolve bone slot16 prop17/91? RIVE_TRACE_KFC grep empty — trace may key on different slot or animOwnerOf rejects 'Vertical' anim at f0. objectId=16==slot16 assumed; verify.
+- bone obj27 RootBone props: length=32.78, y(91)=0.5 static shown but keyframed 0.5→-16.
+
+## UPDATE 26 (GOLDEN STATIC — autoplay-off CORRECT; skinning must reproduce bind pose)
+- VERIFIED: golden coin identical all 30 frames (V4=11.7559,-21.2859 every frame). 'Vertical' standalone LinearAnimation does NOT play in ref — SM has only Entry/Any/Exit states, no AnimationState. autoplay-off was RIGHT.
+- dump.cpp harness: only sm->advanceAndApply + inst->advance — no standalone anim playback. Confirms.
+- CONSEQUENCE: skinning at bind pose must reproduce bind verts EXACTLY (inverse-bind makes deform=identity). My Y-compression = transform composition bug, NOT animation. boneWorldMat static transform or invPathWorld wrong.
+- bt.yy=0.546 at "bind" — boneWorld×invBind should be ~identity if bone at bind. 0.546≠1 → boneWorldMat includes wrong ancestors OR tendonInvBind bind matrix incomplete (tendon obj39 only authored tx/ty, xx/yy default 1 → invBind=pure translation, may not match bone's real bind world which has ancestor scale).
+- DEBUG NEXT: compute boneWorldMat(obj27) static vs tendon bind — is boneWorld×invBind≈identity? If not, boneWorldMat ancestor chain wrong (which ancestors? obj23,21 nodes + ?). The -15.5 tx suggests partial cancellation.
+
+## UPDATE 27 (bind-pose identity broken — keyframe sampling suspect)
+- bone obj27 ancestors: obj23 Node(y=-0)→obj21 Node(x=46,y=45.4)→artboard(excl). No ancestor scale → boneWorld.yy should=bone's own scaleY. bt.yy=0.546 means bone scaleY evaluating to 0.546 at f0 (should be 1.0 static OR keyframe f0=1.0).
+- HYPOTHESIS: keyframedValue(slot16,17,0) returns 0.546 not 1.0 — either keyframe track found but samples wrong (frame units/time), OR hasKeyframed true but owner-gate (kfOwnerOk) not applied in localMatA path so inactive-anim track still samples.
+- localMatA uses hasKeyframed+keyframedValue directly — does keyframedValue internally check kfOwnerOk? If NOT, inactive animation keyframes leak into bone transform → deform≠bind.
+- NEXT: probe keyframedValue(16,17,0)/(16,91,0); check if kfOwnerOk gates keyframedValue or only SM-condition paths.
+
+## UPDATE 28 (0.546 = keyframe@frame30 midpoint — track IS live, frame/time wrong)
+- bt.yy=0.546 decodes EXACTLY: scaleY keyframe f0=1.0,f60=0.0922, t=0.5→frame30. So keyframed track IS being sampled (kfOwnerOk passing → 'Vertical' considered active during deform) AND frame≈30 not 0.
+- Two bugs possible: (a) 'Vertical' wrongly active (SM winners=[] said none — but deform-time g_activeAnim may differ), (b) frame/time unit mismatch — keyframes f0/f60 sampled at wrong t.
+- hasKeyframed(3337)+keyframedValue(3577) both gate kfOwnerOk. If owner gate passes, 'Vertical' is in active set during boneWorldMat.
+- NEXT: trace g_activeAnim/g_activeAnims + keyframedValue(16,17,frame) at deform time; check frame units (keyframe frames 0/60 vs our frame 0-29 or seconds).
+
+## UPDATE 29 (skinning ~99% — residual = bone13(slot24) y=-0.25, uniform ~0.116 Y offset)
+- FIXED joystick scrub bug: computeScrubOverrides used keyframedValue(300/299) returning 0 for untracked props → axis=0 → scrubT=30 → scaleY 0.546. Now propFAnim reads authored prop300=-1 → scrubT=0 → bind pose. kv17=1.0 correct.
+- Verts now near-exact: first curve IDENTICAL to golden. Remaining: uniform ~0.116 Y offset (ours -0.3199 vs golden -0.4363; 11.436 vs 11.320; 20.683 vs 20.566).
+- Residual = bone13 (slot13, obj24) y=-0.25 per fleet-board — SECOND skinned bone (boneId=13→obj24). Both bones deform verts via separate tendons/weights. Our bone13 transform slightly off.
+- obj24 RootBone: only Bone.length=32.78 authored (props=2: parentId,length) — NO y/rot/scale props → all defaults. y(91) absent→0. Ref writes -0.25 via DataBind/track.
+- obj22 DataBindContext binds propKey=15(rotation) sourcePath{0,1} converter0 — rotation bind, but fleet says it produces y=-0.25 on bone13? OR separate mechanism.
+- NEXT: trace slot13 boneWorldMat/localMatA — what does prop91/15 evaluate to; is there a keyframe or bind producing -0.25.
+
+## UPDATE 30 (coin residual = bone13 CONSTRAINT-driven transform, not databind)
+- bone13=obj24 RootBone(slot13): NO transform props (all defaults). Driven by CONSTRAINTS: obj25 TranslationConstraint(strength=-0.5, targetId=16=bone16) + obj26 ScaleConstraint. These compute bone13 world from bone16 → produces y=-0.25.
+- Our boneWorldMat uses localMatA (static+keyframe only) — NO constraint eval → bone13=identity → ~0.116 uniform Y offset in verts.
+- constrainedWorld() exists (handles TransformConstraint83+FollowPath165) but NOT TranslationConstraint87/ScaleConstraint88, and boneWorldMat doesn't call it anyway.
+- TranslationConstraint math (ref translation_constraint.cpp): translationB from targetWorld.translation, copy/offset/destSpace/minmax branches, strength blend. Complex (~100 lines) + ScaleConstraint similar.
+- STATUS: skinning pipeline CORRECT (X exact, verts near-golden). Remaining coin gap = bone constraint eval — separate subsystem, deferred as named residual. Joystick scrub fix (propFAnim) is a real correctness win.
+- NEXT: verify skinning helps bad_skin/bullet_man/zombie_skins + no regression on 8 mechanism fixtures → commit → report. Bone TranslationConstraint/ScaleConstraint = follow-up arc.

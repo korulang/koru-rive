@@ -1498,6 +1498,145 @@ fn matMul(a: Mat2, b: Mat2) Mat2 {
     };
 }
 
+fn matInvert(m: Mat2) Mat2 {
+    const det = m[0] * m[3] - m[2] * m[1];
+    if (det == 0) return matIdent();
+    const id = 1.0 / det;
+    const a = m[3] * id;
+    const b = -m[1] * id;
+    const c = -m[2] * id;
+    const d = m[0] * id;
+    return .{ a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5]) };
+}
+
+// ---- 2D bone skinning (Skin/Tendon/CubicWeight) ----
+// Ref: Skin::deform -> per-tendon boneTransform = bone.world * tendon.inverseBind;
+// Weight::deform blends 4 weighted bone slots then applies skinBind * bindPos.
+// Mat2 layout matches rive Mat2D buffer order exactly.
+
+fn boneWorldMat(r: *const Riv, boneIdx: usize, frame: i64) Mat2 {
+    var world = localMatA(r, &r.objects[boneIdx], frame);
+    var p = r.objects[boneIdx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &r.objects[@intCast(p)];
+        // Artboard(1) x/y is scene placement, not applied to children world.
+        if (isNodeType(po.type_key) and po.type_key != 1) world = matMul(localMatA(r, po, frame), world);
+        p = po.parent_obj;
+    }
+    return world;
+}
+
+fn slotToIndex(r: *const Riv, slot: i64, nearIdx: usize) ?usize {
+    // boneId/objectId == object slot. Scan the artboard containing nearIdx.
+    var artStart: usize = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 1) artStart = i;
+        if (i >= nearIdx) break;
+    }
+    var i = artStart;
+    while (i < r.objects.len) : (i += 1) {
+        const o = &r.objects[i];
+        if (o.type_key == 1 and i != artStart) break;
+        if (o.slot == slot) return i;
+    }
+    return null;
+}
+
+fn skinBindMat(skin: *const RivObj) Mat2 {
+    return .{
+        propF(skin.props, 104, 1), // xx -> m0
+        propF(skin.props, 106, 0), // xy -> m1
+        propF(skin.props, 105, 0), // yx -> m2
+        propF(skin.props, 107, 1), // yy -> m3
+        propF(skin.props, 108, 0), // tx -> m4
+        propF(skin.props, 109, 0), // ty -> m5
+    };
+}
+
+fn tendonInvBind(t: *const RivObj) Mat2 {
+    const bind: Mat2 = .{
+        propF(t.props, 96, 1),  // xx -> m0
+        propF(t.props, 98, 0),  // xy -> m1
+        propF(t.props, 97, 0),  // yx -> m2
+        propF(t.props, 99, 1),  // yy -> m3
+        propF(t.props, 100, 0), // tx -> m4
+        propF(t.props, 101, 0), // ty -> m5
+    };
+    return matInvert(bind);
+}
+
+// boneTransforms buffer: [identity(6)] + per-tendon (boneWorld*invBind)(6).
+fn skinBoneTransforms(r: *const Riv, skinIdx: usize, frame: i64, alloc: std.mem.Allocator) ?[]f32 {
+    var buf = std.ArrayList(f32).empty;
+    defer buf.deinit(alloc);
+    buf.appendSlice(alloc, &[_]f32{ 1, 0, 0, 1, 0, 0 }) catch return null;
+    for (r.objects, 0..) |*t, ti| {
+        if (t.type_key != 44 or t.parent_obj != @as(i64, @intCast(skinIdx))) continue;
+        const boneId = propU(t.props, 95, -1);
+        const boneIdx = slotToIndex(r, boneId, skinIdx) orelse continue;
+        const bt = matMul(boneWorldMat(r, boneIdx, frame), tendonInvBind(t));
+        if (std.posix.getenv("RIVE_TRACE_SKIN") != null) std.debug.print("skinbt tendon boneId={d} boneIdx={d} bt={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ boneId, boneIdx, bt[0], bt[1], bt[2], bt[3], bt[4], bt[5] });
+        buf.appendSlice(alloc, &bt) catch return null;
+        _ = ti;
+    }
+    return buf.toOwnedSlice(alloc) catch null;
+}
+
+fn weightDeformPoint(bt: []const f32, skinBind: Mat2, px: f32, py: f32, indices: u32, values: u32) V2 {
+    var m: Mat2 = .{ 0, 0, 0, 0, 0, 0 };
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        const w = @as(f32, @floatFromInt((values >> @intCast(i * 8)) & 0xFF)) / 255.0;
+        if (w == 0.0) continue;
+        const bi = @as(usize, @intCast((indices >> @intCast(i * 8)) & 0xFF)) * 6;
+        if (bi + 6 > bt.len) continue;
+        var k: usize = 0;
+        while (k < 6) : (k += 1) m[k] += bt[bi + k] * w;
+    }
+    const sp = matApply(skinBind, .{ .x = px, .y = py });
+    return matApply(m, sp);
+}
+
+// Deform one skinned vertex's PV (pos/in_p/out_p) via its CubicWeight child.
+fn deformSkinnedVert(r: *const Riv, vertIdx: usize, bt: []const f32, skinBind: Mat2, frame: i64) ?PV {
+    const v = &r.objects[vertIdx];
+    var weightIdx: ?usize = null;
+    for (r.objects, 0..) |*w, wi| {
+        if (w.type_key == 46 and w.parent_obj == @as(i64, @intCast(vertIdx))) { weightIdx = wi; break; }
+    }
+    const wi = weightIdx orelse return null;
+    const cw = &r.objects[wi];
+    const pos = vertPosA(r, v, frame);
+    const ip = vertInA(r, v, frame);
+    const op = vertOutA(r, v, frame);
+    const dpos = weightDeformPoint(bt, skinBind, pos.x, pos.y, @intCast(propU(cw.props, 103, 1)), @intCast(propU(cw.props, 102, 255)));
+    var din = ip;
+    var dout = op;
+    if (isCubicType(v.type_key)) {
+        din = weightDeformPoint(bt, skinBind, ip.x, ip.y, @intCast(propU(cw.props, 111, 1)), @intCast(propU(cw.props, 110, 255)));
+        dout = weightDeformPoint(bt, skinBind, op.x, op.y, @intCast(propU(cw.props, 113, 1)), @intCast(propU(cw.props, 112, 255)));
+    }
+    return .{
+        .is_cubic = isCubicType(v.type_key),
+        .pos = dpos,
+        .in_p = din,
+        .out_p = dout,
+        .radius = propFAnim(r, v, 26, 0, frame),
+    };
+}
+
+// If PointsPath nodeIdx has a Skin child, return its bind matrix + bone buffer.
+fn pathSkin(r: *const Riv, pathIdx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { bind: Mat2, bt: []f32 } {
+    for (r.objects, 0..) |*s, si| {
+        if (s.type_key == 43 and s.parent_obj == @as(i64, @intCast(pathIdx))) {
+            const bt = skinBoneTransforms(r, si, frame, alloc) orelse return null;
+            return .{ .bind = skinBindMat(s), .bt = bt };
+        }
+    }
+    return null;
+}
+
 fn localMat(o: *const RivObj) Mat2 {
     const rot = propF(o.props, 15, 0);      // TransformComponent.rotation (rad)
     const sx = propF(o.props, 16, 1);       // scaleX
@@ -1513,6 +1652,9 @@ fn localMat(o: *const RivObj) Mat2 {
 }
 fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     if (frame < 0) return localMat(o);
+    if (std.posix.getenv("RIVE_TRACE_BONE") != null and o.slot == 16) {
+        std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o.slot, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o.slot, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
+    }
     const rot = if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
     const sx = if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
     const sy = if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
@@ -1562,9 +1704,23 @@ fn collectShapePaths(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64,
         pathVs.append(alloc, fileVert(r, o, if (frame >= 0) frame else -1)) catch {};
         contributed = true;
     } else if (o.type_key == 16) {
-        for (r.objects) |*gv| {
+        const skin = pathSkin(r, nodeIdx, frame, alloc);
+        defer if (skin) |s| alloc.free(s.bt);
+        // Deformed verts land in bone/artboard space; pull back to path-local
+        // so pathSpaceMat + the drawable transform reproduce ref's local verts.
+        const invPathWorld = if (skin != null) matInvert(boneWorldMat(r, nodeIdx, frame)) else matIdent();
+        for (r.objects, 0..) |*gv, gi| {
             if (gv.parent_obj == @as(i64, @intCast(nodeIdx)) and isVertexType(gv.type_key)) {
-                pathVs.append(alloc, fileVert(r, gv, if (frame >= 0) frame else -1)) catch {};
+                const fr = if (frame >= 0) frame else -1;
+                if (skin) |s| {
+                    if (deformSkinnedVert(r, gi, s.bt, s.bind, fr)) |pv0| {
+                        var pv = pv0;
+                        xformPV(invPathWorld, &pv);
+                        pathVs.append(alloc, pv) catch {};
+                        continue;
+                    }
+                }
+                pathVs.append(alloc, fileVert(r, gv, fr)) catch {};
             }
         }
         closed.* = if (propByKey(o.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
@@ -7911,13 +8067,16 @@ fn computeScrubOverrides(r: *const Riv, abIdx: i64, frame: i64) void {
     }
     const dbg = std.posix.getenv("RIVE_TRACE_SCRUB") != null;
     if (dbg) std.debug.print("scrubscan ab={d} anims={d}\n", .{ abIdx, anims.items.len });
-    for (r.objects, 0..) |jo, ji| {
+    for (r.objects, 0..) |*jo, ji| {
         if (jo.type_key != 148) continue;
         if (owningArtboard(r, ji) != abIdx) continue;
         if (dbg) std.debug.print("  joy ji={d} slot={d}\n", .{ ji, jo.slot });
         const flags = propU(jo.props, 312, 0);
-        var y = keyframedValue(r, jo.slot, 300, frame);
-        var x = keyframedValue(r, jo.slot, 299, frame);
+        // Joystick x/y are component property values (authored/bound/keyframed),
+        // not raw keyframe lookups — prop300=-1 authored gives scrubT=0 (bind
+        // pose). keyframedValue alone returns 0 for untracked props → mid-anim.
+        var y = propFAnim(r, jo, 300, 0, frame);
+        var x = propFAnim(r, jo, 299, 0, frame);
         // Pointer-driven path (INPUT_STACK.md slice 3): a joystick with
         // handleSourceId(313) reads the handle position — which the SM
         // listener aligns to the pointer — through inverseWorld +
