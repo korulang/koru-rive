@@ -88,13 +88,16 @@ from `/tmp/redump_trunc.log`):
   eval-speed work, not truncation artifacts.
 
 **Real underdraw (complete dumps):**
-- `data_binding_test` -2260 → **concentrates in `artboard-5`**
-  (fr0: ours 72 vs golden 142, other 4 abs exact). Stream diff
-  PROVES per-instance halving, not row-skipping: golden = ours'
-  identical 72 (70× `ffffffff` style=1 + 2 accents) **plus 70×
-  `ff040404` style=0** — every bound row emits a second paint
-  pass we never emit → `rive-databound-second-paint` (per-drawable
-  second paint not emitted on bound instances)
+- `data_binding_test` -2260 → **PORTED at fr0**: concentrated in
+  `artboard-5` (ours 72 vs golden 142, other 4 abs exact). Stream
+  diff proved the missing 70 were all `ff040404` style=0 strokes —
+  type-24 paints parented as **children of the row's
+  ForegroundLayoutDrawable (513)**, while the FLD paint scan only
+  looked at siblings. Fix: FLD pass now enumerates paint children
+  too and emits per-paint (style/thick/join/cap from the stroke) →
+  **ab=381 now 142/142 k8 exact**. `rive-databound-second-paint`
+  → fixed at frame-0 grain; full-frame verdict pending corpus
+  re-dump at this pin.
 - `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
 - `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
   dump** — probes show the op skeleton emits (save/transform/clip
