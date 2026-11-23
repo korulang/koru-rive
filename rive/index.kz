@@ -10,6 +10,7 @@
 
 const std = @import("std");
 
+
 const TypeKeyEntry = struct { key: u64, name: [:0]const u8 };
 const PropEntry = struct { key: u16, field: i8, name: [:0]const u8 };
 
@@ -4106,7 +4107,7 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
         // every Pie Chart label at the path start (atPercentage(0)).
         const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
         const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse continue;
-        defer { alloc.free(streams.verbs); alloc.free(streams.pts); }
+        defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
         var wpts = std.ArrayList(V2).empty;
         defer wpts.deinit(alloc);
         for (streams.pts) |p| wpts.append(alloc, matApply(tgtWorld, p)) catch {};
@@ -4408,14 +4409,15 @@ fn artboardContentBounds(r: *const Riv, abIdx: usize) ArtboardSize {
         if (t.type_key != 134) continue;
         if (owningArtboard(r, ti) != abIdx) continue;
         // TextValueRun child -> text + styleId
-        var text: []const u8 = ""; var styleId: i64 = -1;
+        var text: []const u8 = ""; var styleId: i64 = -1; var textOwned = false;
+        defer if (textOwned) std.heap.page_allocator.free(text);
         for (r.objects, 0..) |run, ri| {
             if (run.type_key == 135 and run.parent_obj == @as(i64, @intCast(ti))) {
                 for (run.props) |p| {
                     if (p.key == 268 and p.value == .bytes) text = p.value.bytes;
                     if (p.key == 272) styleId = switch (p.value) { .uint => |u| @intCast(u), else => -1 };
                 }
-                if (boundRunText(r, ri, std.heap.page_allocator)) |bt| text = bt;
+                if (boundRunText(r, ri, std.heap.page_allocator)) |bt| { text = bt; textOwned = true; }
             }
         }
         var fontSize: f32 = 0; var styleIdx2: usize = 0;
@@ -4519,7 +4521,8 @@ fn measureTextSize(r: *const Riv, ti: usize) struct { w: f32, h: f32 } {
     const ascU: f32 = if (hh) |h| @floatFromInt(beS16(font, @as(usize, @intCast(h.off)) + 4)) else 0;
     const descU: f32 = if (hh) |h| @floatFromInt(beS16(font, @as(usize, @intCast(h.off)) + 6)) else 0;
     const gapU: f32 = if (hh) |h| @floatFromInt(beS16(font, @as(usize, @intCast(h.off)) + 8)) else 0;
-    var text: []const u8 = ""; var styleId: i64 = -1; var runIdx: usize = 0; var haveRun = false;
+    var text: []const u8 = ""; var styleId: i64 = -1; var runIdx: usize = 0; var haveRun = false; var textOwned = false;
+    defer if (textOwned) std.heap.page_allocator.free(text);
     for (r.objects, 0..) |run, ri| {
         if (run.type_key == 135 and run.parent_obj == @as(i64, @intCast(ti))) {
             runIdx = ri; haveRun = true;
@@ -4530,7 +4533,7 @@ fn measureTextSize(r: *const Riv, ti: usize) struct { w: f32, h: f32 } {
         }
     }
     if (haveRun) {
-        if (boundRunText(r, runIdx, std.heap.page_allocator)) |bt| text = bt;
+        if (boundRunText(r, runIdx, std.heap.page_allocator)) |bt| { text = bt; textOwned = true; }
     }
     var fontSize: f32 = 0;
     for (r.objects, 0..) |st, sti| {
@@ -5169,7 +5172,7 @@ fn emitOps(r: *Riv, frame: i64, abIdx: usize, scoped: bool, rows: bool, scaffold
             if (owningArtboard(r, li) != abIdx) continue;
             if (listHostCollapsed(r, li, frame)) continue;
             const items = listRowItems(r, li, alloc);
-            defer alloc.free(items);
+            defer if (items.len > 0) alloc.free(items);
             var rowIdx: usize = 0;
             for (items) |row| {
                 if (row.vmId < 0) continue;
@@ -5304,14 +5307,14 @@ const GlyfPt = struct { x: i32, y: i32, on: bool };
 
 fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.Allocator) []GlyfPt {
     var out = std.ArrayList(GlyfPt).empty;
-    const hd = sfntFind(b, tag4("head")) orelse return out.items;
+    const hd = sfntFind(b, tag4("head")) orelse return out.toOwnedSlice(alloc) catch out.items;
     const shortFmt = be16(b, hd.off + 50) == 0;
     const go = locaOff(b, gid, shortFmt);
     const gn = locaOff(b, gid + 1, shortFmt);
-    const gl = sfntFind(b, tag4("glyf")) orelse return out.items;
+    const gl = sfntFind(b, tag4("glyf")) orelse return out.toOwnedSlice(alloc) catch out.items;
     const g0: usize = @intCast(gl.off + go);
     const g1: usize = @intCast(gl.off + gn);
-    if (g1 <= g0 or g0 + 10 > b.len) return out.items;
+    if (g1 <= g0 or g0 + 10 > b.len) return out.toOwnedSlice(alloc) catch out.items;
     // numberOfContours is i16 — read as signed
     const ncs: i32 = @as(i16, @bitCast(@as(u16, @intCast(be16(b, g0)))));
     if (ncs < 0) {
@@ -5337,10 +5340,11 @@ fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.
                 out.append(alloc, .{ .x = @as(i32, @intFromFloat(@as(f32, @floatFromInt(pt.x)) * sx)) + dx, .y = @as(i32, @intFromFloat(@as(f32, @floatFromInt(pt.y)) * sy)) + dy, .on = pt.on }) catch {};
             }
             for (cends.items) |ce| ends.append(alloc, @intCast(base + @as(usize, ce))) catch {};
+            if (cpts.len > 0) alloc.free(cpts);
             cends.deinit(alloc);
             if (flags & 32 == 0) break; // !MORE_COMPONENTS
         }
-        return out.items;
+        return out.toOwnedSlice(alloc) catch out.items;
     }
     var ei: usize = 0;
     while (ei < @as(usize, @intCast(ncs))) : (ei += 1) {
@@ -5390,7 +5394,7 @@ fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.
     for (xs.items, ys.items, flags.items) |px, py, f| {
         out.append(alloc, .{ .x = px, .y = py, .on = f & 1 != 0 }) catch {};
     }
-    return out.items;
+    return out.toOwnedSlice(alloc) catch out.items;
 }
 
 
@@ -6061,7 +6065,7 @@ fn listRowItems(r: *const Riv, loIdx: usize, alloc: std.mem.Allocator) []ListRow
                 .instOrd = @intCast(propU(r.objects[j].props, 550, -1)),
             }) catch break;
         }
-        return rows.items;
+        return rows.toOwnedSlice(alloc) catch rows.items;
     }
     // Synthetic path: NumberToList converter turns the bound number
     // into N rows on the converter's viewModelId (cl2: ItemCount=12 ->
@@ -6078,7 +6082,7 @@ fn listRowItems(r: *const Riv, loIdx: usize, alloc: std.mem.Allocator) []ListRow
         while (i < count) : (i += 1) {
             rows.append(alloc, .{ .vmId = rowVm, .instOrd = 0 }) catch break;
         }
-        return rows.items;
+        return rows.toOwnedSlice(alloc) catch rows.items;
     }
     return &.{};
 }
@@ -6110,7 +6114,7 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
     if (std.posix.getenv("RIVE_TRACE_LFP") != null) std.debug.print("lfp-target idx={d} type={d}\n", .{ tgtIdx, r.objects[tgtIdx].type_key });
     const alloc = std.heap.page_allocator;
     const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse return null;
-    defer { alloc.free(streams.verbs); alloc.free(streams.pts); }
+    defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
     var wpts = std.ArrayList(V2).empty;
     defer wpts.deinit(alloc);
     const tgtWorld = effectiveWorld(r, tgtIdx, frame);
@@ -6273,13 +6277,14 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     }
     if (!have) return false;
     const run = &r.objects[runIdx];
-    var text: []const u8 = "";
+    var text: []const u8 = ""; var textOwned = false;
+    defer if (textOwned) alloc.free(text);
     var styleId: i64 = -1;
     for (run.props) |p| {
         if (p.key == 268) { if (p.value == .bytes) text = p.value.bytes; }
         if (p.key == 272) styleId = switch (p.value) { .uint => |u| @intCast(u), else => -1 };
     }
-    if (boundRunText(r, runIdx, alloc)) |bt| text = bt;
+    if (boundRunText(r, runIdx, alloc)) |bt| { text = bt; textOwned = true; }
     var fontSize: f32 = 0; var styleIdx: usize = 0; var haveStyle = false;
     // styleId slots are per-artboard — every artboard repeats 8/15/41 on
     // its own 137s (text_input_tray: 'Steps' resolved artboard-147's slot-41
@@ -6574,7 +6579,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         const tgtIdx = findBySlot(r, mi, tid) orelse continue;
         const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse continue;
         fpVerbs = streams.verbs;
-        defer alloc.free(streams.pts);
+        defer if (streams.pts.len > 0) alloc.free(streams.pts);
         const tw = effectiveWorld(r, tgtIdx, frame);
         const tt = effectiveWorld(r, textIdx, frame);
         const tinv = matInverse(tt) orelse continue;
@@ -6764,6 +6769,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 std.debug.print("\n", .{});
             }
         }
+        if (gp.len > 0) alloc.free(gp);
         pen += @as(f64, hmtxAdvance(font, gid)) * scale;
         if (fpActive and std.posix.getenv("RIVE_TRACE_ADV") != null) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
@@ -7123,7 +7129,7 @@ fn dumpGraph(r: *Riv) void {
             for (recs) |rec| {
                 std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff });
             }
-            std.heap.page_allocator.free(recs);
+            if (recs.len > 0) std.heap.page_allocator.free(recs);
         }
         return;
     }
@@ -7208,7 +7214,7 @@ fn dumpGraph(r: *Riv) void {
     }
     // Post-advance alignment: golden frame N draws at t=(N+1)/30.
     const recs = $mod.collectOps(r, @intCast(ab), frame + 1, std.heap.page_allocator);
-    defer std.heap.page_allocator.free(recs);
+    defer if (recs.len > 0) std.heap.page_allocator.free(recs);
     for (recs) |rec| {
         std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff });
     }
@@ -7441,7 +7447,7 @@ fn materializeGraph(spec: []const u8) ?*Riv {
             for (recs) |rec| {
                 std.debug.print("OP k={d} x1={d:.4} y1={d:.4} x2={d:.4} y2={d:.4} x3={d:.4} y3={d:.4} style={d} color={x:0>8} thick={d:.4} eo={d} a={d:.4} b={d:.4} c={d:.4} d={d:.4} e={d:.4} g={d:.4}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g });
             }
-            std.heap.page_allocator.free(recs);
+            if (recs.len > 0) std.heap.page_allocator.free(recs);
         }
     }
 }
@@ -9115,7 +9121,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
         if (owningArtboard(r, li) != abIdx) continue;
         if (listHostCollapsed(r, li, frame)) continue;
         const items = listRowItems(r, li, alloc);
-        defer alloc.free(items);
+        defer if (items.len > 0) alloc.free(items);
         if (std.posix.getenv("RIVE_TRACE_ROWS") != null) std.debug.print("ROWS li={d} owner={d} n={d}\n", .{ li, owningArtboard(r, li), items.len });
         // Scroll clip: nearest LayoutComponent(409) ancestor with
         // clip=true (prop 196) bounds the rows — cl1 ScrollView
@@ -9190,7 +9196,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         const step: f32 = if (nrows <= 1) 0 else span / @as(f32, @floatFromInt(nrows - 1));
                         const d = startOff + step * @as(f32, @floatFromInt(rowIdx));
                         const streams2 = pathStreamsFor(r, tgtIdx2, frame, alloc) orelse continue;
-                        defer { alloc.free(streams2.verbs); alloc.free(streams2.pts); }
+                        defer { if (streams2.verbs.len > 0) alloc.free(streams2.verbs); if (streams2.pts.len > 0) alloc.free(streams2.pts); }
                         const tgtWorld2 = shapeWorld(r, tgtIdx2);
                         var wpts2 = std.ArrayList(V2).empty;
                         defer wpts2.deinit(alloc);
@@ -9274,7 +9280,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
         op(rec);
         n += 1;
     }
-    std.heap.page_allocator.free(recs);
+    if (recs.len > 0) std.heap.page_allocator.free(recs);
     return .{ .done = n };
 }
 
@@ -9594,7 +9600,7 @@ fn tessellate(verbs: []const u8, pts: []const V2, eo: i64, tol: f32, alloc: std.
 ~proc tessdump|zig {
     const alloc = std.heap.page_allocator;
     const recs = $mod.collectOps(r, @intCast(ab), frame, alloc);
-    defer alloc.free(recs);
+    defer if (recs.len > 0) alloc.free(recs);
     var verbs = std.ArrayList(u8).empty;
     var pts = std.ArrayList(V2).empty;
     defer verbs.deinit(alloc); defer pts.deinit(alloc);
@@ -10145,7 +10151,7 @@ fn strokeVerbs(verbs: []const u8, pts: []const V2, thick: f32, join: i64, cap: i
 ~proc strokedump|zig {
     const alloc = std.heap.page_allocator;
     const recs = $mod.collectOps(r, @intCast(ab), frame, alloc);
-    defer alloc.free(recs);
+    defer if (recs.len > 0) alloc.free(recs);
     var verbs = std.ArrayList(u8).empty;
     var pts = std.ArrayList(V2).empty;
     defer verbs.deinit(alloc); defer pts.deinit(alloc);
@@ -10207,7 +10213,7 @@ const MeshDrawHdr = struct { style: i64, color: u32, thick: f64, join: i64, cap:
 ~proc meshops|zig {
     const alloc = std.heap.page_allocator;
     const recs = $mod.collectOps(r, @intCast(ab), frame, alloc);
-    defer alloc.free(recs);
+    defer if (recs.len > 0) alloc.free(recs);
     var verbs = std.ArrayList(u8).empty;
     var pts = std.ArrayList($mod.V2).empty;
     defer verbs.deinit(alloc); defer pts.deinit(alloc);
