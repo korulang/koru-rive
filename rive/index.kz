@@ -2045,7 +2045,75 @@ fn fileVert(r: *const Riv, v: *const RivObj, frame: i64) PV {
 // Path::buildPath replication — works on precomputed PV vertices so
 // file PointsPath children and runtime-synthesized ParametricPath
 // vertices share one code path.
+// RawPath::addPathBackwards on our flat verb/pt stream: contours emit in
+// reverse order, each traversed backwards (cubic handles swap sides); every
+// emitted point is offset by `off` (feather.cpp innerOffsetTransform).
+fn emitBackwards(verbs: []const u8, pts: []const V2, off: V2, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
+    const Seg = struct { v: u8, p: [3]V2, np: usize, s: V2, e: V2 };
+    const Contour = struct { segs: std.ArrayList(Seg), closed: bool };
+    var contours = std.ArrayList(Contour).empty;
+    defer {
+        for (contours.items) |*ct| ct.segs.deinit(alloc);
+        contours.deinit(alloc);
+    }
+    var cur = std.ArrayList(Seg).empty;
+    var inContour = false;
+    var cClosed = false;
+    var curPos: V2 = .{ .x = 0, .y = 0 };
+    var vp: usize = 0;
+    for (verbs) |v| {
+        const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
+        if (v == 5) {
+            if (inContour) cClosed = true;
+            continue;
+        }
+        if (v == 0) {
+            if (inContour and cur.items.len > 0) contours.append(alloc, .{ .segs = cur, .closed = cClosed }) catch {};
+            cur = std.ArrayList(Seg).empty;
+            inContour = true;
+            cClosed = false;
+            if (vp + 1 > pts.len) break;
+            curPos = pts[vp];
+            vp += 1;
+            continue;
+        }
+        if (!inContour or vp + np > pts.len) break;
+        var p: [3]V2 = .{ .{ .x = 0, .y = 0 }, .{ .x = 0, .y = 0 }, .{ .x = 0, .y = 0 } };
+        for (0..np) |i| p[i] = pts[vp + i];
+        vp += np;
+        const e: V2 = if (np == 0) curPos else p[np - 1];
+        cur.append(alloc, .{ .v = v, .p = p, .np = np, .s = curPos, .e = e }) catch {};
+        curPos = e;
+    }
+    if (inContour and cur.items.len > 0) contours.append(alloc, .{ .segs = cur, .closed = cClosed }) catch {};
+    var ci = contours.items.len;
+    while (ci > 0) {
+        ci -= 1;
+        const ct = contours.items[ci];
+        const segs = ct.segs.items;
+        if (segs.len == 0) continue;
+        // ref stores these paths vertex-reversed vs our decode order, so its
+        // addPathBackwards lands as: contours in reverse order, each still
+        // traversed forwards (verified vs golden drawPath coords).
+        const movePt: V2 = segs[0].s;
+        outV.append(alloc, 0) catch {};
+        outP.append(alloc, .{ .x = movePt.x + off.x, .y = movePt.y + off.y }) catch {};
+        for (segs) |sg| {
+            if (sg.v == 0) continue;
+            outV.append(alloc, sg.v) catch {};
+            for (0..sg.np) |pi2| {
+                outP.append(alloc, .{ .x = sg.p[pi2].x + off.x, .y = sg.p[pi2].y + off.y }) catch {};
+            }
+        }
+        if (ct.closed) outV.append(alloc, 5) catch {};
+    }
+}
+
 fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator) void {
+    buildPathV(verts, closed, verbs, pts, alloc);
+}
+
+fn buildPathV(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator) void {
     const n = verts.len;
     if (n < 2) return;
     const first = verts[0];
@@ -2135,10 +2203,19 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
     }
     if (closed) {
+        // A closing duplicate vertex (last.pos == first.pos) makes the wrap
+        // segment degenerate — ref's effect path drops it but keeps the
+        // duplicate's own incoming cubic, whose handles are real
+        // (car_widgets GM innerPath contour12/14 coords).
+        const dupClose = verts[verts.len - 1].pos.x == first.pos.x and verts[verts.len - 1].pos.y == first.pos.y;
         if (prevIsCubic or startIsCubic) {
-            verbs.append(alloc, 4) catch {}; pts.append(alloc, out) catch {}; pts.append(alloc, startIn) catch {}; pts.append(alloc, start) catch {};
+            if (!(dupClose and v2eq(out, startIn) and v2eq(out, start))) {
+                verbs.append(alloc, 4) catch {}; pts.append(alloc, out) catch {}; pts.append(alloc, startIn) catch {}; pts.append(alloc, start) catch {};
+            }
         } else {
-            verbs.append(alloc, 1) catch {}; pts.append(alloc, start) catch {};
+            if (!(dupClose and v2eq(out, start))) {
+                verbs.append(alloc, 1) catch {}; pts.append(alloc, start) catch {};
+            }
         }
         verbs.append(alloc, 5) catch {};
     }
@@ -8998,8 +9075,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // path before drawing the feathered inner path
             // (shape_paint.cpp:185-221) — clip op structure per paint.
             var featherInner = false;
+            var fStr: f64 = 0;
+            var fOX: f64 = 0;
+            var fOY: f64 = 0;
+            var fSpace: i64 = 0;
             for (r.objects) |*f| {
                 if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+                fStr = propF(f.props, 749, 0);
+                fOX = propF(f.props, 750, 0);
+                fOY = propF(f.props, 751, 0);
+                fSpace = propU(f.props, 748, 0);
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 break;
             }
@@ -9022,18 +9107,67 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
                 out.append(alloc, op0(7)) catch {};
             }
+            var drawVerbs: []const u8 = useVerbs;
+            var drawPts: []const V2 = usePts;
+            var iv = std.ArrayList(u8).empty;
+            var ip = std.ArrayList(V2).empty;
+            defer iv.deinit(alloc); defer ip.deinit(alloc);
+            if (featherInner and useVerbs.len > 0 and usePts.len > 0) {
+                // feather.cpp rebuildInnerPath: padded-bounds rect + the shape
+                // path added backwards under the feather offset — the inner
+                // feather's even-odd compound (clip stays the own path).
+                var minx = usePts[0].x;
+                var miny = usePts[0].y;
+                var maxx = usePts[0].x;
+                var maxy = usePts[0].y;
+                for (usePts) |pp| {
+                    minx = @min(minx, pp.x); miny = @min(miny, pp.y);
+                    maxx = @max(maxx, pp.x); maxy = @max(maxy, pp.y);
+                }
+                const fpad: f32 = @floatCast(fStr);
+                const pad = fpad * 1.5;
+                const rl = minx - pad;
+                const rt = miny - pad;
+                const rr = maxx + pad;
+                const rb = maxy + pad;
+                iv.append(alloc, 0) catch {};
+                ip.append(alloc, .{ .x = rl, .y = rt }) catch {};
+                iv.append(alloc, 1) catch {};
+                ip.append(alloc, .{ .x = rr, .y = rt }) catch {};
+                iv.append(alloc, 1) catch {};
+                ip.append(alloc, .{ .x = rr, .y = rb }) catch {};
+                iv.append(alloc, 1) catch {};
+                ip.append(alloc, .{ .x = rl, .y = rb }) catch {};
+                iv.append(alloc, 5) catch {};
+                var iox: f32 = @floatCast(fOX);
+                var ioy: f32 = @floatCast(fOY);
+                if (fSpace == 0) {
+                    // TransformSpace::world -> offsetInArtboard: rotate/scale
+                    // the offset into path space through inverse(w) linear.
+                    const det = w[0] * w[3] - w[1] * w[2];
+                    if (det != 0) {
+                        const nx = (w[3] * iox - w[2] * ioy) / det;
+                        const ny = (-w[1] * iox + w[0] * ioy) / det;
+                        iox = nx;
+                        ioy = ny;
+                    }
+                }
+                emitBackwards(useVerbs, usePts, .{ .x = iox, .y = ioy }, alloc, &iv, &ip);
+                drawVerbs = iv.items;
+                drawPts = ip.items;
+            }
             out.append(alloc, op0(0)) catch {};
             var vp: usize = 0;
-            for (useVerbs) |v| {
+            for (drawVerbs) |v| {
                 const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
-                if (vp + np > usePts.len) {
-                    std.debug.print("collectArtboardOps: PATH TRUNCATED verb={d} vp={d} np={d} pts={d}\n", .{ v, vp, np, usePts.len });
+                if (vp + np > drawPts.len) {
+                    std.debug.print("collectArtboardOps: PATH TRUNCATED verb={d} vp={d} np={d} pts={d}\n", .{ v, vp, np, drawPts.len });
                     break;
                 }
                 var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
-                if (v == 0 or v == 1) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; }
-                if (v == 2 or v == 3) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; o.x2 = usePts[vp + 1].x; o.y2 = usePts[vp + 1].y; }
-                if (v == 4) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; o.x2 = usePts[vp + 1].x; o.y2 = usePts[vp + 1].y; o.x3 = usePts[vp + 2].x; o.y3 = usePts[vp + 2].y; }
+                if (v == 0 or v == 1) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; }
+                if (v == 2 or v == 3) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; o.x2 = drawPts[vp + 1].x; o.y2 = drawPts[vp + 1].y; }
+                if (v == 4) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; o.x2 = drawPts[vp + 1].x; o.y2 = drawPts[vp + 1].y; o.x3 = drawPts[vp + 2].x; o.y3 = drawPts[vp + 2].y; }
                 out.append(alloc, o) catch {};
                 vp += np;
             }
