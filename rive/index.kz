@@ -2332,6 +2332,11 @@ fn propColor(props: []const Prop, key: u16) u32 {
 // with it. Reading the absence as 0 makes the paint alpha-0, and the alpha-0
 // cull then drops the whole drawable — the shape vanishes from the op stream.
 fn propColorAnimOr(r: *const Riv, v: *const RivObj, key: u16, frame: i64, dflt: u32) u32 {
+    if (std.posix.getenv("RIVE_TRACE_KFC") != null and v.slot == 1826) {
+        std.debug.print("KFC slot=1826 key={d} frame={d} hk={} anims=[", .{ key, frame, hasKeyframed(r, v.slot, key) });
+        for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+        std.debug.print("] scopeAb={d} val={x}\n", .{ g_kfScopeAb, propColorAnim(r, v, key, frame) });
+    }
     if (!(frame >= 0 and hasKeyframed(r, v.slot, key)) and propByKey(v.props, key) == null) {
         const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
         if (boundColorProp(r, vidx, key)) |bc| return bc;
@@ -2997,11 +3002,29 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // plays (ref semantics — AnimationStates only run once transitioned
         // into). No resting-state fallback.
         if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1; // EXPERIMENT
+        appendLinearAutoPlay(r, abIdx);
         if (std.posix.getenv("RIVE_TRACE") != null) std.debug.print("smActiveAnim ab={d} sm={d} animId={d} layers={d}\n", .{ abIdx, smi, animId, g_smAnimList.items.len });
         if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
         return -1;
     }
+    appendLinearAutoPlay(r, abIdx);
     return -1;
+}
+
+// Standalone LinearAnimations (type 31) auto-play on their artboard in
+// rive-cpp — they are not SM-gated. Without them in the active set,
+// kfOwnerOk rejects every track they own (car_widgets: 379 prop37 color
+// tracks -> static colors, ~29 missing pink draws).
+fn appendLinearAutoPlay(r: *const Riv, abIdx: usize) void {
+    for (r.objects, 0..) |ao, ai| {
+        if (ao.type_key != 31) continue;
+        if (animArtboard(r, ai) != @as(i64, @intCast(abIdx))) continue;
+        var dup = false;
+        for (g_smAnimList.items) |a| {
+            if (a == @as(i64, @intCast(ai))) { dup = true; break; }
+        }
+        if (!dup) g_smAnimList.append(std.heap.page_allocator, @intCast(ai)) catch {};
+    }
 }
 
 fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
