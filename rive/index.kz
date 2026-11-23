@@ -2081,13 +2081,20 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                 } else if (r.vm_bound and r.vm_vmid == @as(i64, @intCast(vmId))) {
                     if (findVmInstance(r, @intCast(vmId), r.vm_inst)) |fi| resolved = @intCast(fi);
                 }
-                // No bound scope -> unbound oracle semantics: ref's
-                // bindablePropertyInstance() is null without
-                // bindViewModelInstance, so VM-side conditions fail closed
-                // (custom_property_enum golden = unbound dump, static).
-                // findVmInstanceLocal's file-ord0 fallback is disabled here;
-                // mount-scoped resolution still flows through the scoped
-                // bind paths above when a harness actually binds.
+                // No bound scope -> ref StateMachineInstance::
+                // completeViewModelInstances auto-binds a copy of the file's
+                // default ViewModelInstance for the artboard's viewModelId
+                // (Artboard.viewModelId 583) as its main instance — even with
+                // no explicit bindViewModelInstance. A VM-bound artboard
+                // (583 present) therefore resolves its instances; an artboard
+                // with no viewModelId keeps the unbound fail-closed semantics
+                // (bindablePropertyInstance null -> condition fails).
+                if (resolved < 0 and abIdx >= 0 and abIdx < @as(usize, @intCast(r.objects.len))) {
+                    const abo = &r.objects[abIdx];
+                    if (abo.type_key == 1 and propU(abo.props, 583, -1) >= 0 and artboardIsMountTarget(r, abIdx)) {
+                        resolved = if (findVmInstanceLocal(r, @intCast(vmId), abIdx)) |fi| @intCast(fi) else -1;
+                    }
+                }
                 if (resolved < 0) {
                     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} stage=findinst\n", .{ targetIdx, propKey, vmId });
                     return null;
@@ -6017,6 +6024,26 @@ fn findVmInstance(r: *const Riv, vmId: i64, ord: i64) ?usize {
 // and is its VM scope (csvmi2 obj22 rides the NestedArtboard mounting the
 // condition's artboard). Falls back to file-ord0 when no mount-local
 // instance exists.
+// True when abIdx's artboard is a NestedArtboard(92)/mount(451/452) target —
+// its ordinal appears as some mount's artboardId(197). Only mounted
+// artboards get ref's mount-driven VM binding; standalone viewModelId
+// artboards with no mount keep unbound fail-closed (custom_property_enum,
+// viewmodel_based_condition goldens are unbound).
+fn artboardIsMountTarget(r: *const Riv, abIdx: usize) bool {
+    var ord: i64 = -1;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        ord += 1;
+        if (i == abIdx) break;
+    }
+    if (ord < 0) return false;
+    for (r.objects) |mo| {
+        if (mo.type_key != 92 and mo.type_key != 451 and mo.type_key != 452) continue;
+        if (propU(mo.props, 197, -1) == ord) return true;
+    }
+    return false;
+}
+
 fn findVmInstanceLocal(r: *const Riv, vmId: i64, targetAb: usize) ?usize {
     var ord0: i64 = -1;
     for (r.objects, 0..) |cand, ci| {

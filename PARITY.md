@@ -248,13 +248,15 @@ the closing plan, not a bug list:
    guessed): color/string/bool/artboard comparator types, explicit
    multi-instance ord selection beyond auto-bind.
 
-2. **`rive-sm-multi-layer`** — IMPLEMENTED (`g_smAnimList` collects one
-   winner per `StateMachineLayer` base → `g_activeAnims`; topmost layer
-   wins shared props). Verified structurally; car_widgets_v01 full-stream
-   verification BLOCKED by pre-existing dump slowness (22k objects,
-   Main_Artboard frame0 >8min CPU — not skinning-related, 0 skins in
-   file). Level+Angle simultaneous play needs a faster oracle path or
-   SM-resolution-only probe. **`rive-bone-constraint-eval`** — coin
+2. **`rive-sm-multi-layer`** — IMPLEMENTED + VERIFIED (`g_smAnimList`
+   collects one winner per `StateMachineLayer` base → `g_activeAnims`;
+   topmost layer wins shared props). Nested-mount VM auto-bind landed:
+   `artboardIsMountTarget` gates `findVmInstanceLocal` so mounted
+   artboards resolve their viewModelId instance (ref
+   `completeViewModelInstances`); non-mounted viewModelId artboards keep
+   unbound fail-closed. smprobe-verified: car_widgets TIRE=4 simultaneous
+   winners, G_Meter=2, COMPASS=1 (was all empty). Full op-stream equality
+   for car_widgets still needs the slow emit path (22k objects). **`rive-bone-constraint-eval`** — coin
    bone13(obj24/slot13) driven by TranslationConstraint(87,
    strength=-0.5→bone16)+ScaleConstraint(88) → y=-0.25; `constrainedWorld`
    handles only TransformConstraint(83)/FollowPath(165). 2D skinning
