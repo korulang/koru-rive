@@ -8909,6 +8909,361 @@ fn computeScrubOverrides(r: *const Riv, abIdx: i64, frame: i64) void {
     }
 }
 
+fn keyframedIdValue(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, fallback: i64) i64 {
+    if (frame < 0) return fallback;
+    const t: f32 = if (g_nestedTicks >= 0) g_nestedTicks else @floatFromInt(frame);
+    var kf = std.ArrayList(struct { f: f32, v: i64, own: i64 }).empty;
+    defer kf.deinit(std.heap.page_allocator);
+    if (kfTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
+        for (cand.items) |tr| {
+            const oi: usize = @intCast(tr.kf);
+            const o = &r.objects[oi];
+            const curObjIdx = tr.hdr;
+            if (!kfOwnerOk(r, curObjIdx)) continue;
+            if (g_kfScopeAb >= 0) {
+                const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
+                if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
+            }
+            if (propByKey(o.props, 70) == null and propByKey(o.props, 122) == null) continue;
+            const val = propU(o.props, 122, -1);
+            const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
+            const kfFps = animFps(r, kfOwner);
+            const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
+            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner }) catch {};
+        }
+    }
+    if (kf.items.len == 0) return fallback;
+    if (g_activeAnims.items.len > 1) {
+        var winOwn: i64 = -1;
+        var winPos: usize = 0;
+        for (kf.items) |k| {
+            for (g_activeAnims.items, 0..) |aa, ai| {
+                if (aa == k.own and (winOwn < 0 or ai >= winPos)) { winOwn = k.own; winPos = ai; }
+            }
+        }
+        if (winOwn >= 0) {
+            var wi: usize = 0;
+            for (kf.items) |k| {
+                if (k.own == winOwn) { kf.items[wi] = k; wi += 1; }
+            }
+            kf.items.len = wi;
+        }
+    }
+    var i: usize = 1;
+    while (i < kf.items.len) : (i += 1) {
+        const cur = kf.items[i];
+        var j: usize = i;
+        while (j > 0 and kf.items[j - 1].f > cur.f) : (j -= 1) kf.items[j] = kf.items[j - 1];
+        kf.items[j] = cur;
+    }
+    var tEff = t;
+    if (g_activeAnimTicks.items.len > 0 and kf.items.len > 0) {
+        const ow = kf.items[0].own;
+        for (g_activeAnims.items, 0..) |aa, ai| {
+            if (aa == ow and ai < g_activeAnimTicks.items.len) { tEff = g_activeAnimTicks.items[ai]; break; }
+        }
+    }
+    var res = kf.items[0].v;
+    for (kf.items) |k| {
+        if (k.f <= tEff) res = k.v else break;
+    }
+    return res;
+}
+
+const DrawItem = struct {
+    obj_idx: usize,
+    is_proxy: bool = false,
+    rules_idx: i64 = -1,
+    prev: i64 = -1,
+    next: i64 = -1,
+};
+
+fn isDrawableType(tk: u64) bool {
+    return tk == 3 or tk == 134 or tk == 92 or tk == 451 or tk == 452 or tk == 409 or tk == 513 or tk == 100;
+}
+
+fn isChildOfLayout(r: *const Riv, childIdx: usize, layoutIdx: usize) bool {
+    var cur = r.objects[childIdx].parent_obj;
+    var hops: usize = 0;
+    while (cur >= 0 and hops < 64) : (hops += 1) {
+        if (@as(usize, @intCast(cur)) == layoutIdx) return true;
+        if (r.objects[@intCast(cur)].type_key == 1) break;
+        cur = r.objects[@intCast(cur)].parent_obj;
+    }
+    return false;
+}
+
+fn dfsDrawTargets(
+    ti: usize,
+    deps: []const std.ArrayList(usize),
+    state: []u8,
+    order: *std.ArrayList(usize),
+    alloc: std.mem.Allocator,
+) bool {
+    if (state[ti] == 2) return true;
+    if (state[ti] == 1) return false;
+    state[ti] = 1;
+    for (deps[ti].items) |dep| {
+        if (!dfsDrawTargets(dep, deps, state, order, alloc)) return false;
+    }
+    state[ti] = 2;
+    order.append(alloc, ti) catch {};
+    return true;
+}
+
+fn buildDrawOrder(r: *const Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []DrawItem {
+    var drawables = std.ArrayList(DrawItem).empty;
+    defer drawables.deinit(alloc);
+    const OwnedRule = struct { owner: i64, rule_idx: usize };
+    var ownedRules = std.ArrayList(OwnedRule).empty;
+    defer ownedRules.deinit(alloc);
+
+    for (r.objects, 0..) |*o, oi| {
+        if (oi == abIdx) continue;
+        if (owningArtboard(r, oi) != abIdx) continue;
+        if (o.type_key == 49) {
+            if (o.parent_obj >= 0) {
+                ownedRules.append(alloc, .{ .owner = o.parent_obj, .rule_idx = oi }) catch {};
+            }
+            continue;
+        }
+        if (!isDrawableType(o.type_key)) continue;
+        // Solo-mounted NestedArtboards: only the activeComponentId child
+        // renders. componentId is index-1 (Backboard at index 0 is not a
+        // component). Scoped to type-92 children — leaf Solo children
+        // (Shape/Rectangle) keep their normal traversal.
+        if (o.type_key == 92 and o.parent_obj >= 0 and o.parent_obj < r.objects.len and r.objects[@intCast(o.parent_obj)].type_key == 147) {
+            const solo = r.objects[@intCast(o.parent_obj)];
+            if (@as(i64, @intCast(oi)) - 1 != propU(solo.props, 296, -1)) continue;
+        }
+        drawables.append(alloc, .{ .obj_idx = oi }) catch {};
+        if (o.type_key == 513) {
+            var idx = drawables.items.len - 1;
+            while (idx >= 1) : (idx -= 1) {
+                const swapObj = drawables.items[idx - 1].obj_idx;
+                const tmp = drawables.items[idx - 1];
+                drawables.items[idx - 1] = drawables.items[idx];
+                drawables.items[idx] = tmp;
+                if (@as(i64, @intCast(swapObj)) == o.parent_obj) break;
+            }
+        }
+    }
+
+    var rulesList = std.ArrayList(OwnedRule).empty;
+    defer rulesList.deinit(alloc);
+    if (ownedRules.items.len > 0) {
+        var i: usize = 1;
+        while (i < ownedRules.items.len) : (i += 1) {
+            const cur = ownedRules.items[i];
+            var j: usize = i;
+            while (j > 0 and ownedRules.items[j - 1].owner > cur.owner) : (j -= 1) {
+                ownedRules.items[j] = ownedRules.items[j - 1];
+            }
+            ownedRules.items[j] = cur;
+        }
+        for (ownedRules.items, 0..) |orule, ri| {
+            if (ri + 1 < ownedRules.items.len and ownedRules.items[ri + 1].owner == orule.owner) continue;
+            rulesList.append(alloc, orule) catch {};
+        }
+        for (drawables.items) |*d| {
+            var anc: i64 = @intCast(d.obj_idx);
+            var hops: usize = 0;
+            while (anc >= 0 and hops < 64) : (hops += 1) {
+                var foundRule: i64 = -1;
+                for (rulesList.items) |orule| {
+                    if (orule.owner == anc) { foundRule = @intCast(orule.rule_idx); break; }
+                }
+                if (foundRule >= 0) { d.rules_idx = foundRule; break; }
+                if (anc == @as(i64, @intCast(abIdx))) break;
+                anc = r.objects[@intCast(anc)].parent_obj;
+            }
+        }
+    }
+
+    {
+        var layouts = std.ArrayList(usize).empty;
+        defer layouts.deinit(alloc);
+        var li: usize = 0;
+        while (li < drawables.items.len) : (li += 1) {
+            const curObj = drawables.items[li].obj_idx;
+            if (layouts.items.len > 0 and !isChildOfLayout(r, curObj, layouts.items[layouts.items.len - 1])) {
+                while (layouts.items.len > 0 and !isChildOfLayout(r, curObj, layouts.items[layouts.items.len - 1])) {
+                    const popLc = layouts.pop().?;
+                    drawables.insert(alloc, li, .{ .obj_idx = popLc, .is_proxy = true }) catch {};
+                    li += 1;
+                }
+            }
+            if (r.objects[curObj].type_key == 409 and !drawables.items[li].is_proxy) {
+                layouts.append(alloc, curObj) catch {};
+            }
+        }
+        while (layouts.items.len > 0) {
+            const popLc = layouts.pop().?;
+            drawables.append(alloc, .{ .obj_idx = popLc, .is_proxy = true }) catch {};
+        }
+    }
+
+    if (drawables.items.len == 0) return &.{};
+
+    if (rulesList.items.len == 0) {
+        std.mem.reverse(DrawItem, drawables.items);
+        return drawables.toOwnedSlice(alloc) catch &.{};
+    }
+
+    const TargetRec = struct {
+        obj_idx: usize,
+        rule_idx: usize,
+        target_di: i64,
+        placement: i64,
+        first: i64 = -1,
+        last: i64 = -1,
+    };
+    var targets = std.ArrayList(TargetRec).empty;
+    defer targets.deinit(alloc);
+    for (rulesList.items) |orule| {
+        for (r.objects, 0..) |*o, oi| {
+            if (o.type_key != 48 or o.parent_obj != @as(i64, @intCast(orule.rule_idx))) continue;
+            const did = propU(o.props, 119, -1);
+            const place = propU(o.props, 120, 0);
+            var tdi: i64 = -1;
+            if (did >= 0) {
+                for (drawables.items, 0..) |d, di| {
+                    if (!d.is_proxy and r.objects[d.obj_idx].slot == did) { tdi = @intCast(di); break; }
+                }
+            }
+            targets.append(alloc, .{
+                .obj_idx = oi,
+                .rule_idx = orule.rule_idx,
+                .target_di = tdi,
+                .placement = place,
+            }) catch {};
+        }
+    }
+
+    var targetOrder = std.ArrayList(usize).empty;
+    defer targetOrder.deinit(alloc);
+    if (targets.items.len > 0) {
+        const deps: []std.ArrayList(usize) = alloc.alloc(std.ArrayList(usize), targets.items.len) catch &.{};
+        defer {
+            for (deps) |*dl| dl.deinit(alloc);
+            if (deps.len > 0) alloc.free(deps);
+        }
+        for (deps) |*dl| dl.* = std.ArrayList(usize).empty;
+        for (targets.items, 0..) |t, ti| {
+            if (t.target_di < 0) continue;
+            const depRules = drawables.items[@intCast(t.target_di)].rules_idx;
+            if (depRules < 0) continue;
+            for (targets.items, 0..) |t2, tj| {
+                if (@as(i64, @intCast(t2.rule_idx)) == depRules) {
+                    if (tj < deps.len) deps[tj].append(alloc, ti) catch {};
+                }
+            }
+        }
+        const state: []u8 = alloc.alloc(u8, targets.items.len) catch &.{};
+        defer if (state.len > 0) alloc.free(state);
+        @memset(state, 0);
+        if (deps.len == targets.items.len and state.len == targets.items.len) {
+            for (0..targets.items.len) |ti| {
+                if (state[ti] == 0) {
+                    _ = dfsDrawTargets(ti, deps, state, &targetOrder, alloc);
+                }
+            }
+            std.mem.reverse(usize, targetOrder.items);
+        }
+    }
+
+    var firstMain: i64 = -1;
+    var lastMain: i64 = -1;
+    for (drawables.items, 0..) |*d, di| {
+        d.prev = -1;
+        d.next = -1;
+        var activeTi: i64 = -1;
+        if (d.rules_idx >= 0) {
+            const robj = &r.objects[@intCast(d.rules_idx)];
+            const tid = keyframedIdValue(r, robj.slot, 121, frame, propU(robj.props, 121, -1));
+            if (tid >= 0) {
+                for (targets.items, 0..) |t, ti| {
+                    if (r.objects[t.obj_idx].slot == tid and t.target_di >= 0) {
+                        activeTi = @intCast(ti);
+                        break;
+                    }
+                }
+            }
+        }
+        const di64: i64 = @intCast(di);
+        if (activeTi >= 0) {
+            var t = &targets.items[@intCast(activeTi)];
+            if (t.first < 0) {
+                t.first = di64;
+                t.last = di64;
+            } else {
+                drawables.items[@intCast(t.last)].next = di64;
+                d.prev = t.last;
+                t.last = di64;
+            }
+        } else {
+            if (lastMain < 0) {
+                firstMain = di64;
+                lastMain = di64;
+            } else {
+                drawables.items[@intCast(lastMain)].next = di64;
+                d.prev = lastMain;
+                lastMain = di64;
+            }
+        }
+    }
+
+    for (targetOrder.items) |ti| {
+        const t = &targets.items[ti];
+        if (t.first < 0 or t.target_di < 0) continue;
+        var inSelf = false;
+        var p = t.first;
+        var steps: usize = 0;
+        while (p >= 0 and steps <= drawables.items.len) : (steps += 1) {
+            if (p == t.target_di) { inSelf = true; break; }
+            p = drawables.items[@intCast(p)].next;
+        }
+        if (inSelf) continue;
+        const td = t.target_di;
+        if (t.placement == 0) {
+            const prevTd = drawables.items[@intCast(td)].prev;
+            if (prevTd >= 0) {
+                drawables.items[@intCast(prevTd)].next = t.first;
+                drawables.items[@intCast(t.first)].prev = prevTd;
+            }
+            if (td == firstMain) firstMain = t.first;
+            drawables.items[@intCast(td)].prev = t.last;
+            drawables.items[@intCast(t.last)].next = td;
+        } else {
+            const nextTd = drawables.items[@intCast(td)].next;
+            if (nextTd >= 0) {
+                drawables.items[@intCast(nextTd)].prev = t.last;
+                drawables.items[@intCast(t.last)].next = nextTd;
+            }
+            if (td == lastMain) lastMain = t.last;
+            drawables.items[@intCast(td)].next = t.first;
+            drawables.items[@intCast(t.first)].prev = td;
+        }
+    }
+
+    var result = std.ArrayList(DrawItem).empty;
+    const visited: []bool = alloc.alloc(bool, drawables.items.len) catch &.{};
+    defer if (visited.len > 0) alloc.free(visited);
+    if (visited.len > 0) @memset(visited, false);
+    var cur = lastMain;
+    var guard: usize = 0;
+    while (cur >= 0 and guard < drawables.items.len) : (guard += 1) {
+        const ucur: usize = @intCast(cur);
+        if (visited.len > 0) {
+            if (visited[ucur]) break;
+            visited[ucur] = true;
+        }
+        result.append(alloc, drawables.items[ucur]) catch {};
+        cur = drawables.items[ucur].prev;
+    }
+    return result.toOwnedSlice(alloc) catch &.{};
+}
+
 // Ordered ClippingShape set covering objIdx: every type-42 whose parent_obj
 // is an ancestor-or-self of objIdx, in stream order, source resolvable in
 // abIdx — mirrors the shape pass's wantCs so text and shapes share clip
@@ -9683,7 +10038,19 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             }
         }
 }
-
+fn hasSoloChild(r: *Riv, abIdx: usize) bool {
+    // Only a top-level Solo that mounts NestedArtboards emits the
+    // artboard-wrapping clip. A Solo holding leaf drawables (Shape/Rectangle —
+    // e.g. pointer_events' Nested-Artboard Node) renders its active child with
+    // no clip.
+    for (r.objects) |o| {
+        if (o.type_key != 92) continue;
+        if (o.parent_obj >= 0 and o.parent_obj < r.objects.len and
+            r.objects[@intCast(o.parent_obj)].type_key == 147 and
+            r.objects[@intCast(o.parent_obj)].parent_obj == @as(i64, @intCast(abIdx))) return true;
+    }
+    return false;
+}
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
     const scrubBase = g_scrubOverrides.items.len;
     // Keyframe lookups inside this artboard's draw pass scope to it —
@@ -9745,7 +10112,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // Root artboards are not clipped: the golden for component_list_1 draws the
     // artboard background and then ONE clipPath — the layout/scroll clip — never
     // an artboard-bounds clip. Nested instances still clip to their box.
-    if (clipOn) {
+    // A Solo host (e.g. pointer_events_nested_artboards_in_solos Parent) emits a
+    // leading clip that wraps the whole artboard's content — the solo-bounds clip —
+    // and renders only its activeComponentId NestedArtboard child.
+    if ((clipOn and g_abDepth > 0) or (g_abDepth == 0 and hasSoloChild(r, abIdx))) {
         out.append(alloc, op0(0)) catch {};
         var c0 = op0(1); c0.x1 = 0; c0.y1 = 0; out.append(alloc, c0) catch {};
         var c1 = op0(2); c1.x1 = @floatCast(aw0); c1.y1 = 0; out.append(alloc, c1) catch {};
