@@ -1335,37 +1335,32 @@ fn decodeImpl(path: []const u8) ?*Riv {
         for (objects.items, 0..) |*o, i| {
             o.slot = slot_of[i];
         }
-        // resolve parentId/styleId → object index via owning artboard's map
+        // parentId/styleId are OBJECT-OFFSET ids, not component-slot
+        // indices: id N = the object N stream positions after its owning
+        // artboard (artboard itself = id 0). fix_rectangle proves it —
+        // SolidColor obj[16] parentId=14 must land on Fill obj[15], which
+        // only works when BindableProperty obj[14] (type 9, not a
+        // component type) still occupies an id position. The old
+        // isComponentType slot map skipped non-component objects and
+        // shifted every later parentId by one.
         for (objects.items, 0..) |*o, i| {
-            // owning artboard = last artboard obj index <= i
-            var owner: usize = 0;
+            if (artboards.items.len == 0 or i < artboards.items[0]) continue; // before first artboard: no id space
+            var owner: usize = artboards.items[0];
             for (artboards.items) |ab| {
                 if (ab <= i) owner = ab else break;
             }
-            // find slot_maps index for that artboard
-            var mi: usize = 0;
-            for (artboards.items, 0..) |ab, j| {
-                if (ab == owner) { mi = j; break; }
+            var nextAb: usize = objects.items.len;
+            for (artboards.items) |ab| {
+                if (ab > owner) { nextAb = ab; break; }
             }
-            const smap = slot_maps.items[mi].items;
-            if (o.parent >= 0 and o.parent < @as(i64, @intCast(smap.len))) {
-                o.parent_obj = @intCast(smap[@intCast(o.parent)]);
+            if (o.parent >= 0) {
+                const pi = owner + @as(usize, @intCast(o.parent));
+                o.parent_obj = if (pi < nextAb) @intCast(pi) else -1;
             }
-            if (o.style_obj >= 0 and o.style_obj < @as(i64, @intCast(smap.len))) {
-                // style_obj holds the raw slot; resolve in place below
+            if (o.style_obj >= 0) {
+                const si = owner + @as(usize, @intCast(o.style_obj));
+                o.style_obj = if (si < nextAb) @intCast(si) else -1;
             }
-        }
-        // style resolution second loop (kept separate: style_obj stores slot)
-        for (objects.items, 0..) |*o, i| {
-            if (o.style_obj < 0) continue;
-            var owner: usize = 0;
-            for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
-            var mi: usize = 0;
-            for (artboards.items, 0..) |ab, j| { if (ab == owner) { mi = j; break; } }
-            const smap = slot_maps.items[mi].items;
-            if (o.style_obj < @as(i64, @intCast(smap.len))) {
-                o.style_obj = @intCast(smap[@intCast(o.style_obj)]);
-            } else o.style_obj = -1;
         }
     }
 
