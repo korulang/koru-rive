@@ -6164,12 +6164,38 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         break;
     }
     const fpActive = fpVerbs.len > 0 and fpTotal > 0;
+    // follow-path anchor advance: ref centerX = run->advances[i]/2 uses the
+    // SHAPED advance (hmtx + kern + pairpos incl. the forward pair), while
+    // a bare hmtx anchor sits adj/2 short on every glyph left of a
+    // pairpos-adjusted pair. Precompute per-real-glyph shaped advances;
+    // next glyph ignores line breaks because ref shapes the whole run.
+    var fpShapedAdv = std.ArrayList(f64).empty; defer fpShapedAdv.deinit(alloc);
+    if (fpActive) {
+        var gidsBuf = std.ArrayList(u32).empty; defer gidsBuf.deinit(alloc);
+        for (cps.items) |ch| gidsBuf.append(alloc, if (ch < 0x20) 0 else cmapGlyph(font, ch)) catch {};
+        var k: usize = 0;
+        while (k < cps.items.len) : (k += 1) {
+            if (cps.items[k] < 0x20) continue;
+            const g = gidsBuf.items[k];
+            var nx: u32 = 0;
+            var hasNx = false;
+            var j = k + 1;
+            while (j < cps.items.len) : (j += 1) {
+                if (cps.items[j] >= 0x20) { nx = gidsBuf.items[j]; hasNx = true; break; }
+            }
+            var a = @as(f64, hmtxAdvance(font, g)) * scale;
+            if (hasNx) a += @as(f64, kernAt(font, g, nx) + gposPairAdvance(font, g, nx)) * scale;
+            fpShapedAdv.append(alloc, a) catch {};
+        }
+    }
+    var fpAdvIdx: usize = 0;
     var curLine: i64 = -1;
     var baseY: f64 = asc;
     for (cps.items, cpsLine.items) |ch, cl| {
         if (cl != curLine) { curLine = cl; pen = 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
         if (ch < 0x20) continue;
         const gid = cmapGlyph(font, ch);
+        fpAdvIdx += 1;
         const penStart = pen;
         if (prevGid) |pg| {
             const adj = gposPairAdvance(font, pg, gid);
@@ -6251,7 +6277,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         // rotates around that same anchor. Distance = pen + adv/2; local
         // offset measured from (pen + adv/2, baseY).
         if (fpActive and pts.items.len > fpPM) {
-            const fpAdv = @as(f64, hmtxAdvance(font, gid)) * scale;
+            const fpAdv = if (fpAdvIdx > 0 and fpAdvIdx <= fpShapedAdv.items.len) fpShapedAdv.items[fpAdvIdx - 1] else @as(f64, hmtxAdvance(font, gid)) * scale;
             const fpAnchorX = pen + fpAdv * 0.5;
             const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
             const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
@@ -7481,6 +7507,232 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             clipStack.appendSlice(alloc, savedCs.items) catch {};
         }
 }
+// Mount expansion (92/451/452 NestedArtboard*): emits the mounted
+// artboard's full op stream at this object's position in the unified
+// reverse-file-order drawable pass - ref splices mount drawables into
+// m_Drawables at the mount's m_Objects slot (artboard.cpp:632).
+fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
+    if (std.posix.getenv("RIVE_NO_NESTED") != null) return;
+        const no = &r.objects[ni];
+        if (no.type_key != 92 and no.type_key != 451 and no.type_key != 452) return;
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest cand ni={d} type={d} owner={d} ab={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx });
+        if (owningArtboard(r, ni) != abIdx) return;
+        if (g_abDepth >= 8) return;
+        const aid = propU(no.props, 197, -1);
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest owned ni={d} aid={d}\n", .{ ni, aid });
+        if (aid < 0) return;
+        var seen: i64 = 0;
+        var target: i64 = -1;
+        for (r.objects, 0..) |abo, abi| {
+            if (abo.type_key != 1) continue;
+            if (seen == aid) { target = @intCast(abi); break; }
+            seen += 1;
+        }
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
+        if (target < 0) return;
+        if (target == @as(i64, @intCast(abIdx))) return; // self-reference guard
+        var onPath = false;
+        for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; return; } }
+        if (onPath) return; // cycle: target already on expansion path
+        const w = effectiveWorld(r, ni, frame);
+        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest xf ni={d} target={d} e={d:.1} g={d:.1}\n", .{ ni, target, w[4], w[5] });
+        var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
+        out.append(alloc, so) catch {};
+        const hostAnim = g_activeAnim;
+        const hostFrom = g_blendFrom;
+        const hostT = g_blendT;
+        const hostVmid = g_instVmid;
+        const hostInst = g_instObj;
+        const hostScale = g_timeScale;
+        const hostNT = g_nestedTicks;
+        const hostAncKf = g_ancKf;
+        var hostAnims = std.ArrayList(i64).empty;
+        hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+        var hostTicks = std.ArrayList(f32).empty;
+        hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
+        defer hostAnims.deinit(std.heap.page_allocator);
+        defer hostTicks.deinit(std.heap.page_allocator);
+        // Restore on EVERY exit path. These are the per-leaf SM evaluation
+        // values; a future early return between save and restore would leak one
+        // artboard's SM state into the next, so the restore is a defer.
+        defer {
+            g_activeAnim = hostAnim;
+            g_blendFrom = hostFrom;
+            g_blendT = hostT;
+            g_instVmid = hostVmid;
+            g_instObj = hostInst;
+            g_timeScale = hostScale;
+            g_nestedTicks = hostNT;
+            g_ancKf = hostAncKf;
+            g_activeAnims.clearRetainingCapacity();
+            g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
+            g_activeAnimTicks.clearRetainingCapacity();
+            g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
+        }
+        g_instVmid = -1;
+        g_instObj = -1;
+        // NestedAnimation children of this leaf (95 NestedStateMachine /
+        // 96 NestedSimpleAnimation / 97 NestedLinearAnimation /
+        // 98 NestedRemapAnimation, parented to the leaf) select WHICH
+        // animation plays inside the mounted artboard and on what local
+        // clock — rive-cpp NestedArtboard::advanceComponent advances
+        // m_NestedAnimations then advanceInternal(localElapsed). Leaf
+        // isPaused(895) freezes the whole subtree; speed(907, negative->1)
+        // scales local elapsed and compounds into g_timeScale.
+        const lspd = blk: {
+            const s = propF(no.props, 907, 1);
+            break :blk if (s >= 0) s else 1;
+        };
+        // isPaused(895) freezes the nested clock — the mounted artboard
+        // still applies its resolved animation/state at the frozen time
+        // (advanceComponent early-returns, so nested clocks never advance;
+        // apply still poses at startTime). NestedArtboard::advanceComponent
+        // gates on isPaused() for the shared base — Artboard(92), Leaf(451)
+        // and Layout(452) mounts all honor it when the prop is present.
+        const leafPaused = if (propByKey(no.props, 895)) |v| switch (v) {
+            .boolean => |b| b,
+            .dbl => |x| x != 0,
+            else => false,
+        } else false;
+        g_timeScale = if (leafPaused) 0 else hostScale * lspd;
+        g_nestedTicks = -1;
+        g_ancKf = false;
+        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
+        syncActiveAnims();
+            var nKind: u64 = 0;
+            var nIdx: i64 = -1;
+            for (r.objects, 0..) |ch, ci| {
+                if (ch.parent_obj != @as(i64, @intCast(ni))) continue;
+                if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
+                    nKind = ch.type_key;
+                    nIdx = @intCast(ci);
+                }
+            }
+            if (nIdx >= 0 and std.posix.getenv("RIVE_NO_NSCAN") == null) {
+                const na = &r.objects[@intCast(nIdx)];
+                const animId = propU(na.props, 198, -1);
+                if (nKind == 95) {
+                    const smi = artboardSmAt(r, @intCast(target), animId);
+                    g_nestInOvr.clearRetainingCapacity();
+                    g_nestTrig.clearRetainingCapacity();
+                    for (r.objects) |ch| {
+                        if (ch.parent_obj != nIdx) continue;
+                        if (ch.type_key == 122) {
+                            const iidx = propU(ch.props, 237, -1);
+                            if (iidx >= 0) g_nestTrig.append(std.heap.page_allocator, iidx) catch {};
+                            continue;
+                        }
+                        if (ch.type_key != 123) continue;
+                        const iidx = propU(ch.props, 237, -1);
+                        if (iidx < 0) continue;
+                        // Absent nestedValue = inherit/unbound, NOT false —
+                        // only an explicit k238 overrides the mounted input
+                        // (hunter_x 9504 NestedBools carry no value; forcing
+                        // false suppressed ButtonOn/'In' transitions).
+                        if (propByKey(ch.props, 238) == null) continue;
+                        var bv = false;
+                        if (propByKey(ch.props, 238)) |v| switch (v) { .boolean => |b| bv = b, .dbl => |x| bv = x != 0, .uint => |u| bv = u != 0, else => {} };
+                        g_nestInOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
+                    }
+                    g_nestInHits = 0;
+                    g_traceSm = std.posix.getenv("RIVE_TRACE_NESTANIM") != null;
+                    const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    g_traceSm = false;
+                    if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
+                        std.debug.print("  nestin ni={d} overrides={d} hits={d}\n", .{ ni, g_nestInOvr.items.len, g_nestInHits });
+                        for (g_nestInOvr.items) |ov| std.debug.print("    ovr idx={d} val={}\n", .{ ov.idx, ov.val });
+                    }
+                    g_nestInOvr.clearRetainingCapacity();
+                    g_nestTrig.clearRetainingCapacity();
+                    g_activeAnim = resolved;
+                    syncActiveAnims();
+                    // Per-layer timebases: each winning animation gets its own
+                    // local ticks via the NSM child's clock params (work-area
+                    // start, speed, loop). Winners gated out (mix=0 etc.) drop
+                    // from BOTH lists so kfOwnerOk/tick lookup stay aligned.
+                    g_activeAnimTicks.clearRetainingCapacity();
+                    {
+                        var keptAnims = std.ArrayList(i64).empty;
+                        var keptTicks = std.ArrayList(f32).empty;
+                        defer keptAnims.deinit(std.heap.page_allocator);
+                        defer keptTicks.deinit(std.heap.page_allocator);
+                        for (g_smAnimList.items) |wa| {
+                            const nt2 = nestedAnimTicks(r, nIdx, wa, frame, g_timeScale);
+                            if (nt2 >= 0) {
+                                keptAnims.append(std.heap.page_allocator, wa) catch {};
+                                keptTicks.append(std.heap.page_allocator, nt2) catch {};
+                            }
+                        }
+                        g_activeAnims.clearRetainingCapacity();
+                        g_activeAnims.appendSlice(std.heap.page_allocator, keptAnims.items) catch {};
+                        g_activeAnimTicks.appendSlice(std.heap.page_allocator, keptTicks.items) catch {};
+                        g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
+                    }
+                    // SM mounts propagate ancestor keyframed opacity too —
+                    // the gated walks additionally require a genuinely
+                    // animated group (hasAnimatedKeyframed), so bind-time
+                    // constant tracks (car_widgets gauge states) stay local
+                    // while real ramps (hunter_x 9509) still hide subtrees.
+                    g_ancKf = g_activeAnims.items.len > 0;
+                    g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
+                } else {
+                    const aidx = artboardAnimAt(r, @intCast(target), animId);
+                    const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
+                    g_activeAnim = if (nt >= 0) aidx else -1;
+                    g_activeAnims.clearRetainingCapacity();
+                    g_activeAnimTicks.clearRetainingCapacity();
+                    g_nestedTicks = nt;
+                    g_ancKf = nt >= 0;
+                }
+                if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) {
+                    var dbgPlay: i64 = -1; var dbgMix: f32 = -1; var dbgS199: f32 = -1;
+                    if (propByKey(na.props, 201)) |v| switch (v) { .boolean => |b| dbgPlay = @intFromBool(b), .dbl => |x| dbgMix = x, .uint => |u| dbgPlay = @intCast(u), else => {} };
+                    if (propByKey(na.props, 200)) |v| switch (v) { .dbl => |x| dbgMix = x, else => {} };
+                    dbgS199 = propF(na.props, 199, 1);
+                    var afps: f32 = 60; var adur: i64 = 0; var aloop: i64 = -1; var aspd: f32 = 1; var awsf: i64 = -999; var awef: i64 = -999; var aea: i64 = -1;
+                    if (g_activeAnim >= 0) {
+                        const ao = &r.objects[@intCast(g_activeAnim)];
+                        afps = animFps(r, @intCast(g_activeAnim));
+                        adur = propU(ao.props, 57, 0);
+                        aloop = propU(ao.props, 59, -1);
+                        aspd = propF(ao.props, 58, 1);
+                        awsf = propU(ao.props, 60, -1);
+                        awef = propU(ao.props, 61, -1);
+                        aea = propU(ao.props, 62, -1);
+                    }
+                    std.debug.print("nestanim ni={d} target={d} kind={d} animId={d} activeAnim={d} nt={d:.2} scale={d:.3} play={d} mix={d:.2} s199={d:.2} leafSpd={d:.2} paused={} | anim fps={d:.1} dur={d} loop={d} aspd={d:.2} ws={d} we={d} wa={d}\n", .{ ni, target, nKind, animId, g_activeAnim, g_nestedTicks, g_timeScale, dbgPlay, dbgMix, dbgS199, lspd, leafPaused, afps, adur, aloop, aspd, awsf, awef, aea });
+                    std.debug.print("  actives=[", .{});
+                    for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+                    std.debug.print("] ticks=[", .{});
+                    for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
+                    std.debug.print("]\n", .{});
+                }
+            }
+        for (r.objects, 0..) |io, ii| {
+            if (io.type_key == 437 and io.parent_obj == @as(i64, @intCast(ni))) {
+                g_instObj = @intCast(ii);
+                g_instVmid = propU(io.props, 566, -1);
+                break;
+            }
+        }
+        // Instance-expanded clip coverage: drawables inside the nested
+        // artboard inherit every CS covering THIS host node — ref stamps
+        // m_ClippingShapes at add-time over the expanded subtree.
+        const hostCsBase = g_clipHostStack.items.len;
+        {
+            var hostCs = csListForObj(r, ni, abIdx, alloc);
+            defer hostCs.deinit(alloc);
+            g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
+        }
+        g_abDepth += 1;
+        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
+        collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        g_abStackLen -%= 1;
+        g_abDepth -= 1;
+        g_clipHostStack.items.len = hostCsBase;
+        out.append(alloc, op0(7)) catch {};
+}
+
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
     const scrubBase = g_scrubOverrides.items.len;
     // Keyframe lookups inside this artboard's draw pass scope to it —
@@ -7824,236 +8076,6 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             out.append(alloc, fd) catch {};
             out.append(alloc, op0(7)) catch {};
         }
-    // subtree.
-    const noNested = std.posix.getenv("RIVE_NO_NESTED") != null;
-    // Nested siblings emit in REVERSE stream order — verified against
-    // component_stateful_vm_instance golden (frame-0 byte-exact) and
-    // clean on data_bind_artboard_input / nested_artboard_opacity /
-    // component_stateful_vm_instance_2 (op-stream identical).
-    var nstep: usize = 0;
-    while (nstep < r.objects.len) : (nstep += 1) {
-        const ni = r.objects.len - 1 - nstep;
-        const no = &r.objects[ni];
-        if (noNested) break;
-        if (no.type_key != 92 and no.type_key != 451 and no.type_key != 452) continue;
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest cand ni={d} type={d} owner={d} ab={d}\n", .{ ni, no.type_key, owningArtboard(r, ni), abIdx });
-        if (owningArtboard(r, ni) != abIdx) continue;
-        if (g_abDepth >= 8) continue;
-        const aid = propU(no.props, 197, -1);
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest owned ni={d} aid={d}\n", .{ ni, aid });
-        if (aid < 0) continue;
-        var seen: i64 = 0;
-        var target: i64 = -1;
-        for (r.objects, 0..) |abo, abi| {
-            if (abo.type_key != 1) continue;
-            if (seen == aid) { target = @intCast(abi); break; }
-            seen += 1;
-        }
-        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
-        if (target < 0) continue;
-        if (target == @as(i64, @intCast(abIdx))) continue; // self-reference guard
-        var onPath = false;
-        for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; break; } }
-        if (onPath) continue; // cycle: target already on expansion path
-        const w = effectiveWorld(r, ni, frame);
-        if (std.posix.getenv("RIVE_TRACE_BIGE") != null and (w[4] > 1500 or w[5] > 1500 or w[4] < -1500 or w[5] < -1500)) std.debug.print("bige NEST ni={d} target={d} e={d:.1} g={d:.1}\n", .{ ni, target, w[4], w[5] });
-        var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
-        out.append(alloc, so) catch {};
-        const hostAnim = g_activeAnim;
-        const hostFrom = g_blendFrom;
-        const hostT = g_blendT;
-        const hostVmid = g_instVmid;
-        const hostInst = g_instObj;
-        const hostScale = g_timeScale;
-        const hostNT = g_nestedTicks;
-        const hostAncKf = g_ancKf;
-        var hostAnims = std.ArrayList(i64).empty;
-        hostAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
-        var hostTicks = std.ArrayList(f32).empty;
-        hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
-        defer hostAnims.deinit(std.heap.page_allocator);
-        defer hostTicks.deinit(std.heap.page_allocator);
-        // Restore on EVERY exit path. These are the per-leaf SM evaluation
-        // values; a future early return between save and restore would leak one
-        // artboard's SM state into the next, so the restore is a defer.
-        defer {
-            g_activeAnim = hostAnim;
-            g_blendFrom = hostFrom;
-            g_blendT = hostT;
-            g_instVmid = hostVmid;
-            g_instObj = hostInst;
-            g_timeScale = hostScale;
-            g_nestedTicks = hostNT;
-            g_ancKf = hostAncKf;
-            g_activeAnims.clearRetainingCapacity();
-            g_activeAnims.appendSlice(std.heap.page_allocator, hostAnims.items) catch {};
-            g_activeAnimTicks.clearRetainingCapacity();
-            g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
-        }
-        g_instVmid = -1;
-        g_instObj = -1;
-        // NestedAnimation children of this leaf (95 NestedStateMachine /
-        // 96 NestedSimpleAnimation / 97 NestedLinearAnimation /
-        // 98 NestedRemapAnimation, parented to the leaf) select WHICH
-        // animation plays inside the mounted artboard and on what local
-        // clock — rive-cpp NestedArtboard::advanceComponent advances
-        // m_NestedAnimations then advanceInternal(localElapsed). Leaf
-        // isPaused(895) freezes the whole subtree; speed(907, negative->1)
-        // scales local elapsed and compounds into g_timeScale.
-        const lspd = blk: {
-            const s = propF(no.props, 907, 1);
-            break :blk if (s >= 0) s else 1;
-        };
-        // isPaused(895) freezes the nested clock — the mounted artboard
-        // still applies its resolved animation/state at the frozen time
-        // (advanceComponent early-returns, so nested clocks never advance;
-        // apply still poses at startTime). NestedArtboard::advanceComponent
-        // gates on isPaused() for the shared base — Artboard(92), Leaf(451)
-        // and Layout(452) mounts all honor it when the prop is present.
-        const leafPaused = if (propByKey(no.props, 895)) |v| switch (v) {
-            .boolean => |b| b,
-            .dbl => |x| x != 0,
-            else => false,
-        } else false;
-        g_timeScale = if (leafPaused) 0 else hostScale * lspd;
-        g_nestedTicks = -1;
-        g_ancKf = false;
-        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
-        syncActiveAnims();
-            var nKind: u64 = 0;
-            var nIdx: i64 = -1;
-            for (r.objects, 0..) |ch, ci| {
-                if (ch.parent_obj != @as(i64, @intCast(ni))) continue;
-                if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
-                    nKind = ch.type_key;
-                    nIdx = @intCast(ci);
-                }
-            }
-            if (nIdx >= 0 and std.posix.getenv("RIVE_NO_NSCAN") == null) {
-                const na = &r.objects[@intCast(nIdx)];
-                const animId = propU(na.props, 198, -1);
-                if (nKind == 95) {
-                    const smi = artboardSmAt(r, @intCast(target), animId);
-                    g_nestInOvr.clearRetainingCapacity();
-                    g_nestTrig.clearRetainingCapacity();
-                    for (r.objects) |ch| {
-                        if (ch.parent_obj != nIdx) continue;
-                        if (ch.type_key == 122) {
-                            const iidx = propU(ch.props, 237, -1);
-                            if (iidx >= 0) g_nestTrig.append(std.heap.page_allocator, iidx) catch {};
-                            continue;
-                        }
-                        if (ch.type_key != 123) continue;
-                        const iidx = propU(ch.props, 237, -1);
-                        if (iidx < 0) continue;
-                        // Absent nestedValue = inherit/unbound, NOT false —
-                        // only an explicit k238 overrides the mounted input
-                        // (hunter_x 9504 NestedBools carry no value; forcing
-                        // false suppressed ButtonOn/'In' transitions).
-                        if (propByKey(ch.props, 238) == null) continue;
-                        var bv = false;
-                        if (propByKey(ch.props, 238)) |v| switch (v) { .boolean => |b| bv = b, .dbl => |x| bv = x != 0, .uint => |u| bv = u != 0, else => {} };
-                        g_nestInOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
-                    }
-                    g_nestInHits = 0;
-                    g_traceSm = std.posix.getenv("RIVE_TRACE_NESTANIM") != null;
-                    const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
-                    g_traceSm = false;
-                    if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
-                        std.debug.print("  nestin ni={d} overrides={d} hits={d}\n", .{ ni, g_nestInOvr.items.len, g_nestInHits });
-                        for (g_nestInOvr.items) |ov| std.debug.print("    ovr idx={d} val={}\n", .{ ov.idx, ov.val });
-                    }
-                    g_nestInOvr.clearRetainingCapacity();
-                    g_nestTrig.clearRetainingCapacity();
-                    g_activeAnim = resolved;
-                    syncActiveAnims();
-                    // Per-layer timebases: each winning animation gets its own
-                    // local ticks via the NSM child's clock params (work-area
-                    // start, speed, loop). Winners gated out (mix=0 etc.) drop
-                    // from BOTH lists so kfOwnerOk/tick lookup stay aligned.
-                    g_activeAnimTicks.clearRetainingCapacity();
-                    {
-                        var keptAnims = std.ArrayList(i64).empty;
-                        var keptTicks = std.ArrayList(f32).empty;
-                        defer keptAnims.deinit(std.heap.page_allocator);
-                        defer keptTicks.deinit(std.heap.page_allocator);
-                        for (g_smAnimList.items) |wa| {
-                            const nt2 = nestedAnimTicks(r, nIdx, wa, frame, g_timeScale);
-                            if (nt2 >= 0) {
-                                keptAnims.append(std.heap.page_allocator, wa) catch {};
-                                keptTicks.append(std.heap.page_allocator, nt2) catch {};
-                            }
-                        }
-                        g_activeAnims.clearRetainingCapacity();
-                        g_activeAnims.appendSlice(std.heap.page_allocator, keptAnims.items) catch {};
-                        g_activeAnimTicks.appendSlice(std.heap.page_allocator, keptTicks.items) catch {};
-                        g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
-                    }
-                    // SM mounts propagate ancestor keyframed opacity too —
-                    // the gated walks additionally require a genuinely
-                    // animated group (hasAnimatedKeyframed), so bind-time
-                    // constant tracks (car_widgets gauge states) stay local
-                    // while real ramps (hunter_x 9509) still hide subtrees.
-                    g_ancKf = g_activeAnims.items.len > 0;
-                    g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
-                } else {
-                    const aidx = artboardAnimAt(r, @intCast(target), animId);
-                    const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
-                    g_activeAnim = if (nt >= 0) aidx else -1;
-                    g_activeAnims.clearRetainingCapacity();
-                    g_activeAnimTicks.clearRetainingCapacity();
-                    g_nestedTicks = nt;
-                    g_ancKf = nt >= 0;
-                }
-                if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) {
-                    var dbgPlay: i64 = -1; var dbgMix: f32 = -1; var dbgS199: f32 = -1;
-                    if (propByKey(na.props, 201)) |v| switch (v) { .boolean => |b| dbgPlay = @intFromBool(b), .dbl => |x| dbgMix = x, .uint => |u| dbgPlay = @intCast(u), else => {} };
-                    if (propByKey(na.props, 200)) |v| switch (v) { .dbl => |x| dbgMix = x, else => {} };
-                    dbgS199 = propF(na.props, 199, 1);
-                    var afps: f32 = 60; var adur: i64 = 0; var aloop: i64 = -1; var aspd: f32 = 1; var awsf: i64 = -999; var awef: i64 = -999; var aea: i64 = -1;
-                    if (g_activeAnim >= 0) {
-                        const ao = &r.objects[@intCast(g_activeAnim)];
-                        afps = animFps(r, @intCast(g_activeAnim));
-                        adur = propU(ao.props, 57, 0);
-                        aloop = propU(ao.props, 59, -1);
-                        aspd = propF(ao.props, 58, 1);
-                        awsf = propU(ao.props, 60, -1);
-                        awef = propU(ao.props, 61, -1);
-                        aea = propU(ao.props, 62, -1);
-                    }
-                    std.debug.print("nestanim ni={d} target={d} kind={d} animId={d} activeAnim={d} nt={d:.2} scale={d:.3} play={d} mix={d:.2} s199={d:.2} leafSpd={d:.2} paused={} | anim fps={d:.1} dur={d} loop={d} aspd={d:.2} ws={d} we={d} wa={d}\n", .{ ni, target, nKind, animId, g_activeAnim, g_nestedTicks, g_timeScale, dbgPlay, dbgMix, dbgS199, lspd, leafPaused, afps, adur, aloop, aspd, awsf, awef, aea });
-                    std.debug.print("  actives=[", .{});
-                    for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
-                    std.debug.print("] ticks=[", .{});
-                    for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
-                    std.debug.print("]\n", .{});
-                }
-            }
-        for (r.objects, 0..) |io, ii| {
-            if (io.type_key == 437 and io.parent_obj == @as(i64, @intCast(ni))) {
-                g_instObj = @intCast(ii);
-                g_instVmid = propU(io.props, 566, -1);
-                break;
-            }
-        }
-        // Instance-expanded clip coverage: drawables inside the nested
-        // artboard inherit every CS covering THIS host node — ref stamps
-        // m_ClippingShapes at add-time over the expanded subtree.
-        const hostCsBase = g_clipHostStack.items.len;
-        {
-            var hostCs = csListForObj(r, ni, abIdx, alloc);
-            defer hostCs.deinit(alloc);
-            g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
-        }
-        g_abDepth += 1;
-        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
-        collectArtboardOps(r, @intCast(target), frame, alloc, out);
-        g_abStackLen -%= 1;
-        g_abDepth -= 1;
-        g_clipHostStack.items.len = hostCsBase;
-        out.append(alloc, op0(7)) catch {};
-    }
-
     // ClippingShape clip stack, held open across the shape pass — the
     // reference pushes one clip per component wrapping its subtree, so
     // consecutive shapes under the same CS ancestors share the push.
@@ -8066,7 +8088,13 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         const si = r.objects.len - 1 - k;
         const so = &r.objects[si];
         // Merged object-order pass: ref's drawable list is m_Objects order,
-        // type-agnostic (artboard.cpp) — shapes and texts interleave by index.
+        // type-agnostic (artboard.cpp) — shapes, texts AND nested mounts
+        // interleave by index; a mount splices its whole subtree at its
+        // own slot (emitNestedMountOps).
+        if (so.type_key == 92 or so.type_key == 451 or so.type_key == 452) {
+            if (owningArtboard(r, si) == abIdx) emitNestedMountOps(r, si, abIdx, frame, alloc, out);
+            continue;
+        }
         if (so.type_key != 3 and so.type_key != 134) continue;
         if (owningArtboard(r, si) != abIdx) continue;
         if ((propU(so.props, 129, 0) & 1) != 0) continue;
