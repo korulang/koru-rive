@@ -79,7 +79,10 @@ from `/tmp/redump_trunc.log`):
   where frames land, we're within ~2% of golden; where they don't,
   it's `rive-eval-cost`, not missing content
 - **layoutstest** unmeasurable — eval-cost (see above)
-- **car_widgets** COMPLETE: -1162 real
+- **car_widgets** COMPLETE: -1162 real → **fr0 exact on all 4
+  artboards** (Main 612/612, TIRE PRESSURE 68/68, COMPASS 413/413,
+  G_Meter 69/69 = 1162/1162) — the delta accrues over animated
+  frames, not missing t=0 content → frame-drift residual
 - **Remaining (echo_show, superbowl, joel_signed, zombie_skins,
   joel_v3, death_knight, rewards_demo, bidirectional_binding_source,
   bullet_man, bindable_focus_tree_swap): eval-cost class** — the
