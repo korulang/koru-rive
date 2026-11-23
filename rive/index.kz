@@ -4130,13 +4130,13 @@ fn objCollapsed(r: *const Riv, idx: usize) bool {
         if (po.type_key == 1) return false;
         if (po.type_key == 147 or po.type_key == 110) {
             const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
-            // solo-set members collapse when they aren't the active child;
-            // non-members (constraints/clipping/layerMask/focus/semantic)
-            // inherit the Solo's own collapse, handled by continuing upward.
+            // activeComponentId is the active child's m_Objects INDEX; the
+            // path-child collapses iff its own index differs (non-members
+            // inherit the Solo's collapse, handled by continuing upward).
             const member = co.type_key != 42 and co.type_key != 154 and
                 co.type_key != 653 and co.type_key != 668 and
                 !(co.type_key >= 79 and co.type_key <= 83);
-            if (acid >= 0 and member and co.slot != acid) return true;
+            if (acid >= 0 and member and cur != acid) return true;
         }
         cur = p;
     }
@@ -8185,25 +8185,14 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             out.append(alloc, op0(7)) catch {};
             return;
         }
-        // Solo(147)/ScriptedTransition(110) collapse: only the activeComponentId
-        // child renders; sibling solo-set members collapse (ref
-        // Solo::propagateCollapse — collapsing_elements: ~190 collapsed draws).
-        if (no.parent_obj >= 0) {
-            const spo = &r.objects[@intCast(no.parent_obj)];
-            if (spo.type_key == 147 or spo.type_key == 110) {
-                const acid = propU(spo.props, if (spo.type_key == 147) 296 else 273, -1);
-                if (acid >= 0) {
-                    var activeNi: i64 = -1;
-                    for (r.objects, 0..) |*ch, chi| {
-                        if (ch.parent_obj == @as(i64, @intCast(no.parent_obj)) and ch.slot == acid) { activeNi = @intCast(chi); break; }
-                    }
-                    if (@as(i64, @intCast(ni)) != activeNi) {
-                        if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest solo-collapsed ni={d} acid={d} active={d}\n", .{ ni, acid, activeNi });
-                        out.append(alloc, op0(7)) catch {};
-                        return;
-                    }
-                }
-            }
+        // Solo(147)/ScriptedTransition(110) collapse via ancestor walk:
+        // only the activeComponentId (m_Objects index) child renders;
+        // siblings + their subtrees collapse (ref Solo::propagateCollapse —
+        // collapsing_elements: main->0, parent->0, child->2492).
+        if (objCollapsed(r, ni)) {
+            if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed-ancestor ni={d}\n", .{ni});
+            out.append(alloc, op0(7)) catch {};
+            return;
         }
         g_abDepth += 1;
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
