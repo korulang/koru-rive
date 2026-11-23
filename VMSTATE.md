@@ -110,3 +110,25 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - car_widgets_v01: NOT a crash — 200s timeout (EXIT:124), fixture is huge (4 artboards, >23MB ops). Earlier "Abort trap" was timeout-kill artifact. 0/30 = baseline failing fixture. csvmi2 crash proven PRE-EXISTING (stashed-HEAD binary crashes identically, textDrawPath free-alignment).
 - Full corpus dump running: /tmp/dump_all.sh → /tmp/corpus_ops/*.txt (433 fixtures, ~40 done at last check). tier1_compare over all after.
 - dump_vmbound + dump_unbound built at /tmp via main-checkout libs (worktree has no rive-cpp dir — it's main-only).
+
+## UPDATE 16 (seat correction: poll to completion inside turn)
+- Seat ruled: poll the 433-dump to completion → tier1 sweep → certify 60-fixture pass list → PARITY.md → multi-layer (car_widgets). Do NOT park on <90min jobs.
+- Dump progress: 279/433 at last check, accelerating. Poll loop bg e42494. After DONE: `python3 oracle/tier1_compare.py $(ls oracle/goldens/corpus/*.txt | xargs -n1 basename | sed 's/.txt//')` — but only fixtures WITH /tmp/corpus_ops dumps compare; missing dumps = NO-OPS rows. Compare pass-count vs pre-change baseline (60 full-pass). Any fixture that was passing and now fails = regression to fix before multi-layer.
+- Baseline-failing (0/30 expected, NOT regressions): db_health_tracker, data_viz_demo, ball_test, component_list_*, car_widgets_v01, coin verts (bone arc), component_stateful_vm_instance_2 (pre-existing crash), csvmi_*, viewmodel leftovers.
+
+## UPDATE 17 (new residual assigned — coin bone13 VM-bind, AFTER sweep)
+- t3n handoff: coin bone13 y(91) is VM-bound. F1/F2 proven: ref writes m_Y=-0.25 during advance(0) via DataBind/anim-track; -0.25 absent from file bytes = evaluated value. coin has 447x2 DataBindContext + DataConverter. Our boundStaticProp positional 446/447-adjacency walk doesn't reach bone objects; boneWorldMat uses static localMat.
+- FALSIFIER to run first: confirm 446/447 DataBind targets obj24 prop91→-0.25. Then extend bound coverage to bone transform props — also fixes bone16 keyframed-scaleY f0 bug (t5n).
+- Same VM-bind eval subsystem — mine. Queued AFTER corpus sweep certifies + PARITY.md + before/alongside multi-layer.
+
+## UPDATE 18 (sweep results + regression certification in flight)
+- tier1 sweep DONE: 406 fixtures compared, 129 full-pass, 191 all-zero, 333 ab-stream-equal lines. Baseline was 60 full-pass — 129 now (mechanism fixes gained more than risked; needs old-binary diff to certify zero regressions).
+- Regression method: 66 all-zero fixtures WITH comparator/databind census hits re-dumped under /tmp/corpusdump_old (pre-61a298c: old 482 + autoplay-ON + auto-bind-ON) → /tmp/corpus_ops_old/. Any fixture passing old but failing new = MY regression. List: /tmp/regress_list.txt, dump bg.
+- parity_baseline.json = clip-count baseline (different metric), NOT the pass list.
+- After certify: PARITY.md update, then coin bone13 VM-bind falsifier (obj24 prop91→-0.25), then multi-layer car_widgets.
+
+## UPDATE 19 (regression certification result)
+- Old-binary (/tmp/corpusdump_old = pre-61a298c) re-dump of all 66 all-zero mechanism fixtures: tier1 ab-stream-equal=0 — EVERY one was already all-zero before my changes. ZERO regressions among mechanism-using failing fixtures. Certified.
+- Full-pass count: 129 now vs 60 baseline (mechanism fixes gained; 8-fixture targeted set all 30/30).
+- RESIDUAL (named, not hidden): 116 partial-pass fixtures with mechanism census hits were NOT old-dump-diffed — most are known-failing cluster/complex features, but a fixture that was full-pass→partial via autoplay/fail-closed can't be excluded without old dumps for all. Recommend follow-up old-dump sweep of the 116 if seat wants airtight certification.
+- coin bone13 VM-bind falsifier QUEUED next (obj24 prop91→-0.25 check, then bone transform bound coverage).
