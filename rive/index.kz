@@ -2966,34 +2966,58 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
     return -1;
 }
 
+// Keyframe presence index: (slot, propKey) -> owning animation, built
+// once per Riv. hasKeyframed/hasKeyframedScoped ran an O(objects) scan
+// (with an O(objIdx) animOwnerOf backward walk per group) for EVERY
+// propFAnim vertex eval — car_widgets' ~12k objects made that a
+// quadratic cliff. The track structure is file-static; only the
+// active/scope state varies per query, so the index is frame-invariant.
+const KfIdxEntry = struct { slot: i64, key: i64, owner: i64 };
+var g_kfIdx = std.ArrayList(KfIdxEntry){};
+var g_kfIdxRiv: ?*const Riv = null;
+
+fn ensureKfIdx(r: *const Riv) void {
+    if (g_kfIdxRiv == r) return;
+    g_kfIdxRiv = r;
+    g_kfIdx.clearRetainingCapacity();
+    var groupSlot: i64 = -1;
+    var groupObj: i64 = -1;
+    for (r.objects, 0..) |o, oi| {
+        if (propByKey(o.props, 51)) |v| {
+            groupSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            groupObj = @intCast(oi);
+            continue;
+        }
+        if (groupSlot < 0) continue;
+        if (propByKey(o.props, 53)) |v| {
+            const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            if (k < 0) continue;
+            const owner = animOwnerOf(r, @intCast(groupObj));
+            g_kfIdx.append(std.heap.page_allocator, .{ .slot = groupSlot, .key = k, .owner = owner }) catch {};
+        }
+    }
+}
+
 fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
     }
-    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and objSlot == 2;
-    var inGroup = false;
-    var curObjIdx: i64 = -1;
-    for (r.objects, 0..) |o, oi| {
-        if (propByKey(o.props, 51)) |v| {
-            const s: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            inGroup = (s == objSlot);
-            curObjIdx = @intCast(oi);
-            continue;
+    ensureKfIdx(r);
+    const wantKey: i64 = @intCast(propKey);
+    for (g_kfIdx.items) |e| {
+        if (e.slot != objSlot or e.key != wantKey) continue;
+        var ok = false;
+        if (g_activeAnims.items.len > 0) {
+            for (g_activeAnims.items) |a| { if (a == e.owner) { ok = true; break; } }
+        } else {
+            ok = g_activeAnim >= 0 and e.owner == g_activeAnim;
         }
-        if (trk) {
-            const ook = inGroup and kfOwnerOk(r, curObjIdx);
-            std.debug.print("  hk slot={d} key={d} inGroup={} curObj={} ownerOk={} activeAnim={}\n", .{ objSlot, propKey, inGroup, curObjIdx, ook, g_activeAnim });
+        if (!ok) continue;
+        if (g_kfScopeAb >= 0) {
+            if (e.owner < 0) continue;
+            if (animArtboard(r, @as(usize, @intCast(e.owner))) != g_kfScopeAb) continue;
         }
-        if (inGroup and kfOwnerOk(r, curObjIdx)) {
-            if (g_kfScopeAb >= 0) {
-                const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
-                if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
-            }
-            if (propByKey(o.props, 53)) |v| {
-                const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-                if (k == @as(i64, propKey)) return true;
-            }
-        }
+        return true;
     }
     return false;
 }
@@ -3013,30 +3037,17 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
     const active = smActiveAnimIdx(r, abIdx, frame, -1);
     g_blendFrom = bf_save;
     g_blendT = bt_save;
-    var inGroup = false;
-    var curObjIdx: i64 = -1;
-    for (r.objects, 0..) |o, oi| {
-        if (propByKey(o.props, 51)) |v| {
-            const s: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            inGroup = (s == objSlot);
-            curObjIdx = @intCast(oi);
-            continue;
-        }
-        if (inGroup) {
-            const owner = animOwnerOf(r, @as(usize, @intCast(curObjIdx)));
-            var ok = active >= 0 and owner == active;
-            if (!ok) {
-                for (g_smAnimList.items) |a| {
-                    if (a == owner) { ok = true; break; }
-                }
-            }
-            if (ok) {
-                if (propByKey(o.props, 53)) |v| {
-                    const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-                    if (k == @as(i64, propKey)) return true;
-                }
+    ensureKfIdx(r);
+    const wantKey: i64 = @intCast(propKey);
+    for (g_kfIdx.items) |e| {
+        if (e.slot != objSlot or e.key != wantKey) continue;
+        var ok = active >= 0 and e.owner == active;
+        if (!ok) {
+            for (g_smAnimList.items) |a| {
+                if (a == e.owner) { ok = true; break; }
             }
         }
+        if (ok) return true;
     }
     return false;
 }
