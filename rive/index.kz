@@ -1877,7 +1877,14 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
 // when the harness made no vm.bind call. boundStaticProp returns null
 // without an explicit/instance bind, so this sibling falls back to
 // instance ord=0 for the requested vmId.
+var g_smCondDepth: usize = 0;
 fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?f32 {
+    g_smCondDepth += 1;
+    defer g_smCondDepth -= 1;
+    if (g_smCondDepth > 200) {
+        if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=depth\n", .{ targetIdx, propKey });
+        return null;
+    }
     if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return v;
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
@@ -1920,6 +1927,7 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abId
                     return null;
                 }
                 const ii: usize = @intCast(resolved);
+                const instOrd = if (r.objects[ii].parent_obj < 0) vmInstanceOrdinal(r, ii) else -1;
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
                     const vo = &r.objects[j];
@@ -1932,8 +1940,11 @@ fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abId
                     // scope (parented to the instance or its mount carrier) —
                     // otherwise a same-propId value from another instance or
                     // artboard scope collides (csvmi2: ord0's scan read
-                    // artboard-20's obj15 for a vmId=0 query).
-                    if (vo.parent_obj != @as(i64, @intCast(ii)) and vo.parent_obj != r.objects[ii].parent_obj) continue;
+                    // artboard-20's obj15 for a vmId=0 query). Flat
+                    // instances scope by Component.parentId(5)=ordinal
+                    // instead (keyboard_listener: values parent to the
+                    // artboard, not the instance).
+                    if (!vmValueInScope(r, j, ii, instOrd, abIdx)) continue;
                     if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
                         const kv = keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
                         if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
@@ -3528,7 +3539,8 @@ const PMRes = struct { pos: V2, tan: V2, total: f32 };
 
 // Segment-table port of rive-cpp ContourMeasure (contour_measure.cpp):
 // each cubic flattens to n=Wang's-formula chords (cumDist = chord sums,
-// tol=0.5 -> invTolerance=2.0); getPosTan lerps t across sub-segments
+// tol=0.1 -> invTolerance=10 -> lengthTermPow2<3>=0.5625*100=56.25, matching
+// rive-cpp PathMeasure(path,0.1f)); getPosTan lerps t across sub-segments
 // then evaluates the cubic analytically.
 const PSeg = struct { dist: f32, pt: u32, td: u32, kind: u8 }; // kind 0=line 1=cubic; td=Dot30 t
 const K_MAX_DOT30: u32 = (1 << 30) - 1;
@@ -3541,7 +3553,7 @@ fn wangCubicN(p0: V2, p1: V2, p2: V2, p3: V2) u32 {
     const v0y = p0.y - 2 * p1.y + p2.y;
     const v1x = p1.x - 2 * p2.x + p3.x;
     const v1y = p1.y - 2 * p2.y + p3.y;
-    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 2.25;
+    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 56.25;
     const n = @ceil(@ceil(@sqrt(@sqrt(m))));
     return @intFromFloat(@min(n, 100));
 }
@@ -5647,6 +5659,41 @@ fn mountVmInstance(r: *const Riv, mountIdx: usize, hostAbIdx: usize) ?usize {
     return cur;
 }
 
+// Ordinal of instance object `ii` among same-viewModelId type-437
+// instances. Flat instances (parent_obj<0) scope their value objects by
+// Component.parentId(5) = this ordinal — keyboard_listener's Main-VM
+// values parent to the artboard (83), not the instance (72).
+fn vmInstanceOrdinal(r: *const Riv, ii: usize) i64 {
+    const ivm = propU(r.objects[ii].props, 566, -1);
+    var seen: i64 = 0;
+    for (r.objects, 0..) |cand, ci| {
+        if (ci > ii) break;
+        if (cand.type_key != 437) continue;
+        if (propU(cand.props, 566, -1) != ivm) continue;
+        if (ci == ii) return seen;
+        seen += 1;
+    }
+    return -1;
+}
+
+// Value-object scope check for the resolved instance `ii`: direct
+// parentage, instance-carrier parentage, or flat-instance
+// Component.parentId(5)==ordinal scoping.
+fn vmValueInScope(r: *const Riv, voIdx: usize, ii: usize, instOrd: i64, abIdx: usize) bool {
+    const vo = &r.objects[voIdx];
+    if (vo.parent_obj == @as(i64, @intCast(ii))) return true;
+    if (vo.parent_obj == r.objects[ii].parent_obj) return true;
+    // Flat-instance scoping: Component.parentId(5)==ordinal, only for
+    // values parented to the artboard being evaluated — cross-artboard
+    // parentage (focus_collapsing values live in artboard 23 while
+    // conditions eval in mounted 121) stays fail-closed.
+    if (std.posix.getenv("RIVE_VM_SCOPE_OFF") != null) return false;
+    if (instOrd < 0) return false;
+    if (vo.parent_obj != @as(i64, @intCast(abIdx))) return false;
+    if (propU(vo.props, 5, -1) != instOrd) return false;
+    return true;
+}
+
 fn vmScalarOf(o: *const RivObj) ?VmScalar {
     return switch (o.type_key) {
         442 => .{ .num = @floatCast(propF(o.props, 575, 0)) },
@@ -6366,20 +6413,14 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             const gca = @cos(ga); const gsa = @sin(ga);
             // lastBaseline sweep: ref non-radial translation.y adds
             // positionOnPath.y - curBaseline + lastBaseline (unrotated
-            // text-space y). RIVE_FP_LB: 1=+baseY_prev, 2=+(baseY_prev-baseY_cur), 3=+lineHeight.
+            // ref transformGlyph non-radial translation.y carries
+            // positionOnPath.y - curBaseline + position.y + lastBaseline;
+            // through the ctm=transform*ctm + outer-translate chain the
+            // net per-line term is curY_k + baseline_{k-1} =
+            // (cl-1)*lineHeight + asc for cl>0 (verified vs golden:
+            // collapses mean|dy| 1.318 -> 0.027 on ti=63).
             var lbCorr: f64 = 0;
-            if (std.posix.getenv("RIVE_FP_LB")) |lbEnv| {
-                if (std.mem.eql(u8, lbEnv, "1")) lbCorr = if (cl > 0) asc + @as(f64, @floatFromInt(cl - 1)) * lineHeight else 0;
-                if (std.mem.eql(u8, lbEnv, "2")) lbCorr = if (cl > 0) -lineHeight else 0;
-                if (std.mem.eql(u8, lbEnv, "3")) lbCorr = if (cl > 0) lineHeight else 0;
-            }
-            if (std.posix.getenv("RIVE_FP_DY")) |dyEnv| {
-                var it = std.mem.splitScalar(u8, dyEnv, ',');
-                var li: i64 = 0;
-                while (it.next()) |tok| : (li += 1) {
-                    if (li == cl) { lbCorr = std.fmt.parseFloat(f64, tok) catch 0; break; }
-                }
-            }
+            if (cl > 0) lbCorr = @as(f64, @floatFromInt(cl - 1)) * lineHeight + asc;
             for (pts.items[fpPM..]) |*p| {
                 const lx = @as(f64, @floatCast(p.x)) - fpAnchorX;
                 const ly = @as(f64, @floatCast(p.y)) - baseY;
