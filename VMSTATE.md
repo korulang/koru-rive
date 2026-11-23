@@ -216,3 +216,9 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - BLOCKER: full 30-frame dump impractical — Main_Artboard frame0 alone >8min CPU (pre-existing slowness, documented "car_widgets 60s/probe before layout cache"; 22k objects × SM/VM/path eval). NOT caused by skinning (car_widgets has 0 Skin/Tendon/CubicWeight). Killed stale 181-min + 12-min dumps.
 - PERF GUARD added: Riv.has_skin flag (computed once at load) → pathSkin early-returns on no-skin files, removing my O(paths×objects) scan regression on car_widgets-scale fixtures.
 - NEED: faster oracle path for car_widgets (reduced frames, or SM-resolution-only probe) OR accept structural verification + ledger as residual.
+
+## UPDATE 32 (smprobe = faster oracle; car_widgets resolves only 1 winner, 3 empty)
+- BUILT smprobe (pub proc + smprobe.k): runs smActiveAnimIdx+syncActiveAnims per artboard/frame, SKIPS collectArtboardOps emit. car_widgets completes in SECONDS vs >8min/frame full dump — emit was the bottleneck, SM eval is fast.
+- RESULT car_widgets_v01: ab90 Main_Artboard winners=[1251]='Timeline 1' (single); ab1259 TIRE/ab6171 COMPASS/ab10881 G_Meter winners=[] ALL FRAMES. Only ONE winner total, no multi-layer simultaneous anims.
+- IMPLICATION: multi-layer winner-COLLECTION works (g_smAnimList per-layer), but car_widgets' widget artboards resolve ZERO — their SM transitions/conditions (VM-bound: G_Meter/TIRE PSI/COMPASS ViewModelComponents) fail → no AnimationState entered → no anim. Divergence is in SM CONDITION/VM-BINDING eval, not winner mechanics. "Level"/"Angle" not found as LinearAnimation names — likely NestedAnimation or widget-internal anims gated by VM conditions.
+- NEXT: trace WHY widget artboards resolve empty — RIVE_TRACE_TRANS/COND on ab1259/6171/10881 to see failing transition conditions (VM binds unbound → fail-closed per native, OR conditions evaluating wrong).
