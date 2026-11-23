@@ -1074,18 +1074,6 @@ const prop_entries = [_]PropEntry{
 };
 
 
-const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,144,147,148,154,158,159,160,161,162,163,164,165,167,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
-
-fn isComponentType(key: u64) bool {
-    var lo: usize = 0;
-    var hi: usize = comp_type_keys.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
-    }
-    return lo < comp_type_keys.len and comp_type_keys[lo] == key;
-}
-
 fn typeName(key: u64) ?[:0]const u8 {
     const e = zsearch(TypeKeyEntry, key, &type_keys, struct {
         fn f(t: TypeKeyEntry) u64 { return t.key; }
@@ -1298,42 +1286,31 @@ fn decodeImpl(path: []const u8) ?*Riv {
         objects.append(std.heap.page_allocator, .{ .type_key = typeKey, .type_name = tn, .parent = parent, .parent_obj = -1, .style_obj = style_id, .slot = -1, .props = props.items }) catch { ok = false; break; };
         obj_i += 1;
     }
-    // ---- component-slot resolution (post-pass: forward refs exist —
+    // ---- object-id resolution (post-pass: forward refs exist —
     // SolidColor obj[6] parentIds Fill obj[9] which streams LATER) ----
-    // Slot space resets per Artboard; artboard itself = slot 0; each
-    // isComponentType object claims the next slot in stream order.
+    // Object ids — parentId, KeyedObject.objectId, styleId, and the
+    // keyframe-owner slot — are stream offsets from the owning
+    // artboard: id N = the object N positions after it, artboard
+    // itself = 0. fix_rectangle proves it for parentId AND objectId:
+    // SolidColor obj[16] parentId=14 lands on Fill obj[15] and
+    // KeyedObject objectId=30 lands on Stroke obj[31] (prop47 =
+    // thickness) — both only when non-component objects
+    // (BindableProperty, KeyedObject, animations) still occupy id
+    // positions. The old isComponentType slot count skipped them and
+    // shifted every later id.
     {
-        var slot_of = std.heap.page_allocator.alloc(i64, objects.items.len) catch unreachable;
-        defer std.heap.page_allocator.free(slot_of);
-        @memset(slot_of, -1);
-        var cur = std.ArrayList(usize).empty;
-        defer cur.deinit(std.heap.page_allocator);
         var artboards = std.ArrayList(usize).empty;
         defer artboards.deinit(std.heap.page_allocator);
-        var slot_maps = std.ArrayList(std.ArrayList(usize)).empty;
-        defer {
-            for (slot_maps.items) |*m| m.deinit(std.heap.page_allocator);
-            slot_maps.deinit(std.heap.page_allocator);
+        for (objects.items, 0..) |o, i| {
+            if (o.type_key == 1) artboards.append(std.heap.page_allocator, i) catch {};
         }
         for (objects.items, 0..) |*o, i| {
-            if (o.type_key == 1) { // Artboard — new slot space, self = slot 0
-                cur.clearRetainingCapacity();
-                cur.append(std.heap.page_allocator, i) catch {};
-                artboards.append(std.heap.page_allocator, i) catch {};
-                var m = std.ArrayList(usize).empty;
-                m.append(std.heap.page_allocator, i) catch {};
-                slot_maps.append(std.heap.page_allocator, m) catch {};
-                slot_of[i] = 0;
-            } else if (isComponentType(o.type_key)) {
-                const li = artboards.items.len -| 1;
-                if (li < slot_maps.items.len) {
-                    slot_maps.items[li].append(std.heap.page_allocator, i) catch {};
-                    slot_of[i] = @intCast(slot_maps.items[li].items.len - 1);
-                }
+            if (artboards.items.len == 0 or i < artboards.items[0]) { o.slot = -1; continue; }
+            var owner: usize = artboards.items[0];
+            for (artboards.items) |ab| {
+                if (ab <= i) owner = ab else break;
             }
-        }
-        for (objects.items, 0..) |*o, i| {
-            o.slot = slot_of[i];
+            o.slot = @intCast(i - owner);
         }
         // parentId/styleId are OBJECT-OFFSET ids, not component-slot
         // indices: id N = the object N stream positions after its owning
