@@ -7392,6 +7392,20 @@ fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) 
     return want;
 }
 
+// Depth of a clip's parent_obj chain — outer clips (container Nodes
+// covering larger subtrees) have shallower parents and must lead the
+// clip stack so shared clips persist via prefix-match.
+fn clipParentDepth(r: *const Riv, ccIdx: usize) usize {
+    var d: usize = 0;
+    var cur = r.objects[ccIdx].parent_obj;
+    var hops: usize = 0;
+    while (cur >= 0 and hops < 64) : (hops += 1) {
+        d += 1;
+        cur = r.objects[@intCast(cur)].parent_obj;
+    }
+    return d;
+}
+
 // Emit one CS's clip block: open/path/matrix/clippush/popmat. Returns false
 // when the source yields no contour verbs (matches shape pass's skip).
 fn emitCsClip(r: *Riv, ccIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) bool {
@@ -8210,6 +8224,31 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var dup = false;
             for (wantCs.items) |w2| { if (w2 == hci) { dup = true; break; } }
             if (!dup) wantCs.append(alloc, hci) catch {};
+        }
+        // Order clips outermost-first (stable insertion sort by parent
+        // depth): shared container clips lead so they persist via
+        // prefix-match; per-shape self-clips trail and transition alone.
+        // spotify_kids had want=[selfCC, sharedCC] — head changed per
+        // shape, forcing pop+repush of the unchanged shared tail.
+        var ws: usize = 1;
+        while (ws < wantCs.items.len) : (ws += 1) {
+            const key = wantCs.items[ws];
+            const kd = clipParentDepth(r, key);
+            var j = ws;
+            while (j > 0) {
+                const pj = wantCs.items[j - 1];
+                if (clipParentDepth(r, pj) <= kd) break;
+                wantCs.items[j] = pj;
+                j -= 1;
+            }
+            wantCs.items[j] = key;
+        }
+        if (std.posix.getenv("RIVE_TRACE_CS") != null) {
+            std.debug.print("wantCs si={d} stack=[", .{si});
+            for (clipStack.items) |s| std.debug.print("{d},", .{s});
+            std.debug.print("] want=[", .{});
+            for (wantCs.items) |wv| std.debug.print("{d},", .{wv});
+            std.debug.print("]\n", .{});
         }
         const csMark = out.items.len;
         var savedCs = std.ArrayList(usize).empty;
