@@ -4115,6 +4115,33 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
 }
 
 // Nearest Artboard ancestor via parent_obj chain (stream indices).
+// Solo(147)/ScriptedTransition(110) collapse: a drawable is collapsed when any
+// ancestor Solo/ST holds a non-active solo-set-member child on its path
+// (ref Solo::propagateCollapse — collapsing_elements). Containers propagate
+// collapse downward, so a single ancestor walk catches inherited collapse.
+fn objCollapsed(r: *const Riv, idx: usize) bool {
+    var cur: i64 = @intCast(idx);
+    var hop: usize = 0;
+    while (cur >= 0 and hop < 64) : (hop += 1) {
+        const co = &r.objects[@intCast(cur)];
+        const p = co.parent_obj;
+        if (p < 0) return false;
+        const po = &r.objects[@intCast(p)];
+        if (po.type_key == 1) return false;
+        if (po.type_key == 147 or po.type_key == 110) {
+            const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
+            // solo-set members collapse when they aren't the active child;
+            // non-members (constraints/clipping/layerMask/focus/semantic)
+            // inherit the Solo's own collapse, handled by continuing upward.
+            const member = co.type_key != 42 and co.type_key != 154 and
+                co.type_key != 653 and co.type_key != 668 and
+                !(co.type_key >= 79 and co.type_key <= 83);
+            if (acid >= 0 and member and co.slot != acid) return true;
+        }
+        cur = p;
+    }
+    return false;
+}
 fn owningArtboard(r: *const Riv, idx: usize) usize {
     var cur: i64 = @intCast(idx);
     var hops: usize = 0;
@@ -8563,7 +8590,42 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (owningArtboard(r, si) == abIdx) emitNestedMountOps(r, si, abIdx, frame, alloc, out);
             continue;
         }
+        // TextInputCursor(571)/TextInputText(572): ref emits an empty-path
+        // draw per node — caret geometry and entered text live in the
+        // input's layout state, not authored contours. Golden's stream:
+        // save / transform / drawPath(verbs=0 pts=0) / restore, cursor
+        // first (reverse file order), alpha from keyframed opacity(18).
+        if (so.type_key == 571 or so.type_key == 572) {
+            if (owningArtboard(r, si) != abIdx) continue;
+            if (objCollapsed(r, si)) continue;
+            if ((propU(so.props, 129, 0) & 1) != 0) continue;
+            var col: u32 = 0;
+            for (r.objects, 0..) |*fl, fi| {
+                if (fl.type_key != 20 or fl.parent_obj != @as(i64, @intCast(si))) continue;
+                for (r.objects) |*sc| {
+                    if (sc.type_key == 18 and sc.parent_obj == @as(i64, @intCast(fi))) {
+                        col = propColorAnimOr(r, sc, 37, frame, 0xFF747474);
+                    }
+                }
+            }
+            if ((col >> 24) == 0) continue;
+            const cop: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so.slot, 18, frame)
+                else if (boundStaticProp(r, si, 18, frame)) |bv| bv
+                else propF(so.props, 18, 1);
+            if (cop <= 0) continue;
+            const oa: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((col >> 24) & 0xFF)) * cop))));
+            col = (col & 0x00FFFFFF) | (oa << 24);
+            const cw = effectiveWorld(r, si, frame);
+            out.append(alloc, op0(0)) catch {};
+            var t6 = op0(6); t6.a = cw[0]; t6.b = cw[1]; t6.c = cw[2]; t6.d = cw[3]; t6.e = cw[4]; t6.g = cw[5];
+            out.append(alloc, t6) catch {};
+            var d8 = op0(8); d8.style = 1; d8.color = col;
+            out.append(alloc, d8) catch {};
+            out.append(alloc, op0(7)) catch {};
+            continue;
+        }
         if (so.type_key != 3 and so.type_key != 134) continue;
+        if (objCollapsed(r, si)) continue;
         if (owningArtboard(r, si) != abIdx) continue;
         if ((propU(so.props, 129, 0) & 1) != 0) continue;
         if (so.type_key == 134) {
