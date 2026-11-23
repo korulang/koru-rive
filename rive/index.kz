@@ -1544,6 +1544,40 @@ fn xformPV(m: Mat2, pv: *PV) void {
     pv.out_p = matApply(m, pv.out_p);
 }
 
+// Path-bearing descendants can sit under composer wrappers (tk2 Nodes
+// grouping tk16 paths — hunter_x's 6104-subtree shapes). Descend through
+// non-contributing nodes; a contributing node (vertex/16/parametric) does
+// not recurse so its own subtree isn't double-collected.
+fn collectShapePaths(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64, alloc: std.mem.Allocator, pathVs: *std.ArrayList(PV), closed: *bool, pathFR: *i64, depth: usize) void {
+    if (depth > 32) return;
+    const o = &r.objects[nodeIdx];
+    if (propU(o.props, 128, @as(i64, -1)) >= 0) pathFR.* = propU(o.props, 128, 0);
+    var contributed = false;
+    const cm = pathSpaceMat(r, nodeIdx, shapeIdx, frame);
+    const pvStart = pathVs.items.len;
+    if (isVertexType(o.type_key)) {
+        pathVs.append(alloc, fileVert(r, o, if (frame >= 0) frame else -1)) catch {};
+        contributed = true;
+    } else if (o.type_key == 16) {
+        for (r.objects) |*gv| {
+            if (gv.parent_obj == @as(i64, @intCast(nodeIdx)) and isVertexType(gv.type_key)) {
+                pathVs.append(alloc, fileVert(r, gv, if (frame >= 0) frame else -1)) catch {};
+            }
+        }
+        closed.* = if (propByKey(o.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
+        contributed = true;
+    } else if (synthParametric(r, o, pathVs, alloc, if (frame >= 0) frame else -1)) {
+        closed.* = true;
+        contributed = true;
+    }
+    for (pathVs.items[pvStart..]) |*pv| xformPV(cm, pv);
+    if (contributed) return;
+    for (r.objects, 0..) |*ch, ci| {
+        if (ch.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
+        collectShapePaths(r, ci, shapeIdx, frame, alloc, pathVs, closed, pathFR, depth + 1);
+    }
+}
+
 fn dumpTransforms(r: *Riv) void {
     const alloc = std.heap.page_allocator;
     for (r.objects, 0..) |*o, i| {
@@ -6122,6 +6156,11 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         fpWpts = alloc.alloc(V2, streams.pts.len) catch &.{};
         for (streams.pts, 0..) |p, pi2| fpWpts[pi2] = matApply(rel, p);
         fpTotal = @floatCast(pathMeasureAt(fpVerbs, fpWpts, 0).total);
+        if (std.posix.getenv("RIVE_TRACE_FP") != null) {
+            std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len });
+            for (fpVerbs) |v| std.debug.print("FPV {d}\n", .{v});
+            for (fpWpts) |wp| std.debug.print("FPPT {d:.5} {d:.5}\n", .{ wp.x, wp.y });
+        }
         break;
     }
     const fpActive = fpVerbs.len > 0 and fpTotal > 0;
@@ -6217,10 +6256,15 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
             const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
             const ga = std.math.atan2(@as(f64, @floatCast(pm.tan.y)), @as(f64, @floatCast(pm.tan.x)));
+            if (std.posix.getenv("RIVE_TRACE_FP") != null) {
+                const tw2 = effectiveWorld(r, textIdx, frame);
+                std.debug.print("FGLYPH ti={d} pm={d} gid={d} pen={d:.4} anch={d:.4} frac={d:.5} pos={d:.4},{d:.4} ang={d:.4} w={d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}\n", .{ textIdx, fpPM, gid, pen, fpAnchorX, frac, pm.pos.x, pm.pos.y, ga, tw2[0], tw2[1], tw2[2], tw2[3], tw2[4], tw2[5] });
+            }
             const gca = @cos(ga); const gsa = @sin(ga);
             for (pts.items[fpPM..]) |*p| {
                 const lx = @as(f64, @floatCast(p.x)) - fpAnchorX;
                 const ly = @as(f64, @floatCast(p.y)) - baseY;
+                if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FPL {d:.5} {d:.5}\n", .{ lx, ly });
                 p.x = @floatCast(@as(f64, @floatCast(pm.pos.x)) + lx * gca - ly * gsa);
                 p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca);
             }
@@ -8038,22 +8082,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         var closed = false; var pathFR: i64 = -1;
         for (r.objects, 0..) |*c, ci| {
             if (c.parent_obj != @as(i64, @intCast(si))) continue;
-            if (propU(c.props, 128, @as(i64, -1)) >= 0) pathFR = propU(c.props, 128, 0);
-            const cm = pathSpaceMat(r, ci, si, if (frame >= 0) frame else -1);
-            const pvStart = pathVs.items.len;
-            if (isVertexType(c.type_key)) {
-                pathVs.append(alloc, fileVert(r, c, if (frame >= 0) frame else -1)) catch {};
-            } else if (c.type_key == 16) {
-                for (r.objects) |*gv| {
-                    if (gv.parent_obj == @as(i64, @intCast(ci)) and isVertexType(gv.type_key)) {
-                        pathVs.append(alloc, fileVert(r, gv, if (frame >= 0) frame else -1)) catch {};
-                    }
-                }
-                closed = if (propByKey(c.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
-            } else if (synthParametric(r, c, &pathVs, alloc, if (frame >= 0) frame else -1)) {
-                closed = true;
-            }
-            for (pathVs.items[pvStart..]) |*pv| xformPV(cm, pv);
+            collectShapePaths(r, ci, si, frame, alloc, &pathVs, &closed, &pathFR, 0);
         }
         if (tracing()) std.debug.print("shape si={d} slot={d} ab={d} pts={d} closed={}\n", .{ si, so.slot, owningArtboard(r, si), pathVs.items.len, closed });
         buildPath(pathVs.items, closed, &verbs, &pts, alloc);
@@ -8302,7 +8331,6 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 break;
             }
-            if (std.posix.getenv("RIVE_TRACE_FTH") != null) std.debug.print("fth si={d} pi={d} inner={} uv={d}\n", .{ si, pi, featherInner, useVerbs.len });
             // useVerbs.len==0 (pathless feathered paint) would push a
             // clippush with no path ops — hunter_x's six zero-verb clips.
             if (featherInner and useVerbs.len > 0) {

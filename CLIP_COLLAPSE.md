@@ -58,3 +58,32 @@ cluster) and the leading 5-verb clip. Separate investigation.
   `-fno-rtti`), output `/tmp/csprobe <file.riv> <artboard-index>`.
 - `oracle/cliprobe.cpp` — VISIT marks clip/mask proxy boundaries
   (commit `b6b5aa5`).
+
+## Update — unified -7/+3 hypothesis (turn ~1185)
+
+Re-measured on current tree (post t5j draw-order + SM work):
+hunter_x ref 316 draws / 130 clips vs ours 319 / 123.
+
+**Converged model (t53 granularity + this arc's coverage side):** the
+-7 clip delta and +3 draw delta are plausibly ONE mechanism — ref
+stamps *bounds clips* on drawables expanded through the artboard-5840
+mount (node 6104's subtree), a clip class our ancestor-CS walk does
+not produce because there is NO ClippingShape on the chain. The
+missing clip bounds likely also cull the +3 draws we over-emit.
+
+Evidence:
+- Node 6104 (tk2 container in ab5840) subtree = the coverage-audit
+  region: shapes 6105/6107/6132/6137/6198/6204/6265 + paths
+  6137/6147/6204/6214/6265/6266.
+- Our stream emits 14 draws from it (6105x4, 6132x4, 6198x4, 6265x2).
+- Ref golden: ~2 clipPath ops per 6104-instance cluster (~13 draws),
+  consistent across 6 sites.
+- Ours: 1 in-window clipPath + 7 clip-pops (inherited stack unwind).
+
+**Falsifier:** implement the bounds-clip pass on mount-expanded
+drawables. If it closes BOTH -7 and +3 → unified confirmed. If only
+-7 → the draw delta is separate.
+
+Open sub-question: whether the bounds clip is per-drawable stamping
+(ref's drawDrawableRange clip machinery) vs a single mount-bounds
+clip we already emit differently.

@@ -51,6 +51,13 @@ static void dumpShape(Shape* shape)
            path->pathFlags(),
            path->rawPath().points().size(), path->rawPath().verbs().size(),
            (int)path->rawPath().empty());
+    if (getenv("CSPROBE_POINTS"))
+    {
+      auto pts = path->rawPath().points();
+      auto vbs = path->rawPath().verbs();
+      for (size_t i = 0; i < vbs.size() && i < pts.size(); i++)
+        printf("    V%d %.4f %.4f\n", (int)vbs[i], pts[i].x, pts[i].y);
+    }
   }
 }
 
