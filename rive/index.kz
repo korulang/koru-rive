@@ -6367,6 +6367,11 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             for (r.objects, 0..) |*c2, ci2| {
                 if (c2.parent_obj == @as(i64, @intCast(tgtIdx))) {
                     dumpWorldChain(r, @intCast(ci2), frame, -1000 - @as(i64, @intCast(ci2)));
+                    for (r.objects, 0..) |*g2, gi2| {
+                        if (g2.parent_obj == @as(i64, @intCast(ci2))) {
+                            std.debug.print("VCHILD parent={d} idx={d} ty={d}\n", .{ ci2, gi2, g2.type_key });
+                        }
+                    }
                 }
             }
             for (fpVerbs) |v| std.debug.print("FPV {d}\n", .{v});
@@ -8057,9 +8062,17 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (propByKey(o.props, 196)) |v| clipOn = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => true };
         }
     }
+    // A 409 child's clipOn gates ITS layout clip (emitted in the layout pass),
+    // never the artboard-bounds clip: cl1 Main has ab clipOn=false + a 409
+    // clipOn=true child and ref emits only the layout clip — the bounds clip
+    // must not re-enable. A 409 clipOn=false still disables (conservative).
     for (r.objects, 0..) |*lc, lci| {
         if (lc.type_key == 409 and lc.parent_obj == @as(i64, @intCast(abIdx))) {
-            if (propByKey(lc.props, 196)) |v| { clipOn = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => clipOn }; layoutClip = true; }
+            if (propByKey(lc.props, 196)) |v| {
+                const cv = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => clipOn };
+                if (!cv) clipOn = false;
+                layoutClip = true;
+            }
             _ = lci;
         }
     }
@@ -8635,8 +8648,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 for (r.objects) |*tp| {
                     if (tp.parent_obj != @as(i64, @intCast(pi)) or tp.type_key != 47) continue;
                     const tmode = propU(tp.props, 117, 1);
-                    trimPathVerbs(verbs.items, pts.items, @floatCast(propF(tp.props, 114, 0)), @floatCast(propF(tp.props, 115, 1)), @floatCast(propF(tp.props, 116, 0)), tmode == 2, alloc, &tverbs, &tpts);
-                    if (tverbs.items.len > 0) { useVerbs = tverbs.items; usePts = tpts.items; }
+                    if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, propF(tp.props, 114, 0), propF(tp.props, 115, 1), propF(tp.props, 116, 0), tmode });
+                    const tstart: f32 = @floatCast(propF(tp.props, 114, 0));
+                    const tend: f32 = @floatCast(propF(tp.props, 115, 1));
+                    const toff: f32 = @floatCast(propF(tp.props, 116, 0));
+                    // identity trim: emit the original cubic verbs — flattening
+                    // to 0.25-tol lines loses verb parity (curve-guide draw5).
+                    if (tstart != 0 or tend != 1 or toff != 0) {
+                        trimPathVerbsCubic(verbs.items, pts.items, tstart, tend, toff, tmode == 2, alloc, &tverbs, &tpts);
+                        if (tverbs.items.len > 0) { useVerbs = tverbs.items; usePts = tpts.items; }
+                    }
                     break;
                 }
             }
@@ -9446,6 +9467,206 @@ fn trimContourRange(c: []const V2, d0: f32, d1: f32, out: *std.ArrayList(V2), al
         const b: V2 = .{ .x = p.x + (q.x - p.x) * t1, .y = p.y + (q.y - p.y) * t1 };
         if (!started) { out.append(alloc, a) catch {}; started = true; }
         out.append(alloc, b) catch {};
+    }
+}
+
+// ---- cubic-preserving TrimPath ---------------------------------------------
+// ref trims the verb stream analytically (Skia trimPath keeps cubics); our
+// flattenPath(0.25) version loses verb parity on curved strokes (curve-guide
+// draw5: golden 0,4,4,4 vs our 38 lines). Same trim windows as trimPathVerbs
+// (sync=per-contour fractions, sequential=total-length + offset wrap) but
+// emits original/subdivided verbs.
+
+const TSeg = struct { kind: u8, p: [4]V2, arc0: f32, arc1: f32 }; // kind 1=line 4=cubic; p=p0..p3
+const TContour = struct { move: V2, closed: bool, segs: std.ArrayList(TSeg) };
+
+fn cubicArcLen(p0: V2, p1: V2, p2: V2, p3: V2) f32 {
+    const n = wangCubicN(p0, p1, p2, p3);
+    if (n == 0) return 0;
+    const dt: f32 = 1 / @as(f32, @floatFromInt(n));
+    var d: f32 = 0;
+    var prev = p0;
+    var i: u32 = 1;
+    var tt = dt;
+    while (i < n) : (i += 1) {
+        const np = cubicPowerAt(p0, p1, p2, p3, tt);
+        d += v2len(v2sub2(np, prev));
+        prev = np; tt += dt;
+    }
+    d += v2len(v2sub2(p3, prev));
+    return d;
+}
+
+// arc distance along a cubic -> param t (same chord-table relD->t lerp as
+// pathMeasureAt's getPosTan).
+fn cubicDistToT(p0: V2, p1: V2, p2: V2, p3: V2, target: f32) f32 {
+    const n = wangCubicN(p0, p1, p2, p3);
+    if (n <= 1) return if (target <= 0) 0 else 1;
+    const dt: f32 = 1 / @as(f32, @floatFromInt(n));
+    var acc: f32 = 0;
+    var prev = p0;
+    var prevT: f32 = 0;
+    var i: u32 = 1;
+    var tt = dt;
+    while (i <= n) : (i += 1) {
+        const isEnd = i == n;
+        const np = if (isEnd) p3 else cubicPowerAt(p0, p1, p2, p3, tt);
+        const curT: f32 = if (isEnd) 1 else tt;
+        const segD = v2len(v2sub2(np, prev));
+        if (acc + segD >= target and segD > 0) {
+            return prevT + (curT - prevT) * ((target - acc) / segD);
+        }
+        acc += segD; prev = np; prevT = curT; tt += dt;
+    }
+    return 1;
+}
+
+fn cubicSplit(p0: V2, p1: V2, p2: V2, p3: V2, t: f32) struct { l: [4]V2, r: [4]V2 } {
+    const p01 = v2add(p0, v2scale(v2sub2(p1, p0), t));
+    const p12 = v2add(p1, v2scale(v2sub2(p2, p1), t));
+    const p23 = v2add(p2, v2scale(v2sub2(p3, p2), t));
+    const p012 = v2add(p01, v2scale(v2sub2(p12, p01), t));
+    const p123 = v2add(p12, v2scale(v2sub2(p23, p12), t));
+    const pm = v2add(p012, v2scale(v2sub2(p123, p012), t));
+    return .{ .l = .{ p0, p01, p012, pm }, .r = .{ pm, p123, p23, p3 } };
+}
+
+// sub-cubic covering param range [a,b]
+fn cubicSub(p0: V2, p1: V2, p2: V2, p3: V2, a: f32, b: f32) [4]V2 {
+    if (a <= 0 and b >= 1) return .{ p0, p1, p2, p3 };
+    if (b >= 1) return cubicSplit(p0, p1, p2, p3, a).r;
+    if (a <= 0) return cubicSplit(p0, p1, p2, p3, b).l;
+    const s1 = cubicSplit(p0, p1, p2, p3, a);
+    const u = (b - a) / (1 - a);
+    return cubicSplit(s1.r[0], s1.r[1], s1.r[2], s1.r[3], u).l;
+}
+
+fn trimPathVerbsCubic(verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool, alloc: std.mem.Allocator, tverbs: *std.ArrayList(u8), tpts: *std.ArrayList(V2)) void {
+    const ro = @mod(@mod(offset, 1.0) + 1.0, 1.0);
+    // parse verb stream into contours of measured segments
+    var contours = std.ArrayList(TContour).empty;
+    defer {
+        for (contours.items) |*ct| ct.segs.deinit(alloc);
+        contours.deinit(alloc);
+    }
+    var cur = TContour{ .move = .{ .x = 0, .y = 0 }, .closed = false, .segs = std.ArrayList(TSeg).empty };
+    var started = false;
+    var p: usize = 0;
+    var prev = V2{ .x = 0, .y = 0 };
+    const flush = struct {
+        fn f(list: *std.ArrayList(TContour), cc: *TContour, started: bool, alloc: std.mem.Allocator) void {
+            if (started) list.append(alloc, cc.*) catch {} else cc.segs.deinit(alloc);
+        }
+    }.f;
+    for (verbs) |v| {
+        switch (v) {
+            0 => {
+                flush(&contours, &cur, started, alloc);
+                cur = TContour{ .move = .{ .x = 0, .y = 0 }, .closed = false, .segs = std.ArrayList(TSeg).empty };
+                if (p < pts.len) { cur.move = pts[p]; prev = pts[p]; p += 1; }
+                started = true;
+            },
+            1 => {
+                if (p < pts.len) {
+                    const q = pts[p]; p += 1;
+                    cur.segs.append(alloc, .{ .kind = 1, .p = .{ prev, q, q, q }, .arc0 = 0, .arc1 = 0 }) catch {};
+                    prev = q;
+                }
+            },
+            4 => {
+                if (p + 2 < pts.len) {
+                    const c1 = pts[p]; const c2 = pts[p + 1]; const e = pts[p + 2]; p += 3;
+                    cur.segs.append(alloc, .{ .kind = 4, .p = .{ prev, c1, c2, e }, .arc0 = 0, .arc1 = 0 }) catch {};
+                    prev = e;
+                }
+            },
+            5 => {
+                if (v2dist2(prev, cur.move) > 0) {
+                    cur.segs.append(alloc, .{ .kind = 1, .p = .{ prev, cur.move, cur.move, cur.move }, .arc0 = 0, .arc1 = 0 }) catch {};
+                }
+                prev = cur.move;
+                cur.closed = true;
+            },
+            else => {},
+        }
+    }
+    flush(&contours, &cur, started, alloc);
+    // cumulative arc lengths per contour
+    var total: f32 = 0;
+    for (contours.items) |*ct| {
+        var acc: f32 = 0;
+        for (ct.segs.items) |*sg| {
+            sg.arc0 = acc;
+            acc += if (sg.kind == 4) cubicArcLen(sg.p[0], sg.p[1], sg.p[2], sg.p[3]) else v2len(v2sub2(sg.p[1], sg.p[0]));
+            sg.arc1 = acc;
+        }
+        total += acc;
+    }
+    if (total <= 0) return;
+    // per-contour trim windows [d0,d1]
+    var wins = std.ArrayList(struct { ci: usize, d0: f32, d1: f32 }).empty;
+    defer wins.deinit(alloc);
+    if (sync) {
+        for (contours.items, 0..) |*ct, ci| {
+            var len: f32 = 0;
+            if (ct.segs.items.len > 0) len = ct.segs.items[ct.segs.items.len - 1].arc1;
+            if (len <= 0) continue;
+            var s0 = @mod(start + ro, 1.0) * len;
+            var s1 = @mod(end + ro, 1.0) * len;
+            if (s1 < s0) { const t = s0; s0 = s1; s1 = t; }
+            wins.append(alloc, .{ .ci = ci, .d0 = s0, .d1 = s1 }) catch {};
+        }
+    } else {
+        var startLen = total * (start + ro);
+        var endLen = total * (end + ro);
+        if (endLen < startLen) { const t = startLen; startLen = endLen; endLen = t; }
+        if (startLen > total) {
+            const wrapped = @mod(startLen, total);
+            endLen -= startLen - wrapped;
+            startLen = wrapped;
+        }
+        endLen = @min(endLen, @max(startLen, 0) + total);
+        var pos: f32 = 0;
+        for (contours.items, 0..) |*ct, ci| {
+            var len: f32 = 0;
+            if (ct.segs.items.len > 0) len = ct.segs.items[ct.segs.items.len - 1].arc1;
+            const cEnd = pos + len;
+            if (cEnd > startLen and pos < endLen) {
+                wins.append(alloc, .{ .ci = ci, .d0 = @max(startLen - pos, 0), .d1 = @min(endLen - pos, len) }) catch {};
+            }
+            pos = cEnd;
+            if (pos >= endLen) break;
+        }
+    }
+    // emit: walk each windowed contour's segments, subdividing at cut params
+    for (wins.items) |w| {
+        const ct = &contours.items[w.ci];
+        var penSet = false;
+        var pen = V2{ .x = 0, .y = 0 };
+        for (ct.segs.items) |*sg| {
+            const la = @max(w.d0, sg.arc0);
+            const lb = @min(w.d1, sg.arc1);
+            if (lb <= la or sg.arc1 <= sg.arc0) continue;
+            if (sg.kind == 1) {
+                const sl = sg.arc1 - sg.arc0;
+                const qa = v2add(sg.p[0], v2scale(v2sub2(sg.p[1], sg.p[0]), (la - sg.arc0) / sl));
+                const qb = v2add(sg.p[0], v2scale(v2sub2(sg.p[1], sg.p[0]), (lb - sg.arc0) / sl));
+                if (!penSet or !v2eq(pen, qa)) { tverbs.append(alloc, 0) catch {}; tpts.append(alloc, qa) catch {}; }
+                else if (v2eq(pen, qb)) continue;
+                tverbs.append(alloc, 1) catch {}; tpts.append(alloc, qb) catch {};
+                pen = qb; penSet = true;
+            } else {
+                const ta = cubicDistToT(sg.p[0], sg.p[1], sg.p[2], sg.p[3], la - sg.arc0);
+                const tb = cubicDistToT(sg.p[0], sg.p[1], sg.p[2], sg.p[3], lb - sg.arc0);
+                if (tb - ta <= 0) continue;
+                const sub = cubicSub(sg.p[0], sg.p[1], sg.p[2], sg.p[3], ta, tb);
+                if (!penSet or !v2eq(pen, sub[0])) { tverbs.append(alloc, 0) catch {}; tpts.append(alloc, sub[0]) catch {}; }
+                else if (v2eq(pen, sub[3])) continue;
+                tverbs.append(alloc, 4) catch {};
+                tpts.append(alloc, sub[1]) catch {}; tpts.append(alloc, sub[2]) catch {}; tpts.append(alloc, sub[3]) catch {};
+                pen = sub[3]; penSet = true;
+            }
+        }
     }
 }
 
