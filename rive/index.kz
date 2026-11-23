@@ -6186,7 +6186,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     }
 
     if (std.posix.getenv("RIVE_TRACE_TV") != null) {
-        std.debug.print("LAY ti={d} fs={d:.2} upem={d} scale={d:.5} asc={d:.2} lh={d:.2} bw={d:.1} bh={d:.1} ov={d} cps={d}\n", .{ textIdx, fontSize, upem, scale, asc, lineHeight, t_box_w, t_box_h, propU(tobj.props, 287, 0), cps.items.len });
+        std.debug.print("LAY ti={d} fs={d:.2} upem={d} scale={d:.5} asc={d:.2} lh={d:.2} bw={d:.1} bh={d:.1} ov={d} al={d} cps={d}\n", .{ textIdx, fontSize, upem, scale, asc, lineHeight, t_box_w, t_box_h, propU(tobj.props, 287, 0), t_align, cps.items.len });
         var di: usize = 0;
         for (text) |b| {
             if (di >= 12) break;
@@ -6233,7 +6233,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         for (streams.pts, 0..) |p, pi2| fpWpts[pi2] = matApply(rel, p);
         fpTotal = @floatCast(pathMeasureAt(fpVerbs, fpWpts, 0).total);
         if (std.posix.getenv("RIVE_TRACE_FP") != null) {
-            std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len });
+            std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d} start={d:.4} end={d:.4} off={d:.4} str={d:.4} orient={d} radial={d}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len, propF(mo.props, 783, 0), propF(mo.props, 784, 1), propF(mo.props, 786, 0), propF(mo.props, 785, 1), propU(mo.props, 782, 1), propU(mo.props, 779, 0) });
             for (fpVerbs) |v| std.debug.print("FPV {d}\n", .{v});
             for (fpWpts) |wp| std.debug.print("FPPT {d:.5} {d:.5}\n", .{ wp.x, wp.y });
         }
@@ -6288,6 +6288,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         for (gp) |q| { if (q.on) on_cnt += 1; }
         if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale; continue; }
         const fpPM = pts.items.len;
+        const fpVM = verbs.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
         var cstart: usize = 0;
         for (ends.items) |e| {
@@ -6363,12 +6364,33 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 std.debug.print("FGLYPH ti={d} pm={d} gid={d} pen={d:.4} anch={d:.4} frac={d:.5} pos={d:.4},{d:.4} ang={d:.4} w={d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}\n", .{ textIdx, fpPM, gid, pen, fpAnchorX, frac, pm.pos.x, pm.pos.y, ga, tw2[0], tw2[1], tw2[2], tw2[3], tw2[4], tw2[5] });
             }
             const gca = @cos(ga); const gsa = @sin(ga);
+            // lastBaseline sweep: ref non-radial translation.y adds
+            // positionOnPath.y - curBaseline + lastBaseline (unrotated
+            // text-space y). RIVE_FP_LB: 1=+baseY_prev, 2=+(baseY_prev-baseY_cur), 3=+lineHeight.
+            var lbCorr: f64 = 0;
+            if (std.posix.getenv("RIVE_FP_LB")) |lbEnv| {
+                if (std.mem.eql(u8, lbEnv, "1")) lbCorr = if (cl > 0) asc + @as(f64, @floatFromInt(cl - 1)) * lineHeight else 0;
+                if (std.mem.eql(u8, lbEnv, "2")) lbCorr = if (cl > 0) -lineHeight else 0;
+                if (std.mem.eql(u8, lbEnv, "3")) lbCorr = if (cl > 0) lineHeight else 0;
+            }
+            if (std.posix.getenv("RIVE_FP_DY")) |dyEnv| {
+                var it = std.mem.splitScalar(u8, dyEnv, ',');
+                var li: i64 = 0;
+                while (it.next()) |tok| : (li += 1) {
+                    if (li == cl) { lbCorr = std.fmt.parseFloat(f64, tok) catch 0; break; }
+                }
+            }
             for (pts.items[fpPM..]) |*p| {
                 const lx = @as(f64, @floatCast(p.x)) - fpAnchorX;
                 const ly = @as(f64, @floatCast(p.y)) - baseY;
                 if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FPL {d:.5} {d:.5}\n", .{ lx, ly });
                 p.x = @floatCast(@as(f64, @floatCast(pm.pos.x)) + lx * gca - ly * gsa);
-                p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca);
+                p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca + lbCorr);
+            }
+            if (std.posix.getenv("RIVE_TRACE_FP") != null) {
+                std.debug.print("FGLYPHV ti={d} gid={d} n={d} v=", .{ textIdx, gid, verbs.items.len - fpVM });
+                for (verbs.items[fpVM..]) |v| std.debug.print("{d}", .{v});
+                std.debug.print("\n", .{});
             }
         }
         pen += @as(f64, hmtxAdvance(font, gid)) * scale;
@@ -7213,7 +7235,9 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
             }
             // WorldTransformComponent.opacity(18) keyframes scale alpha;
             // opacity 0 = object hidden by SM — skip the draw entirely.
-            const op: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so.slot, 18, frame) else propF(so.props, 18, 1);
+            const op: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so.slot, 18, frame)
+                else if (boundStaticProp(r, si, 18, frame)) |bv| bv
+                else propF(so.props, 18, 1);
             if (op <= 0) continue;
             const oa: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((color >> 24) & 0xFF)) * op))));
             color = (color & 0x00FFFFFF) | (oa << 24);
@@ -7515,7 +7539,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             const isSelf = tanc == @as(i64, @intCast(ti));
             // Ancestor propagation additionally requires a genuinely
             // animated group — bind-time constants (n=1 @frame0) stay local.
-            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (g_ancKf and (tao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, tao.slot, 18))));
+            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (tao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, tao.slot, 18)));
             top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
             if (top <= 0) return;
             if (tao.type_key == 1) break;
@@ -8019,7 +8043,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var lhop: usize = 0;
             while (lanc >= 0 and lhop < 64) : (lhop += 1) {
                 const lao = &r.objects[@intCast(lanc)];
-                const lakf = frame >= 0 and g_ancKf and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
+                const lakf = frame >= 0 and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
                 lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
                 if (lop <= 0) break;
                 if (lao.type_key == 1) break;
@@ -8136,7 +8160,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             while (fanc >= 0 and fhop < 64) : (fhop += 1) {
                 const fao = &r.objects[@intCast(fanc)];
                 if (fao.type_key == 1) break;
-                const fakf = frame >= 0 and g_ancKf and hasKeyframed(r, fao.slot, 18) and (fao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, fao.slot, 18));
+                const fakf = frame >= 0 and hasKeyframed(r, fao.slot, 18) and (fao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, fao.slot, 18));
                 faop *= if (fakf) keyframedValue(r, fao.slot, 18, frame) else propF(fao.props, 18, 1);
                 if (faop <= 0) break;
                 fanc = fao.parent_obj;
@@ -8387,7 +8411,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 const kv = if (kf18) keyframedValue(r, so.slot, 18, frame) else @as(f32, -1);
                 std.debug.print("KF2 obj={d} slot={d} kf={} kv={d:.3} prop18={} anim={d}\n", .{ si, so.slot, kf18, kv, propByKey(so.props, 18) != null, g_activeAnim });
             }
-            const opSelf: f32 = if (kf18) keyframedValue(r, so.slot, 18, frame) else propF(so.props, 18, 1);
+            const opSelf: f32 = if (kf18) keyframedValue(r, so.slot, 18, frame)
+                else if (boundStaticProp(r, si, 18, frame)) |bv| bv
+                else propF(so.props, 18, 1);
             // Ancestor opacity multiplies down the tree: rive-cpp hides a whole
             // subtree when a Node's opacity is 0 (car_widgets TIRE PRESSURE's
             // red band sits under a Node with opacity 0.000 and we drew it).
@@ -8399,8 +8425,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (ao.type_key == 1) break;
                 // Ancestor opacity can itself be keyframed (nested-animation
                 // hides a whole subtree via a parent's opacity track).
-                const akf = frame >= 0 and g_ancKf and hasKeyframed(r, ao.slot, 18) and (ao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, ao.slot, 18));
-                const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame) else propF(ao.props, 18, 1);
+                const akf = frame >= 0 and hasKeyframed(r, ao.slot, 18) and (ao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, ao.slot, 18));
+                const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame)
+                    else if (boundStaticProp(r, @intCast(anc), 18, frame)) |bv| bv
+                    else propF(ao.props, 18, 1);
                 if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
                     const sv = propF(ao.props, 18, 1);
                     if (av != sv) {
