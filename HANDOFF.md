@@ -1,6 +1,31 @@
 # Rive Parity — Handoff
 
-Context for whoever continues this campaign. The oracle is native
+Context for whoever continues this campaign.
+
+## What this is for
+
+The destination is a **uniform consuming interface**: one consumer
+that reads the renderer-neutral OP streams (this campaign's product)
+and realizes them to a GPU backend — Metal first, i915 as the second
+arm — through Koru's variant/realization machinery so the consumer
+monomorphizes to static calls. The parity work below is the
+substrate: it proves the OP stream is *correct*, so the consumer
+built on it is forced to be honest.
+
+## How to use this doc
+
+- §1 is the measured truth — the corpus map and the gates that can
+  say no. Trust the binary-pinned numbers; a claim without a pin is
+  stale until re-measured.
+- §2 is the mechanism ledger — what's proven, what was reverted, and
+  what is dead. **Read the dead list before proposing a fix** — most
+  hypotheses have already been falsified.
+- §3 is the residual frontier — each item a named mechanism + the
+  falsifier that would prove a fix wrong. Items marked
+  `ESCALATION CLASS` are the ones a stronger model should own.
+- §4 is the oracle kit — the instruments that let you verify
+  yourself instead of trusting this document.
+
 `rive-cpp` (in-tree); the claim is byte-identical op-event streams,
 not visual resemblance. Every number below is measured, every open
 item is a named mechanism — not a bug list.
@@ -20,7 +45,7 @@ Measured map (in PARITY.md, binary-pinned):
 | `5a502f8` | 184 | 58 | 5858/26314 |
 | `cc6a39f` | 188 | 60 | 5975/26194 |
 
-`2f8dc76`-state re-dump in flight at handoff. 58-fixture full-pass
+`2f8dc76`-state re-dump complete (484 files). hunter_x: 543->319 draws (ref 316); car_widgets 612 held throughout the arc. 58-fixture full-pass
 list + the classified 31 zero-compared fixtures (vacuous /
 consistent-empty / static-golden / 1 overdraw) are in PARITY.md —
 read it before re-deriving.
@@ -103,6 +128,23 @@ component_list_*, joystick.
    `_fails.txt` at sweep end; verdict CRASH).
 10. **Text residuals** — ~1 glyph ti125/ti131, TextFollowPathModifier,
     cluster-splitting, UAX#14.
+
+
+10b. **Draw-order rule (t4j, mechanism named, impl in flight)** — ref
+    emits each artboard's drawables in REVERSE m_Drawables append
+    order (prev-chain from m_FirstDrawable, sidx 79..0). Our emit
+    follows forward spec order — the whole 612-draw permutation is
+    one drawable ordering rule. Implementation: collectArtboardOps
+    iterates the artboard's drawable sequence in reverse spec-index
+    order. Gate: car_widgets 612 byte-order + hunter_x/coin/csvmi
+    regression.
+11. **hunter_x +3 floor residual (t53, banked)** — ~3 shader-fill
+    draws inside ab=5840 (emitters {6132,6198,7673,7711,7755,7793,
+    8060,8102,8145,8187,8229,8272,8314,8356}), all cheap mechanisms
+    ruled out: duplication, winner-shift, ancestor-opacity
+    (static+kf), clip-stamping, zero-alpha paints. Needs per-draw
+    golden alignment (sequence-level diff around the 5840 mount) to
+    isolate whether ref merges/reorders/skips them.
 
 ## 4. Oracle kit
 

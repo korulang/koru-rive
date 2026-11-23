@@ -56,7 +56,7 @@ calibration only.
 
 ## Named defects / open questions
 
-- **Flicker-then-disappear (live surface)** — NAMED, undiagnosed. Candidates: per-frame open/free churn, ops empty past SM range (offscreen-disproven fr≤500), transform stack imbalance, path-handle lifecycle. Banked in `oracle/SIDE_BY_SIDE.md`.
+- **Flicker-then-disappear (live surface)** — DIAGNOSED+FIXED 2026-11-23. Mechanism: `libs/canvas` `frames` pump never called `PathAtlas.beginFrame` (offscreen.frame + drawLiveFrame both did) → shelf packed monotonically → `slot()` null → `draw.path` silent no-op once the 2048 atlas filled. Flicker = partial shelf fit on varied path sizes; disappear = full. Repro: `omni/rough/atlas_repro.k` (ink 315840px @f30 → 0 @f55 pre-fix; equal all snaps post-fix `oshun@7256fcd`). Adjacent leak named not fixed: `kr/rive:ops` never frees the `collectOps` recs slice (per-frame, `rive/index.kz:9289`).
 - **gallery_live vs canvas/tests surface** — BOTH exist: `omni/rough/gallery_live.k` committed (`omni@e70139f`, live-verified); `canvas/tests/gallery.k` retired by regime but still in tree. Lars rules whether to delete or keep as offscreen harness.
 - **595-fixture corpus coverage** — only ~4 fixtures gated (clfp, dsm, hello_world, cl_1 partial). Corpus sweep NOT-STARTED.
 - **Tier-1 full-frame sweep** — frame-0 PASS only; per-frame V-coord diff across golden sections NOT RUN.

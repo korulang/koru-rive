@@ -3058,7 +3058,7 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
     }
-    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and (objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005);
+    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and (objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005 or objSlot == 63);
     var inGroup = false;
     var curObjIdx: i64 = -1;
     for (r.objects, 0..) |o, oi| {
@@ -3339,7 +3339,13 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             if (a == eo and ai < g_activeAnimTicks.items.len) { teff = g_activeAnimTicks.items[ai]; break; }
         };
     }
-    if (std.posix.getenv("RIVE_TRACE_KF") != null) std.debug.print("kf slot={d} key={d} t={d:.2} teff={d:.2} n={d} activeAnim={d}\n", .{ objSlot, propKey, t, teff, kf.items.len, g_activeAnim });
+    if (std.posix.getenv("RIVE_TRACE_KF") != null and ((objSlot == 63 and propKey == 14) or objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005)) {
+        std.debug.print("kf slot={d} key={d} t={d:.2} teff={d:.2} n={d} activeAnim={d} winOwn={d} anims=[", .{ objSlot, propKey, t, teff, kf.items.len, g_activeAnim, winOwnKF });
+        for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+        std.debug.print("] ticks=[", .{});
+        for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
+        std.debug.print("]\n", .{});
+    }
     if (kf.items.len == 0) return 0;
     // insertion sort by frame (tiny n)
     for (kf.items, 0..) |*a, i| {
@@ -4158,26 +4164,32 @@ fn artboardObjAt(r: *const Riv, abObj: usize, rank: i64) i64 {
     }
     return -1;
 }
+// Unified recursive collapse (ref Component::collapse propagation):
+// collapsed(idx) = collapsed(parent) [all descendants] OR parent Solo/ST
+// selectively collapses idx [solo-member AND idx != activeObj]. A collapsed
+// Solo forces active=nullptr -> every member child collapses.
+fn soloActiveObj(r: *const Riv, soloIdx: i64, acid: i64) i64 {
+    const so = &r.objects[@intCast(soloIdx)];
+    const ab = owningArtboard(r, @intCast(soloIdx));
+    _ = so;
+    return artboardObjAt(r, ab, acid);
+}
 fn objCollapsed(r: *const Riv, idx: usize) bool {
-    var cur: i64 = @intCast(idx);
-    var hop: usize = 0;
-    while (cur >= 0 and hop < 64) : (hop += 1) {
-        const co = &r.objects[@intCast(cur)];
-        const p = co.parent_obj;
-        if (p < 0) return false;
-        const po = &r.objects[@intCast(p)];
-        if (po.type_key == 1) return false;
-        if (po.type_key == 147 or po.type_key == 110) {
-            const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
-            // solo-set members collapse when they aren't the active child;
-            // non-members (constraints/clipping/layerMask/focus/semantic)
-            // inherit the Solo's own collapse, handled by continuing upward.
-            const member = co.type_key != 42 and co.type_key != 154 and
-                co.type_key != 653 and co.type_key != 668 and
-                !(co.type_key >= 79 and co.type_key <= 83);
-            if (acid >= 0 and member and cur != acid) return true;
+    const co = &r.objects[idx];
+    const p = co.parent_obj;
+    if (p < 0) return false;
+    const po = &r.objects[@intCast(p)];
+    if (po.type_key == 1) return false;
+    if (objCollapsed(r, @intCast(p))) return true;
+    if (po.type_key == 147 or po.type_key == 110) {
+        const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
+        const member = co.type_key != 42 and co.type_key != 154 and
+            co.type_key != 653 and co.type_key != 668 and
+            !(co.type_key >= 79 and co.type_key <= 83);
+        if (acid >= 0 and member) {
+            const activeObj = soloActiveObj(r, p, acid);
+            if (@as(i64, @intCast(idx)) != activeObj) return true;
         }
-        cur = p;
     }
     return false;
 }
@@ -7420,6 +7432,21 @@ fn materializeGraph(spec: []const u8) ?*Riv {
             }
             std.debug.print("\n", .{});
         }
+        // parent-chain dump for ab1 drawables: does the chain reach the Solo?
+        for (r.objects, 0..) |do_, di| {
+            if (owningArtboard(r, di) != 1) continue;
+            if (do_.type_key != 3 and do_.type_key != 52 and do_.type_key != 2 and do_.type_key != 7 and do_.type_key != 134) continue;
+            var chain: [16]i64 = undefined;
+            var cl: usize = 0;
+            var cc: i64 = @intCast(di);
+            while (cc >= 0 and cl < 16) : (cl += 1) {
+                chain[cl] = cc;
+                cc = r.objects[@intCast(cc)].parent_obj;
+            }
+            std.debug.print("DRW di={d} tk={d} chain:", .{ di, do_.type_key });
+            for (chain[0..cl]) |c| std.debug.print(" {d}(tk{d})", .{ c, r.objects[@intCast(c)].type_key });
+            std.debug.print("\n", .{});
+        }
     }
     // per artboard x frame ops
     for (r.objects, 0..) |o, abi| {
@@ -8680,7 +8707,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             continue;
         }
         if (so.type_key != 3 and so.type_key != 134) continue;
-        if (objCollapsed(r, si)) continue;
+        if (objCollapsed(r, si)) {
+            if (std.posix.getenv("RIVE_TRACE_SOLO") != null) std.debug.print("COLLAPSED si={d} tk={d} ab={d}\n", .{ si, so.type_key, abIdx });
+            continue;
+        }
         if (owningArtboard(r, si) != abIdx) continue;
         if ((propU(so.props, 129, 0) & 1) != 0) continue;
         if (so.type_key == 134) {
