@@ -1877,14 +1877,7 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
 // when the harness made no vm.bind call. boundStaticProp returns null
 // without an explicit/instance bind, so this sibling falls back to
 // instance ord=0 for the requested vmId.
-var g_smCondDepth: usize = 0;
 fn smCondVmValue(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?f32 {
-    g_smCondDepth += 1;
-    defer g_smCondDepth -= 1;
-    if (g_smCondDepth > 200) {
-        if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval-fail tgt={d} pk={d} stage=depth\n", .{ targetIdx, propKey });
-        return null;
-    }
     if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return v;
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
@@ -2741,7 +2734,15 @@ fn isLayerStateType(t: u64) bool {
 // bool condition requires input==true, nonzero requires false (clfp
 // Item: obj105 opValue=1 -> idle green when Hover off; obj107 absent ->
 // hover dark when Hover on).
+var g_smEvalDepth: usize = 0;
+var g_smCaller: i64 = -1;
 fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
+    g_smEvalDepth += 1;
+    defer g_smEvalDepth -= 1;
+    if (g_smEvalDepth > 40) {
+        if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("smdepth ab={d} onlySm={d} depth={d} caller={d}\n", .{ abIdx, onlySm, g_smEvalDepth, g_smCaller });
+        return -1;
+    }
     g_smAnimList.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
@@ -3047,7 +3048,16 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
     }
     const bf_save = g_blendFrom;
     const bt_save = g_blendT;
-    const active = smActiveAnimIdx(r, abIdx, frame, -1);
+    // Re-entrancy: smCondVmValue's value scan calls this while
+    // smActiveAnimIdx is mid-eval (ab23 parentId-scoped values) —
+    // re-entering SM eval recurses without bound. Inside eval, the
+    // current scope's winner is already in g_activeAnim/g_smAnimList.
+    const active = if (g_smEvalDepth > 0) g_activeAnim else blk: {
+        g_smCaller = 1;
+        const a = smActiveAnimIdx(r, abIdx, frame, -1);
+        g_smCaller = -1;
+        break :blk a;
+    };
     g_blendFrom = bf_save;
     g_blendT = bt_save;
     var inGroup = false;
@@ -3779,44 +3789,19 @@ fn findBySlot(r: *const Riv, constraintIdx: usize, slot: i64) ?usize {
     return null;
 }
 
-// verbs+pts for a Shape or Path target
+// verbs+pts for a Shape or Path target. Delegates to collectShapePaths so
+// each contributing child's pathSpaceMat (child->shape transform) is baked
+// into the PVs — ref's path->pathTransform()=worldTransform() includes the
+// path child's own local transform (ti=73 rect children at x=-89.5/+50).
 fn pathStreamsFor(r: *const Riv, idx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { verbs: []u8, pts: []V2 } {
-    const o = &r.objects[idx];
     var pvs = std.ArrayList(PV).empty;
     defer pvs.deinit(alloc);
     var verbs = std.ArrayList(u8).empty;
     var pts = std.ArrayList(V2).empty;
     errdefer { verbs.deinit(alloc); pts.deinit(alloc); }
     var closed = false;
-    if (o.type_key == 3) { // Shape — path is a child (direct verts,
-        // parametric, OR PointsPath whose own children are the verts)
-        for (r.objects, 0..) |*c, ci| {
-            if (c.parent_obj != @as(i64, @intCast(idx))) continue;
-            if (isVertexType(c.type_key)) {
-                pvs.append(alloc, fileVert(r, c, frame)) catch {};
-            } else if (synthParametric(r, c, &pvs, alloc, frame)) {
-                closed = true;
-            } else if (c.type_key == 16) { // PointsPath container — verts are ITS children
-                for (r.objects) |*v| {
-                    if (v.parent_obj == @as(i64, @intCast(ci)) and isVertexType(v.type_key)) {
-                        pvs.append(alloc, fileVert(r, v, frame)) catch {};
-                    }
-                }
-                closed = if (propByKey(c.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
-            }
-        }
-    } else if (o.type_key == 16) { // PointsPath — vertex children, isClosed prop 32
-        for (r.objects) |*c| {
-            if (c.parent_obj == @as(i64, @intCast(idx)) and isVertexType(c.type_key)) {
-                pvs.append(alloc, fileVert(r, c, frame)) catch {};
-            }
-        }
-        closed = if (propByKey(o.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
-    } else if (synthParametric(r, o, &pvs, alloc, frame)) {
-        closed = true;
-    } else {
-        return null;
-    }
+    var pathFR: i64 = -1;
+    collectShapePaths(r, idx, idx, frame, alloc, &pvs, &closed, &pathFR, 0);
     if (pvs.items.len < 2) return null;
     buildPath(pvs.items, closed, &verbs, &pts, alloc);
     return .{ .verbs = verbs.items, .pts = pts.items };
@@ -3922,6 +3907,45 @@ fn effectiveWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
         p = po.parent_obj;
     }
     return acc;
+}
+
+// Diagnostic: mirror effectiveWorld's ancestor walk, printing each level's
+// contribution so text-vs-pathTarget chains can be diffed (ti=73 +80px).
+fn dumpWorldChain(r: *const Riv, idx: usize, frame: i64, tag: i64) void {
+    const o = &r.objects[idx];
+    var acc = if (isNodeType(o.type_key)) localMatA(r, o, frame) else matIdent();
+    std.debug.print("CHAIN tag={d} self idx={d} ty={d} lm={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, idx, o.type_key, acc[0], acc[1], acc[2], acc[3], acc[4], acc[5] });
+    if (o.parent_obj >= 0) {
+        const pt = r.objects[@intCast(o.parent_obj)].type_key;
+        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
+            const lo = layoutOffsetOf(r, idx);
+            acc = matMul(lo, acc);
+            std.debug.print("CHAIN tag={d} selfLO ty={d} lo={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, o.type_key, lo[0], lo[1], lo[2], lo[3], lo[4], lo[5] });
+        }
+    }
+    var p = o.parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &r.objects[@intCast(p)];
+        if (isNodeType(po.type_key)) {
+            if (hasConstraintChild(r, @intCast(p))) {
+                std.debug.print("CHAIN tag={d} anc idx={d} ty={d} CONSTRAINT-CHILD\n", .{ tag, p, po.type_key });
+            }
+            if (po.type_key == 1) {
+                std.debug.print("CHAIN tag={d} anc idx={d} ty=1 ARTBOARD-ROOT\n", .{ tag, p });
+            } else if (po.type_key == 409) {
+                const lo = layoutOffsetOf(r, @intCast(p));
+                acc = matMul(lo, acc);
+                std.debug.print("CHAIN tag={d} anc idx={d} ty=409 LAYOUT lo={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, p, lo[0], lo[1], lo[2], lo[3], lo[4], lo[5] });
+            } else {
+                const lm = localMatA(r, po, frame);
+                acc = matMul(lm, acc);
+                std.debug.print("CHAIN tag={d} anc idx={d} ty={d} local lm={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, p, po.type_key, lm[0], lm[1], lm[2], lm[3], lm[4], lm[5] });
+            }
+        }
+        p = po.parent_obj;
+    }
+    std.debug.print("CHAIN tag={d} ACC={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, acc[0], acc[1], acc[2], acc[3], acc[4], acc[5] });
 }
 
 // Pre-constraint world: layout offsets applied, Node transforms applied, no
@@ -5014,6 +5038,7 @@ fn emitOps(r: *Riv, frame: i64, abIdx: usize, scoped: bool, rows: bool, scaffold
         for (r.objects, 0..) |lo, li| {
             if (lo.type_key != 559) continue;
             if (owningArtboard(r, li) != abIdx) continue;
+            if (listHostCollapsed(r, li, frame)) continue;
             const items = listRowItems(r, li, alloc);
             defer alloc.free(items);
             var rowIdx: usize = 0;
@@ -5027,6 +5052,7 @@ fn emitOps(r: *Riv, frame: i64, abIdx: usize, scoped: bool, rows: bool, scaffold
                     if (ao.type_key != 1) continue;
                     if (propU(ao.props, 583, -1) == row.vmId) {
                         const slot = listRowSlot(r, li, ai2, rowIdx, rowCountOf(items), frame);
+                        if (!listRowVisible(r, li, ai2, slot, abIdx, frame)) break;
                         std.debug.print("save\n", .{});
                         std.debug.print("  transform {d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4}\n", .{ slot[0], slot[1], slot[2], slot[3], slot[4], slot[5] });
                         emitOps(r, frame, ai2, true, false, false);
@@ -5993,6 +6019,61 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
 // composed with a main-axis offset of rowIdx * (item size + gap).
 // cl1 measured: Item 200x50 + gapV 10 = pitch 60, column direction,
 // rows at canvas y = 0,60,120,180,240 (5 visible of 8, scroll-clipped).
+// Collapse gate for component-list rows: same ancestor-opacity walk as
+// the nested-mount gate — a bound/static/keyframed opacity of 0 on the
+// 559 or any ancestor hides every row (kl Main: SM-unfocused state
+// collapses the keyboard list -> golden emits 0 row draws).
+fn listHostCollapsed(r: *const Riv, li: usize, frame: i64) bool {
+    var mop: f32 = 1;
+    var manc: i64 = @intCast(li);
+    var mhop: usize = 0;
+    while (manc >= 0 and mhop < 64) : (mhop += 1) {
+        const mao = &r.objects[@intCast(manc)];
+        if (mao.type_key == 1) break;
+        const mkf = frame >= 0 and hasKeyframed(r, mao.slot, 18);
+        const mv: f32 = if (mkf) keyframedValue(r, mao.slot, 18, frame)
+            else if (boundStaticProp(r, @intCast(manc), 18, frame)) |bv| bv
+            else propF(mao.props, 18, 1);
+        mop *= mv;
+        if (mop <= 0) return true;
+        manc = mao.parent_obj;
+    }
+    return false;
+}
+
+// Viewport cull for component-list rows (artboard_component_list.cpp
+// rowMissesViewport/skipDraw): a row whose world AABB misses the host
+// artboard's bounds emits nothing. kl: 11 valid rows stack vertically,
+// only the viewport-visible ones draw (golden Main=5, ours=21).
+fn listRowVisible(r: *const Riv, loIdx: usize, itemArtIdx: usize, slot: Mat2, hostAb: usize, frame: i64) bool {
+    const ia = &r.objects[itemArtIdx];
+    const es = artboardIntrinsicSize(r, itemArtIdx, propF(ia.props, 7, 0), propF(ia.props, 8, 0));
+    // Row AABB: slot * (0,0,w,h) corners.
+    const c1 = matApply(slot, .{ .x = 0, .y = 0 });
+    const c2 = matApply(slot, .{ .x = es.w, .y = 0 });
+    const c3 = matApply(slot, .{ .x = 0, .y = es.h });
+    const c4 = matApply(slot, .{ .x = es.w, .y = es.h });
+    const rminx = @min(@min(c1.x, c2.x), @min(c3.x, c4.x));
+    const rmaxx = @max(@max(c1.x, c2.x), @max(c3.x, c4.x));
+    const rminy = @min(@min(c1.y, c2.y), @min(c3.y, c4.y));
+    const rmaxy = @max(@max(c1.y, c2.y), @max(c3.y, c4.y));
+    // Host viewport: host artboard world * (0,0,W,H).
+    const ha = &r.objects[hostAb];
+    const hw = propF(ha.props, 7, 0);
+    const hh = propF(ha.props, 8, 0);
+    const hwld = effectiveWorld(r, hostAb, frame);
+    const h1 = matApply(hwld, .{ .x = 0, .y = 0 });
+    const h2 = matApply(hwld, .{ .x = hw, .y = 0 });
+    const h3 = matApply(hwld, .{ .x = 0, .y = hh });
+    const h4 = matApply(hwld, .{ .x = hw, .y = hh });
+    const hminx = @min(@min(h1.x, h2.x), @min(h3.x, h4.x));
+    const hmaxx = @max(@max(h1.x, h2.x), @max(h3.x, h4.x));
+    const hminy = @min(@min(h1.y, h2.y), @min(h3.y, h4.y));
+    const hmaxy = @max(@max(h1.y, h2.y), @max(h3.y, h4.y));
+    _ = loIdx;
+    return rmaxx >= hminx and rminx <= hmaxx and rmaxy >= hminy and rminy <= hmaxy;
+}
+
 fn listRowSlot(r: *const Riv, loIdx: usize, itemArtIdx: usize, rowIdx: usize, rowCount: usize, frame: i64) Mat2 {
     if (listFollowPathWorld(r, loIdx, rowIdx, rowCount, frame)) |fw| {
         if (std.posix.getenv("RIVE_TRACE_LFP") != null) std.debug.print("lfp-slot e={d:.1} g={d:.1} a={d:.2} d={d:.2}\n", .{ fw[4], fw[5], fw[0], fw[3] });
@@ -6280,7 +6361,14 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         for (streams.pts, 0..) |p, pi2| fpWpts[pi2] = matApply(rel, p);
         fpTotal = @floatCast(pathMeasureAt(fpVerbs, fpWpts, 0).total);
         if (std.posix.getenv("RIVE_TRACE_FP") != null) {
-            std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d} start={d:.4} end={d:.4} off={d:.4} str={d:.4} orient={d} radial={d}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len, propF(mo.props, 783, 0), propF(mo.props, 784, 1), propF(mo.props, 786, 0), propF(mo.props, 785, 1), propU(mo.props, 782, 1), propU(mo.props, 779, 0) });
+            std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d} start={d:.4} end={d:.4} off={d:.4} str={d:.4} orient={d} radial={d} tw={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} tt={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} rel={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len, propF(mo.props, 783, 0), propF(mo.props, 784, 1), propF(mo.props, 786, 0), propF(mo.props, 785, 1), propU(mo.props, 782, 1), propU(mo.props, 779, 0), tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tt[0], tt[1], tt[2], tt[3], tt[4], tt[5], rel[0], rel[1], rel[2], rel[3], rel[4], rel[5] });
+            dumpWorldChain(r, textIdx, frame, @as(i64, @intCast(textIdx)));
+            dumpWorldChain(r, tgtIdx, frame, -1 - @as(i64, @intCast(tgtIdx)));
+            for (r.objects, 0..) |*c2, ci2| {
+                if (c2.parent_obj == @as(i64, @intCast(tgtIdx))) {
+                    dumpWorldChain(r, @intCast(ci2), frame, -1000 - @as(i64, @intCast(ci2)));
+                }
+            }
             for (fpVerbs) |v| std.debug.print("FPV {d}\n", .{v});
             for (fpWpts) |wp| std.debug.print("FPPT {d:.5} {d:.5}\n", .{ wp.x, wp.y });
         }
@@ -6403,12 +6491,27 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (fpActive and pts.items.len > fpPM) {
             const fpAdv = if (fpAdvIdx > 0 and fpAdvIdx <= fpShapedAdv.items.len) fpShapedAdv.items[fpAdvIdx - 1] else @as(f64, hmtxAdvance(font, gid)) * scale;
             const fpAnchorX = pen + fpAdv * 0.5;
-            const frac: f32 = @floatCast(@max(0, @min(1, fpAnchorX / fpTotal)));
-            const pm = pathMeasureAt(fpVerbs, fpWpts, frac);
+            const fracRaw: f32 = @floatCast(fpAnchorX / fpTotal);
+            const pm = pathMeasureAt(fpVerbs, fpWpts, @max(0, @min(1, fracRaw)));
+            // ref extrapolates past path ends along the tangent
+            // (transformGlyph: positionOnPath.x > validLength ->
+            // termPosition + tangent*extra); this path is open so
+            // canWrap=false and overflow extends, never wraps.
+            var pmx = @as(f64, @floatCast(pm.pos.x));
+            var pmy = @as(f64, @floatCast(pm.pos.y));
+            if (fracRaw > 1) {
+                const ex = fpAnchorX - fpTotal;
+                pmx += @as(f64, @floatCast(pm.tan.x)) * ex;
+                pmy += @as(f64, @floatCast(pm.tan.y)) * ex;
+            } else if (fracRaw < 0) {
+                const ex = -fpAnchorX;
+                pmx -= @as(f64, @floatCast(pm.tan.x)) * ex;
+                pmy -= @as(f64, @floatCast(pm.tan.y)) * ex;
+            }
             const ga = std.math.atan2(@as(f64, @floatCast(pm.tan.y)), @as(f64, @floatCast(pm.tan.x)));
             if (std.posix.getenv("RIVE_TRACE_FP") != null) {
                 const tw2 = effectiveWorld(r, textIdx, frame);
-                std.debug.print("FGLYPH ti={d} pm={d} gid={d} pen={d:.4} anch={d:.4} frac={d:.5} pos={d:.4},{d:.4} ang={d:.4} w={d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}\n", .{ textIdx, fpPM, gid, pen, fpAnchorX, frac, pm.pos.x, pm.pos.y, ga, tw2[0], tw2[1], tw2[2], tw2[3], tw2[4], tw2[5] });
+                std.debug.print("FGLYPH ti={d} pm={d} gid={d} pen={d:.4} anch={d:.4} frac={d:.5} pos={d:.4},{d:.4} ang={d:.4} w={d:.4},{d:.4},{d:.4},{d:.4},{d:.4},{d:.4}\n", .{ textIdx, fpPM, gid, pen, fpAnchorX, fracRaw, pmx, pmy, ga, tw2[0], tw2[1], tw2[2], tw2[3], tw2[4], tw2[5] });
             }
             const gca = @cos(ga); const gsa = @sin(ga);
             // lastBaseline sweep: ref non-radial translation.y adds
@@ -6425,8 +6528,8 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 const lx = @as(f64, @floatCast(p.x)) - fpAnchorX;
                 const ly = @as(f64, @floatCast(p.y)) - baseY;
                 if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FPL {d:.5} {d:.5}\n", .{ lx, ly });
-                p.x = @floatCast(@as(f64, @floatCast(pm.pos.x)) + lx * gca - ly * gsa);
-                p.y = @floatCast(@as(f64, @floatCast(pm.pos.y)) + lx * gsa + ly * gca + lbCorr);
+                p.x = @floatCast(pmx + lx * gca - ly * gsa);
+                p.y = @floatCast(pmy + lx * gsa + ly * gca + lbCorr);
             }
             if (std.posix.getenv("RIVE_TRACE_FP") != null) {
                 std.debug.print("FGLYPHV ti={d} gid={d} n={d} v=", .{ textIdx, gid, verbs.items.len - fpVM });
@@ -7745,7 +7848,9 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         g_timeScale = if (leafPaused) 0 else hostScale * lspd;
         g_nestedTicks = -1;
         g_ancKf = false;
+        g_smCaller = 2;
         g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
+        g_smCaller = -1;
         syncActiveAnims();
             var nKind: u64 = 0;
             var nIdx: i64 = -1;
@@ -7784,7 +7889,9 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                     }
                     g_nestInHits = 0;
                     g_traceSm = std.posix.getenv("RIVE_TRACE_NESTANIM") != null;
+                    g_smCaller = 3;
                     const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    g_smCaller = -1;
                     g_traceSm = false;
                     if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
                         std.debug.print("  nestin ni={d} overrides={d} hits={d}\n", .{ ni, g_nestInOvr.items.len, g_nestInHits });
@@ -8616,7 +8723,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
 
 
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
+    g_smCaller = 4;
     g_activeAnim = smActiveAnimIdx(r, abIdx, frame, -1);
+    g_smCaller = -1;
     syncActiveAnims();
     if (std.posix.getenv("RIVE_TRACE_SM") != null) std.debug.print("sm ab={d} frame={d} activeAnim={d}\n", .{ abIdx, frame, g_activeAnim });
     g_abStackLen = 0;
@@ -8630,6 +8739,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     for (r.objects, 0..) |lo, li| {
         if (lo.type_key != 559) continue;
         if (owningArtboard(r, li) != abIdx) continue;
+        if (listHostCollapsed(r, li, frame)) continue;
         const items = listRowItems(r, li, alloc);
         defer alloc.free(items);
         if (std.posix.getenv("RIVE_TRACE_ROWS") != null) std.debug.print("ROWS li={d} owner={d} n={d}\n", .{ li, owningArtboard(r, li), items.len });
@@ -8716,6 +8826,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         if (std.posix.getenv("RIVE_TRACE_ROWS") != null) std.debug.print("ROWPATH li={d} row={d} d={d:.1} -> {d:.1},{d:.1}\n", .{ li, rowIdx, d, slot[4], slot[5] });
                     }
                     if (std.posix.getenv("RIVE_TRACE_BIGE") != null and (slot[4] > 1500 or slot[5] > 1500 or slot[4] < -1500 or slot[5] < -1500)) std.debug.print("bige ROW li={d} row={d} e={d:.1} g={d:.1}\n", .{ li, rowIdx, slot[4], slot[5] });
+                    if (!listRowVisible(r, li, ai2, slot, abIdx, frame)) continue;
                     var so = op0(6); so.a = slot[0]; so.b = slot[1]; so.c = slot[2]; so.d = slot[3]; so.e = slot[4]; so.g = slot[5];
                     out.append(alloc, so) catch {};
                     // Per-row SM scope: the embedded artboard's own state
@@ -8730,7 +8841,9 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
                     defer hostAnims.deinit(std.heap.page_allocator);
                     defer hostTicks.deinit(std.heap.page_allocator);
+                    g_smCaller = 5;
                     g_activeAnim = smActiveAnimIdx(r, ai2, frame, -1);
+                    g_smCaller = -1;
                     syncActiveAnims();
                     // Component-list rows are instance-expanded too: the
                     // embedded artboard inherits every CS covering the
