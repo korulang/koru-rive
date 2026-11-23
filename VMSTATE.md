@@ -107,6 +107,6 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 ## UPDATE 15 (regression sweep in progress)
 - Spot checks PASS: collapsed_databinds_test 30/30×3, bindable_focus_tree_swap 30/30×3 (nested VM databinds + focus-tree survive fail-closed).
 - 0/30 (baseline-failing, NOT confirmed regressions): component_list_2, component_list_virtualized, car_widgets_v01, component_stateful_vm_instance_2 — all were named failing/pre-existing-divergent in PARITY.md.
-- car_widgets_v01: NEW binary ABORTS mid-dump (fr13 of ab90, 23MB partial). OLD binary still running at last check — crash-vs-divergence TBD. csvmi2 crash already proven PRE-EXISTING (stashed-HEAD binary crashes identically, textDrawPath free-alignment).
+- car_widgets_v01: NOT a crash — 200s timeout (EXIT:124), fixture is huge (4 artboards, >23MB ops). Earlier "Abort trap" was timeout-kill artifact. 0/30 = baseline failing fixture. csvmi2 crash proven PRE-EXISTING (stashed-HEAD binary crashes identically, textDrawPath free-alignment).
 - Full corpus dump running: /tmp/dump_all.sh → /tmp/corpus_ops/*.txt (433 fixtures, ~40 done at last check). tier1_compare over all after.
 - dump_vmbound + dump_unbound built at /tmp via main-checkout libs (worktree has no rive-cpp dir — it's main-only).
