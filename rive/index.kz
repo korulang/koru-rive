@@ -1289,54 +1289,56 @@ fn decodeImpl(path: []const u8) ?*Riv {
     // ---- object-id resolution (post-pass: forward refs exist —
     // SolidColor obj[6] parentIds Fill obj[9] which streams LATER) ----
     // Object ids — parentId, KeyedObject.objectId, styleId, and the
-    // keyframe-owner slot — are stream offsets from the owning
-    // artboard: id N = the object N positions after it, artboard
-    // itself = 0. fix_rectangle proves it for parentId AND objectId:
-    // SolidColor obj[16] parentId=14 lands on Fill obj[15] and
-    // KeyedObject objectId=30 lands on Stroke obj[31] (prop47 =
-    // thickness) — both only when non-component objects
-    // (BindableProperty, KeyedObject, animations) still occupy id
-    // positions. The old isComponentType slot count skipped them and
-    // shifted every later id.
+    // keyframe-owner slot — number the objects in each artboard's
+    // component tree in stream order: artboard = id 0, then each
+    // parented object (parentId >= 0) claims the next id. Flat
+    // metadata — DataBind(446/447), animations, keyframes, unparented
+    // ViewModels — has parentId=-1 and claims NO id position.
+    // focus_collapsing proves the exclusion: SolidColor obj[24]
+    // parentId=32 must land on Fill obj[56]; only works when
+    // DataBindContext obj[36] (parentId=-1) doesn't consume a slot.
+    // Pure stream-offset (i - owner) lands it on LayoutComponentStyle
+    // obj[55] — off by one. fix_rectangle proves parented
+    // non-components (BindableProperty) DO claim ids.
     {
+        var slot_of = std.heap.page_allocator.alloc(i64, objects.items.len) catch unreachable;
+        defer std.heap.page_allocator.free(slot_of);
+        @memset(slot_of, -1);
         var artboards = std.ArrayList(usize).empty;
         defer artboards.deinit(std.heap.page_allocator);
+        var member_maps = std.ArrayList(std.ArrayList(usize)).empty;
+        defer {
+            for (member_maps.items) |*m| m.deinit(std.heap.page_allocator);
+            member_maps.deinit(std.heap.page_allocator);
+        }
         for (objects.items, 0..) |o, i| {
-            if (o.type_key == 1) artboards.append(std.heap.page_allocator, i) catch {};
+            if (o.type_key == 1) {
+                artboards.append(std.heap.page_allocator, i) catch {};
+                var m = std.ArrayList(usize).empty;
+                m.append(std.heap.page_allocator, i) catch {};
+                member_maps.append(std.heap.page_allocator, m) catch {};
+                slot_of[i] = 0;
+            } else if (o.parent >= 0 and member_maps.items.len > 0) {
+                const k: i64 = @intCast(member_maps.items[member_maps.items.len - 1].items.len);
+                member_maps.items[member_maps.items.len - 1].append(std.heap.page_allocator, i) catch {};
+                slot_of[i] = k;
+            }
         }
         for (objects.items, 0..) |*o, i| {
-            if (artboards.items.len == 0 or i < artboards.items[0]) { o.slot = -1; continue; }
-            var owner: usize = artboards.items[0];
-            for (artboards.items) |ab| {
-                if (ab <= i) owner = ab else break;
-            }
-            o.slot = @intCast(i - owner);
+            o.slot = slot_of[i];
         }
-        // parentId/styleId are OBJECT-OFFSET ids, not component-slot
-        // indices: id N = the object N stream positions after its owning
-        // artboard (artboard itself = id 0). fix_rectangle proves it —
-        // SolidColor obj[16] parentId=14 must land on Fill obj[15], which
-        // only works when BindableProperty obj[14] (type 9, not a
-        // component type) still occupies an id position. The old
-        // isComponentType slot map skipped non-component objects and
-        // shifted every later parentId by one.
         for (objects.items, 0..) |*o, i| {
             if (artboards.items.len == 0 or i < artboards.items[0]) continue; // before first artboard: no id space
-            var owner: usize = artboards.items[0];
-            for (artboards.items) |ab| {
-                if (ab <= i) owner = ab else break;
+            var mi: usize = 0;
+            for (artboards.items, 0..) |ab, j| {
+                if (ab <= i) mi = j else break;
             }
-            var nextAb: usize = objects.items.len;
-            for (artboards.items) |ab| {
-                if (ab > owner) { nextAb = ab; break; }
+            const members = member_maps.items[mi].items;
+            if (o.parent >= 0 and o.parent < @as(i64, @intCast(members.len))) {
+                o.parent_obj = @intCast(members[@intCast(o.parent)]);
             }
-            if (o.parent >= 0) {
-                const pi = owner + @as(usize, @intCast(o.parent));
-                o.parent_obj = if (pi < nextAb) @intCast(pi) else -1;
-            }
-            if (o.style_obj >= 0) {
-                const si = owner + @as(usize, @intCast(o.style_obj));
-                o.style_obj = if (si < nextAb) @intCast(si) else -1;
+            if (o.style_obj >= 0 and o.style_obj < @as(i64, @intCast(members.len))) {
+                o.style_obj = @intCast(members[@intCast(o.style_obj)]);
             }
         }
     }
@@ -4416,7 +4418,7 @@ const LayoutBox = struct { x: f32 = 0, y: f32 = 0, w: f32 = 0, h: f32 = 0, valid
 const ContentSize = struct { w: f32 = 0, h: f32 = 0, valid: bool = false };
 
 fn layoutPadOf(r: *const Riv, idx: usize, key: u16) f32 {
-    if (layoutStyleOf(r, idx)) |si| return propF(r.objects[si].props, key, 0);
+    if (layoutStyleOf(r, idx)) |si| return layoutPropF(r, si, key, 0);
     return 0;
 }
 
@@ -4460,9 +4462,72 @@ fn layoutScaleTypesOf(r: *const Riv, idx: usize) struct { sx: u8, sy: u8 } {
 
 // Stored size for a fixed axis; units 1=point, 2=percent of the parent's
 // content box, 3=auto (no contribution).
+// Bound-aware float read for layout props: same 447-walk as
+// boundStaticProp plus the auto-bind instance-local fallback — ref's
+// bindViewModelInstances binds the file's first instance even without
+// an explicit vm.bind, so corpusdump resolves binds the same way SM
+// conditions do (smCondVmValue). Layout props are static: no keyframe
+// consult. Returns null when no bind resolves; caller falls back to
+// the authored prop.
+fn boundLayoutF(r: *const Riv, targetIdx: usize, propKey: u16) ?f32 {
+    if (boundStaticProp(r, targetIdx, propKey, -1)) |v| return v;
+    var lastBindable: i64 = -1;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 446 or o.type_key == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
+                var pk: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                const vmId = path.items[0];
+                const propId = path.items[1];
+                const abIdx = owningArtboard(r, targetIdx);
+                const ii: usize = if (findVmInstanceLocal(r, @intCast(vmId), abIdx)) |fi| fi else return null;
+                var j = ii + 1;
+                while (j < r.objects.len) : (j += 1) {
+                    const vo = &r.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
+                    if (vo.parent_obj != @as(i64, @intCast(ii)) and vo.parent_obj != r.objects[ii].parent_obj) continue;
+                    const scalar = vmScalarOf(vo) orelse return null;
+                    return switch (scalar) {
+                        .num => |x| @as(f32, @floatCast(x)),
+                        .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
+                        .enumv => |v| @as(f32, @floatFromInt(v)),
+                        else => null,
+                    };
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+fn layoutPropF(r: *const Riv, objIdx: usize, key: u16, dflt: f32) f32 {
+    if (boundLayoutF(r, objIdx, key)) |v| return v;
+    return propF(r.objects[objIdx].props, key, dflt);
+}
+
 fn layoutFixedAxis(r: *const Riv, idx: usize, axis: u8, parentContent: f32) f32 {
-    const node = &r.objects[idx];
-    const val = propF(node.props, if (axis == 0) 7 else 8, 0);
+    const val = layoutPropF(r, idx, if (axis == 0) 7 else 8, 0);
     var units: i64 = 1;
     if (layoutStyleOf(r, idx)) |si| units = propU(r.objects[si].props, if (axis == 0) 607 else 608, 1);
     return switch (units) {
@@ -4517,9 +4582,9 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         const st = &r.objects[si];
         dir = propU(st.props, 598, 2);
         alignment = propU(st.props, 632, 0);
-        padL = propF(st.props, 512, 0); padR = propF(st.props, 513, 0);
-        padT = propF(st.props, 514, 0); padB = propF(st.props, 515, 0);
-        gapH = propF(st.props, 498, 0); gapV = propF(st.props, 499, 0);
+        padL = layoutPropF(r, si, 512, 0); padR = layoutPropF(r, si, 513, 0);
+        padT = layoutPropF(r, si, 514, 0); padB = layoutPropF(r, si, 515, 0);
+        gapH = layoutPropF(r, si, 498, 0); gapV = layoutPropF(r, si, 499, 0);
     }
     const cw = @max(0, pb.w - padL - padR);
     const ch = @max(0, pb.h - padT - padB);
@@ -4546,10 +4611,10 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         const hasB = propByKey(st.props, 624) != null or propByKey(st.props, 519) != null;
         var w = layoutFixedAxis(r, i, 0, cw);
         var h = layoutFixedAxis(r, i, 1, ch);
-        if (hasL and hasR) w = @max(0, pb.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
-        if (hasT and hasB) h = @max(0, pb.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
-        const x = if (hasL) propF(st.props, 516, 0) else if (hasR) pb.w - propF(st.props, 517, 0) - w else 0;
-        const y = if (hasT) propF(st.props, 518, 0) else if (hasB) pb.h - propF(st.props, 519, 0) - h else 0;
+        if (hasL and hasR) w = @max(0, pb.w - layoutPropF(r, sti, 516, 0) - layoutPropF(r, sti, 517, 0));
+        if (hasT and hasB) h = @max(0, pb.h - layoutPropF(r, sti, 518, 0) - layoutPropF(r, sti, 519, 0));
+        const x = if (hasL) layoutPropF(r, sti, 516, 0) else if (hasR) pb.w - layoutPropF(r, sti, 517, 0) - w else 0;
+        const y = if (hasT) layoutPropF(r, sti, 518, 0) else if (hasB) pb.h - layoutPropF(r, sti, 519, 0) - h else 0;
         layoutBoxSet(r, i, x, y, w, h);
         solveLayoutChildren(r, i);
     }
@@ -4577,7 +4642,7 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         else if (st.sy == 2 and horiz) c = layoutHugAxis(r, i, 1)
         else if (st.sx == 2 and !horiz) c = layoutHugAxis(r, i, 0);
         var wgt: f32 = 1;
-        if (layoutStyleOf(r, i)) |si| wgt = propF(r.objects[si].props, 1057, 1);
+        if (layoutStyleOf(r, i)) |si| wgt = layoutPropF(r, si, 1057, 1);
         if (wgt <= 0) wgt = 1;
         kids.append(alloc, .{
             .idx = i, .m = m, .c = c,
