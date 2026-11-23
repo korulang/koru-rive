@@ -3008,7 +3008,7 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
     }
-    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and objSlot == 2;
+    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and (objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005);
     var inGroup = false;
     var curObjIdx: i64 = -1;
     for (r.objects, 0..) |o, oi| {
@@ -6159,7 +6159,54 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 if (p.key == 274) fontSize = switch (p.value) { .dbl => |x| x, else => 0 };
             }
         }
+        // Global style sharing: styleId may point at a TextStyleGlobal(1101)
+        // slot instead of a TextStylePaint — its artboardId(493) is the
+        // 0-based index of the artboard that owns the real style object
+        // (text_style_global_sharing: every run's styleId is a 1101 slot,
+        // the 137s live on artboards 3/5/6/7/8).
+        if (c.type_key == 1101 and c.slot == styleId) {
+            const abId = propU(c.props, 493, -1);
+            if (abId >= 0) {
+                var abi: i64 = -1;
+                for (r.objects, 0..) |ao, ai| {
+                    if (ao.type_key != 1) continue;
+                    abi += 1;
+                    if (abi != abId) continue;
+                    for (r.objects, 0..) |st, si| {
+                        if (st.type_key == 137 and st.parent_obj == @as(i64, @intCast(ai))) {
+                            styleIdx = si; haveStyle = true;
+                            for (st.props) |p| {
+                                if (p.key == 274) fontSize = switch (p.value) { .dbl => |x| x, else => 0 };
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            // The global style's own ViewModelInstance carries the live
+            // fontSize — the 1101's child 437→442 propertyValue(575) is
+            // what the shared artboard's style draws at (tsgs: 12..30).
+            for (r.objects, 0..) |vm, vi| {
+                if (vm.type_key == 437 and vm.parent_obj == @as(i64, @intCast(ci))) {
+                    for (r.objects) |nv| {
+                        if (nv.type_key == 442 and nv.parent_obj == @as(i64, @intCast(vi))) {
+                            for (nv.props) |p| {
+                                if (p.key == 575) fontSize = switch (p.value) { .dbl => |x| x, else => fontSize };
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+    // Bound fontSize: globally-shared styles carry no static 274 — the
+    // value arrives through a DataBindContext(447) trailing the style
+    // (text_style_global_sharing: every style's fontSize is VM-bound).
+    // smCondVmValue covers bound scope + the auto-bound instance fallback.
+    if (haveStyle and fontSize == 0) {
+        if (smCondVmValue(r, styleIdx, 274, frame, owningArtboard(r, textIdx))) |bv| fontSize = bv;
+    }
+    if (std.posix.getenv("RIVE_TRACE_STYLE") != null) std.debug.print("tstyle text={d} styleId={d} haveStyle={} styleIdx={d} fontSize={d:.2}\n", .{ textIdx, styleId, haveStyle, styleIdx, fontSize });
     // style paint: Fill child -> SolidColor.colorValue + fillRule
     textColor.* = 0xFF000000; textFillRule.* = 2;
     if (haveStyle) {
@@ -8446,7 +8493,32 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (cpvs.items.len >= 2) buildPath(cpvs.items, cclosed, &verbs, &pts, alloc);
             cpvs.deinit(alloc);
         }
-        if (tracing()) std.debug.print("shape si={d} slot={d} ab={d} pts={d}\n", .{ si, so.slot, owningArtboard(r, si), pts.items.len });
+        if (tracing()) {
+            var nch: usize = 0;
+            for (r.objects, 0..) |*cc2, ci2| {
+                if (cc2.parent_obj != @as(i64, @intCast(si))) continue;
+                nch += 1;
+                std.debug.print("  child ci={d} tk={d} slot={d} p128={d}\n", .{ ci2, cc2.type_key, cc2.slot, propU(cc2.props, 128, -1) });
+                if (cc2.type_key == 16) {
+                    for (r.objects, 0..) |*gc, gi2| {
+                        if (gc.parent_obj != @as(i64, @intCast(ci2))) continue;
+                        std.debug.print("    gc gi={d} tk={d} slot={d} x={d:.3} y={d:.3} p128={d}\n", .{ gi2, gc.type_key, gc.slot, propF(gc.props, 24, 0), propF(gc.props, 25, 0), propU(gc.props, 128, -1) });
+                    }
+                }
+            }
+            for (so.props) |pp| { std.debug.print("  sprop k={d} f={d} ={s}\n", .{ pp.key, pp.field, fmtValue(alloc, pp.value) }); }
+            var pptk: i64 = -1;
+            if (so.parent_obj >= 0) pptk = @intCast(r.objects[@intCast(so.parent_obj)].type_key);
+            std.debug.print("shape si={d} tk={d} slot={d} ab={d} pts={d} nch={d} pobj={d} pptk={d}\n", .{ si, so.type_key, so.slot, owningArtboard(r, si), pts.items.len, nch, so.parent_obj, pptk });
+            var anc = so.parent_obj; var ad: usize = 0;
+            while (anc >= 0 and ad < 12) : (ad += 1) {
+                const ao = &r.objects[@intCast(anc)];
+                std.debug.print("  anc{d} idx={d} tk={d} slot={d} props:", .{ ad, anc, ao.type_key, ao.slot });
+                for (ao.props) |ap| { std.debug.print(" k{d}f{d}={s}", .{ ap.key, ap.field, fmtValue(alloc, ap.value) }); }
+                std.debug.print("\n", .{});
+                anc = ao.parent_obj;
+            }
+        }
         const w = effectiveWorld(r, si, frame);
         // ClippingShape (type 42): the reference pushes ONE clip per
         // component wrapping its drawable subtree — consecutive shapes
@@ -8627,12 +8699,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 // Ancestor opacity can itself be keyframed (nested-animation
                 // hides a whole subtree via a parent's opacity track).
                 const akf = frame >= 0 and hasKeyframed(r, ao.slot, 18) and (ao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, ao.slot, 18));
+                if (std.posix.getenv("RIVE_TRACE_AKF") != null and (ao.slot == 1876 or ao.slot == 1919 or ao.slot == 1962 or ao.slot == 2005)) {
+                    const kv0 = keyframedValue(r, ao.slot, 18, frame);
+                    std.debug.print("AKFV si={d} anc={d} slot={d} hk={} animhk={} kv={d:.4} static={d:.4}\n", .{ si, anc, ao.slot, hasKeyframed(r, ao.slot, 18), hasAnimatedKeyframed(r, ao.slot, 18), kv0, propF(ao.props, 18, 1) });
+                }
                 const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame)
                     else if (boundStaticProp(r, @intCast(anc), 18, frame)) |bv| bv
                     else propF(ao.props, 18, 1);
                 if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
                     const sv = propF(ao.props, 18, 1);
-                    if (av != sv) {
+                    {
                         std.debug.print("AKF si={d} anc={d} slot={d} ab={d} static={d:.3} kf={d:.3} act={d} anims=[", .{ si, anc, ao.slot, owningArtboard(r, si), sv, av, g_activeAnim });
                         for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
                         std.debug.print("] ticks=[", .{});
