@@ -248,10 +248,18 @@ the closing plan, not a bug list:
    guessed): color/string/bool/artboard comparator types, explicit
    multi-instance ord selection beyond auto-bind.
 
-2. **`rive-sm-multi-layer`** — ref runs one animation per SM layer
-   simultaneously; our single-anim-per-SM model returns only the
-   first passing layer's anim. Simultaneous layer animations (e.g.
-   car_widgets Level+Angle both active) can't be represented yet.
+2. **`rive-sm-multi-layer`** — IMPLEMENTED (`g_smAnimList` collects one
+   winner per `StateMachineLayer` base → `g_activeAnims`; topmost layer
+   wins shared props). Verified structurally; car_widgets_v01 full-stream
+   verification BLOCKED by pre-existing dump slowness (22k objects,
+   Main_Artboard frame0 >8min CPU — not skinning-related, 0 skins in
+   file). Level+Angle simultaneous play needs a faster oracle path or
+   SM-resolution-only probe. **`rive-bone-constraint-eval`** — coin
+   bone13(obj24/slot13) driven by TranslationConstraint(87,
+   strength=-0.5→bone16)+ScaleConstraint(88) → y=-0.25; `constrainedWorld`
+   handles only TransformConstraint(83)/FollowPath(165). 2D skinning
+   landed `43cb38b` (coin verts X-exact, ~0.116 Y residual = this gap).
+   Backlog: implement constraint types 87/88 for bone transform eval.
 
 3. **`rive-nested-artboard-nested-anim`** — ported at `3e85b1e` (t53):
    NestedStateMachine(95)/NestedSimpleAnimation(96) children drive

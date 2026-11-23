@@ -209,3 +209,10 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - TranslationConstraint math (ref translation_constraint.cpp): translationB from targetWorld.translation, copy/offset/destSpace/minmax branches, strength blend. Complex (~100 lines) + ScaleConstraint similar.
 - STATUS: skinning pipeline CORRECT (X exact, verts near-golden). Remaining coin gap = bone constraint eval — separate subsystem, deferred as named residual. Joystick scrub fix (propFAnim) is a real correctness win.
 - NEXT: verify skinning helps bad_skin/bullet_man/zombie_skins + no regression on 8 mechanism fixtures → commit → report. Bone TranslationConstraint/ScaleConstraint = follow-up arc.
+
+## UPDATE 31 (multi-layer verified structurally; car_widgets dump impractical)
+- Multi-layer SM mechanism CONFIRMED in code: smActiveAnimIdx collects ONE winner PER StateMachineLayer base (resolvedBases dedupe, trans.base=layer idx) → g_smAnimList → g_activeAnims → all play simultaneously, topmost layer wins shared props (keyframedValueT winOwnKF). Pass1=EntryState-owned transitions, Pass2=first-passing-per-layer fallback.
+- car_widgets_v01: 4 artboards (Main_Artboard:90, TIRE PRESSURE:1259, COMPASS:6171, G_Meter:10881), ~22k objects, VM-bound (ViewModelComponent G_Meter/TIRE PSI/COMPASS). SM has MANY layers (1253,6099,6117,6135+) each with AnimationStates→animationIds. "Level"/"Angle" = widget animations needing simultaneous play.
+- BLOCKER: full 30-frame dump impractical — Main_Artboard frame0 alone >8min CPU (pre-existing slowness, documented "car_widgets 60s/probe before layout cache"; 22k objects × SM/VM/path eval). NOT caused by skinning (car_widgets has 0 Skin/Tendon/CubicWeight). Killed stale 181-min + 12-min dumps.
+- PERF GUARD added: Riv.has_skin flag (computed once at load) → pathSkin early-returns on no-skin files, removing my O(paths×objects) scan regression on car_widgets-scale fixtures.
+- NEED: faster oracle path for car_widgets (reduced frames, or SM-resolution-only probe) OR accept structural verification + ledger as residual.

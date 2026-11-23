@@ -1190,6 +1190,10 @@ const Riv = struct {
     kids_head: []i64 = &.{},
     kids_next: []i64 = &.{},
     style_of: []i64 = &.{},
+    // True when the file contains any Skin(43) — lets pathSkin skip its
+    // per-path object scan on the (common) no-skin case; car_widgets-scale
+    // fixtures made that O(paths x objects) measurable.
+    has_skin: bool = false,
     layout_solving: bool = false,
 };
 
@@ -1378,7 +1382,11 @@ fn decodeImpl(path: []const u8) ?*Riv {
     }
     const riv = std.heap.page_allocator.create(Riv) catch { std.heap.page_allocator.free(bytes); return null; };
     const oowned = objects.toOwnedSlice(std.heap.page_allocator) catch objects.items;
-    riv.* = .{ .bytes = bytes, .objects = oowned };
+    var hs = false;
+    for (oowned) |*oo| {
+        if (oo.type_key == 43) { hs = true; break; }
+    }
+    riv.* = .{ .bytes = bytes, .objects = oowned, .has_skin = hs };
     return riv;
 }
 
@@ -1628,6 +1636,7 @@ fn deformSkinnedVert(r: *const Riv, vertIdx: usize, bt: []const f32, skinBind: M
 
 // If PointsPath nodeIdx has a Skin child, return its bind matrix + bone buffer.
 fn pathSkin(r: *const Riv, pathIdx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { bind: Mat2, bt: []f32 } {
+    if (!r.has_skin) return null;
     for (r.objects, 0..) |*s, si| {
         if (s.type_key == 43 and s.parent_obj == @as(i64, @intCast(pathIdx))) {
             const bt = skinBoneTransforms(r, si, frame, alloc) orelse return null;
