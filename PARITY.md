@@ -123,8 +123,15 @@ from `/tmp/redump_trunc.log`):
   the live `fontSize`(575). Main fr0 **0→11 vs golden 13**; 2
   residual draws (styleId slots not file-unique — first-match
   scan misresolves duplicates across artboards)
-- `text_input_tray` -456, `global_variables_test` -310,
-  `global_viewmodels_test` -221
+- `text_input_tray` -456 → `rive-text-input-caret` — uniform
+  **−3 per artboard** (ours 5/5/5/7 vs golden 8/8/8/12 fr0):
+  `TextInputCursor`(type 571) decodes (comp+node keys) but never
+  reaches the drawable pass — dispatch at ~8550 admits only
+  Shape(3)/Text(134)/NestedArtboard(92/451/452). Missing draws:
+  `80ffa41c` caret fill (SolidColor ffffa41c child of the 571)
+  + one Text pass (three Texts 'Title'/'Hint'/'Steps', one
+  unemitted — likely the bound-'Steps' run or a visibility gate)
+- `global_variables_test` -310, `global_viewmodels_test` -221
 
 **Real overdraw (complete dumps):**
 game_menu_ad_police_files +6748, collapsing_elements +3598,
