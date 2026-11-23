@@ -79,10 +79,14 @@ from `/tmp/redump_trunc.log`):
   where frames land, we're within ~2% of golden; where they don't,
   it's `rive-eval-cost`, not missing content
 - **layoutstest** unmeasurable — eval-cost (see above)
-- **car_widgets** COMPLETE: -1162 real → **fr0 exact on all 4
-  artboards** (Main 612/612, TIRE PRESSURE 68/68, COMPASS 413/413,
-  G_Meter 69/69 = 1162/1162) — the delta accrues over animated
-  frames, not missing t=0 content → frame-drift residual
+- **car_widgets** -1162 → **AT PARITY, harness artifact**: fr0
+  exact on all 4 artboards (612/68/413/69) AND all 30 frames
+  static-exact; golden's total carries an extra draw pass per
+  artboard in the `--- static t=0 ---` **preamble** (612+68+413+69
+  = exactly 1162) — ref's dump emits a static-pose pass before
+  frame 0 that ours doesn't. Not a render gap: corpus-compare must
+  exclude or emit the preamble (same artifact may sit under other
+  complete-dump deltas)
 - **Remaining (echo_show, superbowl, joel_signed, zombie_skins,
   joel_v3, death_knight, rewards_demo, bidirectional_binding_source,
   bullet_man, bindable_focus_tree_swap): eval-cost class** — the
