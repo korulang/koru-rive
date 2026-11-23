@@ -90,8 +90,12 @@ from `/tmp/redump_trunc.log`):
 **Real underdraw (complete dumps):**
 - `data_binding_test` -2260 (2700 vs 4960) — data-bound draws missing
 - `text_feather_falloff` -2011 (120 vs 2131) — feather ops not emitted
-- `text_style_global_sharing` -496, **ours=0 on a COMPLETE dump** —
-  zero-output divergence (text/VM family)
+- `text_style_global_sharing` -496, **ours=0 draws on a COMPLETE
+  dump** — probes show the op skeleton emits (save/transform/clip
+  records, 22 ops on Main fr0) but every drawable produces zero
+  `k=8` draws on every frame; `text_input_event` passes full, so
+  this is specific to the global-style-sharing binding path →
+  named residual `rive-text-global-style-zero-draw`
 - `text_input_tray` -456, `global_variables_test` -310,
   `global_viewmodels_test` -221
 
