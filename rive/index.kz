@@ -3555,6 +3555,44 @@ fn kfPairsFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(i64)) {
     return &g_kfPairs;
 }
 
+// (slot,key) -> keyframe-object candidates for keyframedValueT: each entry is
+// the prop67/68/70 carrier's own index plus its group-header index (for the
+// same kfOwnerOk/animOwnerOf/animArtboard checks hasKeyframed applies).
+const KfTr = struct { kf: i64, hdr: i64 };
+var g_kfTracks: std.AutoHashMap(KfKey, std.ArrayList(KfTr)) = undefined;
+var g_kfTracksBuilt = false;
+var g_kfTracksKey: usize = 0;
+
+fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_kfTracksBuilt and g_kfTracksKey == key) return &g_kfTracks;
+    const alloc = std.heap.page_allocator;
+    g_kfTracks = std.AutoHashMap(KfKey, std.ArrayList(KfTr)).init(alloc);
+    var curSlot: i64 = -1;
+    var curKey: i64 = -1;
+    var curHeader: i64 = -1;
+    for (r.objects, 0..) |o, oi| {
+        if (propByKey(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            curKey = -1;
+            curHeader = @intCast(oi);
+            continue;
+        }
+        if (propByKey(o.props, 53)) |v| {
+            curKey = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            continue;
+        }
+        if (curSlot < 0 or curKey < 0 or curKey > 65535) continue;
+        if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and propByKey(o.props, 70) == null) continue;
+        const gop = g_kfTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curHeader }) catch {};
+    }
+    g_kfTracksBuilt = true;
+    g_kfTracksKey = key;
+    return &g_kfTracks;
+}
+
 fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
@@ -3751,26 +3789,16 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
     const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
     var kf = std.ArrayList(struct { f: f32, v: f32, own: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
-    var curSlot: i64 = -1;
-    var curKey: i64 = -1;
-    var curObjIdx: i64 = -1;
-    for (r.objects, 0..) |o, oi| {
-        if (propByKey(o.props, 51)) |v| {
-            curSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            curKey = -1;
-            curObjIdx = @intCast(oi);
-            continue;
-        }
-        if (propByKey(o.props, 53)) |v| {
-            curKey = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            continue;
-        }
-        if (curSlot != objSlot or curKey != @as(i64, propKey) or (!ignoreOwner and !kfOwnerOk(r, curObjIdx))) continue;
-        if (g_kfScopeAb >= 0 and !ignoreOwner) {
-            const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
-            if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
-        }
-        if (propByKey(o.props, 67) != null or propByKey(o.props, 68) != null or propByKey(o.props, 70) != null) {
+    if (kfTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
+        for (cand.items) |tr| {
+            const oi: usize = @intCast(tr.kf);
+            const o = &r.objects[oi];
+            const curObjIdx = tr.hdr;
+            if (!ignoreOwner and !kfOwnerOk(r, curObjIdx)) continue;
+            if (g_kfScopeAb >= 0 and !ignoreOwner) {
+                const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
+                if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
+            }
             var val = if (propByKey(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
             if (boundKfValue(r, oi)) |bv| val = bv;
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;

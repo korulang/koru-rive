@@ -368,3 +368,9 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - keyframedValueT (3750) scans O(objects) collecting ALL (f,v,own) keyframe triples for (slot,key): tracks curSlot(prop51)/curKey(prop53)/curObjIdx(prop51-idx) triple; per matching keyframe obj (prop67=time,prop70=value) calls boundKfValue(ANOTHER O(objects) 446/447 scan)+animOwnerOf+animFps, then interpolates + multi-layer winner filter. HARDER to index than hasKeyframed: needs (slot,key)->[keyframeObjIdx] AND boundKfValue is itself O(objects) per keyframe.
 - CONVERSION PATH: index (slot,key)->keyframe-object indices (prop67/70 carriers) once; keyframedValueT iterates candidates only. boundKfValue could reuse bindListFor-style index (446/447->target) OR early-exit. This is the deepest remaining scan class.
 - propFAnim/animOwnerOf/isKfClusterObj: helpers are O(1)-ish now that hasKeyframed/boundStaticProp are indexed.
+
+## UPDATE 54 — keyframedValueT track-index LANDED — BREAKTHROUGH (coin-verified, uncommitted)
+- kfTracksFor(r): AutoHashMap(KfKey, ArrayList(KfTr{kf,hdr})) — (slot,key)->[(keyframeObjIdx, groupHeaderIdx)] for objects carrying prop67/68/70. Same prop51/prop53 group walk as kfPairsFor but records the keyframe carrier's own index (oi) + header (curObjIdx).
+- keyframedValueT collection scan (was O(objects) + boundKfValue O(objects) PER keyframe) -> iterates kfTracksFor candidates only, applies identical kfOwnerOk/scope/ignoreOwner checks + boundKfValue/animOwnerOf/animFps/propU per candidate. prop67/68/70 presence guaranteed by index -> dropped redundant check.
+- VERIFY: build clean, coin BYTE-IDENTICAL.
+- CAR_WIDGETS: 78 markers/90s (was 7) — ~1.15s/frame. 124 frames ~143s < 240s timeout -> FALSIFIER LIKELY MET. Full dump running.
