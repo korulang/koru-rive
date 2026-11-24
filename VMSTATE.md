@@ -319,3 +319,11 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - RESULT: coin [Coin] 30/30, ab-stream-equal=1 — FULL FIXTURE PARITY. The inner-feather innerPath (610994e) + comparator fix together close coin completely.
 - CORPUS SWEEP (existing 433 dumps, mostly STALE pre-emit-change): ab-stream-equal 333->338 (+5) purely from comparator fix recovering false-negatives. Emit unchanged for stale dumps so zero emit regression possible; fix only removes phantom verbs/events.
 - CAVEAT: 433 dumps are stale (pre skinning/constraint/feather/SM changes). True combined effect needs fresh corpus re-dump.
+
+## UPDATE 47 — FRESH 433-FIXTURE CORPUS RE-DUMP + TIER1 SWEEP (arc close)
+- Re-dumped all 433 fixtures against current emit (post skinning/constraints/feather-innerPath/SM/static-preamble) -> /tmp/corpus_ops_fresh/. 12 timeouts (known-slow: car_widgets_v01, db_health_tracker, hunter_x_demo, death_knight, bullet_man, bad_skin, bidirectional_binding_source, echo_show_demo, feather_render_test, inventory_demo_test_v2, joel_signed, joel_v3) — all already-failing, partial dumps.
+- tier1_compare gained OPS_DIR env (reads /tmp/corpus_ops_fresh vs /tmp/corpus_ops).
+- RESULTS: fresh emit+fixed oracle = 341 ab-stream-equal (406 comparable); stale emit+fixed oracle = 338. Emit delta +3.
+- IMPROVED full-pass: scale_constraint 30/30, translation_constraint 30/30 (constraint-eval 87/88 win). coin 30/30 (masked in delta — its stale baseline was contaminated by my earlier fresh dump; TRUE stale coin was 0/30 -> genuine +1). data_viz_demo 0/240 -> 30/240 frames (+30, partial).
+- REGRESSED: ZERO. No fixture went stale-pass -> fresh-fail.
+- vs pre-arc baseline (~221 ab-stream at 2f8dc76): campaign moved 221 -> 341 (+120 ab-stream-equal) across the whole arc.

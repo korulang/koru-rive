@@ -131,7 +131,8 @@ def golden_artboards(path):
     return names,parts
 
 def compare_fixture(n):
-    gpath=f'oracle/goldens/corpus/{n}.txt'; opath=f'/tmp/corpus_ops/{n}.txt'
+    gpath=f'oracle/goldens/corpus/{n}.txt'
+    opath=f'{os.environ.get("OPS_DIR","/tmp/corpus_ops")}/{n}.txt'
     if not (os.path.exists(gpath) and os.path.exists(opath)): return None
     names,parts=golden_artboards(gpath)
     abs_,frames=parse_ops(opath)
