@@ -463,3 +463,10 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 ## UPDATE 66 — F3 CONCRETE FALSIFIER: si=954 drawPath 106v -> 141v (gold 174v)
 - RIVE_TAG re-dump: text-954 drawPath now emits 141 verbs (was 106 all-lineTo). Converging toward gold's 174v — residual ~33v gap is glyph/run detail, not the flattening mechanism (off-curve->cubic proven).
 - F3 text-flattening family CLOSED: root was font grab-first ignoring fontAssetId; fix resolves correct curved font per-run.
+
+## UPDATE 67 — F1 (0,+8) cluster = 24 TEXT objects (type134), varied parents -> text-layout y-offset not single-shape transform
+- RIVE_TAG si extraction: (0,+8) draws = si [6378,6374,6369,6346,6341,6336,6329,6325,6320,6314,6309,6304,6297,6292,6287,6280,6275,6270,6263,6259,6254,6247,6243,6238] — ALL type_key=134 (Text).
+- Parents differ (6368,6345,6335,6319,6253,6237...) = per-row containers, NOT one shared parent -> NOT a single ancestor transform bug.
+- Uniform +8 y on 24 texts = systematic TEXT vertical-position error: baseline/ascender/line-height metric misread (likely shared font's hhea ascender/descent or text y-prop), OR a list-layout cross-gap offset. All texts same font -> same +8.
+- (0,+30)=8 si [906,894,882,870,866,528,365,211]; (+30,+30)=3 si [3833,10263,11768] — separate objects, lower priority.
+- NEXT: check if the +8 texts share a font/style; trace text y-position source (baseline calc in textDrawPath uses asc/desc/gap from hhea — a metric read could be off by 8 units = e.g. reading wrong hhea field or upem scale).
