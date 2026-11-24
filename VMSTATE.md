@@ -452,3 +452,10 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - FIX PATH: resolve font via style's fontAssetId (TextStyle.fontAssetId = prop key 279, field 0, on TextStylePaint type_key=137 / TextStyleGlobal) -> FontAsset(141) -> FileAsset(103, assetId prop204) -> FileAssetContents(106, prop212 bytes). Need assetId string linkage: fontAssetId value vs FontAsset/FileAsset assetId/name props.
 - styleIdx already resolved (137 via styleId slot, or 1101 TextStyleGlobal->137). styleIdx object's prop279 = fontAssetId to resolve.
 - NEXT: read prop279 value type on a car_widgets TextStylePaint + find FontAsset(141)/FileAsset(103) objects + their assetId props -> build fontAssetId->bytes map -> wire into textDrawPath font selection (replace grab-first).
+
+## UPDATE 65 — F3 FIX LANDED + VERIFIED: fontAssetId resolution (commit b134294)
+- Implemented font resolution: textDrawPath reads style's prop279 fontAssetId (object index into r.objects) -> FileAssetContents(106) direct OR FontAsset(141)->adjacent-106 scan(+8 bound); fallback grab-first only when no fontAssetId.
+- FALSIFIER MET (mechanism): GLYPH trace ti=954 font_2(gids 409,410..off=0) -> font_6(gids 1296,1297..off=18/21/12). 144 off-curve pts corpus-wide (was 0) -> emitQuadCubic emits verb4 cubics = gold's cubicTo.
+- REGRESSION CLEAN: hello_world, component_list_2, fit_font_size_test, fit_font_size_hug_test, data_bind_font_test, text_input_tray all byte-IDENTICAL vs fresh-433.
+- component_list_1 DIFFERS but was a BROKEN baseline (old dump 16 lines = crashed/truncated); new = 25856 lines full output WITH cubics -> improvement, was likely one of the 12 crashers now unblocked.
+- REMAINING: exact drawPath verb-count convergence to ~174v on car_widgets (mechanism proven; count is consequence). F1/F2/F4 transform/verb families still open behind this.
