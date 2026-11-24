@@ -444,3 +444,11 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - ti=954 uses font_2 (gid410 npts=15 matches font_2 not font_4's 16). font_2 = flattened/polygonal font, zero quad curves -> all lineTo is CORRECT per its glyf.
 - NEW ROOT: we select font_2 (flattened) but gold emits cubicTo -> ref either selects a DIFFERENT (curved) font for this text OR synthesizes curves. FONT-SELECTION bug, not glyf decode.
 - NEXT: trace ti=954's font-asset chain (TextValueRun->styleId->font FileAsset) — which font object SHOULD it use; check if font_14/font_6 (curved) is the intended one and our selection picks font_2 wrongly. Compare gold glyph shapes vs font_2 vs font_14 outlines.
+
+## UPDATE 64 — F3 FIX SITE: textDrawPath font grab ignores fontAssetId (index.kz:7049-7055)
+- ROOT CAUSE CONFIRMED: `var font` loop iterates ALL objects, takes FIRST type_key==106 FileAssetContents prop-212 bytes, breaks. car_widgets has 4 TTF fonts (obj2=font_2 flattened 59020b, obj4=font_4, obj6=font_6 805528b, obj14=font_14 curved 390340b) + PNG FileAssetContents. Grab-first picks font_2 (object order) regardless of text's intended font.
+- font_2 glyphs genuinely all-on-curve (independent Python parse confirms off=0, npts match GLYPH trace exactly) -> all lineTo CORRECT for that font. font_14 HAS off-curve (would emit cubics = gold's cubicTo).
+- So: wrong font selected -> flattened outlines -> cubic->line. NOT a glyf decode bug (exonerated), NOT radius, NOT mesh.
+- FIX PATH: resolve font via style's fontAssetId (TextStyle.fontAssetId = prop key 279, field 0, on TextStylePaint type_key=137 / TextStyleGlobal) -> FontAsset(141) -> FileAsset(103, assetId prop204) -> FileAssetContents(106, prop212 bytes). Need assetId string linkage: fontAssetId value vs FontAsset/FileAsset assetId/name props.
+- styleIdx already resolved (137 via styleId slot, or 1101 TextStyleGlobal->137). styleIdx object's prop279 = fontAssetId to resolve.
+- NEXT: read prop279 value type on a car_widgets TextStylePaint + find FontAsset(141)/FileAsset(103) objects + their assetId props -> build fontAssetId->bytes map -> wire into textDrawPath font selection (replace grab-first).
