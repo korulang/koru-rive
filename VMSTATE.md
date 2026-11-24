@@ -382,3 +382,33 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - car_widgets tier1 now reads 0/30 all 4 ab — MEASURABLE parity gap (was timeout). Underdraw frontier UNBLOCKED.
 - db_health_tracker: 330 markers/60s (was timeout-12). hunter_x_demo: 9/60s (improved, still slow).
 - PRE-EXISTING residual: off_road_car SEGFAULTs in objCollapsed (untouched code, output byte-identical to baseline = not my regression). Named, not fixed.
+
+## UPDATE 56 — F3 underdraw attribution: cubic->line FLATTENING (not dropped contour)
+- Main_Artboard drawPath evidx=591 (STATIC across all 30 frames): gold 174 verbs {move0:9,line1:77,cubic4:79,close5:9} vs OUR 106 {0:9,line1:88,close5:9}. SAME 9 contours — but gold's 79 cubicTo become our lineTo. NOT a missing contour: CUBIC-VERTEX/RADIUS FLATTENING.
+- transform sig (0.9085,0,0,0.9085,e=3170.186,g=57.9911), fill color ffcccccc. Rounded-rect-like contours (line+cubic-arc alternating).
+- Two hypotheses: (a) vertex type_key NOT in isCubicType{6,34,35,36} -> is_cubic=false -> lineTo; (b) straight verts whose corner-radius (fileVert reads propFAnim prop26) evaluates 0 -> radius=0 -> no arc cubic. Gold's cubicTo = EITHER cubic verts OR radius-arcs.
+- collectShapePaths (1710): type16 PointsPath -> childrenOf-style scan isVertexType -> fileVert(is_cubic=isCubicType,radius=propFAnim26) OR deformSkinnedVert(skin). synthParametric sets radius for parametric shapes.
+- NEXT: identify object owning evidx591 (transform e=3170 sig) -> its path-child type_keys -> which gate (isCubicType miss vs radius prop26=0 vs skin deform dropping cubic-ness).
+
+## UPDATE 57 — F3 narrowed: NOT vertex-radius (only 4 StraightVertex.radius=47 in file); cubic->line is is_cubic loss or parametric
+- vertex_type_keys {5,6,14,34,35,36,107,108,111}; names: 5=StraightVertex,6=CubicDetachedVertex,107=Vertex,108=MeshVertex,111=ContourMeshVertex. isCubicType={6,34,35,36} covers CubicDetachedVertex(6). car_widgets census: 3914 StraightVertex + 1133 CubicDetachedVertex only.
+- ONLY 4 StraightVertex.radius(key26) props in entire file (=47). Diverging path has ~40 verts/9 contours -> radius-prop26 hypothesis RULED OUT for this path.
+- Remaining: (a) CubicDetachedVertex is_cubic lost via deformSkinnedVert (skinned path type16 with skin) or a parametric/synth path emitting lines; (b) parametric shape (RoundedRect/Star) radius props read 0.
+- NEXT concrete: identify the object owning Main evidx591 (transform e=3170.186 g=57.99 scale0.9085 fill ffcccccc) -> check if its PointsPath children are CubicDetachedVertex going through deformSkinnedVert, or a synthParametric type. deformSkinnedVert PV may drop is_cubic.
+
+## UPDATE 58 — F3 mesh-vertex hypothesis RULED OUT; radius likely KEYFRAMED -> keyframedValueT suspect
+- FULL census car_widgets: NO MeshVertex(108)/ContourMeshVertex(111)/Vertex(107). Only StraightVertex(3914)+CubicDetachedVertex(1133)+PointsPath(27)+Shape(29). Parametric shapes: only Rectangle(2)+Ellipse(2) — NO Polygon/Star/RoundedRect. So path is PointsPath/Shape with Straight+Cubic verts.
+- Gold evidx591: 79 cubicTo + 77 lineTo across 9 contours. Ours: 88 lineTo, 0 cubic. All verts reach buildPath is_cubic=false.
+- CubicDetachedVertex(6) IS isCubicType -> fileVert gives is_cubic=true -> would emit cubicTo. We emit lineTo => verts are StraightVertex(is_cubic=false) AND gold's cubicTo = RADIUS ARCS.
+- BUT only 4 StraightVertex.radius(key26) static props file-wide. => radius must come from KEYFRAMES (propFAnim->hasKeyframed->keyframedValue) or a path/shape-level corner radius, NOT static prop26.
+- PRIME SUSPECT: propFAnim(v,26,frame) -> hasKeyframed(slot,26) true -> keyframedValue -> my kfTracksFor/keyframedValueT rewrite returns 0 (candidate-index bug for this slot/key) => radius=0 => arcs flatten to lines. STATIC divergence consistent with constant keyframe.
+- DECISIVE PROBE: find the StraightVertex objects in evidx591's PointsPath, check prop26 keyframed status + keyframedValue output vs file. If keyframedValue returns 0 where ref gets radius>0 -> keyframedValueT index bug (regression from my perf work!) OR a genuinely different radius source.
+
+## UPDATE 59 — mesh-vertex hypothesis DEFINITIVELY RULED OUT (0 Skin, 0 MeshVertex/ContourMeshVertex/Vertex in car_widgets)
+- Full type census: ONLY StraightVertex(5)+CubicDetachedVertex(6) verts; 0 Skin objects; 0 MeshVertex(108)/ContourMeshVertex(111)/Vertex(107); 0 Polygon/Star/RoundedRect parametrics (only Rectangle2+Ellipse2). deformSkinnedVert NOT reachable (no skins).
+- => evidx591 verts are StraightVertex(5) or CubicDetachedVertex(6) via fileVert ONLY. CubicDetachedVertex(6) IS isCubicType -> is_cubic=true -> cubicTo. We emit ALL lineTo => verts reaching buildPath are ALL is_cubic=false.
+- TWO live mechanisms remain:
+  (a) verts are StraightVertex(5), gold cubicTo = RADIUS ARCS; radius=propFAnim(v,26) reads 0. Only 4 static prop26 file-wide => radius likely KEYFRAMED -> keyframedValue suspect (possible kfTracksFor regression).
+  (b) verts are CubicDetachedVertex but is_cubic lost — only possible via pathSkin/deformSkinnedVert, but 0 skins => fileVert used => is_cubic preserved => RULED OUT unless pathSkin finds skin w/o Skin object.
+- LEADING: (a) StraightVertex radius keyframed, keyframedValue returns 0.
+- DECISIVE NEXT: identify the Shape owning evidx591 (9 contours = ~9 PointsPath children or mixed verts), dump its StraightVertex objects' prop26 + keyframe tracks, check keyframedValue(slot,26,frame) output. If 0 where ref>0 -> kfTracksFor/keyframedValueT regression (my perf work) -> fix index; if radius genuinely absent -> different radius source (path-level corner radius prop).
