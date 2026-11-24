@@ -156,20 +156,21 @@ surface is retired. Tier-1 at frame 0: transforms/styles/colors/V-coords
 match the clfp golden (draw order of the two strokes swapped — cosmetic,
 non-overlapping).
 
-**6. `data_viz_demo` draw-count drift (measured 2026-11-24, t5w).** Ours vs the
-unbound dumper ref (same ref both runs): Main 262 vs 199 (+63); every artboard
-up vs the Nov-20 baseline (HorizontalBars 58/40, VerticalBars 51/31, LineBars
-26/20, Data 52/45, Pie 22/16, Circles 50/44). Bisected per-class on Main:
-**FLD +30 pinned to `f16fc5e`** (per-paint FLD enumeration — `f16fc5e^`=24 FLD
-→ `f16fc5e`=54; rive-cpp DOES draw FLD per `m_ShapePaints`, so the open question
-is paint MEMBERSHIP: own children vs layout siblings vs `shouldDraw`/`pickPath`
-skips). **TXT +36 pinned to `2904087`** (per-TextValueRun draws — `13f09ee`=44
-TXT → `2904087`=81; rive's `Text::draw` iterates `m_drawCommands` per styled
-run, so per-run is the right direction; extras are likely empty-geometry runs).
-Experiment: FLD own-children-only → Main 208 (+9) but HorizontalBars/VerticalBars
-under-draw — sibling paints are needed where the LAYPAINT pass doesn't cover.
-Real membership rule needs the relinked-dumper `m_ShapePaints` probe
-(AUTHORED_PARITY §3 mechanism). Verdicts still `divergent`/`draw-order`.
+**6. `data_viz_demo` draw-count drift (ADJUDICATED 2026-11-24, t5w —
+`oracle/probe_paints` ground truth).** Ours vs unbound dumper ref: Main 262
+vs 199 (+63). probe_paints recurses `NestedArtboard` mounts and prints real
+`m_ShapePaints`/run census:
+- **FLD +30 = REAL over-emission.** All ~60 data_viz FLDs have EMPTY
+  `m_ShapePaints` → `FLD::draw` emits nothing; our pass fabricates draws from
+  sibling paints that belong to `LayoutComponent::drawProxy`. Correct rule:
+  FLD emits only paints parented to itself. data_binding_test's 70 FLDs all
+  have own children — that case is real, sibling enum was the bug (f16fc5e).
+- **TXT +36 = NOT drift.** 45 Texts/83 runs all nonempty; `Text::draw` emits
+  per `m_drawCommands` — our 81 ≈ correct. `2904087` per-run was right; the
+  Nov-20 baseline predates it.
+- Residual after FLD fix (measured): Main +9, HorizontalBars −12,
+  VerticalBars −4 — LAYPAINT/drawProxy coverage gaps, next leg.
+Fix scope: FLD own-children only + widen LAYPAINT to drawProxy coverage.
 
 **5. Other fixtures.** SUPERSEDED 2026-11-17: corpus sweep + Tier-2 gates
 classified the viable set — 9 pixel-PASS + clip_tests PASS; the rest are
