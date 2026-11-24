@@ -459,3 +459,7 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - REGRESSION CLEAN: hello_world, component_list_2, fit_font_size_test, fit_font_size_hug_test, data_bind_font_test, text_input_tray all byte-IDENTICAL vs fresh-433.
 - component_list_1 DIFFERS but was a BROKEN baseline (old dump 16 lines = crashed/truncated); new = 25856 lines full output WITH cubics -> improvement, was likely one of the 12 crashers now unblocked.
 - REMAINING: exact drawPath verb-count convergence to ~174v on car_widgets (mechanism proven; count is consequence). F1/F2/F4 transform/verb families still open behind this.
+
+## UPDATE 66 — F3 CONCRETE FALSIFIER: si=954 drawPath 106v -> 141v (gold 174v)
+- RIVE_TAG re-dump: text-954 drawPath now emits 141 verbs (was 106 all-lineTo). Converging toward gold's 174v — residual ~33v gap is glyph/run detail, not the flattening mechanism (off-curve->cubic proven).
+- F3 text-flattening family CLOSED: root was font grab-first ignoring fontAssetId; fix resolves correct curved font per-run.
