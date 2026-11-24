@@ -1980,6 +1980,48 @@ const BindEnt = struct { objIdx: u32, target: i64 };
 var g_bindList: []BindEnt = &.{};
 var g_bindListKey: usize = 0;
 
+// Parent->children adjacency is static per file (parent_obj never changes).
+// The emit's per-shape/per-paint child lookups each rescanned all objects —
+// O(drawables x objects) per frame, the car_widgets 22k-object bottleneck.
+// Index once; childrenOf returns indices in object order (same as the scan).
+var g_children: [][]u32 = &.{};
+var g_childrenKey: usize = 0;
+
+fn childrenOf(r: *const Riv, parent: i64) []const u32 {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_childrenKey != key or g_children.len != r.objects.len) {
+        const alloc = std.heap.page_allocator;
+        const n = r.objects.len;
+        if (g_children.len > 0) {
+            for (g_children) |l| alloc.free(l);
+            alloc.free(g_children);
+        }
+        // Two-pass count+fill: kids[parent] = child indices in object order.
+        var counts = alloc.alloc(u32, n) catch return &.{};
+        @memset(counts, 0);
+        for (r.objects) |o| {
+            if (o.parent_obj >= 0 and o.parent_obj < n) counts[@intCast(o.parent_obj)] += 1;
+        }
+        const kids = alloc.alloc([]u32, n) catch { alloc.free(counts); return &.{}; };
+        var cursors = alloc.alloc(u32, n) catch { alloc.free(counts); alloc.free(kids); return &.{}; };
+        @memset(cursors, 0);
+        for (0..n) |p| kids[p] = alloc.alloc(u32, counts[p]) catch &.{};
+        for (r.objects, 0..) |o, i| {
+            if (o.parent_obj < 0) continue;
+            const p: usize = @intCast(o.parent_obj);
+            if (p < n) { kids[p][cursors[p]] = @intCast(i); cursors[p] += 1; }
+        }
+        alloc.free(counts);
+        alloc.free(cursors);
+        g_children = kids;
+        g_childrenKey = key;
+    }
+    if (parent < 0) return &.{};
+    const p: usize = @intCast(parent);
+    if (p >= g_children.len) return &.{};
+    return g_children[p];
+}
+
 fn bindListFor(r: *const Riv) []const BindEnt {
     const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
     if (g_bindListKey == key and g_bindList.len > 0) return g_bindList;
@@ -3471,10 +3513,43 @@ fn appendLinearAutoPlay(r: *const Riv, abIdx: usize) void {
     }
 }
 
+// Keyframe (slot,propKey) pair index — static file structure. hasKeyframed
+// rescanned all objects per call (prop51 group-marker + prop53 prop-key walk)
+// and is invoked per-property everywhere — the car_widgets post-childrenOf
+// hotspot. Build the superset of (slot,key) pairs that have ANY prop53 track
+// once; pairs absent here can never satisfy the owner/scope-filtered scan, so
+// hasKeyframed early-returns false without the O(objects) walk.
+const KfKey = struct { slot: i64, key: u16 };
+var g_kfPairs: std.AutoHashMap(KfKey, u8) = undefined;
+var g_kfPairsBuilt = false;
+var g_kfPairsKey: usize = 0;
+
+fn kfPairsFor(r: *const Riv) *std.AutoHashMap(KfKey, u8) {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_kfPairsBuilt and g_kfPairsKey == key) return &g_kfPairs;
+    g_kfPairs = std.AutoHashMap(KfKey, u8).init(std.heap.page_allocator);
+    var curSlot: i64 = -1;
+    for (r.objects) |o| {
+        if (propByKey(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            continue;
+        }
+        if (curSlot < 0) continue;
+        if (propByKey(o.props, 53)) |v| {
+            const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            if (k >= 0 and k <= 65535) g_kfPairs.put(.{ .slot = curSlot, .key = @intCast(k) }, 1) catch {};
+        }
+    }
+    g_kfPairsBuilt = true;
+    g_kfPairsKey = key;
+    return &g_kfPairs;
+}
+
 fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
     }
+    if (!kfPairsFor(r).contains(.{ .slot = objSlot, .key = propKey })) return false;
     const trk = std.posix.getenv("RIVE_TRACE_KF") != null and (objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005 or objSlot == 63);
     var inGroup = false;
     var curObjIdx: i64 = -1;
@@ -4835,8 +4910,9 @@ fn emitArtboardPaints(r: *const Riv, abIdx: usize, scoped: bool) void {
             // keeps those: the gradient is visible). Skipping them halved our
             // draw counts against the reference (ColorGuide 19 vs 38).
             var hasGradChild = false;
-            for (r.objects) |*gg| {
-                if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) hasGradChild = true;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
+                const gg = &r.objects[@intCast(gi32)];
+                if (gg.type_key == 17 or gg.type_key == 22) hasGradChild = true;
             }
             if (((color >> 24) & 0xFF) == 0 and !hasGradChild) continue;
             const isStroke = c.type_key == 24;
@@ -5660,8 +5736,9 @@ fn emitOps(r: *Riv, frame: i64, abIdx: usize, scoped: bool, rows: bool, scaffold
             // keeps those: the gradient is visible). Skipping them halved our
             // draw counts against the reference (ColorGuide 19 vs 38).
             var hasGradChild = false;
-            for (r.objects) |*gg| {
-                if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) hasGradChild = true;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
+                const gg = &r.objects[@intCast(gi32)];
+                if (gg.type_key == 17 or gg.type_key == 22) hasGradChild = true;
             }
             if (((color >> 24) & 0xFF) == 0 and !hasGradChild) continue;
             const isStroke = c.type_key == 24;
@@ -8206,8 +8283,9 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
         for (pts.items) |p| { flat.append(alloc, p.x) catch {}; flat.append(alloc, p.y) catch {}; }
         const flatOwned = flat.toOwnedSlice(alloc) catch continue;
         const verbsOwned = verbs.toOwnedSlice(alloc) catch continue;
-        for (r.objects, 0..) |*c, pi| {
-            if (c.parent_obj != @as(i64, @intCast(si))) continue;
+        for (childrenOf(r, @as(i64, @intCast(si)))) |pi32| {
+            const pi: usize = @intCast(pi32);
+            const c = &r.objects[pi];
             if (c.type_key != 20 and c.type_key != 24) continue;
             // isVisible(41): false/0 paints emit nothing — rive-cpp culls
             // them before raster (image-oracle overdraw fix).
@@ -8241,8 +8319,9 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
             // keeps those: the gradient is visible). Skipping them halved our
             // draw counts against the reference (ColorGuide 19 vs 38).
             var hasGradChild = false;
-            for (r.objects) |*gg| {
-                if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) hasGradChild = true;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
+                const gg = &r.objects[@intCast(gi32)];
+                if (gg.type_key == 17 or gg.type_key == 22) hasGradChild = true;
             }
             if (((color >> 24) & 0xFF) == 0 and !hasGradChild) continue;
             const isStroke = c.type_key == 24;
@@ -8963,9 +9042,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // without this the canvas clear shows through as magenta). 409-
     // parented fills stay with the layout-box pass below; shape/137
     // parents have their own paths.
-    for (r.objects, 0..) |*c, pi| {
+    for (childrenOf(r, @intCast(abIdx))) |p32| {
+        const pi: usize = p32;
+        const c = &r.objects[pi];
         if (c.type_key != 20 and c.type_key != 24) continue;
-        if (c.parent_obj != @as(i64, @intCast(abIdx))) continue;
         if (propByKey(c.props, 41)) |v| switch (v) {
             .boolean => |b| if (!b) continue,
             .dbl => |x| if (x == 0) continue,
@@ -9313,8 +9393,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         // Each contributing child is its own contour — ref keeps shape->paths()
         // as separate RawPaths (move verbs preserved), so merge would collapse
         // subpaths and under-count verbs (ti=73: 2 rects = 12v not 10v).
-        for (r.objects, 0..) |*c, ci| {
-            if (c.parent_obj != @as(i64, @intCast(si))) continue;
+        for (childrenOf(r, @as(i64, @intCast(si)))) |ci32| {
+            const ci: usize = ci32;
             var cpvs = std.ArrayList(PV).empty;
             var cclosed = false;
             collectShapePaths(r, ci, si, frame, alloc, &cpvs, &cclosed, &pathFR, 0);
@@ -9484,8 +9564,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             out.append(alloc, op0(7)) catch {};
             clipStack.append(alloc, wci) catch {};
         }
-        for (r.objects, 0..) |*c, pi| {
-            if (c.parent_obj != @as(i64, @intCast(si))) continue;
+        for (childrenOf(r, @as(i64, @intCast(si)))) |pi32| {
+            const pi: usize = @intCast(pi32);
+            const c = &r.objects[pi];
             if (c.type_key != 20 and c.type_key != 24) continue;
             // isVisible(41): false/0 paints emit nothing — rive-cpp culls
             // them before raster (image-oracle overdraw fix).
@@ -9500,21 +9581,17 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // 0xFF747474 default belongs only to a present-but-empty
             // SolidColor (propColorAnimOr's fallback arg).
             var color: u32 = 0;
-            for (r.objects, 0..) |*g, gi| {
-                if (g.type_key == 18 and g.parent_obj == @as(i64, @intCast(pi))) { color = propColorAnimOr(r, g, 37, cf, 0xFF747474); _ = gi; }
+            var hasGrad = false;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
+                const gg = &r.objects[@intCast(gi32)];
+                if (gg.type_key == 18) color = propColorAnimOr(r, gg, 37, cf, 0xFF747474);
+                if (gg.type_key == 17 or gg.type_key == 22) hasGrad = true;
+            }
             // Gradient paints carry their paint as a shader, so the renderer's
             // recorded colour is black, not the SolidColor default. Until ops
             // can carry a shader (named gap), match the recorded colour: an
             // opaque black rather than the 0xFF747474 default.
-            {
-                var hasGrad = false;
-                for (r.objects) |*gg| {
-                    if (gg.parent_obj != @as(i64, @intCast(pi))) continue;
-                    if (gg.type_key == 17 or gg.type_key == 22) { hasGrad = true; break; }
-                }
-                if (hasGrad and propByKey(c.props, 41) == null) color = 0x00000000;
-            }
-            }
+            if (hasGrad and propByKey(c.props, 41) == null) color = 0x00000000;
             // WorldTransformComponent.opacity(18) keyframes scale alpha;
             // opacity 0 = object hidden by SM — skip the draw entirely.
             const kf18 = frame >= 0 and hasKeyframed(r, so.slot, 18);
@@ -9571,8 +9648,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // keeps those: the gradient is visible). Skipping them halved our
             // draw counts against the reference (ColorGuide 19 vs 38).
             var hasGradChild = false;
-            for (r.objects) |*gg| {
-                if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) hasGradChild = true;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
+                const gg = &r.objects[@intCast(gi32)];
+                if (gg.type_key == 17 or gg.type_key == 22) hasGradChild = true;
             }
             if (((color >> 24) & 0xFF) == 0 and !hasGradChild) continue;
             if (tracing()) std.debug.print("  paint si={d} obj={d} type={d} color={x} frame={d}\n", .{ si, pi, c.type_key, color, frame });
@@ -9598,8 +9676,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var iPts = std.ArrayList(V2).empty;
             defer iVerbs.deinit(alloc); defer iPts.deinit(alloc);
             if (isStroke) {
-                for (r.objects) |*tp| {
-                    if (tp.parent_obj != @as(i64, @intCast(pi)) or tp.type_key != 47) continue;
+                for (childrenOf(r, @as(i64, @intCast(pi)))) |tp32| {
+                    const tp = &r.objects[@intCast(tp32)];
+                    if (tp.type_key != 47) continue;
                     const tmode = propU(tp.props, 117, 1);
                     if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, propF(tp.props, 114, 0), propF(tp.props, 115, 0), propF(tp.props, 116, 0), tmode });
                     const tstart: f32 = @floatCast(propF(tp.props, 114, 0));
@@ -9621,8 +9700,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // (shape_paint.cpp:185-221) — clip op structure per paint.
             var featherInner = false;
             var featherObj: ?*const RivObj = null;
-            for (r.objects) |*f| {
-                if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |fe32| {
+                const f = &r.objects[@intCast(fe32)];
+                if (f.type_key != 533) continue;
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 featherObj = f;
                 break;
@@ -9689,8 +9769,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // transform (shape_paint.cpp:158-165) — Circles' black inner
             // ring is offsetY=4, LineBars' first stroke offsetY=-1.
             var fw = w;
-            for (r.objects) |*f| {
-                if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |fe32| {
+                const f = &r.objects[@intCast(fe32)];
+                if (f.type_key != 533) continue;
                 const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
                 if (!inner) {
                     fw[4] += propF(f.props, 750, 0);
