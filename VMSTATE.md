@@ -429,3 +429,11 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - TWO candidate roots: (a) glyf flag-parsing bug — bit0 on-curve misread / flags read at wrong offset (endPts/instrLen/npts); (b) font is CFF/PostScript (cubic outlines) and we only parse glyf -> wrong/degenerate points. Need font table check ('CFF ' vs 'glyf') + raw flag byte dump of one glyph.
 - emitTextDraw(7472 golden-print path) vs textDrawPath(6915 op path) — corpusdump uses emitTextDrawableOps->textDrawPath.
 - NEXT: dump embedded font (prop212 bytes via dumpFont/RIVE trace), list SFNT tables, check for 'CFF '; if CFF -> need charstring parser (big); if glyf -> fix flag/on-curve decode. Also verify npts/endPts alignment on one glyph vs spec.
+
+## UPDATE 62 — F3 ROOT CONFIRMED: TrueType glyf font, on-curve flag decode yields all-on (off=0 x1811)
+- FONT table census (RIVE_TRACE_FONT): car_widgets font = TrueType, tables=[DSIG GDEF GPOS GSUB OS/2 cmap gasp glyf head hhea hmtx loca maxp name post prep], glyf=true CFF=false. NOT a CFF/outline-source issue — real glyf outlines exist.
+- GLYPH trace: EVERY glyph (1811 extractions) returns off=0 — glyfGlyph marks ALL points on-curve => emitQuadCubic hasOff always false => verb1 lineTo everywhere. Gold's cubicTo = real quad->cubic curves we flatten.
+- Flag decode inspection (looks correct): bit0=on(f&1), bit1=xshort(f&2), bit2=yshort(f&4), bit3=repeat(f&8), bit4=xsame(f&16), bit5=ysame(f&32). Repeat expands 1+rep. npts=lastEndPt+1. endPts@ g0+10, instrLen skip, then flags,x,y.
+- SUSPECT despite correct-looking decode: (a) flag repeat overshoot makes flags.len>npts misaligning subsequent reads; (b) loca/glyf offset (locaOff/shortFmt) reads wrong glyph bytes -> flag region coincidentally all-on; (c) composite-glyph path drops off-curve.
+- DECISIVE NEXT: dump ONE glyph's raw flag bytes + verify on-curve bits against spec (font bytes via prop212 FileAssetContents; fontdump tor gated by tracing() — set whatever env enables it, or add direct prop212 dump). Compare our GlyfPt.on vs independent parse.
+- NOTE: fontdump_cw.k probe created (kr/rive:fontdump) but produced no /tmp/rive_font.bin — dumpFont writes only under tracing(); find tracing() env or add unconditional write.
