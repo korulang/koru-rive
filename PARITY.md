@@ -261,11 +261,17 @@ the closing plan, not a bug list:
    ScaleConstraint(88) eval landed in `constrainedWorld` (shared
    TransformComponentConstraintY keys 172-195, ref constraint.cpp
    semantics). Verified firing on coin bone13 (y 45.398→45.148 = the
-   documented −0.25). **New residual `rive-skin-path-contours`** — coin
-   skinned path emits only the cubic contour; golden has a second
-   triangular subpath `[0,1,1,1,5]` we're missing → 6/8 draws
-   struct-mismatch (verb counts), 2/8 byte-exact. Skinning
-   path-tessellation/multi-contour emit gap, separate mechanism.
+   documented −0.25). **`rive-skin-path-contours`** — RESOLVED for the
+   contour gap: the "missing quad" was inner-Feather(533)
+   `rebuildInnerPath` (feather.cpp:85) — `addRect(bounds.pad(str*1.5))` +
+   `addPathBackwards(path,innerOffset)` — not a dropped path or
+   multi-contour split. `buildFeatherInnerPath` landed; all 4 evenOdd
+   fills now emit quad+reversed-circle byte-exact vs golden. **New
+   residual `rive-skinned-circle-verbcount`** — coin's non-feathered
+   4-vert skinned circles (obj29/obj44) emit 7 verbs vs golden 6
+   (move+5cubic+close vs move+4cubic+close) — an extra cubic segment in
+   buildPath/skinning for the 4-vertex closed contour. Coin 0/30 on
+   this + later frames.
 
 3. **`rive-nested-artboard-nested-anim`** — ported at `3e85b1e` (t53):
    NestedStateMachine(95)/NestedSimpleAnimation(96) children drive

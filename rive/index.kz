@@ -2465,6 +2465,89 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     // whole verb loop when a segment has too few points.
 }
 
+// Feather::rebuildInnerPath port (feather.cpp:85-102): an inner feather swaps
+// the fill's path for innerPath = addRect(bounds.pad(strength*1.5)) +
+// addPathBackwards(path, innerOffsetTransform). bounds is the path-local AABB;
+// the rect is a clockwise 4-corner contour and addPathBackwards reverses the
+// whole RawPath (points reversed globally, verbs reversed with the move/close
+// swap — the per-cubic control swap falls out of the global point reversal).
+fn buildFeatherInnerPath(
+    verbs: []const u8,
+    pts: []const V2,
+    strength: f32,
+    offX: f32,
+    offY: f32,
+    spaceIsWorld: bool,
+    shapeWorldT: Mat2,
+    alloc: std.mem.Allocator,
+    outVerbs: *std.ArrayList(u8),
+    outPts: *std.ArrayList(V2),
+) void {
+    if (pts.len == 0) return;
+    var minX = pts[0].x;
+    var maxX = pts[0].x;
+    var minY = pts[0].y;
+    var maxY = pts[0].y;
+    for (pts[1..]) |p| {
+        minX = @min(minX, p.x);
+        maxX = @max(maxX, p.x);
+        minY = @min(minY, p.y);
+        maxY = @max(maxY, p.y);
+    }
+    const pad = strength * 1.5;
+    const left = minX - pad;
+    const right = maxX + pad;
+    const top = minY - pad;
+    const bottom = maxY + pad;
+    // innerOffset lives in the shape's space; a world-space feather offset is a
+    // direction, so it is mapped into path-local by the inverse world transform
+    // (transformDir = linear part only, no translation).
+    var iox = offX;
+    var ioy = offY;
+    if (spaceIsWorld) {
+        if (matInverse(shapeWorldT)) |inv| {
+            iox = inv[0] * offX + inv[2] * offY;
+            ioy = inv[1] * offX + inv[3] * offY;
+        }
+    }
+    // addRect(bounds) clockwise: move(left,top) line(right,top)
+    // line(right,bottom) line(left,bottom) close — raw_path.cpp:155.
+    outVerbs.append(alloc, 0) catch {};
+    outPts.append(alloc, .{ .x = left, .y = top }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = right, .y = top }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = right, .y = bottom }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = left, .y = bottom }) catch {};
+    outVerbs.append(alloc, 5) catch {};
+    // addPathBackwards: every point reversed then translated by innerOffset.
+    var ri = pts.len;
+    while (ri > 0) {
+        ri -= 1;
+        const p = pts[ri];
+        outPts.append(alloc, .{ .x = p.x + iox, .y = p.y + ioy }) catch {};
+    }
+    // Verbs reversed with move/close swapped to the other side of each contour;
+    // the contour's leading move is dropped (replaced by the new leading move).
+    outVerbs.append(alloc, 0) catch {};
+    var closed = false;
+    var vi = verbs.len;
+    while (vi > 0) {
+        vi -= 1;
+        const v = verbs[vi];
+        if (v == 5) {
+            closed = true;
+            continue;
+        }
+        if (v == 0 and closed) {
+            outVerbs.append(alloc, 5) catch {};
+            closed = false;
+        }
+        if (vi != 0) outVerbs.append(alloc, v) catch {} else break;
+    }
+}
+
 
 // The golden text convention (Skia RawPath): the final segment of a contour
 // prints WITHOUT its endpoint, because the contour terminates there. That is
@@ -9484,6 +9567,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             defer tverbs.deinit(alloc); defer tpts.deinit(alloc);
             var useVerbs: []const u8 = verbs.items;
             var usePts: []const V2 = pts.items;
+            // Inner-feather innerPath buffer (rect + reversed path) — filled
+            // below only when the paint carries an inner Feather(533).
+            var iVerbs = std.ArrayList(u8).empty;
+            var iPts = std.ArrayList(V2).empty;
+            defer iVerbs.deinit(alloc); defer iPts.deinit(alloc);
             if (isStroke) {
                 for (r.objects) |*tp| {
                     if (tp.parent_obj != @as(i64, @intCast(pi)) or tp.type_key != 47) continue;
@@ -9507,9 +9595,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // path before drawing the feathered inner path
             // (shape_paint.cpp:185-221) — clip op structure per paint.
             var featherInner = false;
+            var featherObj: ?*const RivObj = null;
             for (r.objects) |*f| {
                 if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
+                featherObj = f;
                 break;
             }
             // useVerbs.len==0 (pathless feathered paint) would push a
@@ -9530,6 +9620,29 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 var fm = op0(6); fm.a = w[0]; fm.b = w[1]; fm.c = w[2]; fm.d = w[3]; fm.e = w[4]; fm.g = w[5]; out.append(alloc, fm) catch {};
                 var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
                 out.append(alloc, op0(7)) catch {};
+            }
+            // Inner Feather(533): the fill draws feather->innerPath() — a
+            // bounds rect padded by strength*1.5 plus the shape path added
+            // backwards under its offset — not the plain path (feather.cpp:85,
+            // shape_paint.cpp:214). The clip above already pushed the plain
+            // path; swap useVerbs/usePts to the innerPath for this drawPath.
+            if (featherInner and featherObj != null and usePts.len > 0) {
+                const fo = featherObj.?;
+                const fspaceWorld = propU(fo.props, 748, 0) == 0; // TransformSpace.world = 0
+                buildFeatherInnerPath(
+                    useVerbs,
+                    usePts,
+                    @floatCast(propF(fo.props, 749, 0)),
+                    @floatCast(propF(fo.props, 750, 0)),
+                    @floatCast(propF(fo.props, 751, 0)),
+                    fspaceWorld,
+                    w,
+                    alloc,
+                    &iVerbs,
+                    &iPts,
+                );
+                useVerbs = iVerbs.items;
+                usePts = iPts.items;
             }
             out.append(alloc, op0(0)) catch {};
             var vp: usize = 0;
