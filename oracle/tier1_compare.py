@@ -24,6 +24,12 @@ def parse_ops(path):
 
 def numlist(s): return [float(x) for x in re.findall(r'[-+]?\d+\.?\d*(?:e[-+]?\d+)?',s)]
 
+def opk(o):
+    # 'OP k=N ...' — o[5] reads only the FIRST digit, so k=10 (clippop)
+    # mis-parses as k=1 (moveTo) and injects a phantom verb into the next
+    # drawPath. Parse the full integer.
+    return int(o.split('k=')[1].split()[0])
+
 def our_events(ops):
     """Op stream -> event list. k=6 pushmat=transform event; path ops accumulate;
     k=8 draw closes a draw record; k=9 clippush closes a clip record."""
@@ -32,7 +38,7 @@ def our_events(ops):
         nonlocal pend
         trans=None; v=[]
         for p in pend:
-            k=int(p[5])
+            k=opk(p)
             if k==6:
                 g=re.search(r'a=([-\d.e]+) b=([-\d.e]+) c=([-\d.e]+) d=([-\d.e]+) e=([-\d.e]+) g=([-\d.e]+)',p)
                 if g: trans=tuple(round(float(g.group(i)),4) for i in range(1,7))
@@ -45,21 +51,23 @@ def our_events(ops):
         evs.append(('draw',trans,tuple(v),(st.group(1),st.group(2).lower(),round(float(st.group(3)),4)) if st else None))
         pend=[]
     for o in ops:
-        k=int(o[5])
+        k=opk(o)
         pend.append(o)
         if k==8: flush_draw()
         elif k==9:
             # clip record: path ops since last marker + k=9
             v=[]
             for p in pend:
-                pk=int(p[5])
+                pk=opk(p)
                 if 1<=pk<=5:
                     c=re.search(r'x1=([-\d.e]+) y1=([-\d.e]+) x2=([-\d.e]+) y2=([-\d.e]+) x3=([-\d.e]+) y3=([-\d.e]+)',p)
                     if c: v.append(tuple(round(float(c.group(i)),4) for i in range(1,7)))
             evs.append(('clip',len(v)))
             pend=[]
         elif k==10:
-            evs.append(('clippop',)); pend=[]
+            # clippop/restore — golden's clip model has no pop event; just
+            # reset the accumulator so a trailing verb can't bleed forward.
+            pend=[]
     # standalone transforms not consumed by a draw (e.g. artboard-level)
     return evs
 

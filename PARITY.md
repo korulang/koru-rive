@@ -266,12 +266,13 @@ the closing plan, not a bug list:
    `rebuildInnerPath` (feather.cpp:85) — `addRect(bounds.pad(str*1.5))` +
    `addPathBackwards(path,innerOffset)` — not a dropped path or
    multi-contour split. `buildFeatherInnerPath` landed; all 4 evenOdd
-   fills now emit quad+reversed-circle byte-exact vs golden. **New
-   residual `rive-skinned-circle-verbcount`** — coin's non-feathered
-   4-vert skinned circles (obj29/obj44) emit 7 verbs vs golden 6
-   (move+5cubic+close vs move+4cubic+close) — an extra cubic segment in
-   buildPath/skinning for the 4-vertex closed contour. Coin 0/30 on
-   this + later frames.
+   fills now emit quad+reversed-circle byte-exact vs golden. **`coin`
+   FULL PARITY 30/30** — the residual "7-vs-6 verb" was an ORACLE bug,
+   not emit: `tier1_compare.our_events` read `int(o[5])` (first digit
+   only) so `OP k=10` clippop mis-parsed as `k=1` moveTo → phantom
+   verb, and `clippop` emitted an event golden lacks. Fixed `opk()`
+   full-int parse + clippop→pend-reset. Coin was emit-correct all
+   along once innerPath landed.
 
 3. **`rive-nested-artboard-nested-anim`** — ported at `3e85b1e` (t53):
    NestedStateMachine(95)/NestedSimpleAnimation(96) children drive

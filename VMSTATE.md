@@ -306,3 +306,16 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - IMPLEMENTED buildFeatherInnerPath (rive/index.kz ~2474) + emit swap (~9624): when a Fill has inner Feather(533), drawPath emits innerPath = addRect(bounds.pad(strength*1.5)) + addPathBackwards(path, innerOffset) instead of plain path. Captured featherObj for props 748/749/750/751. spaceIsWorld->transformDir by matInverse(w).
 - VERIFIED frame0 all 8 drawPaths: verb counts match golden EXACTLY [8,13,6,11,11,6,11,6] AND colors. All 4 evenOdd feathered draws (ffffec8/ffffba00/fffffd89/ffd42900) coordok=True BYTE-EXACT vs golden — rect quad + reversed-offset circle identical. FALSIFIER (verb-count parity) MET for the feather mechanism.
 - REMAINING coin residual (SEPARATE, pre-existing, NOT feather): fillRule=0 non-feathered fills ffff8f00(obj43/obj44)+fff6000(obj28/obj29) emit 7 verbs vs golden 6 — skinned 4-cubic circle produces an extra segment. New named residual: skinned-circle verb-count (obj29/44 emit move+?cubic+close=7 vs golden move+4cubic+close=6). Coin still 0/30 on this + possibly later frames.
+
+## UPDATE 45 (rive-skinned-circle-verbcount — ROOT CAUSE NAMED)
+- ffff8f00/fff6000 drawPath verb seq = [0,0,4,4,4,4,5] vs golden [0,4,4,4,4,5]. The extra verb is a SPURIOUS moveTo(0,0,0,0,0,0) prepended before the real path's move — NOT an extra cubic. 4-vert skinned circle geometry is CORRECT (4 cubics match golden coords).
+- The stray k=1(0,0) sits between prior drawPath's k=7-restore and this path's k=0-start -> our_events counts it into the draw's verts -> 7 not 6. Source: likely an empty/degenerate contour (a shape child contributing cpvs that buildPath emits a lone move for) OR a clip-path move leaking across the k=9/k=10 boundary. NOT a skinning deform bug — the 4 cubics are byte-correct.
+- NEXT: find which child/contour emits the lone moveTo(0,0) — check if obj43/obj28 has a sibling path child producing an empty contour, or if the ClippingShape clip path's trailing move isn't flushed before the drawPath.
+
+## UPDATE 46 — COMPARATOR BUG FOUND + COIN 30/30 FULL PARITY (610994e + oracle fix)
+- t3n audit was RIGHT: emit was clean; the phantom moveTo was born in tier1_compare reconstruction. TWO oracle bugs in our_events:
+  1. k=int(o[5]) read only FIRST digit -> OP k=10 (clippop/feather-restore) mis-parsed as k=1 (moveTo) -> phantom moveTo(0,0) injected into NEXT drawPath's verb list. Fix: opk() parses full int after 'k='.
+  2. k==10 emitted a 'clippop' event golden's model lacks -> +5 extra events broke sequence equality. Fix: k==10 now just pend=[] (no event).
+- RESULT: coin [Coin] 30/30, ab-stream-equal=1 — FULL FIXTURE PARITY. The inner-feather innerPath (610994e) + comparator fix together close coin completely.
+- CORPUS SWEEP (existing 433 dumps, mostly STALE pre-emit-change): ab-stream-equal 333->338 (+5) purely from comparator fix recovering false-negatives. Emit unchanged for stale dumps so zero emit regression possible; fix only removes phantom verbs/events.
+- CAVEAT: 433 dumps are stale (pre skinning/constraint/feather/SM changes). True combined effect needs fresh corpus re-dump.
