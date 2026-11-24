@@ -358,3 +358,13 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - Type fixes: kfOwnerOk takes i64(hdr direct), animOwnerOf usize(@intCast hdr), animArtboard usize(@as(usize,@intCast kfOwn0)).
 - VERIFY: build clean, coin BYTE-IDENTICAL. Committed checkpoint d32272e (childrenOf+early-false) BEFORE this; track-index is the uncommitted delta on top.
 - CAR_WIDGETS: 7 markers/90s (1->2->5->7). Still ~13s/frame -> times out. Next hotspot likely keyframedValue/hasKeyframedScoped parallel scans + propFAnim/animOwnerOf — profile next.
+
+## UPDATE 52 — hasKeyframedScoped converted to track-index (coin-verified, uncommitted)
+- hasKeyframedScoped (3580) shared the prop51/prop53 O(objects) group-walk but checks owner==active OR owner in g_smAnimList (scoped SM winners) instead of kfOwnerOk+g_kfScopeAb. Rewrote its scan to iterate kfPairsFor(r).get(slot,key) candidate headers -> animOwnerOf(hdr) -> same ok-check. The `active` smActiveAnimIdx eval stays (computed once/call, frame-dependent). Coin BYTE-IDENTICAL.
+- REMAINING parallel scan: keyframedValue (~3902) — same group-walk returning the actual f32 value (needs track's keyframe data, not just header). Check if it scans O(objects); if so it needs a richer index (slot,key)->track objects w/ keyframe values, OR early-exit via kfPairsFor presence first.
+- propFAnim/animOwnerOf/isKfClusterObj: animOwnerOf/isKfClusterObj are per-object helpers (O(1)-ish), propFAnim calls hasKeyframed(now indexed)+boundStaticProp(indexed)+propF — likely fine now.
+
+## UPDATE 53 — keyframedValueT is the remaining complex scan (analysis, not yet converted)
+- keyframedValueT (3750) scans O(objects) collecting ALL (f,v,own) keyframe triples for (slot,key): tracks curSlot(prop51)/curKey(prop53)/curObjIdx(prop51-idx) triple; per matching keyframe obj (prop67=time,prop70=value) calls boundKfValue(ANOTHER O(objects) 446/447 scan)+animOwnerOf+animFps, then interpolates + multi-layer winner filter. HARDER to index than hasKeyframed: needs (slot,key)->[keyframeObjIdx] AND boundKfValue is itself O(objects) per keyframe.
+- CONVERSION PATH: index (slot,key)->keyframe-object indices (prop67/70 carriers) once; keyframedValueT iterates candidates only. boundKfValue could reuse bindListFor-style index (446/447->target) OR early-exit. This is the deepest remaining scan class.
+- propFAnim/animOwnerOf/isKfClusterObj: helpers are O(1)-ish now that hasKeyframed/boundStaticProp are indexed.
