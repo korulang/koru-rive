@@ -6539,18 +6539,21 @@ fn vmScalarToString(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.All
     const conv = if (convIdx >= 0) dataConverterAt(r, convIdx) else null;
     const ckey = if (conv) |c| c.type_key else 0;
     switch (ckey) {
-        490 => { // DataConverterToString
+        490 => { // DataConverterToString — every arm must return OWNED:
+            // boundRunText callers free() unconditionally, and "1"/"0"
+            // literals + borrowed .str slices are not heap allocations
+            // (incorrect-alignment panic on str/bool-resolving bound text).
             return switch (s) {
                 .symbol => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
                 .enumv => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
-                .boolean => |b| if (b) "1" else "0",
-                .str => |b| b,
+                .boolean => |b| std.fmt.allocPrint(alloc, "{d}", .{@intFromBool(b)}) catch null,
+                .str => |b| alloc.dupe(u8, b) catch null,
                 .num => |x| std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch null,
                 .color => null, // colorFormat() empty -> "" in rive-cpp; unhandled
             };
         },
         0 => return switch (s) { // no converter: only a string source can land on text
-            .str => |b| b,
+            .str => |b| alloc.dupe(u8, b) catch null,
             else => null,
         },
         else => return null, // other converters unimplemented — named gap
