@@ -252,3 +252,10 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - tier1_compare parse_ops updated: recognizes `=== ab N static ===`, captures under (ab,'static') key — CANNOT bleed into previous artboard's last frame (was a real corruption risk), and isn't compared to golden frame sections -> zero tier1 verdict change.
 - VERIFIED: coin/cbc/vmbc/cpe all correct post-change (cbc/vmbc/cpe 30/30, coin 0/30 bone13 residual unchanged). Static block emits real ops (coin 141 OP lines).
 - CAVEAT: frame=-1 = bind pose; ref advance(0)=SM-entry+anims@t0. For SM-animated fixtures static pose may differ from ref's exact advance(0) — named residual if count doesn't balance. car_widgets full-dump count-confirm impractical (22k objs) but mechanism + zero-regression verified.
+
+## UPDATE 37 (rive-bone-constraint-eval LANDED — TranslationConstraint87/ScaleConstraint88)
+- Implemented both in constrainedWorld per translation_constraint.cpp/scale_constraint.cpp. Both extend TransformComponentConstraintY -> share keys 172-195 (strength/tgtId/spaces/copyFactor/doesCopy/offset/minMax/min/max). Defaults: doesCopy=doesCopyY=true, copyFactor=copyFactorY=1, offset=false, all spaces=world(0), min/max=false.
+- hasConstraintChild now matches 87/88; boneWorldMat routes through constrainedWorld when a bone has constraint children (bone=TransformComponent). Target world = worldNoConstraints (pre-constraint; bone16 unconstrained in coin).
+- VERIFIED FIRES: RIVE_TRACE_CON coin -> node24(bone13) ty87 tgt27(bone16) str=-0.5 world y 45.398->45.148 = EXACTLY the -0.25 t5n documented. ty88 str=1.0 scale-copy applies after.
+- GATE: mechanism fixtures 30/30 zero regression (cbc/vmbc/cpe/stmt). Coin verts that align = BYTE-EXACT (draw0 n=8 delta=0.0000, draw7 n=6 delta=0.0000).
+- REMAINING coin residual RE-ISOLATED: NOT constraint. Skinned path STRUCTURE diverges — golden draw1 = TWO contours [0,1,1,1,5 triangle]+[0,4x6,5 cubic], ours emits only the cubic contour (missing the triangular subpath). 6/8 draws struct-mismatch (verb counts), 2/8 byte-exact. This is a skinning path-tessellation/multi-contour emit gap, separate mechanism -> ledger as new residual.

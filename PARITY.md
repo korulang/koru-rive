@@ -256,12 +256,16 @@ the closing plan, not a bug list:
    `completeViewModelInstances`); non-mounted viewModelId artboards keep
    unbound fail-closed. smprobe-verified: car_widgets TIRE=4 simultaneous
    winners, G_Meter=2, COMPASS=1 (was all empty). Full op-stream equality
-   for car_widgets still needs the slow emit path (22k objects). **`rive-bone-constraint-eval`** — coin
-   bone13(obj24/slot13) driven by TranslationConstraint(87,
-   strength=-0.5→bone16)+ScaleConstraint(88) → y=-0.25; `constrainedWorld`
-   handles only TransformConstraint(83)/FollowPath(165). 2D skinning
-   landed `43cb38b` (coin verts X-exact, ~0.116 Y residual = this gap).
-   Backlog: implement constraint types 87/88 for bone transform eval.
+   for car_widgets still needs the slow emit path (22k objects).
+   **`rive-bone-constraint-eval`** — RESOLVED: TranslationConstraint(87)/
+   ScaleConstraint(88) eval landed in `constrainedWorld` (shared
+   TransformComponentConstraintY keys 172-195, ref constraint.cpp
+   semantics). Verified firing on coin bone13 (y 45.398→45.148 = the
+   documented −0.25). **New residual `rive-skin-path-contours`** — coin
+   skinned path emits only the cubic contour; golden has a second
+   triangular subpath `[0,1,1,1,5]` we're missing → 6/8 draws
+   struct-mismatch (verb counts), 2/8 byte-exact. Skinning
+   path-tessellation/multi-contour emit gap, separate mechanism.
 
 3. **`rive-nested-artboard-nested-anim`** — ported at `3e85b1e` (t53):
    NestedStateMachine(95)/NestedSimpleAnimation(96) children drive
