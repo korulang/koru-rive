@@ -1581,6 +1581,71 @@ fn collectShapePaths(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64,
     }
 }
 
+const ShapeContour = struct { pvs: []PV, closed: bool, fr: i64 };
+
+fn xformContourPVs(cm: Mat2, pvs: []PV, alloc: std.mem.Allocator) []PV {
+    var cp = std.ArrayList(PV).empty;
+    cp.appendSlice(alloc, pvs) catch {};
+    for (cp.items) |*pv| xformPV(cm, pv);
+    return cp.toOwnedSlice(alloc) catch &.{};
+}
+
+// Contour-aware shape-path gather: each leaf path (a type-16 Path's
+// vertex run, a parametric shape, or a run of sibling vertex objects
+// under one parent) becomes its OWN contour — golden keeps subpaths
+// separate (trim_path's rect+diamond+curve = 3 contours), while a flat
+// pathVs merged every descendant into a single contour.
+fn collectShapeContours(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64, alloc: std.mem.Allocator, contours: *std.ArrayList(ShapeContour), depth: usize) void {
+    if (depth > 32) return;
+    const o = &r.objects[nodeIdx];
+    var fr: i64 = -1;
+    if (propU(o.props, 128, @as(i64, -1)) >= 0) fr = propU(o.props, 128, 0);
+    const cm = pathSpaceMat(r, nodeIdx, shapeIdx, frame);
+    const frArg = if (frame >= 0) frame else -1;
+    if (o.type_key == 16) {
+        var pvs = std.ArrayList(PV).empty;
+        defer pvs.deinit(alloc);
+        for (r.objects) |*gv| {
+            if (gv.parent_obj == @as(i64, @intCast(nodeIdx)) and isVertexType(gv.type_key)) {
+                pvs.append(alloc, fileVert(r, gv, frArg)) catch {};
+            }
+        }
+        const cl = if (propByKey(o.props, 32)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
+        const owned = xformContourPVs(cm, pvs.items, alloc);
+        if (owned.len >= 2) contours.append(alloc, .{ .pvs = owned, .closed = cl, .fr = fr }) catch {} else alloc.free(owned);
+        return;
+    }
+    var pvs = std.ArrayList(PV).empty;
+    defer pvs.deinit(alloc);
+    if (synthParametric(r, o, &pvs, alloc, frArg)) {
+        const owned = xformContourPVs(cm, pvs.items, alloc);
+        if (owned.len >= 2) contours.append(alloc, .{ .pvs = owned, .closed = true, .fr = fr }) catch {} else alloc.free(owned);
+        return;
+    }
+    // container: recurse children; group consecutive vertex siblings into
+    // one contour, emit each contributing child's contours separately.
+    var vrun = std.ArrayList(PV).empty;
+    defer vrun.deinit(alloc);
+    for (r.objects, 0..) |*ch, ci| {
+        if (ch.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
+        if (isVertexType(ch.type_key)) {
+            vrun.append(alloc, fileVert(r, ch, frArg)) catch {};
+            continue;
+        }
+        if (vrun.items.len >= 2) {
+            const owned = xformContourPVs(cm, vrun.items, alloc);
+            if (owned.len >= 2) contours.append(alloc, .{ .pvs = owned, .closed = true, .fr = fr }) catch {} else alloc.free(owned);
+            vrun.clearRetainingCapacity();
+        }
+        collectShapeContours(r, ci, shapeIdx, frame, alloc, contours, depth + 1);
+    }
+    if (vrun.items.len >= 2) {
+        const owned = xformContourPVs(cm, vrun.items, alloc);
+        if (owned.len >= 2) contours.append(alloc, .{ .pvs = owned, .closed = true, .fr = fr }) catch {} else alloc.free(owned);
+    }
+}
+
+
 fn dumpTransforms(r: *Riv) void {
     const alloc = std.heap.page_allocator;
     for (r.objects, 0..) |*o, i| {
@@ -3595,10 +3660,12 @@ fn cubicTan(p0: V2, p1: V2, p2: V2, p3: V2, t: f32) V2 {
 fn cubicLen(p0: V2, p1: V2, p2: V2, p3: V2) f32 {
     var acc: f32 = 0;
     var prev = p0;
-    const N: usize = 16;
+    // Match rive-cpp ContourMeasure: cubic flattens to
+    // ceil(ceil(wangs_formula::cubic(pts, invTolerance))) uniform-t chords.
+    const N: usize = @intCast(@max(2, wangCubicN(p0, p1, p2, p3)));
     var i: usize = 1;
     while (i <= N) : (i += 1) {
-        const cur = cubicAt(p0, p1, p2, p3, @as(f32, @floatFromInt(i)) / N);
+        const cur = cubicAt(p0, p1, p2, p3, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(N)));
         acc += v2len(v2sub2(cur, prev));
         prev = cur;
     }
@@ -8734,21 +8801,23 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             continue;
         }
         if (std.posix.getenv("RIVE_SKIP_TGT") != null and (si == 27 or si == 30)) continue;
-        var pathVs = std.ArrayList(PV).empty;
         var verbs = std.ArrayList(u8).empty;
         var pts = std.ArrayList(V2).empty;
-        defer pathVs.deinit(alloc); defer verbs.deinit(alloc); defer pts.deinit(alloc);
+        defer verbs.deinit(alloc); defer pts.deinit(alloc);
         var pathFR: i64 = -1;
-        // Each contributing child is its own contour — ref keeps shape->paths()
-        // as separate RawPaths (move verbs preserved), so merge would collapse
-        // subpaths and under-count verbs (ti=73: 2 rects = 12v not 10v).
-        for (r.objects, 0..) |*c, ci| {
-            if (c.parent_obj != @as(i64, @intCast(si))) continue;
-            var cpvs = std.ArrayList(PV).empty;
-            var cclosed = false;
-            collectShapePaths(r, ci, si, frame, alloc, &cpvs, &cclosed, &pathFR, 0);
-            if (cpvs.items.len >= 2) buildPath(cpvs.items, cclosed, &verbs, &pts, alloc);
-            cpvs.deinit(alloc);
+        // Contour-aware gather: each leaf path becomes its own contour —
+        // buildPath emits one move per call, so golden's separate subpaths
+        // (trim_path's rect+diamond+curve) stay separate instead of
+        // collapsing into a single merged contour.
+        var contours = std.ArrayList(ShapeContour).empty;
+        defer {
+            for (contours.items) |ct| alloc.free(ct.pvs);
+            contours.deinit(alloc);
+        }
+        collectShapeContours(r, si, si, frame, alloc, &contours, 0);
+        for (contours.items) |ct| {
+            if (ct.fr >= 0 and pathFR < 0) pathFR = ct.fr;
+            buildPath(ct.pvs, ct.closed, &verbs, &pts, alloc);
         }
         if (tracing()) {
             var nch: usize = 0;
