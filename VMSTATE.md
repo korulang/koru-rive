@@ -437,3 +437,10 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - SUSPECT despite correct-looking decode: (a) flag repeat overshoot makes flags.len>npts misaligning subsequent reads; (b) loca/glyf offset (locaOff/shortFmt) reads wrong glyph bytes -> flag region coincidentally all-on; (c) composite-glyph path drops off-curve.
 - DECISIVE NEXT: dump ONE glyph's raw flag bytes + verify on-curve bits against spec (font bytes via prop212 FileAssetContents; fontdump tor gated by tracing() — set whatever env enables it, or add direct prop212 dump). Compare our GlyfPt.on vs independent parse.
 - NOTE: fontdump_cw.k probe created (kr/rive:fontdump) but produced no /tmp/rive_font.bin — dumpFont writes only under tracing(); find tracing() env or add unconditional write.
+
+## UPDATE 63 — F3 glyf decode EXONERATED: font_2 genuinely all-on-curve; bug is FONT SELECTION
+- dumpFont fixed: was dumping ALL prop-212 objects (PNG images overwrote font); now type_key==106 only -> /tmp/rive_font_<objidx>.bin. car_widgets has 8 fonts: 4 TTF (obj2=59020,font_2; obj4=59520,font_4; obj6=805528,font_6; obj14=390340,font_14) + PNGs.
+- INDEPENDENT Python glyf parse of ti=954's gids (409,410,438,413,139,99): npts/on match GLYPH trace EXACTLY -> glyfGlyph parses CORRECTLY. font_2 gids ALL off=0 (genuinely all-on-curve/polygonal font). font_4 same. font_14 HAS off-curve (gid409 off=30, gid139 off=17, gid99 off=14) -> would emit cubics.
+- ti=954 uses font_2 (gid410 npts=15 matches font_2 not font_4's 16). font_2 = flattened/polygonal font, zero quad curves -> all lineTo is CORRECT per its glyf.
+- NEW ROOT: we select font_2 (flattened) but gold emits cubicTo -> ref either selects a DIFFERENT (curved) font for this text OR synthesizes curves. FONT-SELECTION bug, not glyf decode.
+- NEXT: trace ti=954's font-asset chain (TextValueRun->styleId->font FileAsset) — which font object SHOULD it use; check if font_14/font_6 (curved) is the intended one and our selection picks font_2 wrongly. Compare gold glyph shapes vs font_2 vs font_14 outlines.
