@@ -13,6 +13,11 @@ def parse_ops(path):
         if m: abs_[m.group(2)]=int(m.group(1)); continue
         m=re.match(r'=== ab (\d+) fr (\d+) ===',line)
         if m: cur=(int(m.group(1)),int(m.group(2))); frames[cur]=[]; continue
+        # static preamble block (ref dump.cpp pass 1) — captured under a
+        # 'static' key so it can't bleed into the previous artboard's last
+        # frame; not compared against golden frame sections.
+        m=re.match(r'=== ab (\d+) static ===',line)
+        if m: cur=(int(m.group(1)),'static'); frames[cur]=[]; continue
         if cur and line.startswith('OP k='):
             frames[cur].append(line.strip())
     return abs_,frames

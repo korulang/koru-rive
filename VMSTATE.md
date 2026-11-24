@@ -246,3 +246,9 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - RESULT smprobe car_widgets: ab1259 TIRE winners=[6031 5976 5820 5774] (4 anims, multi-layer!), ab6171 COMPASS=[10756], ab10881 G_Meter=[11914 11907] (2 anims), ab90 Main=[1251]. Was all winners=[] before.
 - GATE VERIFIED: custom_property_enum 30/30, viewmodel_based_condition 30/30 restored; component_based_conditions/state_machine_triggers/data_bind_artboard_input/scripted_transition_condition/transition_self_comparator_test/component_stateful_vm_instance ALL 30/30 zero regression; coin unchanged (0/30, bone13-constraint residual, not a mount target).
 - Level+Angle multi-layer CONFIRMED resolving — widget artboards now return multiple simultaneous winners.
+
+## UPDATE 36 (static preamble emission landed — corpusdump now emits '--- static ---' pass)
+- corpusdump emits `=== ab N static ===` block per artboard BEFORE frames, via collectOps(r,abIdx,-1) = static/bind pose path (localMat/vertPos static). Mirrors ref dump.cpp pass1 (inst->advance(0.0f);draw -> '--- static t=0 ---').
+- tier1_compare parse_ops updated: recognizes `=== ab N static ===`, captures under (ab,'static') key — CANNOT bleed into previous artboard's last frame (was a real corruption risk), and isn't compared to golden frame sections -> zero tier1 verdict change.
+- VERIFIED: coin/cbc/vmbc/cpe all correct post-change (cbc/vmbc/cpe 30/30, coin 0/30 bone13 residual unchanged). Static block emits real ops (coin 141 OP lines).
+- CAVEAT: frame=-1 = bind pose; ref advance(0)=SM-entry+anims@t0. For SM-animated fixtures static pose may differ from ref's exact advance(0) — named residual if count doesn't balance. car_widgets full-dump count-confirm impractical (22k objs) but mechanism + zero-regression verified.
