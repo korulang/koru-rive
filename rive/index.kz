@@ -7047,11 +7047,44 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     // point-in-contours fill is unchanged.
     textFillRule.* = 2;
     var font: []const u8 = "";
-    for (r.objects) |fc| {
-        if (fc.type_key == 106) {
-            for (fc.props) |p| { if (p.key == 212 and p.value == .bytes) { font = p.value.bytes; break; } }
+    // Resolve the run's font via its style's fontAssetId (TextStyle.
+    // fontAssetId, prop 279) — an object index into r.objects pointing at
+    // a FileAssetContents(106) directly or a FontAsset(141) owning the
+    // FileAssetContents packed right after it. The old grab-first loop
+    // used whatever font sorted first in object order — car_widgets picked
+    // the flattened all-on-curve font_2 over the curved font_6, emitting
+    // every glyph contour as lineTo (the F3 text-flattening family).
+    if (haveStyle and styleIdx < r.objects.len) {
+        const faId = propU(r.objects[styleIdx].props, 279, -1);
+        if (faId >= 0 and faId < @as(i64, @intCast(r.objects.len))) {
+            const fau: usize = @intCast(faId);
+            const fo = r.objects[fau];
+            var ci: ?usize = null;
+            if (fo.type_key == 106) {
+                ci = fau;
+            } else if (fo.type_key == 141) {
+                var j: usize = fau + 1;
+                const jend = @min(j + 8, r.objects.len);
+                while (j < jend) : (j += 1) {
+                    if (r.objects[j].type_key == 106) { ci = j; break; }
+                }
+            }
+            if (ci) |cx| {
+                for (r.objects[cx].props) |p| {
+                    if (p.key == 212 and p.value == .bytes) { font = p.value.bytes; break; }
+                }
+            }
         }
-        if (font.len > 0) break;
+    }
+    // Unbound/default styles carry no fontAssetId — keep the first-font
+    // fallback so single-font fixtures are unaffected.
+    if (font.len == 0) {
+        for (r.objects) |fc| {
+            if (fc.type_key == 106) {
+                for (fc.props) |p| { if (p.key == 212 and p.value == .bytes) { font = p.value.bytes; break; } }
+            }
+            if (font.len > 0) break;
+        }
     }
     if (std.posix.getenv("RIVE_TRACE_FONT") != null and font.len > 12) {
         const nt = be16(font, 4);
