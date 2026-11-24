@@ -412,3 +412,12 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
   (b) verts are CubicDetachedVertex but is_cubic lost — only possible via pathSkin/deformSkinnedVert, but 0 skins => fileVert used => is_cubic preserved => RULED OUT unless pathSkin finds skin w/o Skin object.
 - LEADING: (a) StraightVertex radius keyframed, keyframedValue returns 0.
 - DECISIVE NEXT: identify the Shape owning evidx591 (9 contours = ~9 PointsPath children or mixed verts), dump its StraightVertex objects' prop26 + keyframe tracks, check keyframedValue(slot,26,frame) output. If 0 where ref>0 -> kfTracksFor/keyframedValueT regression (my perf work) -> fix index; if radius genuinely absent -> different radius source (path-level corner radius prop).
+
+## UPDATE 60 — F3 SITE NAMED: StraightVertex corner-radius (propFAnim key26) evaluates 0 -> arcs flatten to lineTo
+- Instrumented DRAW trace with nv= (per-contour verb count; drawPath concatenates ~9 contours so no single nv=106). Confirmed emit reaches all objects.
+- MECHANISM CONFIRMED: gold cubicTo(4)=StraightVertex RADIUS ARCS (buildPath radius!=0 branch emits verb4); ours lineTo(1)=radius==0. Verts are StraightVertex(5) — CubicDetachedVertex would emit cubicTo via is_cubic regardless, and we emit NONE, so path is all-StraightVertex.
+- radius = fileVert .radius = propFAnim(v,26,0,frame): hasKeyframed(slot,26)?keyframedValue:boundStaticProp:propF(props,26,0). Only 4 static prop26 file-wide => radius is KEYFRAMED for these verts (keyframe carries it, static prop absent).
+- PRIME SUSPECT (possible kfTracksFor/keyframedValueT regression from perf work): keyframedValue(slot,26,frame) returns 0 where ref interpolates radius>0. car_widgets never completed pre-perf so not a pass/fail regression, but a real emit bug if keyframedValue is wrong.
+- ALT: radius source isn't prop26 (path/shape-level corner radius) — less likely given type table maps key26=StraightVertex.radius.
+- NEXT DECISIVE: dump the ~9 PointsPath children's StraightVertex slots under the ffcccccc Shape, check hasKeyframed(slot,26)+keyframedValue output. If 0 -> keyframedValueT index bug -> fix; verify no other fixture regresses.
+- NOTE: left RIVE_TRACE_DRAW nv= instrumentation in index.kz (debug-only, getenv-gated, harmless) — revert or keep per fleet preference.
