@@ -3520,24 +3520,34 @@ fn appendLinearAutoPlay(r: *const Riv, abIdx: usize) void {
 // once; pairs absent here can never satisfy the owner/scope-filtered scan, so
 // hasKeyframed early-returns false without the O(objects) walk.
 const KfKey = struct { slot: i64, key: u16 };
-var g_kfPairs: std.AutoHashMap(KfKey, u8) = undefined;
+// (slot,key) -> group-header object indices carrying a prop53==key track.
+// hasKeyframed's O(objects) prop51/prop53 walk ran per property lookup; the
+// candidate headers are the only objects kfOwnerOk/animOwnerOf/animArtboard
+// ever inspect, so checking them directly is equivalent and O(tracks).
+var g_kfPairs: std.AutoHashMap(KfKey, std.ArrayList(i64)) = undefined;
 var g_kfPairsBuilt = false;
 var g_kfPairsKey: usize = 0;
 
-fn kfPairsFor(r: *const Riv) *std.AutoHashMap(KfKey, u8) {
+fn kfPairsFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(i64)) {
     const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
     if (g_kfPairsBuilt and g_kfPairsKey == key) return &g_kfPairs;
-    g_kfPairs = std.AutoHashMap(KfKey, u8).init(std.heap.page_allocator);
+    const alloc = std.heap.page_allocator;
+    g_kfPairs = std.AutoHashMap(KfKey, std.ArrayList(i64)).init(alloc);
     var curSlot: i64 = -1;
-    for (r.objects) |o| {
+    var curHeader: i64 = -1;
+    for (r.objects, 0..) |o, oi| {
         if (propByKey(o.props, 51)) |v| {
             curSlot = switch (v) { .uint => |u| @intCast(u), else => -1 };
+            curHeader = @intCast(oi);
             continue;
         }
         if (curSlot < 0) continue;
         if (propByKey(o.props, 53)) |v| {
             const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            if (k >= 0 and k <= 65535) g_kfPairs.put(.{ .slot = curSlot, .key = @intCast(k) }, 1) catch {};
+            if (k < 0 or k > 65535) continue;
+            const gop = g_kfPairs.getOrPut(.{ .slot = curSlot, .key = @intCast(k) }) catch continue;
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            gop.value_ptr.append(alloc, curHeader) catch {};
         }
     }
     g_kfPairsBuilt = true;
@@ -3549,31 +3559,14 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return true;
     }
-    if (!kfPairsFor(r).contains(.{ .slot = objSlot, .key = propKey })) return false;
-    const trk = std.posix.getenv("RIVE_TRACE_KF") != null and (objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005 or objSlot == 63);
-    var inGroup = false;
-    var curObjIdx: i64 = -1;
-    for (r.objects, 0..) |o, oi| {
-        if (propByKey(o.props, 51)) |v| {
-            const s: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-            inGroup = (s == objSlot);
-            curObjIdx = @intCast(oi);
-            continue;
+    const cand = kfPairsFor(r).get(.{ .slot = objSlot, .key = propKey }) orelse return false;
+    for (cand.items) |hdr| {
+        if (!kfOwnerOk(r, hdr)) continue;
+        if (g_kfScopeAb >= 0) {
+            const kfOwn0 = animOwnerOf(r, @intCast(hdr));
+            if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
         }
-        if (trk) {
-            const ook = inGroup and kfOwnerOk(r, curObjIdx);
-            std.debug.print("  hk slot={d} key={d} inGroup={} curObj={} ownerOk={} activeAnim={}\n", .{ objSlot, propKey, inGroup, curObjIdx, ook, g_activeAnim });
-        }
-        if (inGroup and kfOwnerOk(r, curObjIdx)) {
-            if (g_kfScopeAb >= 0) {
-                const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
-                if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
-            }
-            if (propByKey(o.props, 53)) |v| {
-                const k: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
-                if (k == @as(i64, propKey)) return true;
-            }
-        }
+        return true;
     }
     return false;
 }

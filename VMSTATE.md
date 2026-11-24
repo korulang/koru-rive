@@ -333,3 +333,28 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - FIXED boundStaticProp: it rescanned ALL objects per call for 446/447 DataBind adjacency, invoked per-vertex via propFAnim. Added bindListFor() — indexes 447->bound-target pairs ONCE per Riv (static file property), boundStaticProp now iterates only the few binds. Byte-identical on coin (diff-verified). Helps bind-heavy fixtures; did NOT move car_widgets (few databinds there).
 - NAMED remaining hotspot: per-shape/per-paint `for r.objects ... parent_obj==X` child scans = O(drawables x objects) per frame, amplified by emitNestedMountOps->collectArtboardOps recursion (each mounted artboard re-scans all 22k objects). ~30 scan sites in collectArtboardOps (lines ~8960-9700). FIX = childrenOf parent->children adjacency index (built+reverted as dead code this session — needs focused ~30-site refactor, verify byte-identical).
 - FALSIFIER not met: car_widgets still times out. Partial verified fix only.
+
+## UPDATE 49 — childrenOf refactor IN PROGRESS (commissioned, mid-flight)
+- childrenOf(r,parent)->[]const u32 RE-ADDED at ~1990 (compiles). Returns child indices in OBJECT ORDER = same as the `for r.objects |*c,ci| if c.parent_obj==X continue` scan order. Built once per Riv (keyed on objects.ptr^len<<20), cached in g_children.
+- CONVERSION PATTERN for each site:
+    OLD: for (r.objects,0..) |*c, ci| { if (c.parent_obj != @as(i64,@intCast(P))) continue; BODY(c,ci) }
+    NEW: for (childrenOf(r, @intCast(P))) |ci32| { const ci: usize = ci32; const c = &r.objects[ci]; BODY(c,ci) }
+  Variants: some loops use |*cc2,ci2|, |*gc,gi2|, |*sc2,si3|, no-index |*g|, |*f|. Preserve the index var name+type the body uses. childrenOf arg = the parent index expression (si/pi/ci2/fi/lci/abIdx etc.) as i64.
+- SITES to convert (parent_obj== filters inside collectArtboardOps ~8960-9710, line numbers PRE-edit drift +~40): 8968(abIdx children),9035,9088(lci),9317(si shape paths->collectShapePaths),9327,9335,9342(nested ci2),9343(ClippingShape type42 scan is type-filter NOT parent — SKIP or per-type list),9362/9386/9397(paints so2/sc),9453(gv verts parent==sci),9488(si),9504/9512/9575/9602/9625/9693(pi paints: gradients g, trim tp, feathers f). ALSO emitNestedMountOps recursion path shares collectArtboardOps so fixing here covers it.
+- CAUTION: scans filtering ONLY type_key (no parent_obj) can't use childrenOf — leave or build per-type list. Scans iterating ALL objects for a purpose (not child-lookup) leave alone.
+- VERIFY: build -> diff coin vs /tmp/corpus_ops_fresh/coin.txt byte-identical -> spot-check a mechanism fixture -> re-time car_widgets (was ~60s/frame, 1 marker/60s).
+- boundStaticProp fix already committed 1e9e5c9.
+
+## UPDATE 50 — childrenOf + hasKeyframed perf refactor (mid-flight, uncommitted)
+- LANDED childrenOf(r,parent)->[]const u32 (two-pass count+fill adjacency, ~1990). Converted ~12 parent_obj scan sites: collectDraws paint (8248), artboard paints (9006), shape path children->collectShapePaths (9357), fill/stroke paint loop x2 via replace_all (9528 + collectDraws), SolidColor+gradient O(n^2) nested (9544->9546 childrenOf rewrite — was for-g{for-gg} = O(n^2) per paint!), hasGradChild x4 (4877/5703/8285/9613), trim-path tp (9643), featherInner f (9667), feather-offset f (9736). f32 loop-var renamed fe32 (primitive shadow).
+- boundStaticProp bindListFor index committed earlier (1e9e5c9).
+- NEW: kfPairsFor (3516-3546) — AutoHashMap(KfKey{slot,key},u8) superset of (slot,propKey) having ANY prop53 track; hasKeyframed early-returns false if pair absent. g_kfPairs non-optional + g_kfPairsBuilt flag (optional-unwrap & returned value-type error fixed).
+- VERIFY: coin BYTE-IDENTICAL after all conversions (diff vs /tmp/corpus_ops_fresh/coin.txt).
+- CAR_WIDGETS timing: 1 marker/60s (pre) -> 2 (childrenOf) -> 5/90s (hasKeyframed index). Still ~18s/frame, 124 frames needed -> still times out.
+- NEXT HOTSPOT (sample): propByKey(209) + hasKeyframed(202) + animOwnerOf(74) + isKfClusterObj(70). hasKeyframed STILL scans O(objects) for ACTUALLY-keyframed props (car_widgets is highly animated -> early-false rarely hits). NEXT FIX: extend kfPairsFor to store (slot,propKey)->[(trackIdx,groupHeaderIdx)] so hasKeyframed checks only candidate tracks (kfOwnerOk+scope on headerIdx) instead of full scan. Track groupHeaderIdx = index of the prop51 object that set curSlot. prop51->curSlot+continue; prop53->record(curSlot,key)->(i,curHeaderIdx). Then hasKeyframed iterates candidates, any kfOwnerOk(headerIdx)&&scope-match -> true. Same for hasKeyframedScoped(3554+) + keyframedValue(3902+) which have parallel scans.
+
+## UPDATE 51 — hasKeyframed FULL track-index landed (uncommitted, coin-verified)
+- Replaced kfPairsFor presence-set with AutoHashMap(KfKey{slot,key}, ArrayList(i64)) storing group-HEADER indices (the prop51 object index = original curObjIdx) per (slot,key) track. hasKeyframed now iterates only candidate headers -> kfOwnerOk+animOwnerOf+animArtboard scope check, O(tracks) not O(objects). Semantics preserved: curSlot/curHeader track most-recent prop51 exactly like inGroup/curObjIdx; prop51->continue skips prop53; candidates appended in object order (any-match->true = original first-match boolean).
+- Type fixes: kfOwnerOk takes i64(hdr direct), animOwnerOf usize(@intCast hdr), animArtboard usize(@as(usize,@intCast kfOwn0)).
+- VERIFY: build clean, coin BYTE-IDENTICAL. Committed checkpoint d32272e (childrenOf+early-false) BEFORE this; track-index is the uncommitted delta on top.
+- CAR_WIDGETS: 7 markers/90s (1->2->5->7). Still ~13s/frame -> times out. Next hotspot likely keyframedValue/hasKeyframedScoped parallel scans + propFAnim/animOwnerOf — profile next.
