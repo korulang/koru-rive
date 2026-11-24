@@ -2518,7 +2518,15 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     }
     if (closed) {
         if (prevIsCubic or startIsCubic) {
-            verbs.append(alloc, 4) catch {}; pts.append(alloc, out) catch {}; pts.append(alloc, startIn) catch {}; pts.append(alloc, start) catch {};
+            // Wrap-gate: a contour whose last vertex returns to the start
+            // position (pos==first.pos) with a zero out-vector makes the wrap
+            // cubic all-anchor (out==startIn==start) — a degenerate segment
+            // ref's path builder drops, emitting close() only
+            // (bidirectional_binding_source: 39v->38v, pts unchanged).
+            const wrapDegenerate = v2eq(verts[n - 1].pos, first.pos) and v2eq(out, startIn) and v2eq(startIn, start);
+            if (!wrapDegenerate) {
+                verbs.append(alloc, 4) catch {}; pts.append(alloc, out) catch {}; pts.append(alloc, startIn) catch {}; pts.append(alloc, start) catch {};
+            }
         } else {
             verbs.append(alloc, 1) catch {}; pts.append(alloc, start) catch {};
         }
