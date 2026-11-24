@@ -101,8 +101,11 @@ static void dumpObjects(Component* parent, ArtboardInstance* inst,
       ArtboardInstance* nested = na->artboardInstance(0);
       if (nested)
       {
-        printf("%*sNEST idx=%d -> nested objects=%zu\n", depth * 2, "", idx, nested->count<Component>());
-        dumpInstance(nested, tag, depth + 1);
+        std::string nname = "?";
+        if (Artboard* src = na->sourceArtboard()) nname = src->name();
+        const std::string ntag = tag + ">" + nname;
+        printf("%*sNEST idx=%d -> %s objects=%zu\n", depth * 2, "", idx, nname.c_str(), nested->count<Component>());
+        dumpInstance(nested, ntag, depth + 1);
       }
     }
   }
