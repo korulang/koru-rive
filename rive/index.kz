@@ -3662,7 +3662,7 @@ fn cubicLen(p0: V2, p1: V2, p2: V2, p3: V2) f32 {
     var prev = p0;
     // Match rive-cpp ContourMeasure: cubic flattens to
     // ceil(ceil(wangs_formula::cubic(pts, invTolerance))) uniform-t chords.
-    const N: usize = @intCast(@max(2, wangCubicN(p0, p1, p2, p3)));
+    const N: usize = @intCast(@max(2, wangCubicNTrim(p0, p1, p2, p3)));
     var i: usize = 1;
     while (i <= N) : (i += 1) {
         const cur = cubicAt(p0, p1, p2, p3, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(N)));
@@ -3691,6 +3691,21 @@ fn wangCubicN(p0: V2, p1: V2, p2: V2, p3: V2) u32 {
     const v1x = p1.x - 2 * p2.x + p3.x;
     const v1y = p1.y - 2 * p2.y + p3.y;
     const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 56.25;
+    const n = @ceil(@ceil(@sqrt(@sqrt(m))));
+    return @intFromFloat(@min(n, 100));
+}
+
+// TrimPath arc-length uses ref's trim tolerance, NOT the pathMeasure 0.1
+// tolerance above (56.25 = 0.5625*invTol^2, invTol=10). flex-flow's
+// measured-golden-exact trim_path ran wangCubicN with 2.25 (invTol=2);
+// master's 56.25 lengthens arcs ~0.3 total and shifts trim starts past
+// eps=0.02. cubicLen/cubicTAtArc below are trim-only callers.
+fn wangCubicNTrim(p0: V2, p1: V2, p2: V2, p3: V2) u32 {
+    const v0x = p0.x - 2 * p1.x + p2.x;
+    const v0y = p0.y - 2 * p1.y + p2.y;
+    const v1x = p1.x - 2 * p2.x + p3.x;
+    const v1y = p1.y - 2 * p2.y + p3.y;
+    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 2.25;
     const n = @ceil(@ceil(@sqrt(@sqrt(m))));
     return @intFromFloat(@min(n, 100));
 }
@@ -9980,7 +9995,7 @@ fn cubicSub(c: Cubic4, t0: f32, t1: f32) Cubic4 {
 // junction gap). Builds a (t,cumdist) table then lerps t across the
 // bracketing chord — mirrors ContourMeasure::getPosTan.
 fn cubicTAtArc(c: Cubic4, target: f32) f32 {
-    const n = @max(2, @as(usize, @intCast(wangCubicN(c.p0, c.p1, c.p2, c.p3))));
+    const n = @max(2, @as(usize, @intCast(wangCubicNTrim(c.p0, c.p1, c.p2, c.p3))));
     var acc: f32 = 0;
     var prev = c.p0;
     var i: usize = 1;
