@@ -327,3 +327,9 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - IMPROVED full-pass: scale_constraint 30/30, translation_constraint 30/30 (constraint-eval 87/88 win). coin 30/30 (masked in delta — its stale baseline was contaminated by my earlier fresh dump; TRUE stale coin was 0/30 -> genuine +1). data_viz_demo 0/240 -> 30/240 frames (+30, partial).
 - REGRESSED: ZERO. No fixture went stale-pass -> fresh-fail.
 - vs pre-arc baseline (~221 ab-stream at 2f8dc76): campaign moved 221 -> 341 (+120 ab-stream-equal) across the whole arc.
+
+## UPDATE 48 — slow-dump profiling (car_widgets_v01) + partial fix
+- PROFILED: ~60s+/frame (1 frame-marker in 60s). sample(): collectOps->collectArtboardOps->emitNestedMountOps->collectArtboardOps (nested-artboard recursion) -> collectShapePaths->synthParametric->propFAnim->boundStaticProp.
+- FIXED boundStaticProp: it rescanned ALL objects per call for 446/447 DataBind adjacency, invoked per-vertex via propFAnim. Added bindListFor() — indexes 447->bound-target pairs ONCE per Riv (static file property), boundStaticProp now iterates only the few binds. Byte-identical on coin (diff-verified). Helps bind-heavy fixtures; did NOT move car_widgets (few databinds there).
+- NAMED remaining hotspot: per-shape/per-paint `for r.objects ... parent_obj==X` child scans = O(drawables x objects) per frame, amplified by emitNestedMountOps->collectArtboardOps recursion (each mounted artboard re-scans all 22k objects). ~30 scan sites in collectArtboardOps (lines ~8960-9700). FIX = childrenOf parent->children adjacency index (built+reverted as dead code this session — needs focused ~30-site refactor, verify byte-identical).
+- FALSIFIER not met: car_widgets still times out. Partial verified fix only.

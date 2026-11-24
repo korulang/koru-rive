@@ -1971,11 +1971,39 @@ fn frameColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, dflt: u32) 
 // prop key and whose lastBindable target is this object overrides the
 // authored prop value with the bound VM scalar — same instance-scope /
 // row / global selection as boundKfValue.
-fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32 {
+// DataBind (446/447) adjacency is a static file property: a 447 binds the
+// nearest preceding non-446/447 object index. boundStaticProp used to rescan
+// all objects for EVERY property lookup (per-vertex via propFAnim) — O(objects)
+// per call, the car_widgets 22k-object dump bottleneck. Index the 447->target
+// pairs once per Riv and iterate only those (a handful) per query.
+const BindEnt = struct { objIdx: u32, target: i64 };
+var g_bindList: []BindEnt = &.{};
+var g_bindListKey: usize = 0;
+
+fn bindListFor(r: *const Riv) []const BindEnt {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_bindListKey == key and g_bindList.len > 0) return g_bindList;
+    const alloc = std.heap.page_allocator;
+    var list = std.ArrayList(BindEnt).empty;
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
-            if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
+            if (o.type_key == 447) list.append(alloc, .{ .objIdx = @intCast(i), .target = lastBindable }) catch {};
+            continue;
+        }
+        lastBindable = @intCast(i);
+    }
+    g_bindList = list.items;
+    g_bindListKey = key;
+    return g_bindList;
+}
+
+fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f32 {
+    const binds = bindListFor(r);
+    for (binds) |be| {
+        if (be.target != @as(i64, @intCast(targetIdx))) continue;
+        const o = &r.objects[be.objIdx];
+        {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
                 var pb: ?[]const u8 = null;
@@ -2036,9 +2064,6 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                 }
                 return null;
             }
-            continue;
-        }
-        lastBindable = @as(i64, @intCast(i));
     }
     return null;
 }
