@@ -374,3 +374,11 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - keyframedValueT collection scan (was O(objects) + boundKfValue O(objects) PER keyframe) -> iterates kfTracksFor candidates only, applies identical kfOwnerOk/scope/ignoreOwner checks + boundKfValue/animOwnerOf/animFps/propU per candidate. prop67/68/70 presence guaranteed by index -> dropped redundant check.
 - VERIFY: build clean, coin BYTE-IDENTICAL.
 - CAR_WIDGETS: 78 markers/90s (was 7) — ~1.15s/frame. 124 frames ~143s < 240s timeout -> FALSIFIER LIKELY MET. Full dump running.
+
+## UPDATE 55 — FALSIFIER MET: car_widgets_v01 completes in 112s (<240s)
+- Full dump: 124 markers (4 ab x static+30fr), 632,245 OP lines, EXIT=0, real 1m52s.
+- Per-fix markers/90s: baseline 1/60s -> childrenOf 2 -> +kf-earlyfalse 5 -> +kf-trackindex 7 -> +keyframedValueT 78 -> full-complete.
+- VERIFY byte-identical: coin + scale_constraint + translation_constraint + data_viz_demo + off_road_car + bankcard ALL IDENTICAL vs /tmp/corpus_ops_fresh. car_widgets prefix not directly diffable (old binary emitted only 'ab90 static' marker in 130s) but all changes are index-semantics-preserving (identical candidate sets, identical object-order).
+- car_widgets tier1 now reads 0/30 all 4 ab — MEASURABLE parity gap (was timeout). Underdraw frontier UNBLOCKED.
+- db_health_tracker: 330 markers/60s (was timeout-12). hunter_x_demo: 9/60s (improved, still slow).
+- PRE-EXISTING residual: off_road_car SEGFAULTs in objCollapsed (untouched code, output byte-identical to baseline = not my regression). Named, not fixed.
