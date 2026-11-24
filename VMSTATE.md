@@ -421,3 +421,11 @@ Oracle goldens: oracle/goldens/corpus/<fixture>.txt. Comparator: oracle/tier1_co
 - ALT: radius source isn't prop26 (path/shape-level corner radius) — less likely given type table maps key26=StraightVertex.radius.
 - NEXT DECISIVE: dump the ~9 PointsPath children's StraightVertex slots under the ffcccccc Shape, check hasKeyframed(slot,26)+keyframedValue output. If 0 -> keyframedValueT index bug -> fix; verify no other fixture regresses.
 - NOTE: left RIVE_TRACE_DRAW nv= instrumentation in index.kz (debug-only, getenv-gated, harmless) — revert or keep per fleet preference.
+
+## UPDATE 61 — F3 RE-ATTRIBUTED: TEXT GLYPH OUTLINE FLATTENING (not vertex radius!)
+- RIVE_TAG on k=8 op tagged evidx591 drawPath: si=954, type_key=134=TEXT object. The "rounded-rect contours" were GLYPH outlines, not Shapes. My radius hypothesis was WRONG — reverted mentally.
+- Path: emitTextDrawableOps(8608)->textDrawPath(6915)->glyfGlyph(5938)+emitQuadCubic(7513). quad->cubic elevation emits verb4 ONLY when hasOff (off-curve pt pending); else verb1 line.
+- DECISIVE: RIVE_TRACE_GLYPH shows off=0 for ALL 1811 glyph extractions in car_widgets — glyfGlyph returns ZERO off-curve points => every glyph point reads on-curve => all lineTo. Gold's 79 cubicTo = real font curves we flatten.
+- TWO candidate roots: (a) glyf flag-parsing bug — bit0 on-curve misread / flags read at wrong offset (endPts/instrLen/npts); (b) font is CFF/PostScript (cubic outlines) and we only parse glyf -> wrong/degenerate points. Need font table check ('CFF ' vs 'glyf') + raw flag byte dump of one glyph.
+- emitTextDraw(7472 golden-print path) vs textDrawPath(6915 op path) — corpusdump uses emitTextDrawableOps->textDrawPath.
+- NEXT: dump embedded font (prop212 bytes via dumpFont/RIVE trace), list SFNT tables, check for 'CFF '; if CFF -> need charstring parser (big); if glyf -> fix flag/on-curve decode. Also verify npts/endPts alignment on one glyph vs spec.
