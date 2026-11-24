@@ -1,5 +1,6 @@
-// probe_paints — ground truth for FLD m_ShapePaints membership and Text runs.
-// Same link recipe as oracle/build-dump.sh / probe_yoga.cpp.
+// probe_paints — ground truth for FLD m_ShapePaints membership and Text runs,
+// recursing into mounted artboard instances (NestedArtboard) so list/chart
+// content is reached. Same link recipe as oracle/build-dump.sh / probe_yoga.cpp.
 // usage: probe_paints <file.riv> [artboard-name]
 #include <cstdio>
 #include <cstdlib>
@@ -7,16 +8,15 @@
 #include <map>
 #include <string>
 #include <vector>
-#define private public
-#include "rive/shapes/shape.hpp"
-#include "rive/shapes/paint/shape_paint.hpp"
-#undef private
 
 #include "rive/artboard.hpp"
 #include "rive/component.hpp"
 #include "rive/file.hpp"
 #include "rive/foreground_layout_drawable.hpp"
 #include "rive/layout_component.hpp"
+#include "rive/nested_artboard.hpp"
+#include "rive/shapes/shape.hpp"
+#include "rive/shapes/paint/shape_paint.hpp"
 #include "rive/shapes/shape_paint_container.hpp"
 #include "rive/text/text.hpp"
 #include "rive/text/text_value_run.hpp"
@@ -34,14 +34,85 @@ static std::vector<uint8_t> readFile(const char* path)
   fclose(fp); return bytes;
 }
 
-static const char* tn(Component* c)
+static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int depth);
+
+static void dumpObjects(Component* parent, ArtboardInstance* inst,
+                        const std::string& tag, int depth)
 {
-  if (c->is<ForegroundLayoutDrawable>()) return "FLD";
-  if (c->is<LayoutComponent>()) return "LAYOUT";
-  if (c->is<Text>()) return "TEXT";
-  if (c->is<TextValueRun>()) return "TVRUN";
-  if (c->is<Artboard>()) return "ARTBOARD";
-  return "other";
+  const size_t objects = inst->count<Component>();
+  std::map<int, Component*> byIndex;
+  for (size_t i = 0; i < objects; i++)
+  {
+    Component* c = inst->objectAt<Component>(i);
+    if (c) byIndex[inst->objectIndex(c)] = c;
+  }
+  auto slotOf = [&](Component* c) -> int {
+    auto it = byIndex.find(inst->objectIndex(static_cast<Core*>(c)));
+    return it == byIndex.end() ? -1 : it->first;
+  };
+  (void)parent; (void)slotOf;
+
+  for (size_t i = 0; i < objects; i++)
+  {
+    Component* c = inst->objectAt<Component>(i);
+    if (!c) continue;
+    const int idx = inst->objectIndex(c);
+    const int pidx = c->parent() ? inst->objectIndex(static_cast<Core*>(c->parent())) : -1;
+
+    if (c->is<ForegroundLayoutDrawable>())
+    {
+      auto* fld = c->as<ForegroundLayoutDrawable>();
+      printf("%*sFLD idx=%d parent=%d paints=%zu\n", depth * 2, "", idx, pidx, fld->shapePaints().size());
+      for (auto* p : fld->shapePaints())
+      {
+        const int pi = inst->objectIndex(static_cast<Core*>(p));
+        const int pparent = p->parent() ? inst->objectIndex(static_cast<Core*>(p->parent())) : -1;
+        printf("%*s  paint slot=%d type=%u paintParent=%d\n", depth * 2, "", pi, (unsigned)p->coreType(), pparent);
+      }
+    }
+    else if (c->is<LayoutComponent>())
+    {
+      auto* lc = c->as<LayoutComponent>();
+      printf("%*sLAYOUT idx=%d parent=%d paints=%zu\n", depth * 2, "", idx, pidx, lc->shapePaints().size());
+      for (auto* p : lc->shapePaints())
+      {
+        const int pi = inst->objectIndex(static_cast<Core*>(p));
+        printf("%*s  paint slot=%d type=%u\n", depth * 2, "", pi, (unsigned)p->coreType());
+      }
+    }
+    else if (c->is<Text>())
+    {
+      auto* t = c->as<Text>();
+      int nRuns = 0, nNonEmpty = 0;
+      for (auto* ch : t->children())
+      {
+        if (ch->is<TextValueRun>())
+        {
+          nRuns++;
+          auto* vr = ch->as<TextValueRun>();
+          if (!vr->text().empty()) nNonEmpty++;
+        }
+      }
+      printf("%*sTEXT idx=%d parent=%d runs=%d nonempty=%d\n", depth * 2, "", idx, pidx, nRuns, nNonEmpty);
+    }
+    else if (c->is<NestedArtboard>() && depth < 8)
+    {
+      auto* na = c->as<NestedArtboard>();
+      ArtboardInstance* nested = na->artboardInstance(0);
+      if (nested)
+      {
+        printf("%*sNEST idx=%d -> nested objects=%zu\n", depth * 2, "", idx, nested->count<Component>());
+        dumpInstance(nested, tag, depth + 1);
+      }
+    }
+  }
+}
+
+static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int depth)
+{
+  const size_t objects = inst->count<Component>();
+  printf("%*sARTBOARD objects=%zu tag=%s\n", depth * 2, "", objects, tag.c_str());
+  dumpObjects(nullptr, inst, tag, depth);
 }
 
 int main(int argc, char** argv)
@@ -63,65 +134,7 @@ int main(int argc, char** argv)
     auto inst = source->instance();
     if (!inst) continue;
     inst->advance(0.0f);
-    const size_t objects = inst->count<Component>();
-    printf("ARTBOARD %zu name=%s objects=%zu\n", ai, name.c_str(), objects);
-
-    std::map<int, Component*> byIndex;
-    for (size_t i = 0; i < objects; i++)
-    {
-      Component* c = inst->objectAt<Component>(i);
-      if (c) byIndex[inst->objectIndex(c)] = c;
-    }
-    auto slotOf = [&](Component* c) -> int {
-      auto it = byIndex.find(inst->objectIndex(static_cast<Core*>(c)));
-      return it == byIndex.end() ? -1 : it->first;
-    };
-
-    for (size_t i = 0; i < objects; i++)
-    {
-      Component* c = inst->objectAt<Component>(i);
-      if (!c) continue;
-      const int idx = inst->objectIndex(c);
-      const int pidx = c->parent() ? slotOf(c->parent()) : -1;
-
-      if (c->is<ForegroundLayoutDrawable>())
-      {
-        auto* fld = c->as<ForegroundLayoutDrawable>();
-        printf("FLD idx=%d parent=%d paints=%zu\n", idx, pidx, fld->shapePaints().size());
-        for (auto* p : fld->shapePaints())
-        {
-          const int pi = slotOf(static_cast<Component*>(p));
-          const int pparent = p->parent() ? slotOf(static_cast<Component*>(p->parent())) : -1;
-          printf("  paint slot=%d type=%u paintParent=%d\n", pi, (unsigned)p->coreType(), pparent);
-        }
-      }
-      else if (c->is<LayoutComponent>())
-      {
-        auto* lc = c->as<LayoutComponent>();
-        printf("LAYOUT idx=%d parent=%d paints=%zu\n", idx, pidx, lc->shapePaints().size());
-        for (auto* p : lc->shapePaints())
-        {
-          const int pi = slotOf(static_cast<Component*>(p));
-          printf("  paint slot=%d type=%u\n", pi, (unsigned)p->coreType());
-        }
-      }
-      else if (c->is<Text>())
-      {
-        auto* t = c->as<Text>();
-        int nRuns = 0, nNonEmpty = 0;
-        for (auto* ch : t->children())
-        {
-          if (ch->is<TextValueRun>())
-          {
-            nRuns++;
-            auto* vr = ch->as<TextValueRun>();
-            if (!vr->text().empty()) nNonEmpty++;
-          }
-        }
-        printf("TEXT idx=%d parent=%d runs=%d nonempty=%d\n",
-               idx, pidx, nRuns, nNonEmpty);
-      }
-    }
+    dumpInstance(inst.get(), name, 0);
   }
   return 0;
 }
