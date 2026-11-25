@@ -31,6 +31,13 @@ browser-vacuous SM-input) or feature-limitation (image decode now closed;
 formula eval/VM binding = t4f lane). `component_list_1` list-binding/layout
 solving remains the primary unverified gap.
 
+**2026-11-24 update (t5w):** that gap is CLOSED — `component_list_1` measures
+**op-identical against the golden** (17/17 draws). It was masked by a SIGABRT:
+`vmScalarToString` returned borrowed `.str`/`.boolean` slices that
+`boundRunText` callers freed (fixed `cba2f3a`, `alloc.dupe`). Live frontier is
+now **draw ordering** (ColorGuide/LineBars/Circles/clfp `draw-order` verdicts)
+plus a newly-measured **data_viz_demo draw-count drift** (see §6.6).
+
 ---
 
 ## 2. What the oracle is
@@ -136,10 +143,10 @@ layout is ever solved: no positions, no flex stacking, no clipping, and sizing
 only works where the base pose already carries it. This is what blocks:
 multi-row lists, row placement, and correct clipping.
 
-**3. `component_list_1` overall.** Rive draws 47,557 green px over
-x[0..199] y[0..289]; ours draws 9,761 px confined to a single 200×50 box. The
-box size is now *correct* (validating "sizing units 3 = fill parent"), but all 24
-wrong-count rows land at the origin. **Not verified, visibly different.**
+**3. `component_list_1` overall.** SUPERSEDED 2026-11-24: **op-identical
+(golden), 17/17 draws** — list binding, VM-bound rows, sizing units, and GPOS
+PairPos format-2 advance all landed in the Nov-20..23 arc. The §6.1/§6.2 gaps
+(ViewModel list binding, layout solving) are closed on master.
 
 **4. Gallery at GUI level.** SUPERSEDED 2026-11-16: the component now lives on
 `omni/rough/gallery_live.k` (real `libs/canvas` window, `fr: world.frame`) —
@@ -148,6 +155,22 @@ fallback pixels, ~1,200 frames stable. The old `canvas/tests/gallery.k`
 surface is retired. Tier-1 at frame 0: transforms/styles/colors/V-coords
 match the clfp golden (draw order of the two strokes swapped — cosmetic,
 non-overlapping).
+
+**6. `data_viz_demo` draw-count drift (ADJUDICATED 2026-11-24, t5w —
+`oracle/probe_paints` ground truth).** Ours vs unbound dumper ref: Main 262
+vs 199 (+63). probe_paints recurses `NestedArtboard` mounts and prints real
+`m_ShapePaints`/run census:
+- **FLD +30 = REAL over-emission.** All ~60 data_viz FLDs have EMPTY
+  `m_ShapePaints` → `FLD::draw` emits nothing; our pass fabricates draws from
+  sibling paints that belong to `LayoutComponent::drawProxy`. Correct rule:
+  FLD emits only paints parented to itself. data_binding_test's 70 FLDs all
+  have own children — that case is real, sibling enum was the bug (f16fc5e).
+- **TXT +36 = NOT drift.** 45 Texts/83 runs all nonempty; `Text::draw` emits
+  per `m_drawCommands` — our 81 ≈ correct. `2904087` per-run was right; the
+  Nov-20 baseline predates it.
+- Residual after FLD fix (measured): Main +9, HorizontalBars −12,
+  VerticalBars −4 — LAYPAINT/drawProxy coverage gaps, next leg.
+Fix scope: FLD own-children only + widen LAYPAINT to drawProxy coverage.
 
 **5. Other fixtures.** SUPERSEDED 2026-11-17: corpus sweep + Tier-2 gates
 classified the viable set — 9 pixel-PASS + clip_tests PASS; the rest are
@@ -209,15 +232,18 @@ Documented rather than hidden:
 
 1. **Vendor the harness dependencies** (or add a setup script). Until then no one
    else can reproduce any of the above.
-2. **ViewModel instance binding** for component-list rows — decide which 427
-   items belong to the bound instance. Without this the rows pass renders the
-   wrong *set* no matter how good the layout is.
-3. **Layout solver** for `LayoutComponent`: positions, flex stacking, clipping.
-   This unblocks multi-row lists and generalises the round-6 row sizing beyond
-   the base-pose case.
-4. ~~**Re-check the gallery at GUI level**~~ DONE 2026-11-16 — gallery_live.k
+2. ~~**ViewModel instance binding**~~ DONE — `component_list_1` op-identical
+   (golden) as of `cba2f3a` (2026-11-24).
+3. ~~**Layout solver**~~ DONE — sizing box table + TransformConstraint shipped
+   (`366a15c`); see AUTHORED_PARITY.md §2.
+4. **Draw ordering** — `m_FirstDrawable = lastDrawable` + prev-iteration +
+   DrawTarget splices + clip-proxy interleave (artboard.cpp:844-896, 3431).
+   Needs the `Shape::draw`-id patch on the relinked dumper for ground truth.
+5. **data_viz draw drift** — FLD `m_ShapePaints` membership + TXT empty-run
+   skips (§6.6); bisect pinned, membership probe is the next instrument.
+6. ~~**Re-check the gallery at GUI level**~~ DONE 2026-11-16 — gallery_live.k
    live-verified (see §6.4).
-5. **Widen fixture coverage** — run the band check across the other
+7. **Widen fixture coverage** — run the band check across the other
    component-list fixtures as a batch.
 
 ---
