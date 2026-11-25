@@ -8535,8 +8535,12 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     for (r.objects, 0..) |lc, lci| {
         if (lc.type_key != 409) continue;
         if (owningArtboard(r, lci) != abIdx) continue;
-        var lw = propF(lc.props, 7, 0);
-        var lh = propF(lc.props, 8, 0);
+        // Solved box first: flex/percent-sized layouts (chart bars) carry
+        // w=h=0 in stored props — the Yoga solve in layout_boxes has the
+        // real size. Falls back to stored props when unsolved.
+        const lsz = layoutSizeOf(r, lci);
+        var lw = lsz.w;
+        var lh = lsz.h;
         var rtl: f32 = 0; var rtr: f32 = 0; var rbr: f32 = 0; var rbl: f32 = 0;
         // LayoutSizingStyle width/height units on the component's style (a 420
         // child). 3 = fill the parent box, which is how a row background ends
@@ -8559,8 +8563,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                         const es = artboardIntrinsicSize(r, @intCast(p), pw, ph);
                         pw = es.w; ph = es.h;
                     }
-                    if (wu == 3 and pw > 0) lw = pw;
-                    if (hu == 3 and ph > 0) lh = ph;
+                    // Fallback only: when the solver produced a box it already
+                    // accounts for fill-parent sizing; this covers nodes the
+                    // solve didn't reach.
+                    if (wu == 3 and pw > 0 and lw <= 0) lw = pw;
+                    if (hu == 3 and ph > 0 and lh <= 0) lh = ph;
                 }
             }
             // Corner radii on the same style (640-643, TL-inherit like the
@@ -8706,16 +8713,16 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (std.posix.getenv("RIVE_TRACE_SKIP") != null) std.debug.print("SKIP fld={d} why=ancestor_opacity\n", .{fi});
                 continue;
             }
-            // Paints an FLD draws: siblings under the same LayoutComponent
-            // (the fill) AND paint children of the FLD itself — bound rows
-            // keep a type-24 Stroke child on the FLD (data_binding_test
-            // artboard-5: 70 ff040404 strokes golden draws that we culled
-            // because the scan only looked at siblings). No paint at all →
-            // nothing to draw: LineBars' six FLDs have none and the
-            // reference draws none of them (that was the +6 overshoot).
+            // Paints an FLD draws: ONLY paint children parented to the FLD
+            // itself — its m_ShapePaints (probe_paints ground truth:
+            // data_viz's ~60 FLDs are all empty → FLD::draw emits nothing;
+            // data_binding_test's 70 FLDs each carry own stroke children).
+            // Sibling paints under the LayoutComponent belong to the layout's
+            // drawProxy pass, not the FLD — enumerating them here double-drew
+            // every layout box (data_viz Main +30, f16fc5e).
             var anyPaint = false;
             for (r.objects, 0..) |*fpb, fbi| {
-                if (fpb.parent_obj != fo.parent_obj and fpb.parent_obj != @as(i64, @intCast(fi))) continue;
+                if (fpb.parent_obj != @as(i64, @intCast(fi))) continue;
                 if (fpb.type_key != 20 and fpb.type_key != 24) continue;
                 anyPaint = true;
                 const fpi: i64 = @intCast(fbi);

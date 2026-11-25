@@ -11,6 +11,7 @@
 
 #include "rive/artboard.hpp"
 #include "rive/component.hpp"
+#include "rive/drawable.hpp"
 #include "rive/file.hpp"
 #include "rive/foreground_layout_drawable.hpp"
 #include "rive/layout_component.hpp"
@@ -114,7 +115,29 @@ static void dumpObjects(Component* parent, ArtboardInstance* inst,
 static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int depth)
 {
   const size_t objects = inst->count<Component>();
-  printf("%*sARTBOARD objects=%zu tag=%s\n", depth * 2, "", objects, tag.c_str());
+  printf("%*sARTBOARD objects=%zu tag=%s drawables=%zu\n", depth * 2, "", objects, tag.c_str(), inst->drawables().size());
+  // True draw list: every Drawable plus injected LayoutComponent proxies.
+  // For each proxy print the owner layout and its paints' shouldDraw/pickPath
+  // verdicts — the exact count of drawPaths the reference records per layout.
+  for (auto* d : inst->drawables())
+  {
+    if (d->isProxy())
+    {
+      auto* pd = d->as<DrawableProxy>()->proxyDrawing();
+      auto* lc = static_cast<LayoutComponent*>(pd); // layout proxies wrap LayoutComponent
+      const int lidx = inst->objectIndex(static_cast<Core*>(lc));
+      int ok = 0, tot = 0;
+      for (auto* p : lc->shapePaints())
+      {
+        tot++;
+        ShapePaintPath* pp = nullptr;
+        bool sd = p->shouldDraw();
+        if (sd) pp = p->pickPath(lc);
+        if (sd && pp != nullptr) ok++;
+      }
+      printf("%*sLAYOUTPROXY idx=%d paints=%d draw=%d\n", depth * 2, "", lidx, tot, ok);
+    }
+  }
   dumpObjects(nullptr, inst, tag, depth);
 }
 
