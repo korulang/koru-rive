@@ -4596,7 +4596,7 @@ fn layoutStyleOf(r: *const Riv, compIdx: usize) ?usize {
         return if (si >= 0) @as(usize, @intCast(si)) else null;
     }
     for (r.objects, 0..) |st, si| {
-        if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(compIdx))) return si;
+        if ((st.type_key == 420 or st.type_key == 1066) and st.parent_obj == @as(i64, @intCast(compIdx))) return si;
     }
     return null;
 }
@@ -4795,6 +4795,18 @@ const LayoutKid = struct { idx: usize, m: f32, c: f32, sm: u8, sc: u8, w: f32 };
 
 // Solve one container's children into the table, then recurse. Assumes the
 // container's own box is already valid.
+// Flex item gate mirroring rive's LayoutNodeProvider::from +
+// forEachLayoutProvider: direct providers are LayoutComponent(409),
+// NestedArtboardLayout(452) and ArtboardComponentList(559); Text/Image/
+// Shape participate through a LayoutParticipant(1066) child, which the
+// extended layoutStyleOf now resolves. Transparent containers (Node=2,
+// Solo=147) recurse in rive — not yet modeled here.
+fn isLayoutFlexItem(r: *const Riv, idx: usize) bool {
+    const tk = r.objects[idx].type_key;
+    if (tk == 409 or tk == 452 or tk == 559) return true;
+    return layoutStyleOf(r, idx) != null;
+}
+
 fn solveLayoutChildren(r: *Riv, p: usize) void {
     if (p >= r.layout_boxes.len or !r.layout_boxes[p].valid) return;
     const alloc = std.heap.page_allocator;
@@ -4825,8 +4837,7 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
     while (abi >= 0) {
         const i: usize = @intCast(abi);
         abi = r.kids_next[i];
-        const o = &r.objects[i];
-        if (o.type_key != 409) continue;
+        if (!isLayoutFlexItem(r, i)) continue;
         const sti = layoutStyleOf(r, i) orelse continue;
         const st = &r.objects[sti];
         if (propU(st.props, 597, 0) != 2) continue;
@@ -4850,8 +4861,7 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
     while (fki >= 0) {
         const i: usize = @intCast(fki);
         fki = r.kids_next[i];
-        const o = &r.objects[i];
-        if (o.type_key != 409) continue; // styles(420), text, shapes are not flex items here
+        if (!isLayoutFlexItem(r, i)) continue; // styles(420), paints, property groups are not flex items
         if (layoutStyleOf(r, i)) |si| {
             if (propU(r.objects[si].props, 597, 0) == 2) continue; // handled above
         }
@@ -4966,6 +4976,12 @@ fn ensureLayout(r: *const Riv) void {
             }
             if (o.type_key == 420 and o.parent_obj >= 0 and @as(usize, @intCast(o.parent_obj)) < m.objects.len) {
                 m.style_of[@intCast(o.parent_obj)] = @intCast(ri);
+            } else if (o.type_key == 1066 and o.parent_obj >= 0 and @as(usize, @intCast(o.parent_obj)) < m.objects.len) {
+                // LayoutParticipant: the layout style for shapes/texts/images
+                // that participate in flex (LayoutNodeProvider::from resolves
+                // them via their participant child). 420 wins when both exist.
+                const par: usize = @intCast(o.parent_obj);
+                if (m.style_of[par] < 0) m.style_of[par] = @intCast(ri);
             }
         }
     }
