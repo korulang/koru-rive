@@ -2164,12 +2164,7 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         if (vo.type_key == 446 or vo.type_key == 447) continue;
                         break;
                     }
-                    // Bound the scan to this VMI's own value list — a value
-                    // prop of a DIFFERENT instance must not satisfy propId
-                    // or the resolution crosses instance boundaries.
-                    if (vo.parent_obj != @as(i64, @intCast(ii))) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
-                    if (std.posix.getenv("RIVE_TRACE_BSP") != null) std.debug.print("  bsp match obj={d} type={d} pobj={d} slot={d} pk554={d}\n", .{ j, vo.type_key, vo.parent_obj, vo.slot, propU(vo.props, 554, -1) });
                     // Keyframed VM value: Timeline-1 animates
                     // ViewModelInstanceNumber.propertyValue(575) — the
                     // bound size grows over frames (ParentArtboard).
@@ -2179,14 +2174,12 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         return keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
-                    const rv: ?f32 = switch (scalar) {
+                    return switch (scalar) {
                         .num => |x| @as(f32, @floatCast(x)),
                         .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
                         .enumv => |v| @as(f32, @floatFromInt(v)),
                         else => null,
                     };
-                    if (std.posix.getenv("RIVE_TRACE_BSP") != null) std.debug.print("  bsp -> {d}\n", .{rv orelse -999.0});
-                    return rv;
                 }
                 return null;
             }
@@ -2264,8 +2257,6 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         if (vo.type_key == 446 or vo.type_key == 447) continue;
                         break;
                     }
-                    // Same instance-boundary as boundStaticProp.
-                    if (vo.parent_obj != @as(i64, @intCast(ii))) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     // Value objects must belong to the resolved instance's
                     // scope (parented to the instance or its mount carrier) —
@@ -2481,9 +2472,6 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
                         if (vo.type_key == 446 or vo.type_key == 447) continue;
                         break;
                     }
-                    // Same instance-boundary as boundStaticProp — don't
-                    // reach into a later VMI's value list for this prop.
-                    if (vo.parent_obj != @as(i64, @intCast(ii))) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (propByKey(vo.props, 555) == null) return null;
                     return propColor(vo.props, 555);
@@ -3895,7 +3883,6 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
                 while (j < r.objects.len) : (j += 1) {
                     const vo = &r.objects[j];
                     if (!isVmInstanceValueType(vo.type_key)) break;
-                    if (vo.parent_obj != @as(i64, @intCast(ii))) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     const scalar = vmScalarOf(vo) orelse return null;
                     const rv = switch (scalar) {
@@ -3962,7 +3949,6 @@ fn boundScriptArtboardId(r: *const Riv, siaIdx: usize) ?i64 {
                 while (j < r.objects.len) : (j += 1) {
                     const vo = &r.objects[j];
                     if (!isVmInstanceValueType(vo.type_key) and vo.type_key != 599) break;
-                    if (vo.type_key != 599 and vo.parent_obj != @as(i64, @intCast(ii))) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (vo.type_key != 599) return null;
                     return propU(vo.props, 846, -1);
@@ -6953,7 +6939,6 @@ fn boundRunText(r: *const Riv, targetIdx: usize, alloc: std.mem.Allocator) ?[]co
                 while (j < r.objects.len) : (j += 1) {
                     const vo = &r.objects[j];
                     if (!isVmInstanceValueType(vo.type_key)) break;
-                    if (vo.parent_obj != @as(i64, @intCast(instIdx))) break;
                     if (propU(vo.props, 554, -1) == @as(i64, @intCast(propId))) {
                         var scalar = vmScalarOf(vo) orelse return null;
                         // SymbolListIndex (566) is positional: in row scope
