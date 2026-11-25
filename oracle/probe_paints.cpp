@@ -135,7 +135,16 @@ static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int dep
         if (sd) pp = p->pickPath(lc);
         if (sd && pp != nullptr) ok++;
       }
-      printf("%*sLAYOUTPROXY idx=%d paints=%d draw=%d\n", depth * 2, "", lidx, tot, ok);
+      // Ancestor chain type keys — names what blocks our 409-only descent.
+      std::string chain;
+      for (Component* a = lc->parent(); a != nullptr; a = a->parent())
+      {
+        char buf[16];
+        snprintf(buf, sizeof buf, "%u>" , (unsigned)a->coreType());
+        chain += buf;
+        if (a->is<Artboard>()) break;
+      }
+      printf("%*sLAYOUTPROXY idx=%d paints=%d draw=%d chain=%s\n", depth * 2, "", lidx, tot, ok, chain.c_str());
     }
   }
   dumpObjects(nullptr, inst, tag, depth);
