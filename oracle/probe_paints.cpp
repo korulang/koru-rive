@@ -77,7 +77,7 @@ static void dumpObjects(Component* parent, ArtboardInstance* inst,
     else if (c->is<LayoutComponent>())
     {
       auto* lc = c->as<LayoutComponent>();
-      printf("%*sLAYOUT idx=%d parent=%d paints=%zu\n", depth * 2, "", idx, pidx, lc->shapePaints().size());
+      printf("%*sLAYOUT idx=%d parent=%d box=%.2f,%.2f %.2fx%.2f paints=%zu\n", depth * 2, "", idx, pidx, lc->x(), lc->y(), lc->width(), lc->height(), lc->shapePaints().size());
       for (auto* p : lc->shapePaints())
       {
         const int pi = inst->objectIndex(static_cast<Core*>(p));
@@ -146,7 +146,7 @@ static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int dep
         snprintf(b, sizeof b, "grad/none,");
       cols += b;
     }
-    printf("%*sDLIST proxy layout=%d clip=%d paints=%s\n", depth * 2, "", lidx, (int)lc->clip(), cols.c_str());
+    printf("%*sDLIST proxy layout=%d clip=%d box=%.2f,%.2f %.2fx%.2f paints=%s\n", depth * 2, "", lidx, (int)lc->clip(), lc->x(), lc->y(), lc->width(), lc->height(), cols.c_str());
   }
   dumpObjects(nullptr, inst, tag, depth);
 }
