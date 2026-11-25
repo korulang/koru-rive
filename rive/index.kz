@@ -5779,6 +5779,7 @@ fn layoutAvailOf(r: *const Riv, parentIdx: usize) struct { w: f32, h: f32 } {
         const es = artboardIntrinsicSize(r, parentIdx, propF(po.props, 7, 0), propF(po.props, 8, 0));
         pw = es.w; ph = es.h;
     } else return .{ .w = 0, .h = 0 };
+    if (std.posix.getenv("RIVE_TRACE_TXT") != null and parentIdx == 1493) std.debug.print("AVAIL p={d} pw={d:.4} ph={d:.4} padL={d:.4} padR={d:.4} padT={d:.4} padB={d:.4}\n", .{ parentIdx, pw, ph, padL, padR, padT, padB });
     return .{ .w = @max(0, pw - padL - padR), .h = @max(0, ph - padT - padB) };
 }
 
@@ -6277,6 +6278,7 @@ fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.
 // Without it every text run is too wide — measured on component_list_1 drawable 4,
 // where the golden bbox is 45.1669 and ours 45.9 (about 0.7 units over ~4 glyphs).
 var g_kernProbe = false;
+var g_kernFmt = false;
 
 // ---- GPOS pair positioning (advance only) -------------------------------
 // The component_list fonts carry no `kern` table; their pair adjustment lives in
@@ -6485,6 +6487,19 @@ fn kernAt(b: []const u8, left: u32, right: u32) f32 {
     if (base + 4 > b.len) return 0;
     if (be16(b, base) != 0) return 0; // version 0 only (Apple/OT)
     const ntab = be16(b, base + 2);
+    if (!g_kernFmt and std.posix.getenv("RIVE_TRACE_KERN") != null) {
+        g_kernFmt = true;
+        std.debug.print("KERN subtables {d}\n", .{ntab});
+        var q: usize = base + 4;
+        var u: usize = 0;
+        while (u < ntab and q + 14 <= b.len) : (u += 1) {
+            const ln = be16(b, q + 2);
+            const cv = be16(b, q + 4);
+            std.debug.print("  sub {d} fmt={d} cov=0x{x} horiz={} len={d}\n", .{ u, cv >> 8, cv, (cv & 1) != 0, ln });
+            if (ln == 0) break;
+            q += ln;
+        }
+    }
     var p: usize = base + 4;
     var t: usize = 0;
     while (t < ntab and p + 14 <= b.len) : (t += 1) {
@@ -7234,7 +7249,9 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (p.key == 268) { if (p.value == .bytes) text = p.value.bytes; }
         if (p.key == 272) styleId = switch (p.value) { .uint => |u| @intCast(u), else => -1 };
     }
-    if (boundRunText(r, runIdx, alloc)) |bt| { text = bt; textOwned = true; }
+    const bt = boundRunText(r, runIdx, alloc);
+    if (bt) |b| { text = b; textOwned = true; }
+    if (std.posix.getenv("RIVE_TRACE_TXT") != null and textIdx == 1495) std.debug.print("TXT ti={d} ri={d} style={d} bound={} len={d} text='{s}'\n", .{ textIdx, runIdx, styleId, bt != null, text.len, text });
     var fontSize: f32 = 0; var styleIdx: usize = 0; var haveStyle = false;
     // styleId slots are per-artboard — every artboard repeats 8/15/41 on
     // its own 137s (text_input_tray: 'Steps' resolved artboard-147's slot-41
@@ -7309,6 +7326,14 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         }
     }
     if (std.posix.getenv("RIVE_TRACE_STYLE") != null) std.debug.print("tstyle text={d} styleId={d} haveStyle={} styleIdx={d} fontSize={d:.2}\n", .{ textIdx, styleId, haveStyle, styleIdx, fontSize });
+    // TextStyle.letterSpacing(390): absolute px added to EVERY glyph advance
+    // after shaping (font_hb.cpp advances[i] = x_advance*scale + letterSpacing),
+    // including the run's last glyph. Bound styles resolve through the VM like
+    // fontSize — the authored 390 is only the default.
+    var letterSpacing: f32 = if (haveStyle) propF(r.objects[styleIdx].props, 390, 0) else 0;
+    if (haveStyle) {
+        if (smCondVmValue(r, styleIdx, 390, frame, owningArtboard(r, textIdx))) |bv| letterSpacing = bv;
+    }
     // style paint: Fill child -> SolidColor.colorValue + fillRule
     textColor.* = 0xFF000000; textFillRule.* = 2;
     if (haveStyle) {
@@ -7633,6 +7658,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             }
             var a = @as(f64, hmtxAdvance(font, g)) * scale;
             if (hasNx) a += @as(f64, kernAt(font, g, nx) + gposPairAdvance(font, g, nx)) * scale;
+            a += @as(f64, letterSpacing) * scale;
             fpShapedAdv.append(alloc, a) catch {};
         }
     }
@@ -7661,6 +7687,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         for (gp) |q| { if (q.on) on_cnt += 1 else off_cnt += 1; }
         if (std.posix.getenv("RIVE_TRACE_GLYPH") != null) std.debug.print("GLYPH ti={d} gid={d} npts={d} on={d} off={d}\n", .{ textIdx, gid, gp.len, on_cnt, off_cnt });
         if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale; continue; }
+        if (gp.len == 0) { pen += @as(f64, hmtxAdvance(font, gid)) * scale + @as(f64, letterSpacing) * scale; continue; }
         const fpPM = pts.items.len;
         const fpVM = verbs.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
@@ -7777,7 +7804,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             }
         }
         if (gp.len > 0) alloc.free(gp);
-        pen += @as(f64, hmtxAdvance(font, gid)) * scale;
+        pen += @as(f64, hmtxAdvance(font, gid)) * scale + @as(f64, letterSpacing) * scale;
         if (fpActive and std.posix.getenv("RIVE_TRACE_ADV") != null) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
     // Horizontal/vertical placement inside the authored text box. The
@@ -7841,6 +7868,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             }
         }
     }
+    if (std.posix.getenv("RIVE_TRACE_TXT") != null and textIdx == 1495) std.debug.print("RADV ti={d} ri={d} pen={d:.4}\n", .{ textIdx, runIdx, pen });
     advOut.* = pen;
     return true;
 }
@@ -7891,15 +7919,15 @@ fn emitQuadCubic(alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.
         verbs.append(alloc, 1) catch {}; pts.append(alloc, .{ .x = @floatCast(ex), .y = @floatCast(ey) }) catch {};
         return;
     }
-    const p0x = pen + curFx * scale;
-    const p0y = -curFy * scale + asc;
+    // TTF glyph contours are quadratic — emit the quad verb (2) with the raw
+    // off-curve control, matching rive-cpp's glyphPath op stream. Elevating
+    // to cubic here shrank the control-point bbox the parity digest measures.
     const qx = pen + offFx * scale;
     const qy = -offFy * scale + asc;
-    verbs.append(alloc, 4) catch {};
-    pts.append(alloc, .{ .x = @floatCast(p0x + (qx - p0x) * (2.0 / 3.0)), .y = @floatCast(p0y + (qy - p0y) * (2.0 / 3.0)) }) catch {};
-    pts.append(alloc, .{ .x = @floatCast(ex + (qx - ex) * (2.0 / 3.0)), .y = @floatCast(ey + (qy - ey) * (2.0 / 3.0)) }) catch {};
+    verbs.append(alloc, 2) catch {};
+    pts.append(alloc, .{ .x = @floatCast(qx), .y = @floatCast(qy) }) catch {};
     pts.append(alloc, .{ .x = @floatCast(ex), .y = @floatCast(ey) }) catch {};
-    _ = endFx; _ = endFy;
+    _ = curFx; _ = curFy; _ = endFx; _ = endFy;
 }
 
 // Canonical graph serialization for riv2k: the DECODED object graph as
@@ -9100,6 +9128,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                     2 => (ttb.w - xoff) * 0.5,
                     else => 0,
                 };
+                if (std.posix.getenv("RIVE_TRACE_TXT") != null and ti == 1495) { const osz = layoutSizeOf(r, ti); std.debug.print("GAX ti={d} w={d:.4} ownw={d:.4} ownh={d:.4} align={d} sizing={d} xoff={d:.4} gax={d:.4}\n", .{ ti, ttb.w, osz.w, osz.h, tAlign, tSizing, xoff, gax }); }
                 if (gax != 0) {
                     for (gpts.items) |*p| p.x += @floatCast(gax);
                 }
