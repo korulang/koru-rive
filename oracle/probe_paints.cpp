@@ -146,7 +146,7 @@ static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int dep
         snprintf(b, sizeof b, "grad/none,");
       cols += b;
     }
-    printf("%*sDLIST proxy layout=%d paints=%s\n", depth * 2, "", lidx, cols.c_str());
+    printf("%*sDLIST proxy layout=%d clip=%d paints=%s\n", depth * 2, "", lidx, (int)lc->clip(), cols.c_str());
   }
   dumpObjects(nullptr, inst, tag, depth);
 }

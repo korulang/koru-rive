@@ -8510,7 +8510,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         out.append(alloc, op0(7)) catch {};
 }
 
-fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
+fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec), clipPops: *std.ArrayList(usize)) void {
     const lc = r.objects[lci];
         if (lc.type_key != 409) return;
         if (owningArtboard(r, lci) != abIdx) return;
@@ -8579,6 +8579,82 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             const lwm = effectiveWorldRaw(r, lci);
             const lx = lwm[4];
             const ly = lwm[5];
+            const rmax = @min(lw, lh) * 0.5;
+            const ctl = @min(rtl, rmax); const ctr = @min(rtr, rmax);
+            const cbr = @min(rbr, rmax); const cbl = @min(rbl, rmax);
+            const k: f32 = 0.5522847498;
+            var boxOps = std.ArrayList(OpRec).empty;
+            defer boxOps.deinit(alloc);
+            boxOps.append(alloc, op0(0)) catch {};
+            if (ctl + ctr + cbr + cbl > 0) {
+                var m0 = op0(1); m0.x1 = @floatCast(ctl); m0.y1 = 0; boxOps.append(alloc, m0) catch {};
+                var t1 = op0(2); t1.x1 = @floatCast(lw - ctr); t1.y1 = 0; boxOps.append(alloc, t1) catch {};
+                if (ctr > 0) {
+                    var c1 = op0(4); c1.x1 = @floatCast(lw - ctr + ctr * k); c1.y1 = 0; c1.x2 = @floatCast(lw); c1.y2 = @floatCast(ctr * (1 - k)); c1.x3 = @floatCast(lw); c1.y3 = @floatCast(ctr); boxOps.append(alloc, c1) catch {};
+                } else { var l1 = op0(2); l1.x1 = @floatCast(lw); l1.y1 = 0; boxOps.append(alloc, l1) catch {}; }
+                var t2 = op0(2); t2.x1 = @floatCast(lw); t2.y1 = @floatCast(lh - cbr); boxOps.append(alloc, t2) catch {};
+                if (cbr > 0) {
+                    var c2 = op0(4); c2.x1 = @floatCast(lw); c2.y1 = @floatCast(lh - cbr + cbr * k); c2.x2 = @floatCast(lw - cbr + cbr * k); c2.y2 = @floatCast(lh); c2.x3 = @floatCast(lw - cbr); c2.y3 = @floatCast(lh); boxOps.append(alloc, c2) catch {};
+                } else { var l2 = op0(2); l2.x1 = @floatCast(lw); l2.y1 = @floatCast(lh); boxOps.append(alloc, l2) catch {}; }
+                var t3 = op0(2); t3.x1 = @floatCast(cbl); t3.y1 = @floatCast(lh); boxOps.append(alloc, t3) catch {};
+                if (cbl > 0) {
+                    var c3 = op0(4); c3.x1 = @floatCast(cbl - cbl * k); c3.y1 = @floatCast(lh); c3.x2 = 0; c3.y2 = @floatCast(lh - cbl + cbl * k); c3.x3 = 0; c3.y3 = @floatCast(lh - cbl); boxOps.append(alloc, c3) catch {};
+                } else { var l3 = op0(2); l3.x1 = 0; l3.y1 = @floatCast(lh); boxOps.append(alloc, l3) catch {}; }
+                var t4 = op0(2); t4.x1 = 0; t4.y1 = @floatCast(ctl); boxOps.append(alloc, t4) catch {};
+                if (ctl > 0) {
+                    var c4 = op0(4); c4.x1 = 0; c4.y1 = @floatCast(ctl - ctl * k); c4.x2 = @floatCast(ctl - ctl * k); c4.y2 = 0; c4.x3 = @floatCast(ctl); c4.y3 = 0; boxOps.append(alloc, c4) catch {};
+                } else { var l4 = op0(2); l4.x1 = 0; l4.y1 = 0; boxOps.append(alloc, l4) catch {}; }
+            } else {
+                var b0 = op0(1); b0.x1 = 0; b0.y1 = 0; boxOps.append(alloc, b0) catch {};
+                var b1 = op0(2); b1.x1 = @floatCast(lw); b1.y1 = 0; boxOps.append(alloc, b1) catch {};
+                var b2 = op0(2); b2.x1 = @floatCast(lw); b2.y1 = @floatCast(lh); boxOps.append(alloc, b2) catch {};
+                var b3 = op0(2); b3.x1 = 0; b3.y1 = @floatCast(lh); boxOps.append(alloc, b3) catch {};
+            }
+            boxOps.append(alloc, op0(5)) catch {};
+            // drawProxy clip(): a clipping LayoutComponent's proxy issues
+            // save()+clipPath(renderPath) at its m_Drawables slot; the
+            // matching restore lands in LayoutComponent::draw — the clip
+            // spans the whole subtree in draw order. Geometry = the same
+            // solved-box rounded rect the paints use.
+            var lclip = false;
+            if (propByKey(lc.props, 196)) |v| lclip = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false };
+            // Paint gate: a clip() layout with no Fill/Stroke children emits
+            // a bare save+clipPath+restore in ref, but cl1 Main's empty-paint
+            // clip is already produced by the mount/CS path — emitting both
+            // double-counts. Only clip layouts that actually paint.
+            if (lclip) {
+                var hasPaintChild = false;
+                for (r.objects) |pc| {
+                    if ((pc.type_key == 20 or pc.type_key == 24) and pc.parent_obj == @as(i64, @intCast(lci))) { hasPaintChild = true; break; }
+                }
+                if (!hasPaintChild) {
+                    // Empty-paint clip: ref still emits the bare bracket, but
+                    // only when no nested mount already clips this region
+                    // (cl1 Main's 559 list self-clips — emitting both
+                    // double-counts). Emit when the subtree has no mount.
+                    var hasMountDesc = false;
+                    for (r.objects) |md| {
+                        switch (md.type_key) { 92, 451, 452, 559 => {}, else => continue }
+                        var anc4 = md.parent_obj;
+                        var hops4: usize = 0;
+                        while (anc4 >= 0 and hops4 < 64) : (hops4 += 1) {
+                            if (anc4 == @as(i64, @intCast(lci))) { hasMountDesc = true; break; }
+                            if (anc4 >= @as(i64, @intCast(r.objects.len))) break;
+                            anc4 = r.objects[@intCast(anc4)].parent_obj;
+                        }
+                        if (hasMountDesc) break;
+                    }
+                    if (hasMountDesc) lclip = false;
+                }
+            }
+            if (lclip and std.posix.getenv("RIVE_NO_LCLIP") == null) {
+                out.appendSlice(alloc, boxOps.items) catch {};
+                var cpm = op0(6); cpm.a = 1; cpm.d = 1; cpm.e = @floatCast(lx); cpm.g = @floatCast(ly); out.append(alloc, cpm) catch {};
+                var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
+                out.append(alloc, op0(7)) catch {};
+                clipPops.append(alloc, lci) catch {};
+                if (std.posix.getenv("RIVE_TRACE_CLIP") != null) std.debug.print("LAYOUTCLIP lci={d} tk={d} parent={d}\n", .{ lci, lc.type_key, lc.parent_obj });
+            }
             for (r.objects, 0..) |c, pi| {
                 const noLstroke = std.posix.getenv("RIVE_NO_LSTROKE") != null and c.type_key == 24;
                 if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) continue;
@@ -8612,38 +8688,6 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                 // Rounded-rect when the component's style carries corner
                 // radii (Item obj85 TL=8). Radii clamp to half the smaller
                 // side; a zero corner degrades to a plain line.
-                const rmax = @min(lw, lh) * 0.5;
-                const ctl = @min(rtl, rmax); const ctr = @min(rtr, rmax);
-                const cbr = @min(rbr, rmax); const cbl = @min(rbl, rmax);
-                const k: f32 = 0.5522847498;
-                var boxOps = std.ArrayList(OpRec).empty;
-                defer boxOps.deinit(alloc);
-                boxOps.append(alloc, op0(0)) catch {};
-                if (ctl + ctr + cbr + cbl > 0) {
-                    var m0 = op0(1); m0.x1 = @floatCast(ctl); m0.y1 = 0; boxOps.append(alloc, m0) catch {};
-                    var t1 = op0(2); t1.x1 = @floatCast(lw - ctr); t1.y1 = 0; boxOps.append(alloc, t1) catch {};
-                    if (ctr > 0) {
-                        var c1 = op0(4); c1.x1 = @floatCast(lw - ctr + ctr * k); c1.y1 = 0; c1.x2 = @floatCast(lw); c1.y2 = @floatCast(ctr * (1 - k)); c1.x3 = @floatCast(lw); c1.y3 = @floatCast(ctr); boxOps.append(alloc, c1) catch {};
-                    } else { var l1 = op0(2); l1.x1 = @floatCast(lw); l1.y1 = 0; boxOps.append(alloc, l1) catch {}; }
-                    var t2 = op0(2); t2.x1 = @floatCast(lw); t2.y1 = @floatCast(lh - cbr); boxOps.append(alloc, t2) catch {};
-                    if (cbr > 0) {
-                        var c2 = op0(4); c2.x1 = @floatCast(lw); c2.y1 = @floatCast(lh - cbr + cbr * k); c2.x2 = @floatCast(lw - cbr + cbr * k); c2.y2 = @floatCast(lh); c2.x3 = @floatCast(lw - cbr); c2.y3 = @floatCast(lh); boxOps.append(alloc, c2) catch {};
-                    } else { var l2 = op0(2); l2.x1 = @floatCast(lw); l2.y1 = @floatCast(lh); boxOps.append(alloc, l2) catch {}; }
-                    var t3 = op0(2); t3.x1 = @floatCast(cbl); t3.y1 = @floatCast(lh); boxOps.append(alloc, t3) catch {};
-                    if (cbl > 0) {
-                        var c3 = op0(4); c3.x1 = @floatCast(cbl - cbl * k); c3.y1 = @floatCast(lh); c3.x2 = 0; c3.y2 = @floatCast(lh - cbl + cbl * k); c3.x3 = 0; c3.y3 = @floatCast(lh - cbl); boxOps.append(alloc, c3) catch {};
-                    } else { var l3 = op0(2); l3.x1 = 0; l3.y1 = @floatCast(lh); boxOps.append(alloc, l3) catch {}; }
-                    var t4 = op0(2); t4.x1 = 0; t4.y1 = @floatCast(ctl); boxOps.append(alloc, t4) catch {};
-                    if (ctl > 0) {
-                        var c4 = op0(4); c4.x1 = 0; c4.y1 = @floatCast(ctl - ctl * k); c4.x2 = @floatCast(ctl - ctl * k); c4.y2 = 0; c4.x3 = @floatCast(ctl); c4.y3 = 0; boxOps.append(alloc, c4) catch {};
-                    } else { var l4 = op0(2); l4.x1 = 0; l4.y1 = 0; boxOps.append(alloc, l4) catch {}; }
-                } else {
-                    var b0 = op0(1); b0.x1 = 0; b0.y1 = 0; boxOps.append(alloc, b0) catch {};
-                    var b1 = op0(2); b1.x1 = @floatCast(lw); b1.y1 = 0; boxOps.append(alloc, b1) catch {};
-                    var b2 = op0(2); b2.x1 = @floatCast(lw); b2.y1 = @floatCast(lh); boxOps.append(alloc, b2) catch {};
-                    var b3 = op0(2); b3.x1 = 0; b3.y1 = @floatCast(lh); boxOps.append(alloc, b3) catch {};
-                }
-                boxOps.append(alloc, op0(5)) catch {};
                 // Inner Feather(533) on a layout proxy fill clips the paint to
                 // the solved box, then draws the padded bounds rect — same
                 // shape_paint.cpp:185-221 + feather.cpp:91-101 contract as the
@@ -8944,6 +8988,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // the subtree's highest-index drawable in this reverse walk. proxyTrig
     // collects that trigger per layout; layouts sharing one fire
     // parent-first (ascending lci).
+    var clipPops = std.ArrayList(usize).empty;
+    defer clipPops.deinit(alloc);
     var proxyAt = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc);
     defer {
         var vit = proxyAt.valueIterator();
@@ -8993,7 +9039,19 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         const si = r.objects.len - 1 - k;
         const so = &r.objects[si];
         if (proxyAt.get(si)) |lcis| {
-            for (lcis.items) |lci2| emitLayoutPaintOps(r, lci2, abIdx, frame, cf, alloc, out);
+            for (lcis.items) |lci2| emitLayoutPaintOps(r, lci2, abIdx, frame, cf, alloc, out, &clipPops);
+        }
+        // LayoutComponent::draw() restores the proxy's clip at the layout's
+        // own m_Drawables slot — si == lci in this reverse walk.
+        if (clipPops.items.len > 0) {
+            var ci3: usize = 0;
+            while (ci3 < clipPops.items.len) : (ci3 += 1) {
+                if (clipPops.items[ci3] == si) {
+                    _ = clipPops.orderedRemove(ci3);
+                    out.append(alloc, op0(10)) catch {};
+                    break;
+                }
+            }
         }
         // Merged object-order pass: ref's drawable list is m_Objects order,
         // type-agnostic (artboard.cpp) — shapes, texts AND nested mounts
