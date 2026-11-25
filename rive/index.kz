@@ -4727,6 +4727,10 @@ fn layoutIntrinsicOf(r: *const Riv, idx: usize) bool {
 // hugs BOTH axes (layout_component.cpp widthHugs/heightHugs fallback).
 fn layoutScaleTypesOf(r: *const Riv, idx: usize) struct { sx: u8, sy: u8 } {
     const si = layoutStyleOf(r, idx) orelse return .{ .sx = 1, .sy = 1 };
+    if (std.posix.getenv("RIVE_TRACE_ST") != null) {
+        const st = &r.objects[si];
+        std.debug.print("STY idx={d} si={d} tk={d} p655={} p656={} p607={} p608={} p606={}\n", .{ idx, si, r.objects[si].type_key, propU(st.props, 655, -1), propU(st.props, 656, -1), propU(st.props, 607, -1), propU(st.props, 608, -1), propU(st.props, 606, -1) });
+    }
     const st = &r.objects[si];
     const intrinsic = layoutIntrinsicOf(r, idx);
     var sx: u8 = 0;
@@ -4791,7 +4795,7 @@ fn layoutBoxSet(r: *Riv, idx: usize, x: f32, y: f32, w: f32, h: f32) void {
     r.layout_boxes[idx] = .{ .x = x, .y = y, .w = w, .h = h, .valid = true };
 }
 
-const LayoutKid = struct { idx: usize, m: f32, c: f32, sm: u8, sc: u8, w: f32 };
+const LayoutKid = struct { idx: usize, m: f32, c: f32, sm: u8, sc: u8, w: f32, mg: [4]f32 }; // mg = L,R,T,B
 
 // Solve one container's children into the table, then recurse. Assumes the
 // container's own box is already valid.
@@ -4817,6 +4821,7 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
     var gapH: f32 = 0; var gapV: f32 = 0;
     if (layoutStyleOf(r, p)) |si| {
         const st = &r.objects[si];
+        if (std.posix.getenv("RIVE_TRACE_PAD") != null) std.debug.print("PAD p={d} si={d} pad={d},{d},{d},{d} u={d},{d},{d},{d}\n", .{ p, si, propF(st.props,512,0), propF(st.props,513,0), propF(st.props,514,0), propF(st.props,515,0), propF(st.props,617,0), propF(st.props,618,0), propF(st.props,619,0), propF(st.props,620,0) });
         dir = propU(st.props, 598, 2);
         alignment = propU(st.props, 632, 0);
         padL = propF(st.props, 512, 0); padR = propF(st.props, 513, 0);
@@ -4879,22 +4884,33 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         var wgt: f32 = 1;
         if (layoutStyleOf(r, i)) |si| wgt = propF(r.objects[si].props, 1057, 1);
         if (wgt <= 0) wgt = 1;
+        var mg: [4]f32 = .{ 0, 0, 0, 0 };
+        if (layoutStyleOf(r, i)) |msi| {
+            const mst = &r.objects[msi];
+            mg = .{ propF(mst.props, 508, 0), propF(mst.props, 509, 0), propF(mst.props, 510, 0), propF(mst.props, 511, 0) };
+        }
         kids.append(alloc, .{
             .idx = i, .m = m, .c = c,
             .sm = if (horiz) st.sx else st.sy,
             .sc = if (horiz) st.sy else st.sx,
             .w = wgt,
+            .mg = mg,
         }) catch return;
     }
     const n = kids.items.len;
     if (n == 0) return;
 
     var fixedSum: f32 = 0;
+    var growMargin: f32 = 0;
     var weightSum: f32 = 0;
     for (kids.items) |kd| {
-        if (kd.sm == 1) weightSum += kd.w else fixedSum += kd.m;
+        const mm = if (horiz) kd.mg[0] + kd.mg[1] else kd.mg[2] + kd.mg[3];
+        if (kd.sm == 1) {
+            weightSum += kd.w;
+            growMargin += mm;
+        } else fixedSum += kd.m + mm;
     }
-    const free = contentMain - fixedSum - gap * @as(f32, @floatFromInt(n - 1));
+    const free = contentMain - fixedSum - growMargin - gap * @as(f32, @floatFromInt(n - 1));
     const a = layoutAlignOf(alignment, horiz);
     var start: f32 = 0;
     var extraGap: f32 = 0;
@@ -4917,21 +4933,27 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
             @max(0, if (weightSum > 0) free * kd.w / weightSum else 0)
         else
             kd.m;
-        const cSize = if (kd.sc == 1) contentCross else kd.c;
+        const mc = if (horiz) kd.mg[2] + kd.mg[3] else kd.mg[0] + kd.mg[1];
+        const mm = if (horiz) kd.mg[0] + kd.mg[1] else kd.mg[2] + kd.mg[3];
+        const cSize = if (kd.sc == 1) @max(0, contentCross - mc) else kd.c;
         var cOff: f32 = 0;
         if (kd.sc != 1) {
-            const freeC = contentCross - cSize;
+            const freeC = contentCross - (cSize + mc);
             cOff = switch (a.cross) {
                 1 => freeC / 2,
                 2 => freeC,
                 else => 0,
             };
         }
-        const x = padL + (if (horiz) run else cOff);
-        const y = padT + (if (horiz) cOff else run);
+        // margin box is what flow/alignment positions; border box insets by
+        // the start-side margins (physical L/T for non-reverse flow).
+        const mms = if (reverse) (if (horiz) kd.mg[1] else kd.mg[3]) else (if (horiz) kd.mg[0] else kd.mg[2]);
+        const mcs = if (horiz) kd.mg[2] else kd.mg[0];
+        const x = padL + (if (horiz) run + mms else cOff + mcs);
+        const y = padT + (if (horiz) cOff + mcs else run + mms);
         layoutBoxSet(r, kd.idx, x, y, if (horiz) mSize else cSize, if (horiz) cSize else mSize);
         solveLayoutChildren(r, kd.idx);
-        run += mSize + gap + extraGap;
+        run += mSize + mm + gap + extraGap;
     }
 }
 
