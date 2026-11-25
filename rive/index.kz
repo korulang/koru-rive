@@ -6373,7 +6373,21 @@ fn textBoxOf(r: *const Riv, textIdx: usize) struct { w: f64, h: f64 } {
     return .{ .w = w, .h = h };
 }
 
-fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, advOut: *f64) bool {
+// First emitted codepoint of a TextValueRun (props268). Bound-run text is
+// resolved by textDrawPath itself; for the cross-run pair probe the authored
+// bytes cover the run-boundary case this exists for.
+fn runFirstChar(r: *const Riv, runIdx: usize) ?u32 {
+    if (runIdx >= r.objects.len) return null;
+    for (r.objects[runIdx].props) |p| {
+        if (p.key == 268 and p.value == .bytes) {
+            for (p.value.bytes) |b| if (b >= 0x20) return b;
+            return null;
+        }
+    }
+    return null;
+}
+
+fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, nextRun: i64, advOut: *f64) bool {
     // A Text holds one or more TextValueRun children, each with its own style
     // and text; rive draws one path PER RUN. runOverride selects one run;
     // -1 falls back to the first (callers that still want one draw).
@@ -6938,6 +6952,19 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         }
     }
     if (std.posix.getenv("RIVE_TRACE_TV") != null) std.debug.print("TV ti={d} verbs={d} pts={d}\n", .{ textIdx, verbs.items.len, pts.items.len });
+    // Shaped advance crosses same-style run boundaries: the pair adjustment
+    // after this run's last glyph belongs to the next run's origin. emitText-
+    // DrawableOps passes nextRun only inside one styleId group.
+    if (nextRun >= 0) {
+        if (prevGid) |lg| {
+            if (runFirstChar(r, @intCast(nextRun))) |nc| {
+                if (nc >= 0x20) {
+                    const ng = cmapGlyph(font, nc);
+                    pen += @as(f64, kernAt(font, lg, ng) + gposPairAdvance(font, lg, ng)) * scale;
+                }
+            }
+        }
+    }
     advOut.* = pen;
     return true;
 }
@@ -6950,7 +6977,7 @@ fn emitTextDraw(r: *const Riv, textIdx: usize, frame: i64) void {
     var textColor: u32 = 0xFF313131;
     var textFillRule: i64 = 2;
     var adv0: f64 = 0;
-    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, &adv0)) return;
+    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, -1, &adv0)) return;
 // golden text convention: only the FINAL drawing segment of the whole
 // path drops its terminal point (closed contours keep theirs — the close
 // verb draws the return). Suppress exactly that one.
@@ -8127,14 +8154,17 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             var gfr: i64 = 2;
             var haveG = false;
             var xoff: f64 = 0;
-            for (runIdxs.items[gi..gj]) |ri| {
+            var rk: usize = gi;
+            while (rk < gj) : (rk += 1) {
+                const ri = runIdxs.items[rk];
+                const nextRun: i64 = if (rk + 1 < gj) @intCast(runIdxs.items[rk + 1]) else -1;
                 var rv = std.ArrayList(u8).empty;
                 var rp = std.ArrayList(V2).empty;
                 defer rv.deinit(alloc); defer rp.deinit(alloc);
                 var rcolor: u32 = 0xFF000000;
                 var rfr: i64 = 2;
                 var radv: f64 = 0;
-                if (!textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), &radv)) continue;
+                if (!textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), nextRun, &radv)) continue;
                 if (!haveG) { gcolor = rcolor; gfr = rfr; haveG = true; }
                 var vp: usize = 0;
                 for (rv.items) |v| {
@@ -8480,6 +8510,185 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         out.append(alloc, op0(7)) catch {};
 }
 
+fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
+    const lc = r.objects[lci];
+        if (lc.type_key != 409) return;
+        if (owningArtboard(r, lci) != abIdx) return;
+        // Solved box first: flex/percent-sized layouts (chart bars) carry
+        // w=h=0 in stored props — the Yoga solve in layout_boxes has the
+        // real size. Falls back to stored props when unsolved.
+        const lsz = layoutSizeOf(r, lci);
+        var lw = lsz.w;
+        var lh = lsz.h;
+        var rtl: f32 = 0; var rtr: f32 = 0; var rbr: f32 = 0; var rbl: f32 = 0;
+        // LayoutSizingStyle width/height units on the component's style (a 420
+        // child). 3 = fill the parent box, which is how a row background ends
+        // up 200x50 instead of its base 178x55.
+        for (r.objects) |st| {
+            if (st.type_key != 420) return;
+            if (st.parent_obj != @as(i64, @intCast(lci))) return;
+            const wu = propU(st.props, 607, 0);
+            const hu = propU(st.props, 608, 0);
+            if (wu == 3 or hu == 3) {
+                const p = lc.parent_obj;
+                if (p >= 0 and @as(usize, @intCast(p)) < r.objects.len) {
+                    const po = &r.objects[@intCast(p)];
+                    var pw = propF(po.props, 7, 0);
+                    var ph = propF(po.props, 8, 0);
+                    // An intrinsically-sized artboard's layout box is its
+                    // content bounds + padding, not the declared w/h —
+                    // Item's green row must hug the "0" glyph, not fill 91x52.
+                    if (po.type_key == 1) {
+                        const es = artboardIntrinsicSize(r, @intCast(p), pw, ph);
+                        pw = es.w; ph = es.h;
+                    }
+                    // Fallback only: when the solver produced a box it already
+                    // accounts for fill-parent sizing; this covers nodes the
+                    // solve didn't reach.
+                    if (wu == 3 and pw > 0 and lw <= 0) lw = pw;
+                    if (hu == 3 and ph > 0 and lh <= 0) lh = ph;
+                }
+            }
+            // Corner radii on the same style (640-643, TL-inherit like the
+            // artboard backdrop path). Item obj85 carries TL=8.
+            rtl = propF(st.props, 640, 0);
+            rtr = propF(st.props, 641, rtl);
+            rbl = propF(st.props, 642, rtl);
+            rbr = propF(st.props, 643, rtl);
+            break;
+        }
+        if (lw > 0 and lh > 0) {
+            // Ancestor-opacity gate, same as shapes/text/FLD: a LayoutComponent
+            // under a keyframed-hidden ancestor draws nothing (its fill AND
+            // stroke children). Multiply into the paint alpha below.
+            var lop: f32 = 1;
+            var lanc: i64 = @intCast(lci);
+            var lhop: usize = 0;
+            while (lanc >= 0 and lhop < 64) : (lhop += 1) {
+                const lao = &r.objects[@intCast(lanc)];
+                const lakf = frame >= 0 and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
+                lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
+                if (lop <= 0) break;
+                if (lao.type_key == 1) break;
+                lanc = lao.parent_obj;
+            }
+            if (lop <= 0) return;
+            // Layout-managed boxes take their position from the layout
+            // solve (absolute/fill/align), not Node.x/y — clv Overlay
+            // sits at y=360 via positionBottom, Viewport clips at (100,100).
+            const lwm = effectiveWorldRaw(r, lci);
+            const lx = lwm[4];
+            const ly = lwm[5];
+            for (r.objects, 0..) |c, pi| {
+                const noLstroke = std.posix.getenv("RIVE_NO_LSTROKE") != null and c.type_key == 24;
+                if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) return;
+                if (c.parent_obj != @as(i64, @intCast(lci))) return;
+                // ShapePaint::shouldDraw() gates on isVisible() before the
+                // mutator — VerticalBars' idx=3 pair is authored invisible.
+                if (propByKey(c.props, 41)) |v| switch (v) {
+                    .boolean => |b| if (!b) continue,
+                    .dbl => |x| if (x == 0) continue,
+                    else => {},
+                };
+                const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c.slot, 47, frame) else propF(c.props, 47, 1)) else 0;
+                if (c.type_key == 24 and lthick <= 0) return;
+                var lcolor: u32 = 0;
+                for (r.objects) |*g| {
+                    if (g.parent_obj == @as(i64, @intCast(pi)) and g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
+                }
+                // Gradient paints record colour 0 while still drawing their
+                // shader — same rule as the shape pass (drawProxy's
+                // shouldDraw() keeps them). HorizontalBars' six inner bar
+                // layouts are exactly these: two LinearGradient fills each.
+                var hasGradChild = false;
+                for (r.objects) |*gg| {
+                    if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) { hasGradChild = true; break; }
+                }
+                if (lop < 1) {
+                    const la: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((lcolor >> 24) & 0xFF)) * lop))));
+                    lcolor = (lcolor & 0x00FFFFFF) | (la << 24);
+                }
+                if (((lcolor >> 24) & 0xFF) == 0 and !hasGradChild) return;
+                // Rounded-rect when the component's style carries corner
+                // radii (Item obj85 TL=8). Radii clamp to half the smaller
+                // side; a zero corner degrades to a plain line.
+                const rmax = @min(lw, lh) * 0.5;
+                const ctl = @min(rtl, rmax); const ctr = @min(rtr, rmax);
+                const cbr = @min(rbr, rmax); const cbl = @min(rbl, rmax);
+                const k: f32 = 0.5522847498;
+                var boxOps = std.ArrayList(OpRec).empty;
+                defer boxOps.deinit(alloc);
+                boxOps.append(alloc, op0(0)) catch {};
+                if (ctl + ctr + cbr + cbl > 0) {
+                    var m0 = op0(1); m0.x1 = @floatCast(ctl); m0.y1 = 0; boxOps.append(alloc, m0) catch {};
+                    var t1 = op0(2); t1.x1 = @floatCast(lw - ctr); t1.y1 = 0; boxOps.append(alloc, t1) catch {};
+                    if (ctr > 0) {
+                        var c1 = op0(4); c1.x1 = @floatCast(lw - ctr + ctr * k); c1.y1 = 0; c1.x2 = @floatCast(lw); c1.y2 = @floatCast(ctr * (1 - k)); c1.x3 = @floatCast(lw); c1.y3 = @floatCast(ctr); boxOps.append(alloc, c1) catch {};
+                    } else { var l1 = op0(2); l1.x1 = @floatCast(lw); l1.y1 = 0; boxOps.append(alloc, l1) catch {}; }
+                    var t2 = op0(2); t2.x1 = @floatCast(lw); t2.y1 = @floatCast(lh - cbr); boxOps.append(alloc, t2) catch {};
+                    if (cbr > 0) {
+                        var c2 = op0(4); c2.x1 = @floatCast(lw); c2.y1 = @floatCast(lh - cbr + cbr * k); c2.x2 = @floatCast(lw - cbr + cbr * k); c2.y2 = @floatCast(lh); c2.x3 = @floatCast(lw - cbr); c2.y3 = @floatCast(lh); boxOps.append(alloc, c2) catch {};
+                    } else { var l2 = op0(2); l2.x1 = @floatCast(lw); l2.y1 = @floatCast(lh); boxOps.append(alloc, l2) catch {}; }
+                    var t3 = op0(2); t3.x1 = @floatCast(cbl); t3.y1 = @floatCast(lh); boxOps.append(alloc, t3) catch {};
+                    if (cbl > 0) {
+                        var c3 = op0(4); c3.x1 = @floatCast(cbl - cbl * k); c3.y1 = @floatCast(lh); c3.x2 = 0; c3.y2 = @floatCast(lh - cbl + cbl * k); c3.x3 = 0; c3.y3 = @floatCast(lh - cbl); boxOps.append(alloc, c3) catch {};
+                    } else { var l3 = op0(2); l3.x1 = 0; l3.y1 = @floatCast(lh); boxOps.append(alloc, l3) catch {}; }
+                    var t4 = op0(2); t4.x1 = 0; t4.y1 = @floatCast(ctl); boxOps.append(alloc, t4) catch {};
+                    if (ctl > 0) {
+                        var c4 = op0(4); c4.x1 = 0; c4.y1 = @floatCast(ctl - ctl * k); c4.x2 = @floatCast(ctl - ctl * k); c4.y2 = 0; c4.x3 = @floatCast(ctl); c4.y3 = 0; boxOps.append(alloc, c4) catch {};
+                    } else { var l4 = op0(2); l4.x1 = 0; l4.y1 = 0; boxOps.append(alloc, l4) catch {}; }
+                } else {
+                    var b0 = op0(1); b0.x1 = 0; b0.y1 = 0; boxOps.append(alloc, b0) catch {};
+                    var b1 = op0(2); b1.x1 = @floatCast(lw); b1.y1 = 0; boxOps.append(alloc, b1) catch {};
+                    var b2 = op0(2); b2.x1 = @floatCast(lw); b2.y1 = @floatCast(lh); boxOps.append(alloc, b2) catch {};
+                    var b3 = op0(2); b3.x1 = 0; b3.y1 = @floatCast(lh); boxOps.append(alloc, b3) catch {};
+                }
+                boxOps.append(alloc, op0(5)) catch {};
+                // Inner Feather(533) on a layout proxy fill clips the paint to
+                // the solved box, then draws the padded bounds rect — same
+                // shape_paint.cpp:185-221 + feather.cpp:91-101 contract as the
+                // shape pass (Circles LC2415 Fill2553 strength=51 inner).
+                var featherInner = false;
+                var featherStrength: f64 = 12;
+                for (r.objects) |*f| {
+                    if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) return;
+                    featherStrength = propF(f.props, 749, 12);
+                    if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
+                    break;
+                }
+                const lfill = c.type_key != 24;
+                if (featherInner and lfill) {
+                    out.appendSlice(alloc, boxOps.items) catch {};
+                    var cpm = op0(6); cpm.a = 1; cpm.d = 1; cpm.e = @floatCast(lx); cpm.g = @floatCast(ly); out.append(alloc, cpm) catch {};
+                    var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
+                    out.append(alloc, op0(7)) catch {};
+                    out.append(alloc, op0(0)) catch {};
+                    const pad: f64 = featherStrength * 1.5;
+                    const px0: f64 = -pad;
+                    const py0: f64 = -pad;
+                    const px1: f64 = lw + pad;
+                    const py1: f64 = lh + pad;
+                    var q0 = op0(1); q0.x1 = px0; q0.y1 = py0; out.append(alloc, q0) catch {};
+                    var q1 = op0(2); q1.x1 = px1; q1.y1 = py0; out.append(alloc, q1) catch {};
+                    var q2 = op0(2); q2.x1 = px1; q2.y1 = py1; out.append(alloc, q2) catch {};
+                    var q3 = op0(2); q3.x1 = px0; q3.y1 = py1; out.append(alloc, q3) catch {};
+                    out.append(alloc, op0(5)) catch {};
+                } else {
+                    out.appendSlice(alloc, boxOps.items) catch {};
+                }
+                var bpm = op0(6); bpm.a = 1; bpm.b = 0; bpm.c = 0; bpm.d = 1; bpm.e = @floatCast(lx); bpm.g = @floatCast(ly); out.append(alloc, bpm) catch {};
+                const isStroke = c.type_key == 24;
+                if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("LAYPAINT obj={d} lc={d} owner={d} color={x} t={d:.1},{d:.1} wh={d:.1},{d:.1}\n", .{ pi, lci, owningArtboard(r, lci), lcolor, lx, ly, lw, lh });
+                var bdr = op0(8); bdr.style = if (isStroke) @as(i64, 0) else @as(i64, 1); bdr.color = lcolor; bdr.thick = if (isStroke) lthick else 0; bdr.join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1); bdr.cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
+                if (std.posix.getenv("RIVE_TAG") != null) { bdr.x1 = @floatFromInt(@as(i64, 409)); bdr.y1 = @floatFromInt(@as(i64, @intCast(lci))); }
+                if (isStroke) { const dd = dashOf(r, pi); if (dd.len > 0) { bdr.dash = dd.len; bdr.dashOff = dd.off; } }
+                out.append(alloc, bdr) catch {};
+                out.append(alloc, op0(7)) catch {};
+                if (featherInner and lfill) out.append(alloc, op0(10)) catch {};
+            }
+        }
+}
+
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
     const scrubBase = g_scrubOverrides.items.len;
     // Keyframe lookups inside this artboard's draw pass scope to it —
@@ -8614,187 +8823,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         out.append(alloc, bdr) catch {};
         out.append(alloc, op0(7)) catch {};
     }
-    // Layout-box backgrounds: a Fill parented to a LayoutComponent (409)
-    // paints that box. rive renders these; without them a data-bound list is
-    // invisible. component_list_1's green #18b900 is obj[57] Fill under
-    // obj[45] LayoutComponent, not under a Shape, so no Shape pass sees it.
-    for (r.objects, 0..) |lc, lci| {
-        if (lc.type_key != 409) continue;
-        if (owningArtboard(r, lci) != abIdx) continue;
-        // Solved box first: flex/percent-sized layouts (chart bars) carry
-        // w=h=0 in stored props — the Yoga solve in layout_boxes has the
-        // real size. Falls back to stored props when unsolved.
-        const lsz = layoutSizeOf(r, lci);
-        var lw = lsz.w;
-        var lh = lsz.h;
-        var rtl: f32 = 0; var rtr: f32 = 0; var rbr: f32 = 0; var rbl: f32 = 0;
-        // LayoutSizingStyle width/height units on the component's style (a 420
-        // child). 3 = fill the parent box, which is how a row background ends
-        // up 200x50 instead of its base 178x55.
-        for (r.objects) |st| {
-            if (st.type_key != 420) continue;
-            if (st.parent_obj != @as(i64, @intCast(lci))) continue;
-            const wu = propU(st.props, 607, 0);
-            const hu = propU(st.props, 608, 0);
-            if (wu == 3 or hu == 3) {
-                const p = lc.parent_obj;
-                if (p >= 0 and @as(usize, @intCast(p)) < r.objects.len) {
-                    const po = &r.objects[@intCast(p)];
-                    var pw = propF(po.props, 7, 0);
-                    var ph = propF(po.props, 8, 0);
-                    // An intrinsically-sized artboard's layout box is its
-                    // content bounds + padding, not the declared w/h —
-                    // Item's green row must hug the "0" glyph, not fill 91x52.
-                    if (po.type_key == 1) {
-                        const es = artboardIntrinsicSize(r, @intCast(p), pw, ph);
-                        pw = es.w; ph = es.h;
-                    }
-                    // Fallback only: when the solver produced a box it already
-                    // accounts for fill-parent sizing; this covers nodes the
-                    // solve didn't reach.
-                    if (wu == 3 and pw > 0 and lw <= 0) lw = pw;
-                    if (hu == 3 and ph > 0 and lh <= 0) lh = ph;
-                }
-            }
-            // Corner radii on the same style (640-643, TL-inherit like the
-            // artboard backdrop path). Item obj85 carries TL=8.
-            rtl = propF(st.props, 640, 0);
-            rtr = propF(st.props, 641, rtl);
-            rbl = propF(st.props, 642, rtl);
-            rbr = propF(st.props, 643, rtl);
-            break;
-        }
-        if (lw > 0 and lh > 0) {
-            // Ancestor-opacity gate, same as shapes/text/FLD: a LayoutComponent
-            // under a keyframed-hidden ancestor draws nothing (its fill AND
-            // stroke children). Multiply into the paint alpha below.
-            var lop: f32 = 1;
-            var lanc: i64 = @intCast(lci);
-            var lhop: usize = 0;
-            while (lanc >= 0 and lhop < 64) : (lhop += 1) {
-                const lao = &r.objects[@intCast(lanc)];
-                const lakf = frame >= 0 and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
-                lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
-                if (lop <= 0) break;
-                if (lao.type_key == 1) break;
-                lanc = lao.parent_obj;
-            }
-            if (lop <= 0) continue;
-            // Layout-managed boxes take their position from the layout
-            // solve (absolute/fill/align), not Node.x/y — clv Overlay
-            // sits at y=360 via positionBottom, Viewport clips at (100,100).
-            const lwm = effectiveWorldRaw(r, lci);
-            const lx = lwm[4];
-            const ly = lwm[5];
-            for (r.objects, 0..) |c, pi| {
-                const noLstroke = std.posix.getenv("RIVE_NO_LSTROKE") != null and c.type_key == 24;
-                if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) continue;
-                if (c.parent_obj != @as(i64, @intCast(lci))) continue;
-                // ShapePaint::shouldDraw() gates on isVisible() before the
-                // mutator — VerticalBars' idx=3 pair is authored invisible.
-                if (propByKey(c.props, 41)) |v| switch (v) {
-                    .boolean => |b| if (!b) continue,
-                    .dbl => |x| if (x == 0) continue,
-                    else => {},
-                };
-                const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c.slot, 47, frame) else propF(c.props, 47, 1)) else 0;
-                if (c.type_key == 24 and lthick <= 0) continue;
-                var lcolor: u32 = 0;
-                for (r.objects) |*g| {
-                    if (g.parent_obj == @as(i64, @intCast(pi)) and g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
-                }
-                // Gradient paints record colour 0 while still drawing their
-                // shader — same rule as the shape pass (drawProxy's
-                // shouldDraw() keeps them). HorizontalBars' six inner bar
-                // layouts are exactly these: two LinearGradient fills each.
-                var hasGradChild = false;
-                for (r.objects) |*gg| {
-                    if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) { hasGradChild = true; break; }
-                }
-                if (lop < 1) {
-                    const la: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((lcolor >> 24) & 0xFF)) * lop))));
-                    lcolor = (lcolor & 0x00FFFFFF) | (la << 24);
-                }
-                if (((lcolor >> 24) & 0xFF) == 0 and !hasGradChild) continue;
-                // Rounded-rect when the component's style carries corner
-                // radii (Item obj85 TL=8). Radii clamp to half the smaller
-                // side; a zero corner degrades to a plain line.
-                const rmax = @min(lw, lh) * 0.5;
-                const ctl = @min(rtl, rmax); const ctr = @min(rtr, rmax);
-                const cbr = @min(rbr, rmax); const cbl = @min(rbl, rmax);
-                const k: f32 = 0.5522847498;
-                var boxOps = std.ArrayList(OpRec).empty;
-                defer boxOps.deinit(alloc);
-                boxOps.append(alloc, op0(0)) catch {};
-                if (ctl + ctr + cbr + cbl > 0) {
-                    var m0 = op0(1); m0.x1 = @floatCast(ctl); m0.y1 = 0; boxOps.append(alloc, m0) catch {};
-                    var t1 = op0(2); t1.x1 = @floatCast(lw - ctr); t1.y1 = 0; boxOps.append(alloc, t1) catch {};
-                    if (ctr > 0) {
-                        var c1 = op0(4); c1.x1 = @floatCast(lw - ctr + ctr * k); c1.y1 = 0; c1.x2 = @floatCast(lw); c1.y2 = @floatCast(ctr * (1 - k)); c1.x3 = @floatCast(lw); c1.y3 = @floatCast(ctr); boxOps.append(alloc, c1) catch {};
-                    } else { var l1 = op0(2); l1.x1 = @floatCast(lw); l1.y1 = 0; boxOps.append(alloc, l1) catch {}; }
-                    var t2 = op0(2); t2.x1 = @floatCast(lw); t2.y1 = @floatCast(lh - cbr); boxOps.append(alloc, t2) catch {};
-                    if (cbr > 0) {
-                        var c2 = op0(4); c2.x1 = @floatCast(lw); c2.y1 = @floatCast(lh - cbr + cbr * k); c2.x2 = @floatCast(lw - cbr + cbr * k); c2.y2 = @floatCast(lh); c2.x3 = @floatCast(lw - cbr); c2.y3 = @floatCast(lh); boxOps.append(alloc, c2) catch {};
-                    } else { var l2 = op0(2); l2.x1 = @floatCast(lw); l2.y1 = @floatCast(lh); boxOps.append(alloc, l2) catch {}; }
-                    var t3 = op0(2); t3.x1 = @floatCast(cbl); t3.y1 = @floatCast(lh); boxOps.append(alloc, t3) catch {};
-                    if (cbl > 0) {
-                        var c3 = op0(4); c3.x1 = @floatCast(cbl - cbl * k); c3.y1 = @floatCast(lh); c3.x2 = 0; c3.y2 = @floatCast(lh - cbl + cbl * k); c3.x3 = 0; c3.y3 = @floatCast(lh - cbl); boxOps.append(alloc, c3) catch {};
-                    } else { var l3 = op0(2); l3.x1 = 0; l3.y1 = @floatCast(lh); boxOps.append(alloc, l3) catch {}; }
-                    var t4 = op0(2); t4.x1 = 0; t4.y1 = @floatCast(ctl); boxOps.append(alloc, t4) catch {};
-                    if (ctl > 0) {
-                        var c4 = op0(4); c4.x1 = 0; c4.y1 = @floatCast(ctl - ctl * k); c4.x2 = @floatCast(ctl - ctl * k); c4.y2 = 0; c4.x3 = @floatCast(ctl); c4.y3 = 0; boxOps.append(alloc, c4) catch {};
-                    } else { var l4 = op0(2); l4.x1 = 0; l4.y1 = 0; boxOps.append(alloc, l4) catch {}; }
-                } else {
-                    var b0 = op0(1); b0.x1 = 0; b0.y1 = 0; boxOps.append(alloc, b0) catch {};
-                    var b1 = op0(2); b1.x1 = @floatCast(lw); b1.y1 = 0; boxOps.append(alloc, b1) catch {};
-                    var b2 = op0(2); b2.x1 = @floatCast(lw); b2.y1 = @floatCast(lh); boxOps.append(alloc, b2) catch {};
-                    var b3 = op0(2); b3.x1 = 0; b3.y1 = @floatCast(lh); boxOps.append(alloc, b3) catch {};
-                }
-                boxOps.append(alloc, op0(5)) catch {};
-                // Inner Feather(533) on a layout proxy fill clips the paint to
-                // the solved box, then draws the padded bounds rect — same
-                // shape_paint.cpp:185-221 + feather.cpp:91-101 contract as the
-                // shape pass (Circles LC2415 Fill2553 strength=51 inner).
-                var featherInner = false;
-                var featherStrength: f64 = 12;
-                for (r.objects) |*f| {
-                    if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
-                    featherStrength = propF(f.props, 749, 12);
-                    if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
-                    break;
-                }
-                const lfill = c.type_key != 24;
-                if (featherInner and lfill) {
-                    out.appendSlice(alloc, boxOps.items) catch {};
-                    var cpm = op0(6); cpm.a = 1; cpm.d = 1; cpm.e = @floatCast(lx); cpm.g = @floatCast(ly); out.append(alloc, cpm) catch {};
-                    var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
-                    out.append(alloc, op0(7)) catch {};
-                    out.append(alloc, op0(0)) catch {};
-                    const pad: f64 = featherStrength * 1.5;
-                    const px0: f64 = -pad;
-                    const py0: f64 = -pad;
-                    const px1: f64 = lw + pad;
-                    const py1: f64 = lh + pad;
-                    var q0 = op0(1); q0.x1 = px0; q0.y1 = py0; out.append(alloc, q0) catch {};
-                    var q1 = op0(2); q1.x1 = px1; q1.y1 = py0; out.append(alloc, q1) catch {};
-                    var q2 = op0(2); q2.x1 = px1; q2.y1 = py1; out.append(alloc, q2) catch {};
-                    var q3 = op0(2); q3.x1 = px0; q3.y1 = py1; out.append(alloc, q3) catch {};
-                    out.append(alloc, op0(5)) catch {};
-                } else {
-                    out.appendSlice(alloc, boxOps.items) catch {};
-                }
-                var bpm = op0(6); bpm.a = 1; bpm.b = 0; bpm.c = 0; bpm.d = 1; bpm.e = @floatCast(lx); bpm.g = @floatCast(ly); out.append(alloc, bpm) catch {};
-                const isStroke = c.type_key == 24;
-                if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("LAYPAINT obj={d} lc={d} owner={d} color={x} t={d:.1},{d:.1} wh={d:.1},{d:.1}\n", .{ pi, lci, owningArtboard(r, lci), lcolor, lx, ly, lw, lh });
-                var bdr = op0(8); bdr.style = if (isStroke) @as(i64, 0) else @as(i64, 1); bdr.color = lcolor; bdr.thick = if (isStroke) lthick else 0; bdr.join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1); bdr.cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
-                if (std.posix.getenv("RIVE_TAG") != null) { bdr.x1 = @floatFromInt(@as(i64, 409)); bdr.y1 = @floatFromInt(@as(i64, @intCast(lci))); }
-                if (isStroke) { const dd = dashOf(r, pi); if (dd.len > 0) { bdr.dash = dd.len; bdr.dashOff = dd.off; } }
-                out.append(alloc, bdr) catch {};
-                out.append(alloc, op0(7)) catch {};
-                if (featherInner and lfill) out.append(alloc, op0(10)) catch {};
-            }
-        }
-    }
+    // Layout-proxy paints moved into the main drawable walk: a
+    // LayoutComponent's DrawableProxy injects into m_Drawables after
+    // its subtree and the list draws back-to-front, so the paints emit
+    // at proxyAt[si] inside the reverse loop below (emitLayoutPaintOps).
     // Embedded images (type 100): FileAssetContents bytes -> kind-11 op;
     // probe decodes via image.load.data + draws at the image rect.
     for (r.objects, 0..) |im, ii| {
@@ -8904,9 +8936,65 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // Draw order is REVERSE file order: ref builds m_Drawables in m_Objects
     // order then draws the linked list from lastDrawable back via prev
     // (artboard.cpp:844-896, drawDrawableRange) — first-authored paints top.
+    //
+    // Layout proxies: a LayoutComponent's DrawableProxy injects into
+    // m_Drawables AFTER its whole subtree (post-order — child proxies precede
+    // the parent's in the vector, so the parent's paints draw first = bottom
+    // fill). Drawn back-to-front, proxy(L)'s paints emit immediately before
+    // the subtree's highest-index drawable in this reverse walk. proxyTrig
+    // collects that trigger per layout; layouts sharing one fire
+    // parent-first (ascending lci).
+    var proxyAt = std.AutoHashMap(usize, std.ArrayList(usize)).empty;
+    defer {
+        var vit = proxyAt.valueIterator();
+        while (vit.next()) |v| v.deinit(alloc);
+        proxyAt.deinit();
+    }
+    {
+        var proxyTrig = std.AutoHashMap(usize, usize).empty;
+        defer proxyTrig.deinit();
+        for (r.objects, 0..) |d, di| {
+            switch (d.type_key) {
+                3, 134, 409, 513, 92, 451, 452, 571, 572, 100 => {},
+                else => continue,
+            }
+            var anc = d.parent_obj;
+            var hops: usize = 0;
+            while (anc >= 0 and hops < 64) : (hops += 1) {
+                const ai: usize = @intCast(anc);
+                if (ai >= r.objects.len) break;
+                const ao = &r.objects[ai];
+                if (ao.type_key == 409 and owningArtboard(r, ai) == abIdx) {
+                    proxyTrig.put(ai, di) catch {};
+                }
+                if (ao.type_key == 1) break;
+                anc = ao.parent_obj;
+            }
+        }
+        var tit = proxyTrig.iterator();
+        while (tit.next()) |e| {
+            var gop = proxyAt.getOrPut(e.value_ptr.*) catch continue;
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            gop.value_ptr.*.append(alloc, e.key_ptr.*) catch {};
+        }
+        var ait = proxyAt.valueIterator();
+        while (ait.next()) |l| {
+            const s = l.items;
+            var i: usize = 1;
+            while (i < s.len) : (i += 1) {
+                const v = s[i];
+                var j = i;
+                while (j > 0 and s[j - 1] > v) : (j -= 1) s[j] = s[j - 1];
+                s[j] = v;
+            }
+        }
+    }
     for (0..r.objects.len) |k| {
         const si = r.objects.len - 1 - k;
         const so = &r.objects[si];
+        if (proxyAt.get(si)) |lcis| {
+            for (lcis.items) |lci2| emitLayoutPaintOps(r, lci2, abIdx, frame, cf, alloc, out);
+        }
         // Merged object-order pass: ref's drawable list is m_Objects order,
         // type-agnostic (artboard.cpp) — shapes, texts AND nested mounts
         // interleave by index; a mount splices its whole subtree at its
