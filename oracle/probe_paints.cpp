@@ -119,47 +119,34 @@ static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int dep
 {
   const size_t objects = inst->count<Component>();
   printf("%*sARTBOARD objects=%zu tag=%s drawables=%zu\n", depth * 2, "", objects, tag.c_str(), inst->drawables().size());
-  // True draw list: every Drawable plus injected LayoutComponent proxies.
-  // For each proxy print the owner layout and its paints' shouldDraw/pickPath
-  // verdicts — the exact count of drawPaths the reference records per layout.
+  // True draw list IN DRAW ORDER: every Drawable plus injected proxies.
   for (auto* d : inst->drawables())
   {
-    if (d->isProxy())
+    if (!d->isProxy())
     {
-      auto* pd = d->as<DrawableProxy>()->proxyDrawing();
-      auto* lc = static_cast<LayoutComponent*>(pd); // layout proxies wrap LayoutComponent
-      const int lidx = inst->objectIndex(static_cast<Core*>(lc));
-      int ok = 0, tot = 0;
-      for (auto* p : lc->shapePaints())
-      {
-        tot++;
-        ShapePaintPath* pp = nullptr;
-        const bool sd = p->shouldDraw();
-        if (sd) pp = p->pickPath(lc);
-        if (sd && pp != nullptr) ok++;
-        const int pi = inst->objectIndex(static_cast<Core*>(p));
-        const auto* mut = p->paint();
-        const int mi = mut ? inst->objectIndex(static_cast<Core*>(const_cast<Component*>(mut))) : -1;
-        const char* mk = "none";
-        if (mut)
-        {
-          if (mut->is<SolidColor>()) mk = "solid";
-          else if (mut->is<LinearGradient>()) mk = "linear";
-          else if (mut->is<RadialGradient>()) mk = "radial";
-        }
-        printf("%*s  paint slot=%d type=%u mut=%s(%d) sd=%d path=%d\n", depth * 2, "", pi, (unsigned)p->coreType(), mk, mi, (int)sd, pp != nullptr);
-      }
-      // Ancestor chain type keys — names what blocks our 409-only descent.
-      std::string chain;
-      for (Component* a = lc->parent(); a != nullptr; a = a->parent())
-      {
-        char buf[16];
-        snprintf(buf, sizeof buf, "%u>" , (unsigned)a->coreType());
-        chain += buf;
-        if (a->is<Artboard>()) break;
-      }
-      printf("%*sLAYOUTPROXY idx=%d paints=%d draw=%d chain=%s\n", depth * 2, "", lidx, tot, ok, chain.c_str());
+      Core* c = static_cast<Core*>(d);
+      printf("%*sDLIST drawable type=%u idx=%d\n", depth * 2, "", (unsigned)d->coreType(), inst->objectIndex(c));
+      continue;
     }
+    auto* pd = d->as<DrawableProxy>()->proxyDrawing();
+    auto* lc = static_cast<LayoutComponent*>(pd); // layout proxies wrap LayoutComponent
+    const int lidx = inst->objectIndex(static_cast<Core*>(lc));
+    std::string cols;
+    for (auto* p : lc->shapePaints())
+    {
+      ShapePaintPath* pp = nullptr;
+      const bool sd = p->shouldDraw();
+      if (sd) pp = p->pickPath(lc);
+      if (!(sd && pp != nullptr)) continue;
+      char b[24];
+      const auto* mut = p->paint();
+      if (mut && mut->is<SolidColor>())
+        snprintf(b, sizeof b, "%08x,", (unsigned)static_cast<const SolidColor*>(mut)->colorValue());
+      else
+        snprintf(b, sizeof b, "grad/none,");
+      cols += b;
+    }
+    printf("%*sDLIST proxy layout=%d paints=%s\n", depth * 2, "", lidx, cols.c_str());
   }
   dumpObjects(nullptr, inst, tag, depth);
 }

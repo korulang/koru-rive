@@ -8525,8 +8525,8 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
         // child). 3 = fill the parent box, which is how a row background ends
         // up 200x50 instead of its base 178x55.
         for (r.objects) |st| {
-            if (st.type_key != 420) return;
-            if (st.parent_obj != @as(i64, @intCast(lci))) return;
+            if (st.type_key != 420) continue;
+            if (st.parent_obj != @as(i64, @intCast(lci))) continue;
             const wu = propU(st.props, 607, 0);
             const hu = propU(st.props, 608, 0);
             if (wu == 3 or hu == 3) {
@@ -8581,8 +8581,8 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             const ly = lwm[5];
             for (r.objects, 0..) |c, pi| {
                 const noLstroke = std.posix.getenv("RIVE_NO_LSTROKE") != null and c.type_key == 24;
-                if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) return;
-                if (c.parent_obj != @as(i64, @intCast(lci))) return;
+                if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) continue;
+                if (c.parent_obj != @as(i64, @intCast(lci))) continue;
                 // ShapePaint::shouldDraw() gates on isVisible() before the
                 // mutator — VerticalBars' idx=3 pair is authored invisible.
                 if (propByKey(c.props, 41)) |v| switch (v) {
@@ -8591,7 +8591,7 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                     else => {},
                 };
                 const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c.slot, 47, frame) else propF(c.props, 47, 1)) else 0;
-                if (c.type_key == 24 and lthick <= 0) return;
+                if (c.type_key == 24 and lthick <= 0) continue;
                 var lcolor: u32 = 0;
                 for (r.objects) |*g| {
                     if (g.parent_obj == @as(i64, @intCast(pi)) and g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
@@ -8608,7 +8608,7 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                     const la: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((lcolor >> 24) & 0xFF)) * lop))));
                     lcolor = (lcolor & 0x00FFFFFF) | (la << 24);
                 }
-                if (((lcolor >> 24) & 0xFF) == 0 and !hasGradChild) return;
+                if (((lcolor >> 24) & 0xFF) == 0 and !hasGradChild) continue;
                 // Rounded-rect when the component's style carries corner
                 // radii (Item obj85 TL=8). Radii clamp to half the smaller
                 // side; a zero corner degrades to a plain line.
@@ -8651,7 +8651,7 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                 var featherInner = false;
                 var featherStrength: f64 = 12;
                 for (r.objects) |*f| {
-                    if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) return;
+                    if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
                     featherStrength = propF(f.props, 749, 12);
                     if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                     break;
@@ -8944,14 +8944,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // the subtree's highest-index drawable in this reverse walk. proxyTrig
     // collects that trigger per layout; layouts sharing one fire
     // parent-first (ascending lci).
-    var proxyAt = std.AutoHashMap(usize, std.ArrayList(usize)).empty;
+    var proxyAt = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc);
     defer {
         var vit = proxyAt.valueIterator();
         while (vit.next()) |v| v.deinit(alloc);
         proxyAt.deinit();
     }
     {
-        var proxyTrig = std.AutoHashMap(usize, usize).empty;
+        var proxyTrig = std.AutoHashMap(usize, usize).init(alloc);
         defer proxyTrig.deinit();
         for (r.objects, 0..) |d, di| {
             switch (d.type_key) {
@@ -8973,7 +8973,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         }
         var tit = proxyTrig.iterator();
         while (tit.next()) |e| {
-            var gop = proxyAt.getOrPut(e.value_ptr.*) catch continue;
+            const gop = proxyAt.getOrPut(e.value_ptr.*) catch continue;
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             gop.value_ptr.*.append(alloc, e.key_ptr.*) catch {};
         }
