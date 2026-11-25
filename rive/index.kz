@@ -6356,6 +6356,23 @@ fn listRowSlot(r: *const Riv, loIdx: usize, itemArtIdx: usize, rowIdx: usize, ro
     return matMul(effectiveWorldRaw(r, loIdx), local);
 }
 
+// Text box for alignment: authored 285/286 when present; layout-managed
+// text fills its parent LayoutComponent's content rect on the missing axes.
+fn textBoxOf(r: *const Riv, textIdx: usize) struct { w: f64, h: f64 } {
+    const o = &r.objects[textIdx];
+    var w = propF(o.props, 285, 0);
+    var h = propF(o.props, 286, 0);
+    if (o.parent_obj >= 0 and
+        r.objects[@intCast(o.parent_obj)].type_key == 409 and
+        isLayoutPositioned(o.type_key))
+    {
+        const av = layoutAvailOf(r, @intCast(o.parent_obj));
+        if (w <= 0 and av.w > 0) w = av.w;
+        if (h <= 0 and av.h > 0) h = av.h;
+    }
+    return .{ .w = w, .h = h };
+}
+
 fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, advOut: *f64) bool {
     // A Text holds one or more TextValueRun children, each with its own style
     // and text; rive draws one path PER RUN. runOverride selects one run;
@@ -6505,8 +6522,9 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     const tobj = &r.objects[textIdx];
     const t_align = propU(tobj.props, 281, 0);
     const t_sizing = propU(tobj.props, 284, 0);
-    const t_box_w = propF(tobj.props, 285, 0);
-    const t_box_h = propF(tobj.props, 286, 0);
+    const tbox = textBoxOf(r, textIdx);
+    const t_box_w = tbox.w;
+    const t_box_h = tbox.h;
     const t_valign = propU(tobj.props, 685, 0);
     var pen: f64 = 0;
     var prevGid: ?u32 = null;
@@ -6894,6 +6912,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             else => 0,
         };
     }
+    // Per-run calls emit through emitTextDrawableOps, which centres the
+    // whole run group once — aligning each run by its own advance would
+    // stack the slack ('30'+'%' in a 40pt cell).
+    if (runOverride >= 0) xoff = 0;
     if (xoff != 0 or yoff != 0) {
         for (pts.items) |*p| {
             p.x += @floatCast(xoff);
@@ -8085,6 +8107,10 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             if (emitCsClip(r, wci, abIdx, frame, alloc, out)) clipStack.append(alloc, wci) catch {};
         }
         const w = effectiveWorld(r, ti, frame);
+        const ttobj = &r.objects[ti];
+        const tAlign = propU(ttobj.props, 281, 0);
+        const tSizing = propU(ttobj.props, 284, 0);
+        const ttb = textBoxOf(r, ti);
         // rive accumulates glyph paths per TextStylePaint and pushes one draw
         // command the first time that style gains a path (text.cpp:1039) —
         // consecutive TextValueRuns sharing styleId are ONE drawPath, not
@@ -8124,6 +8150,19 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                 xoff += radv;
             }
             if (!haveG) { gi = gj; continue; }
+            // Horizontal box alignment applies once to the concatenated run
+            // group (xoff accumulated every radv above); textDrawPath leaves
+            // per-run x slack at zero for exactly this.
+            if (tSizing != 0 and ttb.w > 0) {
+                const gax: f64 = switch (tAlign) {
+                    1, 4 => ttb.w - xoff,
+                    2 => (ttb.w - xoff) * 0.5,
+                    else => 0,
+                };
+                if (gax != 0) {
+                    for (gpts.items) |*p| p.x += @floatCast(gax);
+                }
+            }
             if (top < 1) {
                 const ta: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((gcolor >> 24) & 0xFF)) * @max(top, 0)))));
                 gcolor = (gcolor & 0x00FFFFFF) | (ta << 24);
