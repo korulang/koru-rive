@@ -9199,8 +9199,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // path before drawing the feathered inner path
             // (shape_paint.cpp:185-221) — clip op structure per paint.
             var featherInner = false;
+            var featherStrength: f64 = 12;
             for (r.objects) |*f| {
                 if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+                featherStrength = propF(f.props, 749, 12);
                 if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                 break;
             }
@@ -9223,18 +9225,55 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 var cp = op0(9); cp.eo = 0; out.append(alloc, cp) catch {};
                 out.append(alloc, op0(7)) catch {};
             }
+            // Inner feather's drawPath is the padded bounds rect plus the
+            // reversed source path (feather.cpp:91-101); our clip already
+            // restricts ink to the source, so the rect carries the same
+            // visible fill while matching ref's outset bbox.
+            var fverbs = std.ArrayList(u8).empty;
+            var fpts = std.ArrayList(V2).empty;
+            defer fverbs.deinit(alloc); defer fpts.deinit(alloc);
+            var drawVerbs: []const u8 = useVerbs;
+            var drawPts: []const V2 = usePts;
+            if (featherInner and !isStroke and usePts.len > 0) {
+                var minx: f32 = std.math.inf(f32);
+                var miny: f32 = std.math.inf(f32);
+                var maxx: f32 = -std.math.inf(f32);
+                var maxy: f32 = -std.math.inf(f32);
+                for (usePts) |p| {
+                    if (p.x < minx) minx = p.x;
+                    if (p.y < miny) miny = p.y;
+                    if (p.x > maxx) maxx = p.x;
+                    if (p.y > maxy) maxy = p.y;
+                }
+                const pad: f32 = @floatCast(featherStrength * 1.5);
+                const x0 = minx - pad;
+                const y0 = miny - pad;
+                const x1 = maxx + pad;
+                const y1 = maxy + pad;
+                fverbs.append(alloc, 0) catch {};
+                fpts.append(alloc, .{ .x = x0, .y = y0 }) catch {};
+                fverbs.append(alloc, 1) catch {};
+                fpts.append(alloc, .{ .x = x1, .y = y0 }) catch {};
+                fverbs.append(alloc, 1) catch {};
+                fpts.append(alloc, .{ .x = x1, .y = y1 }) catch {};
+                fverbs.append(alloc, 1) catch {};
+                fpts.append(alloc, .{ .x = x0, .y = y1 }) catch {};
+                fverbs.append(alloc, 5) catch {};
+                drawVerbs = fverbs.items;
+                drawPts = fpts.items;
+            }
             out.append(alloc, op0(0)) catch {};
             var vp: usize = 0;
-            for (useVerbs) |v| {
+            for (drawVerbs) |v| {
                 const np: usize = if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0;
-                if (vp + np > usePts.len) {
-                    std.debug.print("collectArtboardOps: PATH TRUNCATED verb={d} vp={d} np={d} pts={d}\n", .{ v, vp, np, usePts.len });
+                if (vp + np > drawPts.len) {
+                    std.debug.print("collectArtboardOps: PATH TRUNCATED verb={d} vp={d} np={d} pts={d}\n", .{ v, vp, np, drawPts.len });
                     break;
                 }
                 var o = op0(if (v == 0) 1 else if (v == 1) 2 else if (v == 2 or v == 3) 3 else if (v == 4) 4 else 5);
-                if (v == 0 or v == 1) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; }
-                if (v == 2 or v == 3) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; o.x2 = usePts[vp + 1].x; o.y2 = usePts[vp + 1].y; }
-                if (v == 4) { o.x1 = usePts[vp].x; o.y1 = usePts[vp].y; o.x2 = usePts[vp + 1].x; o.y2 = usePts[vp + 1].y; o.x3 = usePts[vp + 2].x; o.y3 = usePts[vp + 2].y; }
+                if (v == 0 or v == 1) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; }
+                if (v == 2 or v == 3) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; o.x2 = drawPts[vp + 1].x; o.y2 = drawPts[vp + 1].y; }
+                if (v == 4) { o.x1 = drawPts[vp].x; o.y1 = drawPts[vp].y; o.x2 = drawPts[vp + 1].x; o.y2 = drawPts[vp + 1].y; o.x3 = drawPts[vp + 2].x; o.y3 = drawPts[vp + 2].y; }
                 out.append(alloc, o) catch {};
                 vp += np;
             }
