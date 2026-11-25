@@ -18,6 +18,9 @@
 #include "rive/nested_artboard.hpp"
 #include "rive/shapes/shape.hpp"
 #include "rive/shapes/paint/shape_paint.hpp"
+#include "rive/shapes/paint/solid_color.hpp"
+#include "rive/shapes/paint/linear_gradient.hpp"
+#include "rive/shapes/paint/radial_gradient.hpp"
 #include "rive/shapes/shape_paint_container.hpp"
 #include "rive/text/text.hpp"
 #include "rive/text/text_value_run.hpp"
@@ -131,9 +134,20 @@ static void dumpInstance(ArtboardInstance* inst, const std::string& tag, int dep
       {
         tot++;
         ShapePaintPath* pp = nullptr;
-        bool sd = p->shouldDraw();
+        const bool sd = p->shouldDraw();
         if (sd) pp = p->pickPath(lc);
         if (sd && pp != nullptr) ok++;
+        const int pi = inst->objectIndex(static_cast<Core*>(p));
+        const auto* mut = p->paint();
+        const int mi = mut ? inst->objectIndex(static_cast<Core*>(const_cast<Component*>(mut))) : -1;
+        const char* mk = "none";
+        if (mut)
+        {
+          if (mut->is<SolidColor>()) mk = "solid";
+          else if (mut->is<LinearGradient>()) mk = "linear";
+          else if (mut->is<RadialGradient>()) mk = "radial";
+        }
+        printf("%*s  paint slot=%d type=%u mut=%s(%d) sd=%d path=%d\n", depth * 2, "", pi, (unsigned)p->coreType(), mk, mi, (int)sd, pp != nullptr);
       }
       // Ancestor chain type keys — names what blocks our 409-only descent.
       std::string chain;
