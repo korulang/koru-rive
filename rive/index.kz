@@ -2165,13 +2165,21 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         break;
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
-                    // Keyframed VM value: Timeline-1 animates
-                    // ViewModelInstanceNumber.propertyValue(575) — the
-                    // bound size grows over frames (ParentArtboard).
-                    if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
+                    if (std.posix.getenv("RIVE_TRACE_BSP") != null) std.debug.print("  bsp match obj={d} type={d} pobj={d} slot={d} pk554={d}\n", .{ j, vo.type_key, vo.parent_obj, vo.slot, propU(vo.props, 554, -1) });
+                    // Keyframed VM value: the value-type's propertyValue key
+                    // (442 Number=575, 449 Boolean=593, 433 String=561,
+                    // 432 Enum=560, 426 Color=555) — Timeline-1 animates
+                    // ViewModelInstanceNumber.propertyValue (ParentArtboard);
+                    // csv2's host Timeline-1 animates the mounted VMI's
+                    // 'state' BOOLEAN via prop 593, flipping the SM condition.
+                    const vk: u16 = switch (vo.type_key) {
+                        442 => 575, 433 => 561, 449 => 593, 432 => 560, 426 => 555, 565, 566 => 814,
+                        else => 575,
+                    };
+                    if (frame >= 0 and hasKeyframedScoped(r, vo.slot, vk, owningArtboard(r, j), frame)) {
                         // owner already verified against the value's own
                         // artboard SM — eval ignores ambient g_activeAnim
-                        return keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
+                        return keyframedValueT(r, vo.slot, vk, @as(f32, @floatFromInt(frame)), true);
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
                     return switch (scalar) {
@@ -2257,6 +2265,23 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         if (vo.type_key == 446 or vo.type_key == 447) continue;
                         break;
                     }
+                    // Same instance-boundary as boundStaticProp — plus the
+                    // file-level sibling rule: a standalone artboard's VMI
+                    // keeps its values parentless (cl2 Item's obj9/10 hang
+                    // off instance-0 at parent_obj=-1), so they belong to it
+                    // only when the instance itself is file-level. The
+                    // parentless pool admits only Boolean values: cl2's
+                    // 'state' bind resolves instance-0's 449, while vbc's
+                    // Number/AssetImage conditions bind props that keep
+                    // their parent_obj chain (num_condition=-5 must NOT
+                    // resolve here — gold parks the SM, ff747474). Skip
+                    // (not break) non-bool parentless siblings — obj9's
+                    // 566 precedes obj10's 449 in the same pool.
+                    if (vo.parent_obj != @as(i64, @intCast(ii))) {
+                        if (vo.parent_obj == -1 and r.objects[ii].parent_obj == -1) {
+                            if (vo.type_key != 449) continue;
+                        } else break;
+                    }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     // Value objects must belong to the resolved instance's
                     // scope (parented to the instance or its mount carrier) —
@@ -2267,8 +2292,12 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                     // instead (keyboard_listener: values parent to the
                     // artboard, not the instance).
                     if (!vmValueInScope(r, j, ii, instOrd, abIdx)) continue;
-                    if (frame >= 0 and hasKeyframedScoped(r, vo.slot, 575, owningArtboard(r, j), frame)) {
-                        const kv = keyframedValueT(r, vo.slot, 575, @as(f32, @floatFromInt(frame)), true);
+                    const vk: u16 = switch (vo.type_key) {
+                        442 => 575, 433 => 561, 449 => 593, 432 => 560, 426 => 555, 565, 566 => 814,
+                        else => 575,
+                    };
+                    if (frame >= 0 and hasKeyframedScoped(r, vo.slot, vk, owningArtboard(r, j), frame)) {
+                        const kv = keyframedValueT(r, vo.slot, vk, @as(f32, @floatFromInt(frame)), true);
                         if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
                         return .{ .num = @floatCast(kv) };
                     }
@@ -3512,7 +3541,42 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 while (ci < end) : (ci += 1) {
                     const co = &r.objects[ci];
                     if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
-                    if (isSmBindableType(co.type_key) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+                    if ((co.type_key == 473 or co.type_key == 472) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+                        // 473 BindableProperty / 472 BindablePropertyBoolean
+                        // — either kind may head the left operand's cluster.
+                        const pk = propU(r.objects[ci + 1].props, 586, 0);
+                        if (smCondVmScalar(r, ci, @intCast(pk), frame, abIdx)) |vs| {
+                            left = switch (vs) {
+                                .num => |x| .{ .num = x },
+                                .boolean => |b| .{ .boolean = b },
+                                .enumv => |v| .{ .enumv = @intCast(v) },
+                                .str => |b| .{ .str = b },
+                                .color => |c| .{ .color = c },
+                                .symbol => null,
+                            };
+                        }
+                        bindIdx = ci;
+                        bindPk = @intCast(pk);
+                    } else if (co.type_key == 484) {
+                        right = .{ .num = propF(co.props, 652, 0) };
+                        continue;
+                    } else if (co.type_key == 481) {
+                        // 481 TransitionValueBooleanComparator — constant is
+                        // in prop 647, stored as boolean/uint not dbl; an
+                        // absent value means "compare to false" (cl2 Item's
+                        // 'state == false' -> Timeline-2 transition carries
+                        // a 481 with no k647 at all).
+                        right = .{ .boolean = false };
+                        if (propByKey(co.props, 647)) |bv| {
+                            right = .{ .boolean = switch (bv) {
+                                .boolean => |b| b,
+                                .uint => |u| u != 0,
+                                .dbl => |x| x != 0,
+                                else => false,
+                            } };
+                        }
+                        continue;
+                    } else if (isSmBindableType(co.type_key) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
                         bindIdx = ci;
                         bindPk = propU(r.objects[ci + 1].props, 586, 0);
                         continue;
@@ -3539,7 +3603,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             // VM-condition cluster objects (447/473/479/484) not consumed by
             // a 482 eval above still fail closed — a stray cluster means the
             // condition couldn't be evaluated at all.
-            if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484 or so.type_key == 667 or so.type_key == 483 or so.type_key == 485 or so.type_key == 486 or so.type_key == 481 or so.type_key == 505 or so.type_key == 593 or so.type_key == 496 or so.type_key == 601 or so.type_key == 602 or so.type_key == 630)) {
+            if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 472 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484 or so.type_key == 667 or so.type_key == 483 or so.type_key == 485 or so.type_key == 486 or so.type_key == 481 or so.type_key == 505 or so.type_key == 593 or so.type_key == 496 or so.type_key == 601 or so.type_key == 602 or so.type_key == 630)) {
                 curOk = false;
             }
         }
@@ -3562,6 +3626,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         var winDur: i64 = 0;
         var winTrig: i64 = -1;
         var winBT: f32 = 1;
+        var winFrom: i64 = -1;
         var haveWin = false;
         // Pass 1: EntryState-owned transitions claim each layer's opening
         // state — ref fires only the current state's outgoing set and a
@@ -3624,16 +3689,28 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             winTi = ti;
             winDur = t.dur;
             winTrig = t.trigFrame;
-            winBT = bt;
+            winFrom = t.from;
             haveWin = true;
         }
-        // crossfade applies to the topmost layer's winner only; winBT is
-        // the persistent fire-frame blend fraction (0 at fire -> prior
-        // state, 1 once settled).
-        if (haveWin and winBT < 1) {
-            blendT = winBT;
-            for (stateIsAnim.items, 0..) |isA, fi2| {
-                if (isA and fi2 != winTi) { blendFromAnim = artboardAnimAt(r, abIdx, stateAnimId.items[fi2]); break; }
+        // crossfade applies to the topmost layer's winner only. A
+        // VM-condition transition has no trigger frame — it won at
+        // entry, so the blend sweeps from frame 0 (cl2 Item's
+        // 'state==false' -> Timeline-1 dur=300ms: static cccccc lerps
+        // to keyframed black over ~9 frames, exactly gold's ramp).
+        if (haveWin and winDur > 0) {
+            const trigBase = if (winTrig >= 0) winTrig else 0;
+            const elapsedMs = @as(f32, @floatFromInt(frame - trigBase)) * (1000.0 / 30.0);
+            blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(winDur)), 0), 1);
+            // Blend source: the transition's FROM state. An anim source
+            // blends anim->anim; AnyState/Entry/non-anim sources blend
+            // from the property's static value (from=-2 sentinel — -1
+            // alone can't distinguish "blend from static" from "no
+            // blend at all"). cl2 Item's transition is AnyState-owned —
+            // its 'state==false' entry blend sweeps from static cccccc.
+            if (winFrom >= 0 and winFrom < @as(i64, @intCast(stateIsAnim.items.len)) and stateIsAnim.items[@intCast(winFrom)]) {
+                blendFromAnim = artboardAnimAt(r, abIdx, stateAnimId.items[@intCast(winFrom)]);
+            } else {
+                blendFromAnim = -2;
             }
         } else if (haveWin) {
             blendT = 1;
@@ -3988,8 +4065,17 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
                 if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
             }
             const bval = boundKfValue(r, oi);
-            if (propByKey(o.props, 70) == null and bval == null) continue;
+            const bv181 = propByKey(o.props, 181);
+            if (propByKey(o.props, 70) == null and bv181 == null and bval == null) continue;
             var val = if (propByKey(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
+            // KeyFrameBool carries its constant in prop 181 (boolean/uint)
+            // — mounted SM 'state' flips keyframe through it.
+            if (bv181) |bv2| val = switch (bv2) {
+                .boolean => |bb| if (bb) @as(f64, 1.0) else 0.0,
+                .uint => |u| @floatFromInt(u),
+                .dbl => |x| x,
+                else => 0,
+            };
             if (bval) |bv| val = bv;
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
@@ -4256,6 +4342,13 @@ fn lerpColor(c0: u32, c1: u32, t: f32) u32 {
 
 fn propColorAnim(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
     if (frame >= 0 and hasKeyframed(r, v.slot, key)) {
+        // Blend-from-static sentinel (-2): the SM transitioned from a
+        // non-anim source (Entry/AnyState) — sweep the serialized value
+        // to the keyframed target over the transition duration. t=0
+        // emits the static value (cl2 Item fr0 fill stays cccccc).
+        if (g_blendFrom == -2 and g_blendT >= 0 and g_blendT < 1) {
+            return lerpColor(propColor(v.props, key), keyframedColor(r, v.slot, key, frame), g_blendT);
+        }
         if (g_blendT > 0 and g_blendT < 1 and g_blendFrom >= 0) {
             const save = g_activeAnim;
             g_activeAnim = g_blendFrom;
