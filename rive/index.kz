@@ -3054,6 +3054,41 @@ fn smFireMap() *std.AutoHashMap(u64, i64) {
 fn smFireKey(abIdx: usize, smi: usize, tid: i64) u64 {
     return (@as(u64, @intCast(abIdx)) << 42) | (@as(u64, @intCast(smi)) << 21) | @as(u64, @intCast(tid));
 }
+// Per-transition VM-comparator (482) condition edge state. ref fires these
+// transitions only on a false->true edge of the bound value — a condition
+// already satisfied at SM init holds EntryState until the value CHANGES
+// (car_widgets COMPASS heading: static 0 must not fire EntryState->N).
+// States: 0 unseen, 1 false, 2 true-baseline (satisfied at init, never
+// edged -> stays EntryState), 3 true-fired (edged once -> persists while
+// the condition holds).
+var g_smVmPrev: std.AutoHashMap(u64, i8) = undefined;
+var g_smVmPrevReady = false;
+fn smVmPrevMap() *std.AutoHashMap(u64, i8) {
+    if (!g_smVmPrevReady) {
+        g_smVmPrev = std.AutoHashMap(u64, i8).init(std.heap.page_allocator);
+        g_smVmPrevReady = true;
+    }
+    return &g_smVmPrev;
+}
+// Advance the edge state for a VM-comparator transition and report whether
+// it may fire this frame. `pass` = the transition's full condition result.
+fn smVmEdgeStep(abIdx: usize, smi: usize, tid: i64, pass: bool) bool {
+    const m = smVmPrevMap();
+    const k = smFireKey(abIdx, smi, tid);
+    const st = m.get(k) orelse 0;
+    var nst: i8 = st;
+    var fire = false;
+    if (pass) {
+        if (st == 1) { nst = 3; fire = true; }       // false -> true edge
+        else if (st == 3) { nst = 3; fire = true; }  // fired, still holding
+        else if (st == 0) { nst = 2; }               // init-true baseline
+        else { nst = 2; }                            // baseline stays
+    } else {
+        nst = 1;                                     // condition left/failed
+    }
+    m.put(k, nst) catch {};
+    return fire;
+}
 // blendT for a duration-blended transition: trigFrame>=0 is a real
 // input-event frame; -2 is state-gated -> fire map (records first pass).
 // Returns null when the transition isn't blend-gated.
@@ -3423,7 +3458,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // stream (LayerStateImporter::addTransition) — `from` is that
         // state's index; only a state's own transitions may fire while
         // it is current, and the layer opens on EntryState's.
-        const Trans = struct { to: i64, base: usize, from: i64, ok: bool, dur: i64, trigFrame: i64, id: i64 };
+        const Trans = struct { to: i64, base: usize, from: i64, ok: bool, dur: i64, trigFrame: i64, id: i64, vmBlk: bool };
         var trans = std.ArrayList(Trans).empty;
         defer trans.deinit(std.heap.page_allocator);
         var curTo: i64 = -1;
@@ -3432,6 +3467,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         var curId: i64 = -1;
         var curFrom: i64 = -1;
         var curOk = true;
+        var curHasVm = false;
         var haveTrans = false;
         var condEnd: usize = 0;
         // EntryState global index per layer base — the layer's opening
@@ -3478,13 +3514,17 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 continue;
             }
             if (so.type_key == 65) {
-                if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig, .id = curId }) catch {};
+                if (haveTrans) {
+                    const vfire = if (curHasVm) smVmEdgeStep(abIdx, smi, curId, curOk) else true;
+                    trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig, .id = curId, .vmBlk = curHasVm and curOk and !vfire }) catch {};
+                }
                 curTo = propU(so.props, 151, -1);
                 curDur = propU(so.props, 158, 0);
                 curTrig = -1;
                 curId = @intCast(si);
                 curFrom = if (stateAnimId.items.len > 0) @as(i64, @intCast(stateAnimId.items.len - 1)) else -1;
                 curOk = true;
+                curHasVm = false;
                 haveTrans = true;
                 condZone = true;
                 transBase = curLayerBase;
@@ -3539,6 +3579,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
             // Cluster children are marked consumed via condEnd so the
             // stray-type fail-close below doesn't double-count them.
             if (so.type_key == 482 and haveTrans) {
+                curHasVm = true;
                 const op = propU(so.props, 650, 0);
                 var left: ?SmCondVal = null;
                 var right: ?SmCondVal = null;
@@ -3614,8 +3655,11 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 curOk = false;
             }
         }
-        if (haveTrans) trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig, .id = curId }) catch {};
-        if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans smi={d} ab={d} base={d} from={d} to={d} ok={} stAnim={}\n", .{ smi, abIdx, t.base, t.from, t.to, t.ok, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
+        if (haveTrans) {
+            const vfire = if (curHasVm) smVmEdgeStep(abIdx, smi, curId, curOk) else true;
+            trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .ok = curOk, .dur = curDur, .trigFrame = curTrig, .id = curId, .vmBlk = curHasVm and curOk and !vfire }) catch {};
+        }
+        if (std.posix.getenv("RIVE_TRACE_TRANS") != null) for (trans.items) |t| std.debug.print("trans smi={d} ab={d} base={d} from={d} to={d} ok={} vmBlk={} stAnim={}\n", .{ smi, abIdx, t.base, t.from, t.to, t.ok, t.vmBlk, if (t.to >= 0 and t.to < @as(i64, @intCast(stateIsAnim.items.len))) stateIsAnim.items[@intCast(t.to)] else false });
         // resolve per layer: each StateMachineLayer is an independent state
         // graph — the first passing transition in each layer selects that
         // layer's AnimationState, and EVERY layer's animation plays
@@ -3641,7 +3685,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // not preempt it (smi=10021: entry->'Idle' op18=0 beats state
         // 10024's transition to 'In').
         for (trans.items) |t| {
-            if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
+            if (!t.ok or t.vmBlk or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
             var eidx: i64 = -1;
             for (entryIdxs.items) |e| {
                 if (e.base == t.base) { eidx = e.idx; break; }
@@ -3674,7 +3718,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // Pass 2: layers with no passing entry transition fall back to the
         // first passing transition in stream order (steady-state heuristic).
         for (trans.items) |t| {
-            if (!t.ok or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
+            if (!t.ok or t.vmBlk or t.to < 0 or t.base + @as(usize, @intCast(t.to)) >= stateIsAnim.items.len) continue;
             var seen = false;
             for (resolvedBases.items) |b| {
                 if (b == t.base) { seen = true; break; }
@@ -3873,6 +3917,11 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
         if (g_kfScopeAb >= 0) {
             const kfOwn0 = animOwnerOf(r, @intCast(tr.hdr));
             if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
+        }
+        if (std.posix.getenv("RIVE_TRACE_KF63") != null and objSlot == 63 and propKey == 14) {
+            std.debug.print("KF63 slot=63 key=14 kf={d} hdr={d} owner={d} actAnim={d} actAnims=[", .{ tr.kf, tr.hdr, animOwnerOf(r, @intCast(tr.hdr)), g_activeAnim });
+            for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+            std.debug.print("] scopeAb={d}\n", .{g_kfScopeAb});
         }
         const ko = &r.objects[@intCast(tr.kf)];
         if (propByKey(ko.props, 70) == null and boundKfValue(r, @intCast(tr.kf)) == null) continue;
@@ -10337,7 +10386,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         var bpm = op0(6); bpm.a = 1; bpm.d = 1; out.append(alloc, bpm) catch {};
         if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("ARTPAINT obj={d} color={x}\n", .{ pi, color });
         var bdr = op0(8); bdr.slot = c.slot; bdr.style = if (c.type_key == 24) @as(i64, 0) else @as(i64, 1); bdr.color = color; bdr.join = -1; bdr.cap = -1;
-        if (std.posix.getenv("RIVE_TAG") != null) { bdr.x1 = @floatFromInt(@as(i64, 1)); bdr.y1 = @floatFromInt(@as(i64, @intCast(abIdx))); }
+        if (std.posix.getenv("RIVE_TAG") != null) { bdr.x1 = @floatFromInt(c.type_key); bdr.y1 = @floatFromInt(@as(i64, @intCast(pi))); }
         out.append(alloc, bdr) catch {};
         out.append(alloc, op0(7)) catch {};
     }
@@ -10437,7 +10486,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (fgrad) fcolor = 0x00000000;
                 if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("FLD obj={d} color={x}\n", .{ fi, fcolor });
                 var fd = op0(8); fd.slot = fpb.slot; fd.style = if (fis) @as(i64, 0) else @as(i64, 1); fd.color = fcolor; fd.thick = if (fis) propF(fpb.props, 47, 1) else 0; fd.join = if (fis) @as(i64, @intCast(propU(fpb.props, 49, 0))) else @as(i64, -1); fd.cap = if (fis) @as(i64, @intCast(propU(fpb.props, 48, 0))) else @as(i64, -1); fd.eo = 0;
-                if (std.posix.getenv("RIVE_TAG") != null) { fd.x1 = @floatFromInt(@as(i64, 513)); fd.y1 = @floatFromInt(@as(i64, @intCast(fi))); }
+                if (std.posix.getenv("RIVE_TAG") != null) { fd.x1 = @floatFromInt(@as(i64, 513)); fd.y1 = @floatFromInt(@as(i64, @intCast(fi))); fd.x2 = @floatFromInt(fpb.type_key); fd.y2 = @floatFromInt(@as(i64, @intCast(fpi))); }
                 out.append(alloc, fd) catch {};
                 out.append(alloc, op0(7)) catch {};
             }
@@ -10565,6 +10614,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var t6 = op0(6); t6.a = cw[0]; t6.b = cw[1]; t6.c = cw[2]; t6.d = cw[3]; t6.e = cw[4]; t6.g = cw[5];
             out.append(alloc, t6) catch {};
             var d8 = op0(8); d8.slot = so.slot; d8.style = 1; d8.color = col;
+            if (std.posix.getenv("RIVE_TAG") != null) { d8.x1 = @floatFromInt(so.type_key); d8.y1 = @floatFromInt(@as(i64, @intCast(si))); }
             out.append(alloc, d8) catch {};
             out.append(alloc, op0(7)) catch {};
             continue;
