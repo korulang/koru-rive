@@ -405,11 +405,15 @@ def ours_digest(path, ab, frame, koruc, root, timeout):
             if kind in (1, 2):
                 pt(line, "x1", "y1")
             elif kind == 3:
-                pt(line, "x1", "y1")
+                # Endpoint only: ref_digest keeps parts[-2],parts[-1] per V
+                # line, which for a 4-coord quad is the endpoint (x2,y2) —
+                # the control point is dropped. Match that or our bbox
+                # includes overshooting control points golden never records.
                 pt(line, "x2", "y2")
             elif kind == 4:
-                pt(line, "x1", "y1")
-                pt(line, "x2", "y2")
+                # Cubic: ref keeps only the endpoint (x3,y3); both control
+                # points are dropped. Endpoint-only keeps the two streams'
+                # bboxes comparable (component_stateful_vm_instance -11.33).
                 pt(line, "x3", "y3")
             continue
         if kind == 0:
