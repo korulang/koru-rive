@@ -1111,15 +1111,44 @@ state/transform divergences, separate bugs.
 - viewModel-existence gate VERIFIED NOT the divergence: viewModelId is an INDEX into m_ViewModels (File::viewModel(size_t)->m_ViewModels[i], file.cpp:2754); file has exactly 2 ViewModel(435) objs (obj5,obj14) so viewModel(1)=obj14 EXISTS -> converter creates 7 items (data_converter_number_to_list.cpp:20-46 gate passes).
 - Open question for strong-model: golden renders ZERO child rows despite findArtboard semantically resolving child. Candidates: (a) row items' viewModelInstance->viewModelId() resolves differently than our fabricated row.vmId=1 (default-instance id space); (b) rows mount child but child draws nothing under a default/empty VM instance (VM-scope binding of row content); (c) virtualization/recursion suppress. Same VM-instance-scope family as parked rung4.
 
-## RASTERIZER LIMIT — clip-mask path atlas caps at 4096px (2026-11-27, pixel-oracle run)
+## IK SOLVER + CONSTRAINTS + SKIN-DEFORM — landed scope (2026-11-27, wt/tlcolor)
 
-hunter_x_demo Main Menu (artboard idx=26) cannot rasterize through
-libs/canvas offscreen: `metal: draw.clip.push.path mask doesn't fit
-the path atlas` panic on frame 0. The clip-mask shelf in
-oshun/canvas/index.macos.kz doubles atlas_initial=2048 up to hard
-atlas_max=4096 then refuses — Main Menu's clip geometry exceeds it.
-REAL product gap, not a harness artifact: any scene with large/complex
-clip paths is unrenderable. Sub-artboards of the same file render fine
-('Artboard' idx=124 -> 0.618% pixel match vs reference after
-Fit.Contain normalization). Fix direction: raise atlas_max, spill to
-a second atlas, or clip-mask LOD — canvas owner's call.
+IKConstraint(81) implemented per design-ik-solver.md stateless adaptation:
+g_ikSols solved-rotation stash read by localMatA; chain build (tip +
+parentBoneCount ancestors); solve1 aim + solve2 law-of-cosines
+(invertDirection, angleCorrection); pairwise >2; angular strength blend.
+Decisive fix: Bone::x()=parent.length(), y()=0 (bone.cpp:28-30) in both
+localMatA paths — was collapsing every FK chain to parent origin.
+
+Also landed: RotationConstraint(89) + DistanceConstraint(82) in
+constrainedWorld (7026412); skin-deform routing — collectShapeContours +
+emitOps PointsPath branches now call pathSkin/deformSkinnedVert with
+invPathWorld pullback, plus Weight(45) straight-vert weights (7676e45);
+IK solved in bone-depth order shallow->deep matching cpp parent->child
+updateWorldTransform (7eb8f80).
+
+IK family: two_bone_ik exact, ik_over_distance/rotation/stacked 30/30,
+complex_ik_dependency 0/30->30/30. FIVE of seven green.
+
+## THE ARCHITECTURAL ITEM — dependency-ordered advance-pass vs stateless eval
+
+THIRD convergence tonight on the same truth: rive-cpp is a
+dependency-ordered advance-pass machine; we are a stateless per-frame
+evaluator patching around it. Evidence:
+
+1. host-context mount opacity — nested mounts resolved opacity in the
+   wrong scope; needed owner-context evaluation (earlier session).
+2. write-once VM values — VM-instance values must resolve ONCE in the
+   owner apply-pass and be stashed for consumers (3cc5d41); re-evaluating
+   per-consumer used the wrong clock.
+3. constraint interleaving — IK + Translation(87)/Scale(88)/Rotation(89)
+   must evaluate interleaved in topological order during world update;
+   solving all IK upfront then applying others lazily reads pre-constraint
+   worlds and can't feed back (zombie_skins + ik_anim_test residual).
+
+The topo-ordered constraint-eval refactor (integrate IK into dependency-
+sorted world composition, not upfront g_ikSols) is a PLANNED SESSION,
+explicitly ruled out-of-lane tonight. Parked: zombie_skins, ik_anim_test
+produce rotated transforms but wrong angles — need exact cpp constraint
+ordering. Same family as the parked VM-instance-scope questions (rung4,
+rung7 LEG2).
