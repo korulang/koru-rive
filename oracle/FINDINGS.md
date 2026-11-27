@@ -906,3 +906,39 @@ tracks are probably red herrings for color (opacity/transform).
   zero boundStaticProp hits, fully static output — offsets are purely
   text-layout, not binds/keyframes/order.
 - Fixture status: honest text-rendering residual; joins t47's class.
+
+## component_stateful_vm_instance — cross-scope VM-keyframe timebase (PARKED, mechanism isolated)
+
+Rung-4 bbox divergence (drawable2 ref (-10,-50,10,50) vs ours
+(-11.33,-51,11.33,51)) decomposed into TWO layers:
+
+1. HARNESS artifact — FIXED (b83de7c). authored_parity.ours_digest kept
+   all cubic/quad control points; ref_digest keeps only the per-V-line
+   endpoint. ours_digest now extracts endpoints only (k=3->x2y2, k=4->x3y3).
+
+2. REAL renderer residual — MECHANISM ISOLATED, fix parked for design
+   ruling. The divergent drawable is MyComponent's Ellipse (obj44),
+   width/height VM-bound (DataBind keys 20/21) to ViewModelInstanceNumber
+   obj25 whose propertyValue is KEYFRAMED (Timeline-1 animates VM numbers;
+   golden animates width 20->36 across frames). boundStaticProp resolves
+   the bind correctly (width->propId1->obj25=20 static) and routes through
+   keyframedValueT(ignoreOwner=true) which skips the per-layer timebase
+   override -> teff=g_nestedTicks=1.00 (host) instead of the animation's
+   local tick 0.0 -> w=22.667 vs golden 20. mount1's static ellipse correct.
+
+   First fix attempt (owner-resolved eo for ignoreOwner) did NOT resolve:
+   the VM value's keyframe track is owned by obj30 LinearAnimation =
+   PARENTARTBOARD's animation (keyframes obj31-34), NOT the nested active
+   anim obj52. During mount2 expansion g_activeAnims=[52] so the parent
+   owner isn't in the active set -> no tick match. index.kz reverted.
+
+   OPEN DESIGN QUESTIONS (verbatim, for the design-leg queue — composes
+   with advance-model evidence for a future strong-model session):
+   (a) should the VM value eval on parent-anim local time or host frame?
+   (b) does golden apply parent-timeline keyframes to VM values consumed
+       by nested mounts?
+   (c) is g_nestedTicks even the right clock for a parent-owned track?
+
+   This is the second deep VM-semantics question; the cross-scope
+   timebase pairing (parent-timeline keyframe -> nested-mount consumption)
+   is the unresolved core.
