@@ -1110,3 +1110,16 @@ state/transform divergences, separate bugs.
 - Residual: 7 synthetic NumberToList rows still resolve child(43) — row.vmId=1 matches child.583=1 legitimately (Artboard::viewModelId()=static 583, artboard_base.hpp:75).
 - viewModel-existence gate VERIFIED NOT the divergence: viewModelId is an INDEX into m_ViewModels (File::viewModel(size_t)->m_ViewModels[i], file.cpp:2754); file has exactly 2 ViewModel(435) objs (obj5,obj14) so viewModel(1)=obj14 EXISTS -> converter creates 7 items (data_converter_number_to_list.cpp:20-46 gate passes).
 - Open question for strong-model: golden renders ZERO child rows despite findArtboard semantically resolving child. Candidates: (a) row items' viewModelInstance->viewModelId() resolves differently than our fabricated row.vmId=1 (default-instance id space); (b) rows mount child but child draws nothing under a default/empty VM instance (VM-scope binding of row content); (c) virtualization/recursion suppress. Same VM-instance-scope family as parked rung4.
+
+## RASTERIZER LIMIT — clip-mask path atlas caps at 4096px (2026-11-27, pixel-oracle run)
+
+hunter_x_demo Main Menu (artboard idx=26) cannot rasterize through
+libs/canvas offscreen: `metal: draw.clip.push.path mask doesn't fit
+the path atlas` panic on frame 0. The clip-mask shelf in
+oshun/canvas/index.macos.kz doubles atlas_initial=2048 up to hard
+atlas_max=4096 then refuses — Main Menu's clip geometry exceeds it.
+REAL product gap, not a harness artifact: any scene with large/complex
+clip paths is unrenderable. Sub-artboards of the same file render fine
+('Artboard' idx=124 -> 0.618% pixel match vs reference after
+Fit.Contain normalization). Fix direction: raise atlas_max, spill to
+a second atlas, or clip-mask LOD — canvas owner's call.
