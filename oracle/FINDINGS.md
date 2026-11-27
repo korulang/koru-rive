@@ -1027,3 +1027,31 @@ but are culled (viewport/clip) — though dump records drawPath regardless;
 (d) the NumberToList row instances resolve to instances whose artboard
 isn't child. Composes with rung4's cross-scope VM-binding question —
 both are VM-instance-scope semantics. Index.kz reverted (trace only).
+
+## FINDING — event/SM-bound colors resolve to gray (22-fixture cluster, 2026-11-27)
+
+Corpus re-baseline (corpus_ops regenerated under current renderer,
+2026-11-27) exposed a real divergence cluster the stale baseline hid:
+22 fixtures dropped tier1 stream-equal 30/30 -> 0/30 vs goldens.
+
+Canonical repro: click_event. Golden frame-0 palette:
+cc1dbf00+ccbf0000+ccffffff+ff313131 (10 drawPaths). Pre-rebaseline ops
+matched (cc1dbf00 present). Current ops emit cc747474 GRAY in place of
+the bound colors — every frame, every artboard. Verified NOT harness:
+oracle/dump injects no inputs (advance/advanceAndApply only) and
+tier1_compare ignores the new slot= suffix via named-field regexes.
+
+Cluster (all 30/30 -> 0/30): click_event, component_list_grouped,
+event_trigger_event, focus_test, focusable_element, follow_path_shapes,
+follow_path_solos, frozen_pose, frozen_pose_rows, list_to_path,
+multitouch, pause_nested_artboard,
+pointer_events_nested_artboards_in_solos, pointer_exit, quantize_test,
+reset_phase, script_artboard_opacity_test, script_artboard_origin_test,
+scripted_transition_condition, state_return_reuse, target_event,
+viewmodel_list_trigger.
+
+Characterization only — fix not investigated (queued). Common thread:
+state-machine/event/script/viewmodel-bound property evaluation; bound
+colors appear to fall through to a gray default. Composes with the
+rung4 cross-scope VM-binding question in FINDINGS.md — possibly the
+same root cause (bound-property resolution scope).
