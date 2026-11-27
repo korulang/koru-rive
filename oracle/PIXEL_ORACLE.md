@@ -19,11 +19,22 @@ same fixture, same frame index, pixel diff per frame -> divergence curve.
   exact count of 1/30s steps (deterministic, no wall-clock).
   `RIVE_FIXTURE=<path> node render_browser.mjs <mod> <tick> <out.png>
   [size] [artboard-name] [sm-name]`.
-- **Diff**: `oracle/pixdiff.js` — node + pngjs; decodes our BMP snaps
-  and ref PNGs, reports `mismatchGt8%`, `meanAbs`, `maxDelta`,
-  `alphaMismatchGt8%` per frame pair. For fidelity-tier adjudication
-  (registration/ink-mass/edge-phase) use `oracle/pixel_oracle.py`
-  (needs numpy+PIL env).
+- **Diff**: `oracle/pixdiff2.js` — node + pngjs; decodes our BMP snaps
+  and ref PNGs, composites the ref's alpha onto opaque white (matching
+  our `clear.color` backdrop), reports `mismatchGt8%`, `meanAbs`,
+  `maxDelta`, `inkOverlapPx` per frame pair. (`pixdiff.js` is the
+  raw alpha-sensitive variant — use pixdiff2 for cross-backend diffs.)
+  For fidelity-tier adjudication (registration/ink-mass/edge-phase)
+  use `oracle/pixel_oracle.py` (needs numpy+PIL env).
+- **Fit.Contain normalization (REQUIRED for non-square artboards)**:
+  the ref applies `Layout(Fit.Contain, Center)` into the square canvas;
+  ours draws native coords. Wrap each frame's ops in
+  `libs/canvas:transform.push(f, a: S, b: 0, c: 0, d: S, e: TX, g: TY)`
+  ... `transform.pop(f)` where `S = min(canvasW/artW, canvasH/artH)`,
+  `TX = (canvasW - artW*S)/2`, `TY = (canvasH - artH*S)/2`, and
+  artW/artH come from the artboard's LayoutComponent width/height
+  props (inspect dump). Without this, letterboxed artboards show
+  ~46% phantom divergence (measured hunter_x 'Artboard' 1920x1080).
 
 ## Caveats (honest)
 
@@ -61,5 +72,6 @@ same fixture, same frame index, pixel diff per frame -> divergence curve.
 |---|---|---|---|---|
 | hello_world | New Artboard (idx3) | 0,5,10,15,20 | 1.129% flat | static; AA-level delta |
 | click_event | art-1 (idx1) | 0..25 step5 | 0.002% flat | pixel-perfect idle state |
-| hunter_x_demo | Artboard (idx124) | 0,6,12,18,24,29 | 46.05% flat | layout-fit normalization gap (ref letterboxes y109-390, ours full-frame) — NOT yet renderer truth |
+| hunter_x_demo | Artboard (idx124) | 0,6,12,18,24,29 | 46.05% flat | PRE-normalization artifact |
+| hunter_x_demo | Artboard (idx124) + contain transform | 0,6,12,18,24,29 | 0.618% flat, inkOverlap 141000px exact | PIXEL-TRUTHFUL — phantom divergence was harness artifact |
 | hunter_x_demo | Main Menu (idx26) | — | BLOCKED | clip atlas 4096 panic |
