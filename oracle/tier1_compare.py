@@ -45,8 +45,14 @@ def our_events(ops):
             elif 1<=k<=5:
                 c=re.search(r'x1=([-\d.e]+) y1=([-\d.e]+) x2=([-\d.e]+) y2=([-\d.e]+) x3=([-\d.e]+) y3=([-\d.e]+)',p)
                 if c:
-                    xyz=tuple(round(float(c.group(i)),4) for i in range(1,7))
-                    v.append((k-1 if k<4 else (2 if k==3 else (4 if k==4 else 5)),xyz))
+                    allf=[round(float(c.group(i)),4) for i in range(1,7)]
+                    verb=k-1 if k<4 else (2 if k==3 else (4 if k==4 else 5))
+                    # semantic path geometry: emit the per-verb point arity
+                    # gold's V-lines carry (move/line=1pt, quad=2pt, cubic=3pt,
+                    # close=0pt) instead of the fixed 6-field wire record.
+                    npairs={0:1,1:1,2:2,4:3,5:0}.get(verb,1)
+                    coords=tuple(v for pi in range(npairs) for v in allf[pi*2:pi*2+2])
+                    v.append((verb,coords))
         st=re.search(r'style=(\d+) color=(\w+) thick=([-\d.e]+).*eo=(\d)',pend[-1])
         evs.append(('draw',trans,tuple(v),(st.group(1),st.group(2).lower(),round(float(st.group(3)),4)) if st else None))
         pend=[]
