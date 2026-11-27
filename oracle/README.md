@@ -3,7 +3,9 @@
 - `corpus_ops/` — committed op-stream baseline (small files <50MB).
   REGENERATE with `oracle/regen_corpus_ops.sh`; >50MB dumps are
   gitignored by policy (generated artifacts are not git blobs).
-- `goldens/` — rive-cpp reference op streams (`oracle/dump`).
+- `goldens/` — rive-cpp reference op streams (`oracle/dump`). These are
+  REFERENCE TRUTH, not regenerable ops: keep committed unless a file
+  crosses GitHub's 100MB hard limit (warn-not-fail below that).
 - `images/` — reference raster snaps + provenance.
 - `FINDINGS.md` — adjudicated divergence ledger.
 - `PIXEL_ORACLE.md` — frame-indexed pixel-diff harness (pixdiff2.js,
