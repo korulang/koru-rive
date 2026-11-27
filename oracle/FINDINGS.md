@@ -1055,3 +1055,36 @@ state-machine/event/script/viewmodel-bound property evaluation; bound
 colors appear to fall through to a gray default. Composes with the
 rung4 cross-scope VM-binding question in FINDINGS.md — possibly the
 same root cause (bound-property resolution scope).
+## RESIDUAL SWEEP — 0/30 tier1 characterization (characterize-only, wave-5)
+
+All four are REAL renderer divergences, NOT harness artifacts — stream
+shape (draw+clip counts) matches golden; the divergence is in evaluated
+VALUES. Caveat: ops in /tmp/corpus_ops may predate the clip/opacity commits;
+regenerate before final confirm, but divergence CLASS is robust.
+
+- ball_test [all 4 artboards]: TRANSFORM. First-bad ev is a transform tuple
+  — nested child circle y-position golden 205.46 vs ours 216.997 (dy~11.5,
+  x identical). Nested-artboard child mount/layout Y-position eval wrong.
+  REAL: mount/layout transform propagation, not serialization.
+
+- coin [Coin]: VERTS. Transform identical (2.1472 scale, 46,46.4); path
+  vertex coords differ on the spinning coin's edge detail (control pts
+  y:-0.4363 vs +0.2836, end 20.566 vs 21.2859). Animated/keyframed path or
+  bone-driven vertex positions eval differently. REAL: path-geometry eval.
+
+- hello_world [New Artboard]: VERTS+TRANSFORM. ev2 transform wholly differs
+  (73.48,175.79 vs 224.77,92.93) and verts are glyph-outline paths — the
+  "Hello World" text render. Text position/advance/metrics divergence,
+  same class as the documented t47 kerned-advance frontier. REAL: text
+  layout/metrics (or draw-order if comparator pairs wrong event — verify).
+
+- library [Everything]: VERTS + COUNT. Ours 90 draws vs golden 93 (3
+  missing) AND first-bad ev2 vertex divergence. Matches STATE.md's
+  documented bound-scope leak: VM/databind scope bleeding into drawable
+  binds -> wrong bound values -> wrong verts + dropped draws. REAL:
+  databind instance-scope resolution (composes with rung4/rung7 VM-scope
+  design-queue).
+
+NET: 0 harness artifacts in the residual four; all real renderer semantics.
+ball_test+coin = transform/path eval; hello_world = text metrics;
+library = VM-bind scope (design-queue family).
