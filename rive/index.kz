@@ -4108,7 +4108,7 @@ fn animFps(r: *const Riv, animIdx: i64) f32 {
 
 fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool) f32 {
     const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
-    var kf = std.ArrayList(struct { f: f32, v: f32, own: i64 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: f32, own: i64, itp: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     if (kfTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
         for (cand.items) |tr| {
@@ -4142,7 +4142,7 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
             const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner }) catch {};
+            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner, .itp = propU(o.props, 68, 0) }) catch {};
         }
     }
     // Multi-layer SMs: several active animations may track the same
@@ -4202,6 +4202,10 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
     const t0 = kf.items[lo]; const t1 = kf.items[hi];
     const span = t1.f - t0.f;
     if (span <= 0) return t1.v;
+    // interpolationType==0 = HOLD: keyed_property.cpp applies fromFrame's
+    // value directly (no lerp) — the default when prop68 is absent. Non-zero
+    // interpolates (we lerp; cubic easing via interpolatorId is a refinement).
+    if (t0.itp == 0) return t0.v;
     const u = (teff - t0.f) / span;
     return t0.v + (t1.v - t0.v) * u;
 }
