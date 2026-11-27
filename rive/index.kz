@@ -3120,6 +3120,13 @@ var g_timeScale: f32 = 1;
 // artboard's animations run on their own local clock (startTime + elapsed),
 // not the host frame.
 var g_nestedTicks: f32 = -1;
+// Mount-instance opacity product: a NestedArtboard(92/451/452) node's
+// WorldTransformComponent.opacity acts as a group opacity over the whole
+// mounted artboard subtree (nested_artboard_opacity: mount op 0.328 scales
+// the child's ff0000 fill to 54ff0000). Accumulated per nesting level in
+// emitNestedMountOps; draw emit paths multiply it into paint alpha. 1 at
+// top level (no enclosing mount).
+var g_mountOpacity: f32 = 1;
 // Ancestor-opacity keyframed eval is scoped to nested LINEAR-animation
 // playback (96/97/98): proven required for hunter_x's suppressed mounts,
 // but under NestedStateMachine(95) resolution it surfaces SM-state
@@ -9617,7 +9624,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         // via a parent's opacity track) — same g_ancKf gate as the shape
         // pass; without it text runs under a hidden container still emit
         // (hunter_x 4756: +6 runs/eval).
-        var top: f32 = 1;
+        var top: f32 = g_mountOpacity;
         var tanc: i64 = @intCast(ti);
         var thop: usize = 0;
         while (tanc >= 0 and thop < 64) : (thop += 1) {
@@ -10083,7 +10090,14 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
         const census = std.posix.getenv("RIVE_MOUNT_CENSUS") != null;
         const outBase = out.items.len;
+        // Mount-instance opacity propagates into the mounted subtree's paint
+        // alpha (group opacity). mop already carries ni's own op18 plus its
+        // ancestors; fold it into g_mountOpacity for this expansion and
+        // restore on unwind so sibling mounts/top-level draws stay at 1.
+        const hostMountOp = g_mountOpacity;
+        g_mountOpacity *= mop;
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        g_mountOpacity = hostMountOp;
         if (census) {
             var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
             for (out.items[outBase..]) |rc| {
@@ -10159,7 +10173,7 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             // Ancestor-opacity gate, same as shapes/text/FLD: a LayoutComponent
             // under a keyframed-hidden ancestor draws nothing (its fill AND
             // stroke children). Multiply into the paint alpha below.
-            var lop: f32 = 1;
+            var lop: f32 = g_mountOpacity;
             var lanc: i64 = @intCast(lci);
             var lhop: usize = 0;
             while (lanc >= 0 and lhop < 64) : (lhop += 1) {
@@ -10475,6 +10489,13 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         out.append(alloc, op0(5)) catch {};
         var bpm = op0(6); bpm.a = 1; bpm.d = 1; out.append(alloc, bpm) catch {};
         if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("ARTPAINT obj={d} color={x}\n", .{ pi, color });
+        // Mount-instance group opacity scales the backdrop paint alpha too —
+        // a NestedArtboard's opacity reaches its artboard-level Fill the same
+        // as any descendant shape (nested_artboard_opacity 0.328 -> 0x54).
+        if (g_mountOpacity != 1) {
+            const moa: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((color >> 24) & 0xFF)) * g_mountOpacity))));
+            color = (color & 0x00FFFFFF) | (moa << 24);
+        }
         var bdr = op0(8); bdr.slot = c.slot; bdr.style = if (c.type_key == 24) @as(i64, 0) else @as(i64, 1); bdr.color = color; bdr.join = -1; bdr.cap = -1;
         if (std.posix.getenv("RIVE_TAG") != null) { bdr.x1 = @floatFromInt(c.type_key); bdr.y1 = @floatFromInt(@as(i64, @intCast(pi))); }
         out.append(alloc, bdr) catch {};
@@ -10525,7 +10546,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             if (fw <= 0 or fh <= 0) continue;
             // Same ancestor-opacity rule the shapes use: a hidden subtree draws
             // nothing. Without it the pass overshoots (LineBars +6).
-            var faop: f32 = 1;
+            var faop: f32 = g_mountOpacity;
             var fanc: i64 = fo.parent_obj;
             var fhop: usize = 0;
             while (fanc >= 0 and fhop < 64) : (fhop += 1) {
@@ -10949,7 +10970,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // Ancestor opacity multiplies down the tree: rive-cpp hides a whole
             // subtree when a Node's opacity is 0 (car_widgets TIRE PRESSURE's
             // red band sits under a Node with opacity 0.000 and we drew it).
-            var aop: f32 = 1;
+            var aop: f32 = g_mountOpacity;
             var anc: i64 = so.parent_obj;
             var ahop: usize = 0;
             const aopTrace = std.posix.getenv("RIVE_TRACE_AOP") != null and (owningArtboard(r, si) == 4756 or owningArtboard(r, si) == 9504 or owningArtboard(r, si) == 9916);
