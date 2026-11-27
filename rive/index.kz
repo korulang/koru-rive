@@ -11342,9 +11342,31 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
             // Color props tick at frame+1 alongside the row's SM blend —
             // the embedded Item's fill sweeps ccccccc->b5b5b5 at host fr0.
             g_cframe = frame + 1;
-            for (r.objects, 0..) |ao, ai2| {
-                if (ao.type_key != 1) continue;
-                if (propU(ao.props, 583, -1) == row.vmId) {
+            // findArtboard (artboard_component_list.cpp): ArtboardListMapRule
+            // first — 935=viewModelId -> 934=artboardId (artboard-list index);
+            // else first artboard whose viewModelId(583) matches; null -> no row.
+            var rowAb: i64 = -1;
+            for (r.objects) |mo| {
+                if (mo.type_key != 648) continue;
+                if (propU(mo.props, 935, -1) != row.vmId) continue;
+                const mrAid = propU(mo.props, 934, -1);
+                var mseen: i64 = 0;
+                for (r.objects, 0..) |mabo, mabi| {
+                    if (mabo.type_key != 1) continue;
+                    if (mseen == mrAid) { rowAb = @intCast(mabi); break; }
+                    mseen += 1;
+                }
+                break;
+            }
+            if (rowAb < 0) {
+                for (r.objects, 0..) |ao2, ai2c| {
+                    if (ao2.type_key != 1) continue;
+                    if (propU(ao2.props, 583, -1) == row.vmId) { rowAb = @intCast(ai2c); break; }
+                }
+            }
+            if (std.posix.getenv("RIVE_TRACE_FINDAB") != null) std.debug.print("FINDAB li={d} row={d} vmId={d} rowAb={d}\n", .{ li, rowIdx, row.vmId, rowAb });
+            if (rowAb >= 0) {
+                const ai2: usize = @intCast(rowAb);
                     // Rows render at their BASE pose: a component list lays its
                     // items out but does not advance each item artboard's own
                     // LinearAnimation. Measured on
@@ -11429,7 +11451,6 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
                     out.append(alloc, op0(7)) catch {};
                 }
-            }
             rowIdx += 1;
             g_rowVmid = -1;
             g_rowInstOrd = -1;
