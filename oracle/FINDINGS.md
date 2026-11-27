@@ -1088,3 +1088,19 @@ regenerate before final confirm, but divergence CLASS is robust.
 NET: 0 harness artifacts in the residual four; all real renderer semantics.
 ball_test+coin = transform/path eval; hello_world = text metrics;
 library = VM-bind scope (design-queue family).
+
+## RESOLVED — event/SM-bound colors resolve to gray (2026-11-27, wt/tlcolor f57e942)
+
+Root cause: hasKeyframed/keyframedValueT value-gates were type-blind —
+recognized only KeyFrameDouble(70)/KeyFrameBool(181) value props plus
+frame(67). KeyFrameColor(88), KeyFrameId(122), KeyFrameString(280),
+KeyFrameUint(631), KeyFrameInt(1068) carry value under their own prop
+and no prop67, so their tracks reported not-keyframed -> propColorAnimOr
+fell through boundColorProp(null) -> 0xFF747474 SolidColorBase default.
+
+Fix: kfHasAnyValue() admits all seven value props at both gates.
+Corpus sweep (433 fixtures, corpusdump_fix): 35 files changed bytes,
+20 artboard-streams gained stream-equality, ZERO regressions.
+click_event 30/30+30/30 (canonical). Residual: ~10 cluster fixtures
+still 0/30 on non-color causes (verified zero cc747474 remains) — SM
+state/transform divergences, separate bugs.
