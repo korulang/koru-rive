@@ -3904,6 +3904,21 @@ fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
     }
     g_kfTracksBuilt = true;
     g_kfTracksKey = key;
+    if (std.posix.getenv("RIVE_TRACE_LEKF") != null) {
+        const chain = [_]i64{ 1, 2, 12, 28, 44, 49, 33, 37, 39, 40, 41, 42, 43 };
+        var it = g_kfTracks.iterator();
+        while (it.next()) |en| {
+            const kk = en.key_ptr.*;
+            var inChain = false;
+            for (chain) |cs| { if (kk.slot == cs and kk.key == 18) { inChain = true; break; } }
+            if (!inChain) continue;
+            for (en.value_ptr.items) |tr| {
+                const hdrAnim = animOwnerOf(r, @intCast(tr.hdr));
+                const ko = &r.objects[@intCast(tr.kf)];
+                std.debug.print("LEKFALL slot={d} key={d} kfobj={d} hdrAnim={d} hdrAb={d} f={} v={} k67={} k70={}\n", .{ kk.slot, kk.key, tr.kf, hdrAnim, animArtboard(r, @intCast(hdrAnim)), propU(ko.props, 67, -1), propF(ko.props, 70, -9), propByKey(ko.props, 67) != null, propByKey(ko.props, 70) != null });
+            }
+        }
+    }
     return &g_kfTracks;
 }
 
@@ -4193,6 +4208,11 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
         while (j > 0 and kf.items[j - 1].f > a.f) : (j -= 1) {
             const tmp = kf.items[j - 1]; kf.items[j - 1] = kf.items[j]; kf.items[j] = tmp;
         }
+    }
+    if (std.posix.getenv("RIVE_TRACE_KFDUMP") != null and objSlot == 405 and propKey == 18) {
+        std.debug.print("KFDUMP slot405 op18 teff={d:.2} kf=[", .{teff});
+        for (kf.items) |k| std.debug.print("({d:.1},{d:.3},itp={d}) ", .{ k.f, k.v, k.itp });
+        std.debug.print("]\n", .{});
     }
     if (teff <= kf.items[0].f) return kf.items[0].v;
     if (teff >= kf.items[kf.items.len - 1].f) return kf.items[kf.items.len - 1].v;
@@ -8403,7 +8423,7 @@ fn dumpGraph(r: *Riv) void {
                 switch (v) { .boolean => |b| hv = @intFromBool(b), .uint => |u| hv = @intCast(u), .dbl => |x| hv = @intFromBool(x != 0), else => {} }
                 std.debug.print("hid1004 idx={d} ty={d} parent={d} ab={d} val={d}\n", .{ i, o.type_key, o.parent_obj, owningArtboard(r, i), hv });
             }
-            if (i == 9522 or i == 9510 or i == 5205 or i == 5213 or i == 5222 or i == 5230) {
+            if (i == 5883 or i == 9917 or i == 9522 or i == 9510 or i == 5205 or i == 5213 or i == 5222 or i == 5230 or i == 9918 or i == 9928 or i == 9944 or i == 9965) {
                 std.debug.print("objdump idx={d} ty={d} parent={d} slot={d} ab={d} op18={d:.3} vis41={} hid1004={}\n", .{ i, o.type_key, o.parent_obj, o.slot, owningArtboard(r, i), propF(o.props, 18, -1), propByKey(o.props, 41) != null, propByKey(o.props, 1004) != null });
                 var anc: i64 = o.parent_obj; var hop: usize = 0;
                 while (anc >= 0 and hop < 12) : (hop += 1) {
@@ -8952,6 +8972,9 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
             const join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1);
             const cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
             const fr = if (pathFR >= 0) pathFR else if (isStroke) @as(i64, 2) else propU(c.props, 40, 0);
+            if (std.posix.getenv("RIVE_TRACE_FFEE") != null and (color & 0x00FFFFFF) == 0x00FAFFEE) {
+                std.debug.print("FFEE si={d} pi={d} slot={d} sty={d} col={x} op={d:.3} ownAb={d} gAb={d}\n", .{ si, pi, so.slot, style, color, op, owningArtboard(r, si), abIdx });
+            }
             out.append(alloc, .{ .style = style, .color = color, .thick = thick, .join = join, .cap = cap, .eo = if (fr == 1) 1 else 0, .a = w[0], .b = w[1], .c = w[2], .d = w[3], .e = w[4], .g = w[5], .nv = verbsOwned.len, .verbs = verbsOwned, .pts = flatOwned }) catch {};
         }
     }
@@ -9982,9 +10005,30 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // mounted subtree — ref's isCollapsed()->isHidden() draw skip.
         // Evaluated in the mount's resolved VM-instance scope so the bind
         // reads the right Child instance's value.
+        // Mount-ancestor opacity is a HOST-scope computation: ni's ancestors
+        // live in the parent artboard, so their op18 keyframes are owned by
+        // the parent's active animations — not the mounted child's (which was
+        // installed above for collectArtboardOps). Evaluate under the saved
+        // host SM context or a parent-side hide (e.g. anim8936 valueless
+        // op18=0 on Animation node 5881) is invisible and the mount leaks.
+        const cAnim = g_activeAnim;
+        const cFrom = g_blendFrom;
+        const cT = g_blendT;
+        var cAnims = std.ArrayList(i64).empty;
+        cAnims.appendSlice(alloc, g_activeAnims.items) catch {};
+        var cTicks = std.ArrayList(f32).empty;
+        cTicks.appendSlice(alloc, g_activeAnimTicks.items) catch {};
+        g_activeAnim = hostAnim;
+        g_blendFrom = hostFrom;
+        g_blendT = hostT;
+        g_activeAnims.clearRetainingCapacity();
+        g_activeAnims.appendSlice(alloc, hostAnims.items) catch {};
+        g_activeAnimTicks.clearRetainingCapacity();
+        g_activeAnimTicks.appendSlice(alloc, hostTicks.items) catch {};
         var mop: f32 = 1;
         var manc: i64 = @intCast(ni);
         var mhop: usize = 0;
+        const mopTrace = std.posix.getenv("RIVE_TRACE_MOP") != null;
         while (manc >= 0 and mhop < 64) : (mhop += 1) {
             const mao = &r.objects[@intCast(manc)];
             if (mao.type_key == 1) break;
@@ -9992,12 +10036,31 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             const mv: f32 = if (mkf) keyframedValue(r, mao.slot, 18, frame)
                 else if (boundStaticProp(r, @intCast(manc), 18, frame)) |bv| bv
                 else propF(mao.props, 18, 1);
+            if (mopTrace) {
+                std.debug.print("mopwalk ni={d} anc={d} ty={d} slot={d} kf={} bv={} static={} mv={d:.3} scopeAb={d} act={} actAnims=[", .{ ni, manc, mao.type_key, mao.slot, mkf, boundStaticProp(r, @intCast(manc), 18, frame) != null, propF(mao.props, 18, 1), mv, g_kfScopeAb, g_activeAnim });
+                for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
+                std.debug.print("]\n", .{});
+            }
             mop *= mv;
             if (mop <= 0) break;
             manc = mao.parent_obj;
         }
+        g_activeAnim = cAnim;
+        g_blendFrom = cFrom;
+        g_blendT = cT;
+        g_activeAnims.clearRetainingCapacity();
+        g_activeAnims.appendSlice(alloc, cAnims.items) catch {};
+        g_activeAnimTicks.clearRetainingCapacity();
+        g_activeAnimTicks.appendSlice(alloc, cTicks.items) catch {};
+        cAnims.deinit(alloc);
+        cTicks.deinit(alloc);
         if (mop <= 0) {
             if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed ni={d} mop={d:.3}\n", .{ ni, mop });
+            out.append(alloc, op0(7)) catch {};
+            return;
+        }
+        const fhTgt = std.fmt.parseInt(i64, std.posix.getenv("RIVE_FORCE_HIDE") orelse "", 10) catch -1;
+        if (fhTgt >= 0 and target == fhTgt) {
             out.append(alloc, op0(7)) catch {};
             return;
         }
@@ -10012,7 +10075,16 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         }
         g_abDepth += 1;
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
+        const census = std.posix.getenv("RIVE_MOUNT_CENSUS") != null;
+        const outBase = out.items.len;
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        if (census) {
+            var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
+            for (out.items[outBase..]) |rc| {
+                if (rc.kind == 8) n8 += 1 else if (rc.kind == 9) n9 += 1 else nother += 1;
+            }
+            std.debug.print("MOUNTOPS d={d} aid={d} target={d} ni={d} draw={d} clip={d} other={d} totalOps={d}\n", .{ g_abDepth, aid, target, ni, n8, n9, nother, out.items.len - outBase });
+        }
         g_abStackLen -%= 1;
         g_abDepth -= 1;
         g_clipHostStack.items.len = hostCsBase;
@@ -10875,6 +10947,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var aop: f32 = 1;
             var anc: i64 = so.parent_obj;
             var ahop: usize = 0;
+            const aopTrace = std.posix.getenv("RIVE_TRACE_AOP") != null and (owningArtboard(r, si) == 4756 or owningArtboard(r, si) == 9504 or owningArtboard(r, si) == 9916);
+            if (aopTrace) std.debug.print("AOPWALK si={d} ab={d} frame={d}\n", .{ si, owningArtboard(r, si), frame });
             while (anc >= 0 and ahop < 64) : (ahop += 1) {
                 const ao = &r.objects[@intCast(anc)];
                 if (ao.type_key == 1) break;
