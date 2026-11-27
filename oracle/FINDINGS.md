@@ -942,3 +942,35 @@ Rung-4 bbox divergence (drawable2 ref (-10,-50,10,50) vs ours
    This is the second deep VM-semantics question; the cross-scope
    timebase pairing (parent-timeline keyframe -> nested-mount consumption)
    is the unresolved core.
+
+## IKConstraint(81) unimplemented — two_bone_ik + IK family (PARKED, design-leg queue)
+
+Rung-5 two_bone_ik: golden's bone-end circles carry IK-solved rotated
+transforms (law-of-cosines joint angles reaching target Node); ours emit
+b=c=0. RootBone(obj3)->Bone(obj4), IKConstraint(obj5) child of Bone,
+targetId->Node, invertDirection=true, parentBoneCount=1 -> 2-bone chain.
+
+ROOT: constrainedWorld (index.kz:4973) + hasConstraintChild (4782) handle
+ONLY TransformConstraint(83)/TranslationConstraint(87)/ScaleConstraint(88).
+IKConstraint(81), DistanceConstraint(82), RotationConstraint(89) absent
+from child-scan AND solve dispatch — bones never IK-rotate. Bones ARE node
+types so base transforms propagate; missing piece is purely the IK solve.
+
+SCOPE: rive-cpp IKConstraint is chain-level — onAddedClean builds FK chain
+(parentBoneCount walk), constrain() captures parentWorldInverse+decomposed
+pose per link, solve2 law-of-cosines for r1/r2, constrainRotation rewrites
+bone local TRS + composeWorldTransform, strength-blend, recordSolve for
+iterative re-solve. Our renderer is a STATELESS per-draw transform
+evaluator — no persistent bone-pose mutation / constraint ordering hook.
+Design-sized; half-implemented IK worse than none.
+
+FAMILY (all share the missing IKConstraint path — one solver fixes all):
+- two_bone_ik (this rung)
+- ik_anim_test
+- ik_over_distance_constraint
+- ik_stacked_constraints
+- complex_ik_dependency
+
+JOINS strong-model design queue as the MOST self-contained item: bounded
+scope, rive-cpp spec at src/constraints/ik_constraint.cpp, oracle corpus
+exists for A/B. Natural next deep-renderer commission.
