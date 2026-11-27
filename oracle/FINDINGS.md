@@ -1104,3 +1104,9 @@ Corpus sweep (433 fixtures, corpusdump_fix): 35 files changed bytes,
 click_event 30/30+30/30 (canonical). Residual: ~10 cluster fixtures
 still 0/30 on non-color causes (verified zero cc747474 remains) — SM
 state/transform divergences, separate bugs.
+
+## rung7 artboard_list_overrides — LEG2 findArtboard (PARKED, mechanism narrowed)
+- Implemented findArtboard per design-vm-list (commit cb4d084): ArtboardListMapRule(648) 935->934 first, else first artboard viewModelId(583)==row.vmId, else null. Verified vs rive-cpp artboard_component_list.cpp:414-455. check.sh ALL INVARIANTS HOLD.
+- Residual: 7 synthetic NumberToList rows still resolve child(43) — row.vmId=1 matches child.583=1 legitimately (Artboard::viewModelId()=static 583, artboard_base.hpp:75).
+- viewModel-existence gate VERIFIED NOT the divergence: viewModelId is an INDEX into m_ViewModels (File::viewModel(size_t)->m_ViewModels[i], file.cpp:2754); file has exactly 2 ViewModel(435) objs (obj5,obj14) so viewModel(1)=obj14 EXISTS -> converter creates 7 items (data_converter_number_to_list.cpp:20-46 gate passes).
+- Open question for strong-model: golden renders ZERO child rows despite findArtboard semantically resolving child. Candidates: (a) row items' viewModelInstance->viewModelId() resolves differently than our fabricated row.vmId=1 (default-instance id space); (b) rows mount child but child draws nothing under a default/empty VM instance (VM-scope binding of row content); (c) virtualization/recursion suppress. Same VM-instance-scope family as parked rung4.
