@@ -3333,13 +3333,45 @@ fn ikSolveConstraint(r: *const Riv, ci: usize, frame: i64) void {
     }
 }
 
-// Solve every IKConstraint owned by this artboard, once per collect pass.
+// Depth of a node = parent_obj hops to the artboard/root. IK constraints on
+// shallower bones must solve before deeper ones: cpp evaluates constraints
+// during parent->child updateWorldTransform, so a downstream IK reads its
+// chain bones' already-solved (g_ikSols) rotations. Object order is file
+// order — often tip-to-root for stacked rigs — so sort by depth ascending.
+fn ikBoneDepth(r: *const Riv, idx: usize) usize {
+    var d: usize = 0;
+    var p = r.objects[idx].parent_obj;
+    var hops: usize = 0;
+    while (p >= 0 and hops < 64) : (hops += 1) {
+        d += 1;
+        p = r.objects[@intCast(p)].parent_obj;
+    }
+    return d;
+}
+
+// Solve every IKConstraint once per collect pass, ordered shallow->deep.
 fn ikSolveAll(r: *const Riv, abIdx: usize, frame: i64) void {
     _ = abIdx;
+    const alloc = std.heap.page_allocator;
+    var order = std.ArrayList(struct { ci: usize, depth: usize }).empty;
+    defer order.deinit(alloc);
     for (r.objects, 0..) |*c, ci| {
         if (c.type_key != 81) continue;
-        ikSolveConstraint(r, ci, frame);
+        const tip = c.parent_obj;
+        const depth = if (tip >= 0) ikBoneDepth(r, @intCast(tip)) else 0;
+        order.append(alloc, .{ .ci = ci, .depth = depth }) catch continue;
     }
+    // insertion sort by depth ascending (few IK constraints per file)
+    var i: usize = 1;
+    while (i < order.items.len) : (i += 1) {
+        const cur = order.items[i];
+        var j = i;
+        while (j > 0 and order.items[j - 1].depth > cur.depth) : (j -= 1) {
+            order.items[j] = order.items[j - 1];
+        }
+        order.items[j] = cur;
+    }
+    for (order.items) |e| ikSolveConstraint(r, e.ci, frame);
 }
 // Transition crossfade: when an SM transition is mid-flight, colors
 // blend from->to by progress (single-keyframe holds => exact lerp).
