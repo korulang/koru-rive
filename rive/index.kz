@@ -1669,7 +1669,41 @@ fn localMat(o: *const RivObj) Mat2 {
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
 }
 fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
-    if (frame < 0) return localMat(o);
+    if (frame < 0) {
+        // Bone/RootBone static local mat: Bone::x()=parentBone.length(),
+        // y()=0 (bone.cpp:28-30); IK solved rotation overrides authored —
+        // golden's 'static t=0' is the IK-solved bind configuration.
+        if (o.type_key == 40 or o.type_key == 41) {
+            var rot = propF(o.props, 15, 0);
+            var x: f32 = 0;
+            var y: f32 = 0;
+            if (o.type_key == 41) {
+                x = propF(o.props, 90, 0);
+                y = propF(o.props, 91, 0);
+            } else if (o.parent_obj >= 0) {
+                const par = &r.objects[@intCast(o.parent_obj)];
+                if (par.type_key == 40 or par.type_key == 41) {
+                    x = propF(par.props, 89, 0);
+                } else {
+                    x = propF(o.props, 13, 0);
+                    y = propF(o.props, 14, 0);
+                }
+            } else {
+                x = propF(o.props, 13, 0);
+                y = propF(o.props, 14, 0);
+            }
+            const oiS: usize = @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
+            if (g_ikSols.items.len > 0) {
+                if (ikSolFind(oiS)) |sr| rot = sr;
+            }
+            const sx = propF(o.props, 16, 1);
+            const sy = propF(o.props, 17, 1);
+            const c = @cos(rot);
+            const s = @sin(rot);
+            return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
+        }
+        return localMat(o);
+    }
     if (std.posix.getenv("RIVE_TRACE_BONE") != null and o.slot == 16) {
         std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o.slot, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o.slot, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
     }
@@ -1681,13 +1715,28 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     // degrees-unit value — csv2's keyframed 0->360 deg over 60f reads as
     // 12.0/frame); the matrix math needs radians, so the bound value
     // converts deg->rad here.
-    const rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
+    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
+    // IKConstraint(81) solved rotation overrides the authored/keyed bone
+    // rotation — constrainRotation writes bone->transform() in place.
+    if (g_ikSols.items.len > 0 and ikIsBone(o.type_key)) {
+        if (ikSolFind(oi)) |sr| rot = sr;
+    }
     const sx = if (boundStaticProp(r, oi, 16, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
     const sy = if (boundStaticProp(r, oi, 17, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
     const kx: u16 = if (o.type_key == 41) 90 else 13;
     const ky: u16 = if (o.type_key == 41) 91 else 14;
-    const x = if (boundStaticProp(r, oi, kx, frame)) |bv| bv else if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
-    const y = if (boundStaticProp(r, oi, ky, frame)) |bv| bv else if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
+    var x = if (boundStaticProp(r, oi, kx, frame)) |bv| bv else if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
+    var y = if (boundStaticProp(r, oi, ky, frame)) |bv| bv else if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
+    // Bone::x()=parentBone.length(), y()=0 — the bone sits at its parent's
+    // tip; Node.x/y props are not the bone's position (bone.cpp:28-30).
+    if (o.type_key == 40 and o.parent_obj >= 0) {
+        const par = &r.objects[@intCast(o.parent_obj)];
+        if (par.type_key == 40 or par.type_key == 41) {
+            const poi: usize = @divExact(@as(usize, @intCast(@intFromPtr(par) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
+            x = if (boundStaticProp(r, poi, 89, frame)) |bv| bv else if (hasKeyframed(r, par.slot, 89)) @as(f32, keyframedValue(r, par.slot, 89, frame)) else propF(par.props, 89, 0);
+            y = 0;
+        }
+    }
     const c = @cos(rot);
     const s = @sin(rot);
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
@@ -3067,6 +3116,213 @@ fn stashActiveVmValues(r: *const Riv, frame: i64) void {
         if (stashLookup(vo.slot, vk) == null) {
             g_vmStash.append(std.heap.page_allocator, .{ .slot = vo.slot, .key = vk, .val = val }) catch {};
         }
+    }
+}
+
+// ---- IKConstraint(81) — ik_constraint.cpp port, stateless adaptation ----
+// g_ikSols holds each solved bone's local rotation (radians) for the frame;
+// localMatA reads it for Bone/RootBone so every descendant world/skin sees
+// the posed chain. recordSolve/holdsOurSolve/baseRotation dropped — we
+// recompute FK fresh per frame (design-ik-solver).
+const IkSol = struct { idx: usize, rot: f32 };
+var g_ikSols = std.ArrayList(IkSol){};
+
+fn ikSolFind(idx: usize) ?f32 {
+    for (g_ikSols.items) |s| {
+        if (s.idx == idx) return s.rot;
+    }
+    return null;
+}
+fn ikSolSet(idx: usize, rot: f32) void {
+    for (g_ikSols.items) |*s| {
+        if (s.idx == idx) {
+            s.rot = rot;
+            return;
+        }
+    }
+    g_ikSols.append(std.heap.page_allocator, .{ .idx = idx, .rot = rot }) catch {};
+}
+fn ikIsBone(ty: u64) bool { return ty == 40 or ty == 41; }
+
+// World transform for a node — bones via boneWorldMat (constraint-routed),
+// everything else via effectiveWorld. Reads g_ikSols through localMatA, so
+// already-solved upstream bones propagate into this bone's world.
+fn ikWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
+    if (ikIsBone(r.objects[idx].type_key)) return boneWorldMat(r, idx, frame);
+    return effectiveWorld(r, idx, frame);
+}
+
+// getParentWorld for a bone: artboard is the coordinate root (identity),
+// bone parents via boneWorldMat, other nodes via effectiveWorld.
+fn ikParentWorld(r: *const Riv, boneIdx: usize, frame: i64) Mat2 {
+    const po = r.objects[boneIdx].parent_obj;
+    if (po < 0) return matIdent();
+    const pidx: usize = @intCast(po);
+    if (r.objects[pidx].type_key == 1) return matIdent();
+    return ikWorld(r, pidx, frame);
+}
+
+// Vec2D::transformDir — linear part only (direction, no translation).
+fn ikTD(m: Mat2, v: V2) V2 {
+    return .{ .x = m[0] * v.x + m[2] * v.y, .y = m[1] * v.x + m[3] * v.y };
+}
+
+const IkLink = struct { bone: usize, comp: TComp, ang: f32 };
+
+// solve1 — single bone aims at target (ik_constraint.cpp:80-101).
+fn ikSolve1(r: *const Riv, l: *IkLink, tgtW: Mat2, frame: i64) void {
+    const pw = ikParentWorld(r, l.bone, frame);
+    const pi = matInverse(pw) orelse matIdent();
+    const bw = ikWorld(r, l.bone, frame);
+    const pA = V2{ .x = bw[4], .y = bw[5] };
+    const pBT = V2{ .x = tgtW[4], .y = tgtW[5] };
+    const tl = ikTD(pi, V2{ .x = pBT.x - pA.x, .y = pBT.y - pA.y });
+    const ang = std.math.atan2(tl.y, tl.x);
+    l.ang = ang;
+    ikSolSet(l.bone, ang);
+}
+
+// solve2 — law-of-cosines two-bone solve (ik_constraint.cpp:103-184).
+// links root-first; i1=fk1, i2=fk2(tip/aim bone), firstChild=i1+1.
+fn ikSolve2(r: *const Riv, links: []IkLink, ia: usize, ib: usize, tgtW: Mat2, invert: bool, frame: i64) void {
+    const fc = ia + 1;
+    const pw1 = ikParentWorld(r, links[ia].bone, frame);
+    const pia = matInverse(pw1) orelse matIdent();
+    const w1 = ikWorld(r, links[ia].bone, frame);
+    const pA = V2{ .x = w1[4], .y = w1[5] };
+    const wfc = ikWorld(r, links[fc].bone, frame);
+    const pC = V2{ .x = wfc[4], .y = wfc[5] };
+    const len2 = propF(r.objects[links[ib].bone].props, 89, 0);
+    const w2 = ikWorld(r, links[ib].bone, frame);
+    const pB = matApply(w2, .{ .x = len2, .y = 0 });
+    const pBT = V2{ .x = tgtW[4], .y = tgtW[5] };
+    const pAl = matApply(pia, pA);
+    const pCl = matApply(pia, pC);
+    const pBl = matApply(pia, pB);
+    const pBTl = matApply(pia, pBT);
+    const av = V2{ .x = pBl.x - pCl.x, .y = pBl.y - pCl.y };
+    const bv = V2{ .x = pCl.x - pAl.x, .y = pCl.y - pAl.y };
+    const cv = V2{ .x = pBTl.x - pAl.x, .y = pBTl.y - pAl.y };
+    const a = @sqrt(av.x * av.x + av.y * av.y);
+    const b = @sqrt(bv.x * bv.x + bv.y * bv.y);
+    const c = @sqrt(cv.x * cv.x + cv.y * cv.y);
+    const A = std.math.acos(std.math.clamp((-a * a + b * b + c * c) / (2.0 * b * c), -1.0, 1.0));
+    const C = std.math.acos(std.math.clamp((a * a + b * b - c * c) / (2.0 * a * b), -1.0, 1.0));
+    const cvAng = std.math.atan2(cv.y, cv.x);
+    var r1: f32 = 0;
+    var r2: f32 = 0;
+    // Non-contiguous when the aim bone's parent isn't fk1 (pairwise pass).
+    const contiguous = r.objects[links[ib].bone].parent_obj == @as(i64, @intCast(links[ia].bone));
+    if (!contiguous) {
+        var angleCorr: f32 = 0;
+        if (ia + 2 < links.len) {
+            const sc = &links[ia + 2];
+            const pwSC = ikParentWorld(r, sc.bone, frame);
+            const piSC = matInverse(pwSC) orelse matIdent();
+            const wfc2 = ikWorld(r, links[fc].bone, frame);
+            const pC2 = V2{ .x = wfc2[4], .y = wfc2[5] };
+            const w2b = ikWorld(r, links[ib].bone, frame);
+            const pB2 = matApply(w2b, .{ .x = len2, .y = 0 });
+            const avL = ikTD(piSC, V2{ .x = pB2.x - pC2.x, .y = pB2.y - pC2.y });
+            angleCorr = -std.math.atan2(avL.y, avL.x);
+        }
+        if (invert) {
+            r1 = cvAng - A;
+            r2 = -C + std.math.pi + angleCorr;
+        } else {
+            r1 = A + cvAng;
+            r2 = C - std.math.pi + angleCorr;
+        }
+    } else {
+        if (invert) {
+            r1 = cvAng - A;
+            r2 = -C + std.math.pi;
+        } else {
+            r1 = A + cvAng;
+            r2 = C - std.math.pi;
+        }
+    }
+    links[ia].ang = r1;
+    ikSolSet(links[ia].bone, r1);
+    links[fc].ang = r2;
+    ikSolSet(links[fc].bone, r2);
+}
+
+// constrain(): build the FK chain, snapshot pre-solve TRS, solve, strength-
+// blend. Stateless — worlds recomputed fresh; g_ikSols carries the writes.
+fn ikSolveConstraint(r: *const Riv, ci: usize, frame: i64) void {
+    const c = &r.objects[ci];
+    const tipP = c.parent_obj;
+    if (tipP < 0) return;
+    const tipIdx: usize = @intCast(tipP);
+    if (!ikIsBone(r.objects[tipIdx].type_key)) return;
+    const tgtSlot = propU(c.props, 173, -1);
+    if (tgtSlot < 0) return;
+    const tgtIdx = findBySlot(r, ci, tgtSlot) orelse return;
+    const invert = propB(c.props, 174, false);
+    const strength = propF(c.props, 172, 1.0);
+    const pbc = propU(c.props, 175, 0);
+    const tgtW = ikWorld(r, tgtIdx, frame);
+
+    // Chain: tip + up to parentBoneCount Bone ancestors, stored root-first.
+    var chainRev = std.ArrayList(usize).empty;
+    defer chainRev.deinit(std.heap.page_allocator);
+    chainRev.append(std.heap.page_allocator, tipIdx) catch return;
+    var b = tipIdx;
+    var cnt = pbc;
+    while (cnt > 0) {
+        const par = r.objects[b].parent_obj;
+        if (par < 0) break;
+        const pu: usize = @intCast(par);
+        if (!ikIsBone(r.objects[pu].type_key)) break;
+        chainRev.append(std.heap.page_allocator, pu) catch break;
+        b = pu;
+        cnt -= 1;
+    }
+    var links = std.ArrayList(IkLink).empty;
+    defer links.deinit(std.heap.page_allocator);
+    var ri = chainRev.items.len;
+    while (ri > 0) {
+        ri -= 1;
+        const bone = chainRev.items[ri];
+        const pw = ikParentWorld(r, bone, frame);
+        const pi = matInverse(pw) orelse matIdent();
+        const bw = ikWorld(r, bone, frame);
+        const comp = matDecompose(matMul(pi, bw));
+        links.append(std.heap.page_allocator, .{ .bone = bone, .comp = comp, .ang = 0 }) catch break;
+    }
+    const n = links.items.len;
+    if (n == 0) return;
+    if (n == 1) {
+        ikSolve1(r, &links.items[0], tgtW, frame);
+    } else if (n == 2) {
+        ikSolve2(r, links.items, 0, 1, tgtW, invert, frame);
+    } else {
+        const last = n - 1;
+        var i: usize = 0;
+        while (i < last) : (i += 1) {
+            ikSolve2(r, links.items, i, last, tgtW, invert, frame);
+        }
+    }
+    // Angular strength blend, shortest-arc — skipped entirely at 1.0.
+    if (strength != 1.0) {
+        const pi: f32 = std.math.pi;
+        for (links.items) |*l| {
+            const fromA = fmod2pi(l.comp.rot);
+            const toA = fmod2pi(l.ang);
+            var diff = toA - fromA;
+            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
+            ikSolSet(l.bone, fromA + diff * strength);
+        }
+    }
+}
+
+// Solve every IKConstraint owned by this artboard, once per collect pass.
+fn ikSolveAll(r: *const Riv, abIdx: usize, frame: i64) void {
+    _ = abIdx;
+    for (r.objects, 0..) |*c, ci| {
+        if (c.type_key != 81) continue;
+        ikSolveConstraint(r, ci, frame);
     }
 }
 // Transition crossfade: when an SM transition is mid-flight, colors
@@ -10463,6 +10719,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // and stash — nested mounts that descend below read these, never
     // re-time the tracks on their own clock (design-vm-timebase).
     stashActiveVmValues(r, frame);
+    // IKConstraint(81): solve this artboard's bone chains once per pass;
+    // solved rotations land in g_ikSols for localMatA to read.
+    ikSolveAll(r, abIdx, frame);
     if (std.posix.getenv("RIVE_TRACE_ABIND") != null) {
         for (r.objects, 0..) |so, si| {
             if (so.type_key == 621 and owningArtboard(r, si) == @as(i64, @intCast(abIdx))) {
@@ -11287,6 +11546,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
     g_scopeTicks[0] = -1; // root scope -> owner tracks eval on the outer frame
     g_vmStash.clearRetainingCapacity(); // write-once values re-resolve per render
+    g_ikSols.clearRetainingCapacity(); // IK bone rotations re-solve per render
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
     collectArtboardOps(r, abIdx, frame, alloc, &out);
