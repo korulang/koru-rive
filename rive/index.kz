@@ -3392,14 +3392,18 @@ fn nestedAnimTicks(r: *const Riv, nIdx: i64, aidx: i64, frame: i64, scale: f32) 
 // SM's artboard: the LinearAnimations between the previous StateMachine
 // and this one belong to it (exporter groups [content][anims][SM]).
 fn smArtboard(r: *const Riv, smIdx: usize) i64 {
-    var prevSm: i64 = -1;
-    var pi: usize = 0;
-    while (pi < smIdx) : (pi += 1) {
-        if (r.objects[pi].type_key == 53) prevSm = @intCast(pi);
-    }
-    var i = @as(usize, @intCast(prevSm + 1));
-    while (i < smIdx) : (i += 1) {
-        if (r.objects[i].type_key == 31) return animArtboard(r, i);
+    // An SM belongs to the artboard owning the LinearAnimation block that
+    // precedes it. The exporter groups [artboard content][animations][SMs];
+    // with several SMs clustered after one animation block the old
+    // "type31 between consecutive SMs" scan starved SMs 2..N (multiple_
+    // state_machines.riv: 4 SMs, 1 animation -> only SM1 resolved). Scan
+    // backward for the nearest type31 instead, bounded by the type1
+    // artboard edge so an SM never inherits a previous artboard's anim.
+    var i = smIdx;
+    while (i > 0) : (i -= 1) {
+        const tk = r.objects[i - 1].type_key;
+        if (tk == 31) return animArtboard(r, i - 1);
+        if (tk == 1) return -1;
     }
     return -1;
 }
@@ -3443,7 +3447,9 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
     for (r.objects, 0..) |o, smi| {
         if (o.type_key != 53) continue;
         if (onlySm >= 0 and @as(i64, @intCast(smi)) != onlySm) continue;
-        if (smArtboard(r, smi) != @as(i64, @intCast(abIdx))) continue;
+        const sab = smArtboard(r, smi);
+        if (std.posix.getenv("RIVE_TRACE_SMWIN") != null) std.debug.print("smwin smi={d} smAb={d} wantAb={d} match={}\n", .{ smi, sab, abIdx, sab == @as(i64, @intCast(abIdx)) });
+        if (sab != @as(i64, @intCast(abIdx))) continue;
         const end = smSectionEnd(r, smi);
         // input names: StateMachineBool(59) objects in section order
         var inputNames = std.ArrayList([]const u8).empty;
