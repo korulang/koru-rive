@@ -4220,7 +4220,7 @@ fn scopeTickForAb(abIdx: i64, tIn: f32) f32 {
 
 fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool, ownerScope: bool) f32 {
     const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
-    var kf = std.ArrayList(struct { f: f32, v: f32, own: i64, itp: i64 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: f32, own: i64, itp: i64, iid: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     if (kfTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
         for (cand.items) |tr| {
@@ -4254,7 +4254,7 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
             const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner, .itp = propU(o.props, 68, 0) }) catch {};
+            kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = val, .own = kfOwner, .itp = propU(o.props, 68, 0), .iid = propU(o.props, 69, -1) }) catch {};
         }
     }
     // Multi-layer SMs: several active animations may track the same
@@ -4331,11 +4331,73 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
     const span = t1.f - t0.f;
     if (span <= 0) return t1.v;
     // interpolationType==0 = HOLD: keyed_property.cpp applies fromFrame's
-    // value directly (no lerp) — the default when prop68 is absent. Non-zero
-    // interpolates (we lerp; cubic easing via interpolatorId is a refinement).
+    // value directly (no lerp) — the default when prop68 is absent.
     if (t0.itp == 0) return t0.v;
     const u = (teff - t0.f) / span;
+    // interpolatorId(69) -> CubicValueInterpolator::transformValue:
+    // bezier-x time solve then cubic value eval (keyframe_double.cpp:86).
+    if (t0.iid >= 0) {
+        const abObj = animArtboard(r, @as(usize, @intCast(t0.own)));
+        if (abObj >= 0) {
+            if (kfCubicValueAt(r, abObj + t0.iid, t0.v, t1.v, u)) |cv| return cv;
+        }
+    }
     return t0.v + (t1.v - t0.v) * u;
+}
+
+// CubicInterpolatorSolver::calcBezier — x(t) or y(t) of a cubic bezier
+// with endpoints 0/1 and control points aA1/aA2.
+fn cubicBezierAt(t: f32, a1: f32, a2: f32) f32 {
+    return (((1.0 - 3.0 * a2 + 3.0 * a1) * t + (3.0 * a2 - 6.0 * a1)) * t + (3.0 * a1)) * t;
+}
+fn cubicSlopeAt(t: f32, a1: f32, a2: f32) f32 {
+    return 3.0 * (1.0 - 3.0 * a2 + 3.0 * a1) * t * t + 2.0 * (3.0 * a2 - 6.0 * a1) * t + (3.0 * a1);
+}
+// CubicInterpolatorSolver::getT — spline-table guess + Newton/bisection.
+fn cubicSolverT(x1: f32, x2: f32, x: f32) f32 {
+    var vals: [11]f32 = undefined;
+    for (0..11) |i| vals[i] = cubicBezierAt(@as(f32, @floatFromInt(i)) * 0.1, x1, x2);
+    var cur: usize = 1;
+    var intervalStart: f32 = 0;
+    while (cur != 10 and vals[cur] <= x) : (cur += 1) intervalStart += 0.1;
+    cur -= 1;
+    const dist = (x - vals[cur]) / (vals[cur + 1] - vals[cur]);
+    var guess = intervalStart + dist * 0.1;
+    if (cubicSlopeAt(guess, x1, x2) >= 0.001) {
+        for (0..4) |_| {
+            const slope = cubicSlopeAt(guess, x1, x2);
+            if (slope == 0) return guess;
+            guess -= (cubicBezierAt(guess, x1, x2) - x) / slope;
+        }
+        return guess;
+    }
+    if (cubicSlopeAt(guess, x1, x2) == 0) return guess;
+    var aB = intervalStart + 0.1;
+    var currentT: f32 = guess;
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        currentT = intervalStart + (aB - intervalStart) / 2.0;
+        const currentX = cubicBezierAt(currentT, x1, x2) - x;
+        if (currentX > 0) aB = currentT else intervalStart = currentT;
+        if (@abs(currentX) <= 0.0000001) break;
+    }
+    return currentT;
+}
+// CubicValueInterpolator::transformValue — value-space cubic through
+// (from, prop64, prop66, to) evaluated at solver t.
+fn kfCubicValueAt(r: *const Riv, interpIdx: i64, from: f32, to: f32, factor: f32) ?f32 {
+    if (interpIdx < 0 or interpIdx >= @as(i64, @intCast(r.objects.len))) return null;
+    const io = &r.objects[@intCast(interpIdx)];
+    if (io.type_key != 138) return null;
+    const x1 = propF(io.props, 63, 0.42);
+    const x2 = propF(io.props, 65, 0.58);
+    const p64 = propF(io.props, 64, 0.0);
+    const p66 = propF(io.props, 66, 1.0);
+    const t = cubicSolverT(x1, x2, factor);
+    const a = to + 3.0 * (p64 - p66) - from;
+    const b = 3.0 * (p66 - 2.0 * p64 + from);
+    const c = 3.0 * (p64 - from);
+    return ((a * t + b) * t + c) * t + from;
 }
 
 // Ancestor-propagation qualifier: a (slot,key) group only counts as
