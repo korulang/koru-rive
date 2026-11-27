@@ -974,3 +974,23 @@ FAMILY (all share the missing IKConstraint path — one solver fixes all):
 JOINS strong-model design queue as the MOST self-contained item: bounded
 scope, rive-cpp spec at src/constraints/ik_constraint.cpp, oracle corpus
 exists for A/B. Natural next deep-renderer commission.
+
+## zombie_skins — IK-downstream overdraw (PARKED with rung5, same root cause)
+
+Rung-6 zombie_skins (2MB, 10 artboards, 25 Skin/PointsPath, 12 Bone +
+6 RootBone rig, 55 Tendon, 121 CubicWeight) reported '4x overdraw, skin/
+constraint stack not collapsing.' NOT a separate skin bug — skinning IS
+implemented (deformSkinnedVert/weightDeformPoint/pathSkin wired in
+collectShapePaths).
+
+ROOT: census shows 6 IKConstraint objects in the rig's bone chains.
+IKConstraint(81) is unimplemented (see two_bone_ik entry) -> IK-driven
+bones never pose -> boneWorldMat returns bind/unposed transforms ->
+deformSkinnedVert lands vertices at the spread bind-ish pose -> limbs/body
+overlap = visual overdraw. Draw-count check: ours ab9 f0 = 245 (112s/133f)
+vs golden static = 275 (129s/146f) — FEWER ops, so 'overdraw' is VISUAL
+self-overlap from wrong vertex positions, not op duplication.
+
+VERDICT: rung6 + rung5 share ONE root cause — the missing IKConstraint
+solver. The parked IK design-leg resolves BOTH (and the wider IK family).
+Strengthens the case for commissioning IK as the dedicated leg.
