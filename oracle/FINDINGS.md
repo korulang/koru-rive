@@ -994,3 +994,36 @@ self-overlap from wrong vertex positions, not op duplication.
 VERDICT: rung6 + rung5 share ONE root cause — the missing IKConstraint
 solver. The parked IK design-leg resolves BOTH (and the wider IK family).
 Strengthens the case for commissioning IK as the dedicated leg.
+
+## artboard_list_overrides — component-list row materialization (mechanism isolated)
+
+Rung-7: golden Main renders 2 drawPaths/frame ALWAYS (green backdrop
+ff009b5d + one clipped ffcccccc container rect) — ZERO item rows. Ours
+emits 19 (backdrop + ~7 rows x child content ff747474/ff9f0000/ffffffff).
+
+STRUCTURE: 3 artboards (Main=18 vmid0, child=43 vmid1, Main-Vertical=67
+vmid0). Main+Main-Vertical each carry LayoutComponent ->
+ArtboardComponentList(559) -> ArtboardComponentListOverride(606, SIZE-ONLY:
+instanceWidth/Height/ScaleType — does NOT remap artboards). ViewModel:
+propId0=Number(value 7), propId1=List(3 ViewModelInstanceListItem,
+viewModelId=1). DataConverterNumberToList(viewModelId=1) present.
+
+ROOT (traced via RIVE_TRACE_LRI): listRowItems decodes sourcePathIds ->
+[vmId=0, propId=0]. Scan from ViewModelInstance hits ViewModelInstanceNumber
+(obj9, p554=0, value=7.00) FIRST and breaks — never reaches the
+ViewModelInstanceList(obj10, p554=1). propId=0 is genuinely the NUMBER
+property (2-byte path [0,0]); converterId=0 = stream-order index 0 =
+NumberToList (VALID per converterIndex). -> synthetic path -> 7 rows
+vmId=1 -> each mounts child(Artboard.viewModelId prop583=1) -> 3 static
+fills each.
+
+So our row pipeline is mechanically faithful (number->converter->rows->
+vmid-matched artboard), yet golden materializes ZERO rows. child fills are
+STATIC (not VM-bound) so rows would render if mounted. OPEN DESIGN Q:
+why does golden produce 0 item artboards? Candidates: (a) golden resolves
+propId to the real LIST and its items map to a different/empty artboard;
+(b) golden's listSource binding rejects/fails -> 0 rows; (c) rows materialize
+but are culled (viewport/clip) — though dump records drawPath regardless;
+(d) the NumberToList row instances resolve to instances whose artboard
+isn't child. Composes with rung4's cross-scope VM-binding question —
+both are VM-instance-scope semantics. Index.kz reverted (trace only).
