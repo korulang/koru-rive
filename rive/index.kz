@@ -5130,10 +5130,10 @@ fn pathStreamsFor(r: *const Riv, idx: usize, frame: i64, alloc: std.mem.Allocato
 fn hasConstraintChild(r: *const Riv, idx: usize) bool {
     for (r.objects) |*c| {
         if (c.parent_obj != @as(i64, @intCast(idx))) continue;
-        // 165 FollowPath, 83 TransformConstraint, 87 TranslationConstraint,
-        // 88 ScaleConstraint (constraints are children of the
-        // TransformComponent they constrain).
-        if (c.type_key == 165 or c.type_key == 83 or c.type_key == 87 or c.type_key == 88) return true;
+        // 165 FollowPath, 83 TransformConstraint, 82 DistanceConstraint,
+        // 87 TranslationConstraint, 88 ScaleConstraint, 89 RotationConstraint
+        // (constraints are children of the TransformComponent they constrain).
+        if (c.type_key == 165 or c.type_key == 83 or c.type_key == 82 or c.type_key == 87 or c.type_key == 88 or c.type_key == 89) return true;
     }
     return false;
 }
@@ -5462,6 +5462,96 @@ fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
                 cB.skew = cA.skew;
                 world = matCompose(cB);
             }
+            continue;
+        }
+        if (c.type_key == 89) {
+            // RotationConstraint — constraints/rotation_constraint.cpp.
+            // Decompose own world (A) and target world (B), rotate B by
+            // copy/offset, clamp min/max, blend shortest-arc by strength,
+            // keep A's x/y/scale/skew, write back (anchor=0 for non-layout).
+            const pi: f32 = std.math.pi;
+            const cA = matDecompose(world);
+            var cB = cA;
+            const tgtSlot = propU(c.props, 173, -1);
+            if (tgtSlot >= 0) {
+                if (findBySlot(r, nodeIdx, tgtSlot)) |tgtIdx| {
+                    const srcLocal = propU(c.props, 179, 0) == 1;
+                    const dstLocal = propU(c.props, 180, 0) == 1;
+                    var tB = worldNoConstraints(r, tgtIdx, frame);
+                    if (srcLocal) {
+                        if (matInverse(parentWorld(r, tgtIdx))) |inv| tB = matMul(inv, tB);
+                    }
+                    cB = matDecompose(tB);
+                    const doesCopy = propB(c.props, 189, true);
+                    const copyF = propF(c.props, 182, 1.0);
+                    const offset = propB(c.props, 188, false);
+                    if (!doesCopy) {
+                        cB.rot = if (dstLocal) 0 else cA.rot;
+                    } else {
+                        cB.rot *= copyF;
+                        if (offset) {
+                            const nodeObj = &r.objects[nodeIdx];
+                            const nodeLocal = if (isNodeType(nodeObj.type_key)) localMatA(r, nodeObj, frame) else matIdent();
+                            cB.rot += matDecompose(nodeLocal).rot;
+                        }
+                    }
+                    if (dstLocal) {
+                        const tbn = matMul(parentWorld(r, nodeIdx), matCompose(cB));
+                        cB = matDecompose(tbn);
+                    }
+                }
+            }
+            // min/max clamp — wraps within the turn centered on the limits.
+            const hasMin = propB(c.props, 190, false);
+            const hasMax = propB(c.props, 191, false);
+            const minV = propF(c.props, 183, 0);
+            const maxV = propF(c.props, 184, 0);
+            const center: f32 = if (hasMin and hasMax) (minV + maxV) * 0.5 else if (hasMax) maxV else minV;
+            var rot = cB.rot - center;
+            rot -= 2 * pi * @floor((rot + pi) / (2 * pi));
+            rot += center;
+            if (hasMax and rot > maxV) rot = maxV;
+            if (hasMin and rot < minV) rot = minV;
+            cB.rot = rot;
+            if (propU(c.props, 195, 0) == 1) {
+                const tbn = matMul(parentWorld(r, nodeIdx), matCompose(cB));
+                cB = matDecompose(tbn);
+            }
+            const strength = propF(c.props, 172, 1.0);
+            const aA = fmod2pi(cA.rot);
+            const aB = fmod2pi(cB.rot);
+            var diff = aB - aA;
+            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
+            cB.rot = cA.rot + diff * strength;
+            cB.x = cA.x; cB.y = cA.y; cB.sx = cA.sx; cB.sy = cA.sy; cB.skew = cA.skew;
+            world = matCompose(cB);
+            continue;
+        }
+        if (c.type_key == 82) {
+            // DistanceConstraint — constraints/distance_constraint.cpp.
+            // Hold the component's anchor `distance` from the target along
+            // the current separation; mode Closer/Further/Exact gates, then
+            // lerp by strength. localAnchor=0 for non-layout components.
+            const tgtSlot = propU(c.props, 173, -1);
+            if (tgtSlot < 0) continue;
+            const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
+            const distance = propF(c.props, 177, 0);
+            const mode = propU(c.props, 178, 2);
+            const strength = propF(c.props, 172, 1.0);
+            const tgtW = worldNoConstraints(r, tgtIdx, frame);
+            const ourX = world[4];
+            const ourY = world[5];
+            const dx = ourX - tgtW[4];
+            const dy = ourY - tgtW[5];
+            const cur = @sqrt(dx * dx + dy * dy);
+            if (mode == 0 and cur < distance) continue;   // Closer: already nearer
+            if (mode == 1 and cur > distance) continue;   // Further: already farther
+            if (cur < 0.001) continue;
+            const k = distance / cur;
+            const posX = tgtW[4] + dx * k;
+            const posY = tgtW[5] + dy * k;
+            world[4] = ourX + (posX - ourX) * strength;
+            world[5] = ourY + (posY - ourY) * strength;
             continue;
         }
         if (c.type_key != 165) continue; // FollowPathConstraint
