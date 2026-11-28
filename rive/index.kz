@@ -10513,15 +10513,6 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                 break;
             }
         }
-        // Instance-expanded clip coverage: drawables inside the nested
-        // artboard inherit every CS covering THIS host node — ref stamps
-        // m_ClippingShapes at add-time over the expanded subtree.
-        const hostCsBase = g_clipHostStack.items.len;
-        {
-            var hostCs = csListForObj(r, ni, abIdx, alloc);
-            defer hostCs.deinit(alloc);
-            g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
-        }
         // Collapse gate: a bound/static opacity of 0 on the mount or any
         // ancestor (focus_collapsing: DataBind writes opacity onto the
         // LayoutComponent parent of the collapsed 452 mount) hides the whole
@@ -10552,6 +10543,19 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed-ancestor ni={d}\n", .{ni});
             out.append(alloc, op0(7)) catch {};
             return;
+        }
+        // Instance-expanded clip coverage: drawables inside the nested
+        // artboard inherit every CS covering THIS host node — ref stamps
+        // m_ClippingShapes at add-time over the expanded subtree.
+        // Appended only after the collapse gates: the early returns above
+        // must not leak host CS entries into later sibling expansions
+        // (g_clipHostStack is process-global; a leaked entry made an
+        // unrelated top-level artboard read a foreign clip source).
+        const hostCsBase = g_clipHostStack.items.len;
+        {
+            var hostCs = csListForObj(r, ni, abIdx, alloc);
+            defer hostCs.deinit(alloc);
+            g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
         }
         g_abDepth += 1;
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_scopeTicks[g_abStackLen] = g_nestedTicks; g_abStackLen += 1; }
