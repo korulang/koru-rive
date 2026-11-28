@@ -3500,13 +3500,12 @@ var g_timeScale: f32 = 1;
 // artboard's animations run on their own local clock (startTime + elapsed),
 // not the host frame.
 var g_nestedTicks: f32 = -1;
-// Mount-instance opacity product: a NestedArtboard(92/451/452) node's
-// WorldTransformComponent.opacity acts as a group opacity over the whole
-// mounted artboard subtree (nested_artboard_opacity: mount op 0.328 scales
-// the child's ff0000 fill to 54ff0000). Accumulated per nesting level in
-// emitNestedMountOps; draw emit paths multiply it into paint alpha. 1 at
-// top level (no enclosing mount).
-var g_mountOpacity: f32 = 1;
+// g_mountOpacity: DELETED in advance-pass A3. A NestedArtboard(92/451/452)
+// node's WorldTransformComponent.opacity still acts as a group opacity over
+// the whole mounted subtree — but the mount-threaded legacy product was
+// replaced by the instance slabs: one scalar crosses the boundary (host
+// renderOpacity -> child hostOpacity) and every draw reads the
+// dependency-ordered final value back out of its own slab.
 // Ancestor-opacity keyframed eval is scoped to nested LINEAR-animation
 // playback (96/97/98): proven required for hunter_x's suppressed mounts,
 // but under NestedStateMachine(95) resolution it surfaces SM-state
@@ -10237,30 +10236,12 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             if (rc.type_key == 135 and rc.parent_obj == @as(i64, @intCast(ti))) runIdxs.append(alloc, ri) catch {};
         }
         if (runIdxs.items.len == 0) return;
-        // Text opacity multiplies each run's colour alpha, the same way the
-        // shape path does it — ancestor chain is text-level, compute once.
-        // Ancestor opacity can be keyframed (nested-animation hides a subtree
-        // via a parent's opacity track) — same g_ancKf gate as the shape
-        // pass; without it text runs under a hidden container still emit
-        // (hunter_x 4756: +6 runs/eval).
-        var top: f32 = g_mountOpacity;
-        var tanc: i64 = @intCast(ti);
-        var thop: usize = 0;
-        while (tanc >= 0 and thop < 64) : (thop += 1) {
-            const tao = &r.objects[@intCast(tanc)];
-            // Self opacity is the object's own animated property — the shape
-            // pass checks it ungated; only ancestor propagation needs g_ancKf.
-            // Gating self here left kind-95-mounted text (hunter_x 9510,
-            // winner-owned op18->0) drawing at static 1.0.
-            const isSelf = tanc == @as(i64, @intCast(ti));
-            // Ancestor propagation additionally requires a genuinely
-            // animated group — bind-time constants (n=1 @frame0) stay local.
-            const takf = frame >= 0 and hasKeyframed(r, tao.slot, 18) and (isSelf or (tao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, tao.slot, 18)));
-            top *= if (takf) keyframedValue(r, tao.slot, 18, frame) else propF(tao.props, 18, 1);
-            if (top <= 0) return;
-            if (tao.type_key == 1) break;
-            tanc = tao.parent_obj;
-        }
+        // A3: text opacity is the slab's final renderOpacity — own op18 x
+        // ancestor chain x artboard opacity x hostOpacity, one product
+        // computed in dependency order. The legacy per-eval ancestor walk
+        // (and its g_ancKf/hasAnimatedKeyframed gating) is gone.
+        const top: f32 = slabRenderOpacity(r, abIdx, ti);
+        if (top <= 0) return;
         // CS-ancestor clips wrap this drawable the way the shape pass does
         // (car_widgets: golden clipPaths sit on text runs we emitted bare).
         // Stack diff: close clips that stopped applying, open new ones —
@@ -10637,57 +10618,14 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // mounted subtree — ref's isCollapsed()->isHidden() draw skip.
         // Evaluated in the mount's resolved VM-instance scope so the bind
         // reads the right Child instance's value.
-        // Mount-ancestor opacity is a HOST-scope computation: ni's ancestors
-        // live in the parent artboard, so their op18 keyframes are owned by
-        // the parent's active animations — not the mounted child's (which was
-        // installed above for collectArtboardOps). Evaluate under the saved
-        // host SM context or a parent-side hide (e.g. anim8936 valueless
-        // op18=0 on Animation node 5881) is invisible and the mount leaks.
-        const cAnim = g_activeAnim;
-        const cFrom = g_blendFrom;
-        const cT = g_blendT;
-        var cAnims = std.ArrayList(i64).empty;
-        cAnims.appendSlice(alloc, g_activeAnims.items) catch {};
-        var cTicks = std.ArrayList(f32).empty;
-        cTicks.appendSlice(alloc, g_activeAnimTicks.items) catch {};
-        g_activeAnim = hostAnim;
-        g_blendFrom = hostFrom;
-        g_blendT = hostT;
-        g_activeAnims.clearRetainingCapacity();
-        g_activeAnims.appendSlice(alloc, hostAnims.items) catch {};
-        g_activeAnimTicks.clearRetainingCapacity();
-        g_activeAnimTicks.appendSlice(alloc, hostTicks.items) catch {};
-        var mop: f32 = 1;
-        var manc: i64 = @intCast(ni);
-        var mhop: usize = 0;
-        const mopTrace = std.posix.getenv("RIVE_TRACE_MOP") != null;
-        while (manc >= 0 and mhop < 64) : (mhop += 1) {
-            const mao = &r.objects[@intCast(manc)];
-            if (mao.type_key == 1) break;
-            const mkf = frame >= 0 and hasKeyframed(r, mao.slot, 18);
-            const mv: f32 = if (mkf) keyframedValue(r, mao.slot, 18, frame)
-                else if (boundStaticProp(r, @intCast(manc), 18, frame)) |bv| bv
-                else propF(mao.props, 18, 1);
-            if (mopTrace) {
-                std.debug.print("mopwalk ni={d} anc={d} ty={d} slot={d} kf={} bv={} static={} mv={d:.3} scopeAb={d} act={} actAnims=[", .{ ni, manc, mao.type_key, mao.slot, mkf, boundStaticProp(r, @intCast(manc), 18, frame) != null, propF(mao.props, 18, 1), mv, g_kfScopeAb, g_activeAnim });
-                for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
-                std.debug.print("]\n", .{});
-            }
-            mop *= mv;
-            if (mop <= 0) break;
-            manc = mao.parent_obj;
-        }
-        g_activeAnim = cAnim;
-        g_blendFrom = cFrom;
-        g_blendT = cT;
-        g_activeAnims.clearRetainingCapacity();
-        g_activeAnims.appendSlice(alloc, cAnims.items) catch {};
-        g_activeAnimTicks.clearRetainingCapacity();
-        g_activeAnimTicks.appendSlice(alloc, cTicks.items) catch {};
-        cAnims.deinit(alloc);
-        cTicks.deinit(alloc);
-        if (mop <= 0) {
-            if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed ni={d} mop={d:.3}\n", .{ ni, mop });
+        // A3: mount collapse reads the host slab's final renderOpacity for
+        // ni — filled in dependency order at the top of this host pass, in
+        // the host's own animation scope. The legacy host-context ancestor
+        // walk (and its SM-context juggling) is gone: the slab IS that
+        // computation, evaluated once per pass instead of once per mount.
+        const hostRenderOp = slabRenderOpacity(r, abIdx, ni);
+        if (hostRenderOp <= 0) {
+            if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest collapsed ni={d} mop={d:.3}\n", .{ ni, hostRenderOp });
             out.append(alloc, op0(7)) catch {};
             return;
         }
@@ -10709,28 +10647,19 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_scopeTicks[g_abStackLen] = g_nestedTicks; g_abStackLen += 1; }
         const census = std.posix.getenv("RIVE_MOUNT_CENSUS") != null;
         const outBase = out.items.len;
-        // Mount-instance opacity propagates into the mounted subtree's paint
-        // alpha (group opacity). mop already carries ni's own op18 plus its
-        // ancestors; fold it into g_mountOpacity for this expansion and
-        // restore on unwind so sibling mounts/top-level draws stay at 1.
-        const hostMountOp = g_mountOpacity;
-        g_mountOpacity *= mop;
-        // A2: cross exactly one scalar over the instance boundary. The child
-        // path key is the host object's defIdx (§3.3); hostOpacity is the
-        // mount node's final renderOpacity in the host slab. This is shadow
-        // state only — the legacy g_mountOpacity threading above is unchanged.
+        // A3: exactly one scalar crosses the instance boundary — the mount
+        // node's final renderOpacity, read from the host slab above. It
+        // becomes the child instance's hostOpacity; the child artboard's
+        // childOpacity picks it up in the dependency-ordered fill and every
+        // draw inside the expansion reads it back out of the child slab.
+        // The legacy g_mountOpacity threading is gone.
         const parentPath = currentInstancePath(r, abIdx);
         const childPath = r.inst_paths.intern(parentPath, @intCast(ni));
-        var hostRenderOp: f32 = mop;
-        if (findInstanceState(r, parentPath, abIdx)) |hs| {
-            if (ni >= hs.slab_base and ni < hs.slab_base + hs.slab.len) hostRenderOp = hs.slab[ni - hs.slab_base].render_opacity;
-        }
         if (ensureInstanceState(r, childPath, @intCast(target))) |cs| cs.aux.host_opacity = hostRenderOp;
         const instLenSave = g_instPathLen;
         if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = childPath; g_instPathLen += 1; }
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
         g_instPathLen = instLenSave;
-        g_mountOpacity = hostMountOp;
         if (census) {
             var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
             for (out.items[outBase..]) |rc| {
@@ -10803,20 +10732,10 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             break;
         }
         if (lw > 0 and lh > 0) {
-            // Ancestor-opacity gate, same as shapes/text/FLD: a LayoutComponent
-            // under a keyframed-hidden ancestor draws nothing (its fill AND
-            // stroke children). Multiply into the paint alpha below.
-            var lop: f32 = g_mountOpacity;
-            var lanc: i64 = @intCast(lci);
-            var lhop: usize = 0;
-            while (lanc >= 0 and lhop < 64) : (lhop += 1) {
-                const lao = &r.objects[@intCast(lanc)];
-                const lakf = frame >= 0 and hasKeyframed(r, lao.slot, 18) and (lhop == 0 or lao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, lao.slot, 18));
-                lop *= if (lakf) keyframedValue(r, lao.slot, 18, frame) else propF(lao.props, 18, 1);
-                if (lop <= 0) break;
-                if (lao.type_key == 1) break;
-                lanc = lao.parent_obj;
-            }
+            // A3: layout-paint opacity is the slab's final renderOpacity —
+            // the same single product shapes/text read. The legacy
+            // ancestor walk is gone.
+            const lop: f32 = slabRenderOpacity(r, abIdx, lci);
             if (lop <= 0) return;
             // Layout-managed boxes take their position from the layout
             // solve (absolute/fill/align), not Node.x/y — clv Overlay
@@ -11133,11 +11052,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         out.append(alloc, op0(5)) catch {};
         var bpm = op0(6); bpm.a = 1; bpm.d = 1; out.append(alloc, bpm) catch {};
         if (std.posix.getenv("RIVE_TRACE_DRAW") != null) std.debug.print("ARTPAINT obj={d} color={x}\n", .{ pi, color });
-        // Mount-instance group opacity scales the backdrop paint alpha too —
-        // a NestedArtboard's opacity reaches its artboard-level Fill the same
-        // as any descendant shape (nested_artboard_opacity 0.328 -> 0x54).
-        if (g_mountOpacity != 1) {
-            const moa: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((color >> 24) & 0xFF)) * g_mountOpacity))));
+        // A3: the backdrop paints with the artboard root's own true render
+        // opacity — the slab's childOpacity of the type-1 cell: artboard
+        // op18 x hostOpacity crossed at the mount boundary. A NestedArtboard's
+        // opacity still reaches its artboard-level Fill (nested_artboard_opacity
+        // 0.328 -> 0x54), now through the same plane as every descendant shape.
+        const abOpacity = slabArtboardOpacity(r, abIdx);
+        if (abOpacity != 1) {
+            const moa: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((color >> 24) & 0xFF)) * abOpacity))));
             color = (color & 0x00FFFFFF) | (moa << 24);
         }
         var bdr = op0(8); bdr.slot = c.slot; bdr.style = if (c.type_key == 24) @as(i64, 0) else @as(i64, 1); bdr.color = color; bdr.join = -1; bdr.cap = -1;
@@ -11188,19 +11110,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             const fw = propF(pl.props, 7, 0);
             const fh = propF(pl.props, 8, 0);
             if (fw <= 0 or fh <= 0) continue;
-            // Same ancestor-opacity rule the shapes use: a hidden subtree draws
-            // nothing. Without it the pass overshoots (LineBars +6).
-            var faop: f32 = g_mountOpacity;
-            var fanc: i64 = fo.parent_obj;
-            var fhop: usize = 0;
-            while (fanc >= 0 and fhop < 64) : (fhop += 1) {
-                const fao = &r.objects[@intCast(fanc)];
-                if (fao.type_key == 1) break;
-                const fakf = frame >= 0 and hasKeyframed(r, fao.slot, 18) and (fao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, fao.slot, 18));
-                faop *= if (fakf) keyframedValue(r, fao.slot, 18, frame) else propF(fao.props, 18, 1);
-                if (faop <= 0) break;
-                fanc = fao.parent_obj;
-            }
+            // A3: FLD draw opacity is the slab's final renderOpacity — the
+            // single dependency-ordered product shapes/text/layouts read.
+            // The legacy parent-only ancestor walk is gone.
+            const faop: f32 = slabRenderOpacity(r, abIdx, fi);
             if (faop <= 0) {
                 if (std.posix.getenv("RIVE_TRACE_SKIP") != null) std.debug.print("SKIP fld={d} why=ancestor_opacity\n", .{fi});
                 continue;
@@ -11608,46 +11521,12 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 const kv = if (kf18) keyframedValue(r, so.slot, 18, frame) else @as(f32, -1);
                 std.debug.print("KF2 obj={d} slot={d} kf={} kv={d:.3} prop18={} anim={d}\n", .{ si, so.slot, kf18, kv, propByKey(so.props, 18) != null, g_activeAnim });
             }
-            const opSelf: f32 = if (kf18) keyframedValue(r, so.slot, 18, frame)
-                else if (boundStaticProp(r, si, 18, frame)) |bv| bv
-                else propF(so.props, 18, 1);
-            // Ancestor opacity multiplies down the tree: rive-cpp hides a whole
-            // subtree when a Node's opacity is 0 (car_widgets TIRE PRESSURE's
-            // red band sits under a Node with opacity 0.000 and we drew it).
-            var aop: f32 = g_mountOpacity;
-            var anc: i64 = so.parent_obj;
-            var ahop: usize = 0;
-            const aopTrace = std.posix.getenv("RIVE_TRACE_AOP") != null and (owningArtboard(r, si) == 4756 or owningArtboard(r, si) == 9504 or owningArtboard(r, si) == 9916);
-            if (aopTrace) std.debug.print("AOPWALK si={d} ab={d} frame={d}\n", .{ si, owningArtboard(r, si), frame });
-            while (anc >= 0 and ahop < 64) : (ahop += 1) {
-                const ao = &r.objects[@intCast(anc)];
-                if (ao.type_key == 1) break;
-                // Ancestor opacity can itself be keyframed (nested-animation
-                // hides a whole subtree via a parent's opacity track).
-                const akf = frame >= 0 and hasKeyframed(r, ao.slot, 18) and (ao.parent_obj == g_kfScopeAb or hasAnimatedKeyframed(r, ao.slot, 18));
-                if (std.posix.getenv("RIVE_TRACE_AKF") != null and (ao.slot == 1876 or ao.slot == 1919 or ao.slot == 1962 or ao.slot == 2005)) {
-                    const kv0 = keyframedValue(r, ao.slot, 18, frame);
-                    std.debug.print("AKFV si={d} anc={d} slot={d} hk={} animhk={} kv={d:.4} static={d:.4}\n", .{ si, anc, ao.slot, hasKeyframed(r, ao.slot, 18), hasAnimatedKeyframed(r, ao.slot, 18), kv0, propF(ao.props, 18, 1) });
-                }
-                const av: f32 = if (akf) keyframedValue(r, ao.slot, 18, frame)
-                    else if (boundStaticProp(r, @intCast(anc), 18, frame)) |bv| bv
-                    else propF(ao.props, 18, 1);
-                if (std.posix.getenv("RIVE_TRACE_AKF") != null and akf) {
-                    const sv = propF(ao.props, 18, 1);
-                    {
-                        std.debug.print("AKF si={d} anc={d} slot={d} ab={d} static={d:.3} kf={d:.3} act={d} anims=[", .{ si, anc, ao.slot, owningArtboard(r, si), sv, av, g_activeAnim });
-                        for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
-                        std.debug.print("] ticks=[", .{});
-                        for (g_activeAnimTicks.items) |tt| std.debug.print("{d:.1} ", .{tt});
-                        std.debug.print("]\n", .{});
-                    }
-                }
-                aop *= av;
-                if (aop <= 0) break;
-                anc = ao.parent_obj;
-            }
-            if (aop <= 0) continue;
-            const op: f32 = opSelf * aop;
+            // A3: final opacity is the instance slab's renderOpacity — own
+            // op18 x ancestor chain x artboard opacity x hostOpacity, computed
+            // once in dependency order at pass start. The legacy opSelf/aop
+            // split and its ancestor walk are gone (no double application:
+            // the slab read IS the whole product).
+            const op: f32 = slabRenderOpacity(r, abIdx, si);
             if (op <= 0) {
                 if (std.posix.getenv("RIVE_TRACE_SKIP") != null) std.debug.print("SKIP obj={d} paint={d} why=opacity color={x} t={d:.1},{d:.1}\n", .{ si, pi, color, w[4], w[5] });
                 continue;
@@ -13833,6 +13712,40 @@ fn currentInstancePath(r: *Riv, abIdx: usize) u32 {
 
 fn shadowFillCurrent(r: *Riv, abIdx: usize, frame: i64) void {
     shadowFillInstance(r, abIdx, frame, currentInstancePath(r, abIdx));
+}
+
+// ---- advance-pass A3: the opacity plane reads final state ----
+// The slab for the instance currently being expanded is filled in dependency
+// order at the top of collectArtboardOps, before any draw walk runs, with the
+// same animation context the draw pass evaluates in. render_opacity is the
+// full product: own opacity x node-ancestor chain x artboard opacity x
+// hostOpacity crossed at the mount boundary (design-advance-pass-v2 §5/A3).
+// A miss means the object sits outside the live instance span or carries no
+// opacity state (non-node) — the multiplicative identity 1 is the honest
+// neutral for such objects, not a repair: node objects are always filled.
+fn slabRenderOpacity(r: *Riv, abIdx: usize, objIdx: usize) f32 {
+    if (findInstanceState(r, currentInstancePath(r, abIdx), abIdx)) |st| {
+        if (objIdx >= st.slab_base and objIdx < st.slab_base + st.slab.len) {
+            const cell = st.slab[objIdx - st.slab_base];
+            if (cell.flags != 0) return cell.render_opacity;
+        }
+        if (std.posix.getenv("RIVE_TRACE_AOPMISS") != null) {
+            std.debug.print("AOPMISS ab={d} obj={d} base={} len={}\n", .{ abIdx, objIdx, st.slab_base, st.slab.len });
+        }
+    }
+    return 1;
+}
+
+// child_opacity of the artboard cell = artboard opacity x host_opacity: the
+// artboard root's own true render opacity (what its backdrop paints with).
+fn slabArtboardOpacity(r: *Riv, abIdx: usize) f32 {
+    if (findInstanceState(r, currentInstancePath(r, abIdx), abIdx)) |st| {
+        if (abIdx >= st.slab_base and abIdx < st.slab_base + st.slab.len) {
+            const cell = st.slab[abIdx - st.slab_base];
+            if (cell.flags != 0) return cell.child_opacity;
+        }
+    }
+    return 1;
 }
 
 ~pub tor slabdump { r: *Riv<loaded>, ab: i64, frame: i64 }
