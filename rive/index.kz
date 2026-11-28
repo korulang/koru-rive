@@ -1195,6 +1195,17 @@ const Riv = struct {
     // fixtures made that O(paths x objects) measurable.
     has_skin: bool = false,
     layout_solving: bool = false,
+    // ---- instance registry (advance-pass A1: dormant skeleton) ----
+    // §3 normative model: identity = (defIdx, instancePath); state =
+    // (instancePath, defIdx). This step lands the registry ONLY — path
+    // interning, epoch, mount-tree walk at open, span validator, slab
+    // allocation. No evaluator reads it yet; op streams must stay
+    // byte-identical. See design-advance-pass-v2.md §3.
+    epoch: u32 = 1,
+    inst_paths: PathArena = .{},
+    inst_states: std.ArrayList(?InstanceState) = .empty,
+    inst_span_ok: bool = true,
+    inst_built: bool = false,
 };
 
 fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
@@ -8796,6 +8807,7 @@ fn dumpGraph(r: *Riv) void {
     const r = decodeImpl(path) orelse return .{ .failed = "not a .riv or truncated" };
     ensureSmInputs(r);
     ensurePtrSeed(&r.ptr_log);
+    buildInstanceTree(r); // A1: dormant registry — no evaluator reads it yet
     return .{ .loaded = r };
 }
 
@@ -13211,4 +13223,197 @@ const MeshDrawHdr = struct { style: i64, color: u32, thick: f64, join: i64, cap:
         }
     }
     return .{ .mend = 0 };
+}
+
+// ---- instance registry (advance-pass A1: dormant skeleton) ----
+// §3 normative model. Path interning, epoch, mount-tree walk at open,
+// span validator, InstanceState/slab allocation. NOTHING here is read by
+// the evaluator yet — this step must be observationally identical.
+
+const ObjState = struct {
+    local: Mat2 = matIdent(),
+    world: Mat2 = matIdent(),
+    opacity: f32 = 1,
+    render_opacity: f32 = 1,
+    child_opacity: f32 = 1,
+    flags: u32 = 0,
+};
+
+const AuxState = struct {
+    host_opacity: f32 = 1,
+    // clock / smInstance / inputs / joystick / scriptCtx / versions land
+    // with the consumers in A2+; the slots exist so the shape is stable.
+};
+
+const InstanceState = struct {
+    path_id: u32,
+    epoch: u32,
+    def_idx: usize, // type-1 object index of THIS instance's artboard
+    slab_base: usize, // span start; slab[i] addresses object slab_base+i
+    slab: []ObjState,
+    aux: AuxState = .{},
+};
+
+// PathArena: interned (parentPathId, key) -> pathId, §3.4. pathId 0 is the
+// reserved "no parent" sentinel; real paths start at 1. Root instances use
+// the reserved root key space (§3.4): intern(0, ROOT_KEY_BASE + artboardOrd).
+const ROOT_KEY_BASE: u32 = 0x80000000;
+
+const PathArena = struct {
+    parents: std.ArrayList(u32) = .empty, // pathId -> parent pathId
+    keys: std.ArrayList(u32) = .empty, // pathId -> mount key
+    pairs: std.ArrayList(u64) = .empty, // pathId-1 -> (parent<<32)|key
+
+    fn intern(self: *PathArena, parent: u32, key: u32) u32 {
+        const pair: u64 = (@as(u64, parent) << 32) | @as(u64, key);
+        for (self.pairs.items, 0..) |p, i| {
+            if (p == pair) return @intCast(i + 1);
+        }
+        const id: u32 = @intCast(self.parents.items.len + 1);
+        self.parents.append(std.heap.page_allocator, parent) catch return 0;
+        self.keys.append(std.heap.page_allocator, key) catch return 0;
+        self.pairs.append(std.heap.page_allocator, pair) catch return 0;
+        return id;
+    }
+
+    fn deinit(self: *PathArena, alloc: std.mem.Allocator) void {
+        self.parents.deinit(alloc);
+        self.keys.deinit(alloc);
+        self.pairs.deinit(alloc);
+    }
+};
+
+// span of an artboard definition: [type-1 object index, next type-1).
+// Returns null when idx is not a type-1 object.
+fn artboardSpan(r: *const Riv, abIdx: usize) ?struct { start: usize, end: usize } {
+    if (abIdx >= r.objects.len or r.objects[abIdx].type_key != 1) return null;
+    var end = r.objects.len;
+    for (r.objects[abIdx + 1 ..], abIdx + 1..) |o, i| {
+        if (o.type_key == 1) { end = i; break; }
+    }
+    return .{ .start = abIdx, .end = end };
+}
+
+// owningArtboard-or-null: parentless objects (SM/VM/keyframe internals,
+// parent_obj=-1) have no visual owner — they are section members by
+// position, not by parentage, and must not trip the span validator.
+fn owningArtboardOpt(r: *const Riv, idx: usize) ?usize {
+    var cur: i64 = @intCast(idx);
+    var hops: usize = 0;
+    while (cur >= 0 and hops < 64) : (hops += 1) {
+        const oi: usize = @intCast(cur);
+        if (oi >= r.objects.len) return null;
+        if (r.objects[oi].type_key == 1) return oi;
+        cur = r.objects[oi].parent_obj;
+    }
+    return null;
+}
+
+// Span validator (§3.10, non-optional): an object with a resolvable visual
+// owner must sit in that owner's type-1 section. A violation means slab
+// indexing would silently cross artboards — fail loud, never fix up.
+fn validateSpans(r: *Riv) void {
+    var section: usize = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 1) { section = i; continue; }
+        const owner = owningArtboardOpt(r, i) orelse continue;
+        if (owner != section) {
+            r.inst_span_ok = false;
+            if (std.posix.getenv("RIVE_TRACE_INST") != null) {
+                std.debug.print("SPAN-VIOLATION obj={d} tk={d} section={d} owner={}\n", .{ i, o.type_key, section, owner });
+            }
+        }
+    }
+}
+
+// aid -> type-1 object index: the aid-th artboard object in file order
+// (same resolution emitNestedMountOps uses).
+fn artboardTargetByAid(r: *const Riv, aid: i64) ?usize {
+    if (aid < 0) return null;
+    var seen: i64 = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        if (seen == aid) return i;
+        seen += 1;
+    }
+    return null;
+}
+
+// Mount-tree walk at open (§3.10): the mount structure is a function of
+// (file, definition) only — no frame, visibility or SM state. Structural
+// guards mirror emitNestedMountOps: self-reference, ancestor-definition
+// cycle, depth cap. Data-driven mounts (list rows, VM-instance mounts)
+// are created when their item key exists — later steps.
+fn buildInstanceTree(r: *Riv) void {
+    if (r.inst_built) return;
+    r.inst_built = true;
+    validateSpans(r);
+
+    var work = std.ArrayList(struct { path_id: u32, def_idx: usize, depth: u32 }).empty;
+    defer work.deinit(std.heap.page_allocator);
+
+    // Root instances: one per artboard definition, reserved root key space.
+    var abOrd: u32 = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        const pid = r.inst_paths.intern(0, ROOT_KEY_BASE + abOrd);
+        abOrd += 1;
+        const span = artboardSpan(r, i) orelse continue;
+        const slab = std.heap.page_allocator.alloc(ObjState, span.end - span.start) catch continue;
+        for (slab) |*s| s.* = .{};
+        r.inst_states.append(std.heap.page_allocator, .{
+            .path_id = pid,
+            .epoch = r.epoch,
+            .def_idx = i,
+            .slab_base = span.start,
+            .slab = slab,
+        }) catch {};
+        work.append(std.heap.page_allocator, .{ .path_id = pid, .def_idx = i, .depth = 0 }) catch {};
+    }
+
+    // BFS over mounts: types 92/451/452 owned by the instance's artboard.
+    var head: usize = 0;
+    while (head < work.items.len) : (head += 1) {
+        const cur = work.items[head];
+        if (cur.depth >= 8) continue;
+        const span = artboardSpan(r, cur.def_idx) orelse continue;
+        for (r.objects[span.start..span.end], span.start..) |o, ni| {
+            if (o.type_key != 92 and o.type_key != 451 and o.type_key != 452) continue;
+            if (owningArtboard(r, ni) != cur.def_idx) continue;
+            const target = artboardTargetByAid(r, propU(o.props, 197, -1)) orelse continue;
+            if (target == cur.def_idx) continue; // self-reference guard
+            // ancestor-definition cycle: target already an ancestor instance
+            // in this path's def chain (isAncestor equivalent, §3.6).
+            var onPath = false;
+            var p = cur.path_id;
+            while (p != 0) : (p = r.inst_paths.parents.items[@as(usize, @intCast(p)) - 1]) {
+                for (r.inst_states.items) |st| {
+                    const s = st orelse continue;
+                    if (s.path_id == p and s.def_idx == target) { onPath = true; break; }
+                }
+                if (onPath) break;
+            }
+            if (onPath) continue;
+            const cpid = r.inst_paths.intern(cur.path_id, @intCast(ni));
+            const cspan = artboardSpan(r, target) orelse continue;
+            const cslab = std.heap.page_allocator.alloc(ObjState, cspan.end - cspan.start) catch continue;
+            for (cslab) |*s| s.* = .{};
+            r.inst_states.append(std.heap.page_allocator, .{
+                .path_id = cpid,
+                .epoch = r.epoch,
+                .def_idx = target,
+                .slab_base = cspan.start,
+                .slab = cslab,
+            }) catch {};
+            work.append(std.heap.page_allocator, .{ .path_id = cpid, .def_idx = target, .depth = cur.depth + 1 }) catch {};
+        }
+    }
+
+    if (std.posix.getenv("RIVE_TRACE_INST") != null) {
+        std.debug.print("INST tree epoch={d} states={} spanOk={}\n", .{ r.epoch, r.inst_states.items.len, r.inst_span_ok });
+        for (r.inst_states.items) |st| {
+            const s = st orelse continue;
+            std.debug.print("  inst path={d} def={d} slabBase={} slabLen={} auxHostOp={}\n", .{ s.path_id, s.def_idx, s.slab_base, s.slab.len, s.aux.host_opacity });
+        }
+    }
 }
