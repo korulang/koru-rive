@@ -28,7 +28,12 @@ gates=$($PY oracle/run_gates.py 2>&1)
 if echo "$gates" | grep -qE "^33 gates: .* 0 FAIL"; then note "gate suite (0 FAIL)" "ok"; else bad "gate suite"; echo "$gates" | tail -4; fi
 if echo "$gates" | grep -q "leaf self-test: PASS"; then note "leaf self-test" "ok"; else bad "leaf self-test"; fi
 
-# 4. Optional: the full scoreboard, for comparing against parity_baseline.json.
+# 4. Input coverage: input-fired goldens (oracle/goldens/inputs/) vs our
+#    input-fired ops. --regen rebuilds drivers so ops reflect current index.kz.
+ig=$($PY oracle/input_gates.py --regen 2>&1 | tail -1)
+case "$ig" in *"ALL HOLD"*) note "input gates (SM inputs)" "ok";; *) bad "input gates ($ig)"; echo "$ig" | tail -4;; esac
+
+# 5. Optional: the full scoreboard, for comparing against parity_baseline.json.
 if [ "${1:-}" = "--full" ]; then
   echo
   echo "== all-artboards verdicts (compare with oracle/parity_baseline.json) =="
