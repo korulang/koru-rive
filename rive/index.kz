@@ -13740,10 +13740,21 @@ fn currentInstancePathC(r: *const Riv, abIdx: usize) u32 {
     return 0;
 }
 
+// Parent path id of an interned instance path (pairs store
+// parent<<32 | key; root paths have parent 0).
+fn instPathParent(r: *const Riv, pathId: u32) u32 {
+    if (pathId == 0 or pathId > r.inst_paths.pairs.items.len) return 0;
+    return @intCast(r.inst_paths.pairs.items[pathId - 1] >> 32);
+}
+
 // Final world transform of idx in the currently-expanding instance.
+// The object's artboard normally IS the expanding one; cross-artboard
+// reads happen when a nested mount inherits a parent artboard's
+// ClippingShape (the clip source lives in the ancestor expansion).
+// Resolve that object's instance as the def_idx=owningArtboard state on
+// the current path's ancestor chain — innermost expansion first.
 // Non-node objects carry no slab state: world = nearest node ancestor's
-// final world (identity local + ancestor chain — the composition the
-// legacy walk produced). Out-of-span/missing instance fails loud.
+// final world. Missing instance / unfilled cell fails loud.
 fn slabWorldRead(r: *const Riv, idx: usize) Mat2 {
     const o = &r.objects[idx];
     if (!isNodeType(o.type_key)) {
@@ -13757,18 +13768,27 @@ fn slabWorldRead(r: *const Riv, idx: usize) Mat2 {
         return matIdent();
     }
     const abIdx = owningArtboard(r, idx);
-    const pathId = currentInstancePathC(r, abIdx);
-    const st = findInstanceStateC(r, pathId, abIdx) orelse {
-        std.debug.print("SLAB-NO-INSTANCE object={d} ab={d} path={d}\n", .{ idx, abIdx, pathId });
-        std.process.exit(2);
+    const curPath = currentInstancePathC(r, abIdx);
+    var st: ?*const InstanceState = findInstanceStateC(r, curPath, abIdx);
+    if (st == null) {
+        var p = instPathParent(r, curPath);
+        var hops: usize = 0;
+        while (p != 0 and hops < 32) : (hops += 1) {
+            if (findInstanceStateC(r, p, abIdx)) |s| { st = s; break; }
+            p = instPathParent(r, p);
+        }
+    }
+    const stv = st orelse {
+        std.debug.print("SLAB-NO-INSTANCE object={d} ab={d} path={d}\n", .{ idx, abIdx, curPath });
+        std.debug.panic("slab-no-instance", .{});
     };
-    if (idx >= st.slab_base and idx < st.slab_base + st.slab.len) {
-        const cell = &st.slab[idx - st.slab_base];
+    if (idx >= stv.slab_base and idx < stv.slab_base + stv.slab.len) {
+        const cell = &stv.slab[idx - stv.slab_base];
         if (cell.flags != 0 or g_slabFillActive) return cell.world;
-        std.debug.print("SLAB-WORLD-NOT-FINAL object={d} ab={d} path={d}\n", .{ idx, abIdx, pathId });
+        std.debug.print("SLAB-WORLD-NOT-FINAL object={d} ab={d} path={d}\n", .{ idx, abIdx, curPath });
         std.process.exit(2);
     }
-    std.debug.print("SLAB-WORLD-OUT-OF-SPAN object={d} ab={d} base={} len={}\n", .{ idx, abIdx, st.slab_base, st.slab.len });
+    std.debug.print("SLAB-WORLD-OUT-OF-SPAN object={d} ab={d} base={} len={}\n", .{ idx, abIdx, stv.slab_base, stv.slab.len });
     std.process.exit(2);
 }
 
