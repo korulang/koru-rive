@@ -21,12 +21,28 @@ ODIR = os.environ.get('OPS_DIR_INPUTS', '/tmp/corpus_ops_inputs')
 def rive_inputs_spec(entry):
     parts = []
     for i in entry.get('inputs', []):
-        v = 'true' if i.get('value') else 'false'
-        parts.append(f"{i['name']}:{v}@{i.get('frame', 0)}")
+        t = i.get('type', 'bool')
+        if t == 'trigger':
+            # trigger fires as an edge event; the value slot is unused.
+            parts.append(f"{i['name']}:fire@{i.get('frame', 0)}")
+        elif t == 'number':
+            parts.append(f"{i['name']}:{i.get('value', 0)}@{i.get('frame', 0)}")
+        else:
+            v = 'true' if i.get('value') else 'false'
+            parts.append(f"{i['name']}:{v}@{i.get('frame', 0)}")
     return ';'.join(parts)
 
 def dump_input_args(entry):
-    return ' '.join(f"{i['name']}={'1' if i.get('value') else '0'}" for i in entry.get('inputs', []))
+    parts = []
+    for i in entry.get('inputs', []):
+        t = i.get('type', 'bool')
+        if t == 'trigger':
+            parts.append(f"trigger:{i['name']}")
+        elif t == 'number':
+            parts.append(f"number:{i['name']}={i.get('value', 0)}")
+        else:
+            parts.append(f"{i['name']}={'1' if i.get('value') else '0'}")
+    return ' '.join(parts)
 
 def ensure_ops(entry, regen):
     fx = entry['fixture']
