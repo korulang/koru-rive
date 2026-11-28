@@ -5683,21 +5683,29 @@ fn soloActiveObj(r: *const Riv, soloIdx: i64, acid: i64) i64 {
     return artboardObjAt(r, ab, acid);
 }
 fn objCollapsed(r: *const Riv, idx: usize) bool {
-    const co = &r.objects[idx];
-    const p = co.parent_obj;
-    if (p < 0) return false;
-    const po = &r.objects[@intCast(p)];
-    if (po.type_key == 1) return false;
-    if (objCollapsed(r, @intCast(p))) return true;
-    if (po.type_key == 147 or po.type_key == 110) {
-        const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
-        const member = co.type_key != 42 and co.type_key != 154 and
-            co.type_key != 653 and co.type_key != 668 and
-            !(co.type_key >= 79 and co.type_key <= 83);
-        if (acid >= 0 and member) {
-            const activeObj = soloActiveObj(r, p, acid);
-            if (@as(i64, @intCast(idx)) != activeObj) return true;
+    // Iterative parent-walk with a hop bound (mirrors owningArtboard): a
+    // malformed parent_obj cycle must not recurse forever -> stack overflow.
+    var cur: i64 = @intCast(idx);
+    var hops: usize = 0;
+    while (cur >= 0 and hops < 64) : (hops += 1) {
+        const ci: usize = @intCast(cur);
+        if (ci >= r.objects.len) return false;
+        const co = &r.objects[ci];
+        const p = co.parent_obj;
+        if (p < 0) return false;
+        const po = &r.objects[@intCast(p)];
+        if (po.type_key == 1) return false;
+        if (po.type_key == 147 or po.type_key == 110) {
+            const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
+            const member = co.type_key != 42 and co.type_key != 154 and
+                co.type_key != 653 and co.type_key != 668 and
+                !(co.type_key >= 79 and co.type_key <= 83);
+            if (acid >= 0 and member) {
+                const activeObj = soloActiveObj(r, p, acid);
+                if (@as(i64, @intCast(ci)) != activeObj) return true;
+            }
         }
+        cur = p;
     }
     return false;
 }

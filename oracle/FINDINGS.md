@@ -1152,3 +1152,44 @@ explicitly ruled out-of-lane tonight. Parked: zombie_skins, ik_anim_test
 produce rotated transforms but wrong angles — need exact cpp constraint
 ordering. Same family as the parked VM-instance-scope questions (rung4,
 rung7 LEG2).
+
+## UNSCORED-FIXTURE SWEEP (433-fixture corpusdump batch) — classes
+
+Full-corpus corpusdump sweep (generic argv driver corpusdump_arg.k +
+/tmp/sweep.sh, results /tmp/sweep_results.txt). The ~27 unscored decompose:
+
+- CRASH=3: juice + off_road_car SIGSEGV in static render of artboard1 —
+  FIXED (objCollapsed unbounded parent_obj recursion -> iterative hop-bound,
+  same crash site, see below). inventory_demo_test_v2 SIGABRT
+  'panic: incorrect alignment' in allocator free — SEPARATE ISSUE,
+  documented here, NOT chased this leg (memory/alignment bug, predates
+  baseline per ea90174).
+- EMPTY-RENDER=9 (legit, not bugs): paintless_trim, rotation_constraint_wrap,
+  scripted_interpolator_converter_inputs, scripted_interpolator_transition_
+  converter, scripted_string, viewmodel_deep_chain, viewmodel_fan_out,
+  viewmodel_instance_chain, viewmodel_self_reference — corpus_ops emits frame
+  markers + 0 OP records but goldens ALSO have 0 drawPaths -> correctly-empty
+  script/VM/text-logic fixtures.
+- OVERSIZED=5 (size-cap, not crashes): db_health_tracker 1.07M ops,
+  layout_text_match(_7_3) 677k, text_follow_path_shape_length 1.04M,
+  text_input_tray 680k — all TEXT fixtures; corpusdump completes rc=0 with
+  ~1M ops; no corpus_ops file = re-baseline SIZE/TIME cap.
+- SLOW-TIMEOUT=9 (scored, just >60s window): bullet_man, car_widgets_v01,
+  death_knight, echo_show_demo, hunter_x_demo, joel_signed, joel_v3,
+  layoutstest_8-planets-grid, zombie_skins — all have corpus_ops files.
+
+OPEN POLICY QUESTION (size-cap): should corpus_ops admit the 5 oversized
+text fixtures (~1M ops each) or is there a deliberate size ceiling? If
+admitted they need either a bigger ops budget or a sampled-frame golden.
+Unresolved — needs arbiter/Lars ruling.
+
+### juice/off_road_car segfault root cause
+objCollapsed(r, idx) recursed on parent_obj with NO cycle guard; both
+fixtures carry a malformed parent cycle -> infinite recursion -> stack
+overflow (EXC_BAD_ACCESS) right after the '=== ab 1 static ===' header.
+Fixed by rewriting iteratively with hops<64 bound (mirrors owningArtboard);
+collapse-propagation semantics preserved (any ancestor hidden by its
+solo-parent collapses the descendant). Verified: juice 589 ops,
+off_road_car 310 ops, both rc=0; corpus_ops regenerated; check.sh ALL
+INVARIANTS HOLD. tier1_compare shows 0/0 for both because their goldens are
+static-only (no --- frame --- sections) — harness artifact, not residual.
