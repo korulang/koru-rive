@@ -1713,9 +1713,7 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
                 y = propF(o.props, 14, 0);
             }
             const oiS: usize = @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
-            if (g_ikSols.items.len > 0) {
-                if (ikSolFind(oiS)) |sr| rot = sr;
-            }
+            if (slabIkRotation(r, oiS)) |sr| rot = sr;
             const sx = propF(o.props, 16, 1);
             const sy = propF(o.props, 17, 1);
             const c = @cos(rot);
@@ -1737,9 +1735,10 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     // converts deg->rad here.
     var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
     // IKConstraint(81) solved rotation overrides the authored/keyed bone
-    // rotation — constrainRotation writes bone->transform() in place.
-    if (g_ikSols.items.len > 0 and ikIsBone(o.type_key)) {
-        if (ikSolFind(oi)) |sr| rot = sr;
+    // rotation — the inline solve wrote it into this instance's slab cell
+    // (constrainRotation rewrites bone->transform() in the reference).
+    if (ikIsBone(o.type_key)) {
+        if (slabIkRotation(r, oi)) |sr| rot = sr;
     }
     const sx = if (boundStaticProp(r, oi, 16, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
     const sy = if (boundStaticProp(r, oi, 17, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
@@ -3158,81 +3157,118 @@ fn stashActiveVmValues(r: *const Riv, frame: i64) void {
     }
 }
 
-// ---- IKConstraint(81) — ik_constraint.cpp port, stateless adaptation ----
-// g_ikSols holds each solved bone's local rotation (radians) for the frame;
-// localMatA reads it for Bone/RootBone so every descendant world/skin sees
-// the posed chain. recordSolve/holdsOurSolve/baseRotation dropped — we
-// recompute FK fresh per frame (design-ik-solver).
-const IkSol = struct { idx: usize, rot: f32 };
-var g_ikSols = std.ArrayList(IkSol){};
-
-fn ikSolFind(idx: usize) ?f32 {
-    for (g_ikSols.items) |s| {
-        if (s.idx == idx) return s.rot;
-    }
-    return null;
-}
-fn ikSolSet(idx: usize, rot: f32) void {
-    for (g_ikSols.items) |*s| {
-        if (s.idx == idx) {
-            s.rot = rot;
-            return;
-        }
-    }
-    g_ikSols.append(std.heap.page_allocator, .{ .idx = idx, .rot = rot }) catch {};
-}
+// ---- IKConstraint(81) — inline dependency-order execution (advance-pass A5) ----
+// The solve executes inside the tip bone's own slab-fill position, reading
+// final slab worlds and writing frame-local bone state (the slab cells).
+// constrainRotation rewrites the chain bone's local matrix in place — pure
+// rotation plus the pre-solve translation/scale/skew — and the chain worlds
+// recompose immediately in chain order, so deeper links, descendants, skins
+// and siblings evaluated later in the walk read the solved pose (INV-5,
+// ik_constraint.cpp). recordSolve/holdsOurSolve/baseRotation stay dropped:
+// the slab is recomputed fresh per frame. The upfront whole-artboard solve
+// and its rotation stash are deleted — two writers of the same state hide
+// ordering defects (design-advance-pass-v2 §9 A5).
 fn ikIsBone(ty: u64) bool { return ty == 40 or ty == 41; }
-
-// World transform for a node — bones via boneWorldMat (constraint-routed),
-// everything else via effectiveWorld. Reads g_ikSols through localMatA, so
-// already-solved upstream bones propagate into this bone's world.
-fn ikWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
-    if (ikIsBone(r.objects[idx].type_key)) return boneWorldMat(r, idx, frame);
-    return effectiveWorld(r, idx, frame);
-}
-
-// getParentWorld for a bone: artboard is the coordinate root (identity),
-// bone parents via boneWorldMat, other nodes via effectiveWorld.
-fn ikParentWorld(r: *const Riv, boneIdx: usize, frame: i64) Mat2 {
-    const po = r.objects[boneIdx].parent_obj;
-    if (po < 0) return matIdent();
-    const pidx: usize = @intCast(po);
-    if (r.objects[pidx].type_key == 1) return matIdent();
-    return ikWorld(r, pidx, frame);
-}
 
 // Vec2D::transformDir — linear part only (direction, no translation).
 fn ikTD(m: Mat2, v: V2) V2 {
     return .{ .x = m[0] * v.x + m[2] * v.y, .y = m[1] * v.x + m[3] * v.y };
 }
 
-const IkLink = struct { bone: usize, comp: TComp, ang: f32 };
+// Draw-time read of the frame-local bone state: the solved rotation for a
+// bone in the instance currently being expanded, or null when the bone is
+// outside the live instance span or no IK wrote it this fill. Reading the
+// slab here (instead of the deleted global stash) is what makes the write
+// per-(instance, frame) — two mounts of one rig cannot collide (INV-13/14).
+fn slabIkRotation(r: *const Riv, objIdx: usize) ?f32 {
+    if (g_instPathLen == 0) return null;
+    const pid = g_instPathStack[g_instPathLen - 1];
+    for (r.inst_states.items) |st0| {
+        if (st0) |st| {
+            if (st.path_id == pid and objIdx >= st.slab_base and objIdx < st.slab_base + st.slab.len) {
+                const cell = st.slab[objIdx - st.slab_base];
+                if ((cell.flags & 2) != 0) return cell.ik_rot;
+                return null;
+            }
+        }
+    }
+    return null;
+}
 
-// solve1 — single bone aims at target (ik_constraint.cpp:80-101).
-fn ikSolve1(r: *const Riv, l: *IkLink, tgtW: Mat2, frame: i64) void {
-    const pw = ikParentWorld(r, l.bone, frame);
+const IkSlabLink = struct { bone: usize, comp: TComp, ang: f32 };
+
+// Loud cell accessor — by the time the solve runs, the tip's dependency
+// position guarantees every chain bone and the target are already filled
+// (parent->child plus the row-5/row-3 target edges). A miss is a dependency
+// table defect and must not degrade silently.
+fn ikSlabCell(st: *InstanceState, idx: usize) *ObjState {
+    if (idx >= st.slab_base and idx < st.slab_base + st.slab.len) {
+        const cell = &st.slab[idx - st.slab_base];
+        if (cell.flags != 0) return cell;
+    }
+    std.debug.print("IK-CELL-NOT-FINAL object={d} base={} len={}\n", .{ idx, st.slab_base, st.slab.len });
+    std.process.exit(2);
+}
+
+// constrainRotation (ik_constraint.cpp): rewrite the bone's local matrix in
+// place — pure rotation plus preserved pre-solve translation/scale/skew —
+// then recompose the world immediately. The rotation is the frame-local
+// bone state the draw-time recursion reads through slabIkRotation.
+fn ikConstrainRotation(r: *const Riv, st: *InstanceState, link: *IkSlabLink, rot: f32) void {
+    const c = link.comp;
+    const cr = @cos(rot);
+    const sr = @sin(rot);
+    var t: Mat2 = .{ cr, sr, -sr, cr, c.x, c.y };
+    t[0] *= c.sx;
+    t[1] *= c.sx;
+    t[2] *= c.sy;
+    t[3] *= c.sy;
+    if (c.skew != 0) {
+        t[2] = t[0] * c.skew + t[2];
+        t[3] = t[1] * c.skew + t[3];
+    }
+    const cell = ikSlabCell(st, link.bone);
+    cell.local = t;
+    cell.world = matMul(slabParentWorldFinal(r, st, link.bone), t);
+    cell.ik_rot = rot;
+    cell.flags |= 2;
+    link.ang = rot;
+}
+
+// After each solve pass the whole chain recomposes root-first: a written
+// bone's descendants further down the chain must read the upstream write
+// when the next pairwise solve reads their positions.
+fn ikRecomposeChain(r: *const Riv, st: *InstanceState, links: []IkSlabLink) void {
+    for (links) |*l| {
+        const cell = ikSlabCell(st, l.bone);
+        cell.world = matMul(slabParentWorldFinal(r, st, l.bone), cell.local);
+    }
+}
+
+// solve1 — single bone aims at the target (ik_constraint.cpp:80-101).
+fn ikSolve1Slab(r: *const Riv, st: *InstanceState, l: *IkSlabLink, tgtW: Mat2) void {
+    const pw = slabParentWorldFinal(r, st, l.bone);
     const pi = matInverse(pw) orelse matIdent();
-    const bw = ikWorld(r, l.bone, frame);
+    const bw = ikSlabCell(st, l.bone).world;
     const pA = V2{ .x = bw[4], .y = bw[5] };
     const pBT = V2{ .x = tgtW[4], .y = tgtW[5] };
     const tl = ikTD(pi, V2{ .x = pBT.x - pA.x, .y = pBT.y - pA.y });
     const ang = std.math.atan2(tl.y, tl.x);
-    l.ang = ang;
-    ikSolSet(l.bone, ang);
+    ikConstrainRotation(r, st, l, ang);
 }
 
-// solve2 — law-of-cosines two-bone solve (ik_constraint.cpp:103-184).
-// links root-first; i1=fk1, i2=fk2(tip/aim bone), firstChild=i1+1.
-fn ikSolve2(r: *const Riv, links: []IkLink, ia: usize, ib: usize, tgtW: Mat2, invert: bool, frame: i64) void {
+// solve2 — law-of-cosines two-bone solve (ik_constraint.cpp:103-184),
+// reading final slab state. links root-first; ia=fk1, ib=fk2(tip/aim bone).
+fn ikSolve2Slab(r: *const Riv, st: *InstanceState, links: []IkSlabLink, ia: usize, ib: usize, tgtW: Mat2, invert: bool) void {
     const fc = ia + 1;
-    const pw1 = ikParentWorld(r, links[ia].bone, frame);
+    const pw1 = slabParentWorldFinal(r, st, links[ia].bone);
     const pia = matInverse(pw1) orelse matIdent();
-    const w1 = ikWorld(r, links[ia].bone, frame);
+    const w1 = ikSlabCell(st, links[ia].bone).world;
     const pA = V2{ .x = w1[4], .y = w1[5] };
-    const wfc = ikWorld(r, links[fc].bone, frame);
+    const wfc = ikSlabCell(st, links[fc].bone).world;
     const pC = V2{ .x = wfc[4], .y = wfc[5] };
     const len2 = propF(r.objects[links[ib].bone].props, 89, 0);
-    const w2 = ikWorld(r, links[ib].bone, frame);
+    const w2 = ikSlabCell(st, links[ib].bone).world;
     const pB = matApply(w2, .{ .x = len2, .y = 0 });
     const pBT = V2{ .x = tgtW[4], .y = tgtW[5] };
     const pAl = matApply(pia, pA);
@@ -3256,11 +3292,11 @@ fn ikSolve2(r: *const Riv, links: []IkLink, ia: usize, ib: usize, tgtW: Mat2, in
         var angleCorr: f32 = 0;
         if (ia + 2 < links.len) {
             const sc = &links[ia + 2];
-            const pwSC = ikParentWorld(r, sc.bone, frame);
+            const pwSC = slabParentWorldFinal(r, st, sc.bone);
             const piSC = matInverse(pwSC) orelse matIdent();
-            const wfc2 = ikWorld(r, links[fc].bone, frame);
+            const wfc2 = ikSlabCell(st, links[fc].bone).world;
             const pC2 = V2{ .x = wfc2[4], .y = wfc2[5] };
-            const w2b = ikWorld(r, links[ib].bone, frame);
+            const w2b = ikSlabCell(st, links[ib].bone).world;
             const pB2 = matApply(w2b, .{ .x = len2, .y = 0 });
             const avL = ikTD(piSC, V2{ .x = pB2.x - pC2.x, .y = pB2.y - pC2.y });
             angleCorr = -std.math.atan2(avL.y, avL.x);
@@ -3281,15 +3317,18 @@ fn ikSolve2(r: *const Riv, links: []IkLink, ia: usize, ib: usize, tgtW: Mat2, in
             r2 = C - std.math.pi;
         }
     }
-    links[ia].ang = r1;
-    ikSolSet(links[ia].bone, r1);
-    links[fc].ang = r2;
-    ikSolSet(links[fc].bone, r2);
+    ikConstrainRotation(r, st, &links[ia], r1);
+    ikConstrainRotation(r, st, &links[fc], r2);
 }
 
-// constrain(): build the FK chain, snapshot pre-solve TRS, solve, strength-
-// blend. Stateless — worlds recomputed fresh; g_ikSols carries the writes.
-fn ikSolveConstraint(r: *const Riv, ci: usize, frame: i64) void {
+// constrain() (ik_constraint.cpp:186-287): snapshot the pre-solve chain TRS,
+// solve, strength-blend. Executes at the tip's dependency position inside
+// the slab fill — the inputs are final post-constraint worlds because the
+// row-3/row-5 edges put the target and every chain ancestor earlier in the
+// walk, and any constraint children of the tip authored before this one
+// have already mutated the same slab cells.
+fn ikSolveInline(r: *const Riv, st: *InstanceState, ci: usize, frame: i64) void {
+    _ = frame;
     const c = &r.objects[ci];
     const tipP = c.parent_obj;
     if (tipP < 0) return;
@@ -3301,100 +3340,66 @@ fn ikSolveConstraint(r: *const Riv, ci: usize, frame: i64) void {
     const invert = propB(c.props, 174, false);
     const strength = propF(c.props, 172, 1.0);
     const pbc = propU(c.props, 175, 0);
-    const tgtW = ikWorld(r, tgtIdx, frame);
 
-    // Chain: tip + up to parentBoneCount Bone ancestors, stored root-first.
-    var chainRev = std.ArrayList(usize).empty;
-    defer chainRev.deinit(std.heap.page_allocator);
-    chainRev.append(std.heap.page_allocator, tipIdx) catch return;
+    // Chain: tip + up to parentBoneCount Bone ancestors, root-first — same
+    // construction as onAddedClean (ik_constraint.cpp:23-74).
+    var chainRev: [17]usize = undefined;
+    var cn: usize = 0;
+    chainRev[cn] = tipIdx;
+    cn += 1;
     var b = tipIdx;
     var cnt = pbc;
-    while (cnt > 0) {
+    while (cnt > 0 and cn < chainRev.len) {
         const par = r.objects[b].parent_obj;
         if (par < 0) break;
         const pu: usize = @intCast(par);
         if (!ikIsBone(r.objects[pu].type_key)) break;
-        chainRev.append(std.heap.page_allocator, pu) catch break;
+        chainRev[cn] = pu;
+        cn += 1;
         b = pu;
         cnt -= 1;
     }
-    var links = std.ArrayList(IkLink).empty;
-    defer links.deinit(std.heap.page_allocator);
-    var ri = chainRev.items.len;
+    var linksBuf: [17]IkSlabLink = undefined;
+    var n: usize = 0;
+    var ri = cn;
     while (ri > 0) {
         ri -= 1;
-        const bone = chainRev.items[ri];
-        const pw = ikParentWorld(r, bone, frame);
+        const bone = chainRev[ri];
+        const pw = slabParentWorldFinal(r, st, bone);
         const pi = matInverse(pw) orelse matIdent();
-        const bw = ikWorld(r, bone, frame);
+        const bw = ikSlabCell(st, bone).world;
         const comp = matDecompose(matMul(pi, bw));
-        links.append(std.heap.page_allocator, .{ .bone = bone, .comp = comp, .ang = 0 }) catch break;
+        linksBuf[n] = .{ .bone = bone, .comp = comp, .ang = 0 };
+        n += 1;
     }
-    const n = links.items.len;
+    const links = linksBuf[0..n];
     if (n == 0) return;
+    const tgtW = slabFinalWorld(st, tgtIdx);
     if (n == 1) {
-        ikSolve1(r, &links.items[0], tgtW, frame);
+        ikSolve1Slab(r, st, &links[0], tgtW);
     } else if (n == 2) {
-        ikSolve2(r, links.items, 0, 1, tgtW, invert, frame);
+        ikSolve2Slab(r, st, links, 0, 1, tgtW, invert);
     } else {
         const last = n - 1;
         var i: usize = 0;
         while (i < last) : (i += 1) {
-            ikSolve2(r, links.items, i, last, tgtW, invert, frame);
+            ikSolve2Slab(r, st, links, i, last, tgtW, invert);
+            ikRecomposeChain(r, st, links);
         }
     }
-    // Angular strength blend, shortest-arc — skipped entirely at 1.0.
+    // Angular strength blend, shortest-arc — skipped entirely at 1.0, and it
+    // targets the unblended solve so it never accumulates.
     if (strength != 1.0) {
-        const pi: f32 = std.math.pi;
-        for (links.items) |*l| {
+        const pi2: f32 = std.math.pi;
+        for (links) |*l| {
             const fromA = fmod2pi(l.comp.rot);
             const toA = fmod2pi(l.ang);
             var diff = toA - fromA;
-            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
-            ikSolSet(l.bone, fromA + diff * strength);
+            if (diff > pi2) diff -= 2 * pi2 else if (diff < -pi2) diff += 2 * pi2;
+            ikConstrainRotation(r, st, l, fromA + diff * strength);
         }
     }
-}
-
-// Depth of a node = parent_obj hops to the artboard/root. IK constraints on
-// shallower bones must solve before deeper ones: cpp evaluates constraints
-// during parent->child updateWorldTransform, so a downstream IK reads its
-// chain bones' already-solved (g_ikSols) rotations. Object order is file
-// order — often tip-to-root for stacked rigs — so sort by depth ascending.
-fn ikBoneDepth(r: *const Riv, idx: usize) usize {
-    var d: usize = 0;
-    var p = r.objects[idx].parent_obj;
-    var hops: usize = 0;
-    while (p >= 0 and hops < 64) : (hops += 1) {
-        d += 1;
-        p = r.objects[@intCast(p)].parent_obj;
-    }
-    return d;
-}
-
-// Solve every IKConstraint once per collect pass, ordered shallow->deep.
-fn ikSolveAll(r: *const Riv, abIdx: usize, frame: i64) void {
-    _ = abIdx;
-    const alloc = std.heap.page_allocator;
-    var order = std.ArrayList(struct { ci: usize, depth: usize }).empty;
-    defer order.deinit(alloc);
-    for (r.objects, 0..) |*c, ci| {
-        if (c.type_key != 81) continue;
-        const tip = c.parent_obj;
-        const depth = if (tip >= 0) ikBoneDepth(r, @intCast(tip)) else 0;
-        order.append(alloc, .{ .ci = ci, .depth = depth }) catch continue;
-    }
-    // insertion sort by depth ascending (few IK constraints per file)
-    var i: usize = 1;
-    while (i < order.items.len) : (i += 1) {
-        const cur = order.items[i];
-        var j = i;
-        while (j > 0 and order.items[j - 1].depth > cur.depth) : (j -= 1) {
-            order.items[j] = order.items[j - 1];
-        }
-        order.items[j] = cur;
-    }
-    for (order.items) |e| ikSolveConstraint(r, e.ci, frame);
+    ikRecomposeChain(r, st, links);
 }
 // Transition crossfade: when an SM transition is mid-flight, colors
 // blend from->to by progress (single-keyframe holds => exact lerp).
@@ -10948,11 +10953,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // and stash — nested mounts that descend below read these, never
     // re-time the tracks on their own clock (design-vm-timebase).
     stashActiveVmValues(r, frame);
-    // IKConstraint(81): solve this artboard's bone chains once per pass;
-    // solved rotations land in g_ikSols for localMatA to read.
-    ikSolveAll(r, abIdx, frame);
-    // A2 shadow mirror: fill this instance's local/world/opacity slab in
-    // dependency order from the existing evaluators. No draw path reads it.
+    // A5 dependency-ordered fill: composes every node's world from final
+    // parent state and executes its constraint children inline — including
+    // IK at the tip's position, which writes frame-local bone rotations back
+    // into the slab the draw-time recursion reads. No upfront solve remains.
     shadowFillCurrent(r, abIdx, frame);
     if (std.posix.getenv("RIVE_TRACE_ABIND") != null) {
         for (r.objects, 0..) |so, si| {
@@ -11741,7 +11745,6 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
     g_scopeTicks[0] = -1; // root scope -> owner tracks eval on the outer frame
     g_vmStash.clearRetainingCapacity(); // write-once values re-resolve per render
-    g_ikSols.clearRetainingCapacity(); // IK bone rotations re-solve per render
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
     collectArtboardOps(r, abIdx, frame, alloc, &out);
@@ -13172,6 +13175,11 @@ const ObjState = struct {
     opacity: f32 = 1,
     render_opacity: f32 = 1,
     child_opacity: f32 = 1,
+    // A5: the IK-solved local rotation for a bone, written by the inline
+    // solve at the tip's dependency position (flags bit 2 = written this
+    // fill). Frame-local bone state — the legacy draw-time recursion reads
+    // it here now that the upfront solve's rotation stash is deleted.
+    ik_rot: f32 = 0,
     flags: u32 = 0,
 };
 
@@ -13365,6 +13373,12 @@ const DepGraph = struct {
     order: []usize = &.{},
     built: bool = false,
     cycle: bool = false,
+    // A5 load-time constraint adjacency: kids[i] = the constraint objects
+    // parented to object i, in authored (ascending defIdx) object-table order.
+    // Includes type 81 — IK is not special in WHEN it runs, only in what it
+    // writes (v2 §6.2). Replaces the per-frame whole-table scan the fill used
+    // to perform: constraint execution order is a pure function of the file.
+    kids: []std.ArrayList(usize) = &.{},
 };
 
 fn depAddEdge(adj: []std.ArrayList(usize), provider: i64, consumer: i64, start: usize, end: usize) void {
@@ -13452,6 +13466,20 @@ fn buildDepGraph(r: *Riv, abIdx: usize) void {
     const alloc = std.heap.page_allocator;
     const adj = alloc.alloc(std.ArrayList(usize), n) catch return;
     for (adj) |*a| a.* = .empty;
+
+    // A5 constraint-child adjacency, authored object-table order (the scan is
+    // ascending, so each list is already in execution order). Exactly the
+    // types the fill can execute: the applyConstraintPrimitive set plus 81.
+    const kids = alloc.alloc(std.ArrayList(usize), n) catch return;
+    for (kids) |*a| a.* = .empty;
+    for (r.objects[span.start..span.end], span.start..) |ko, ki| {
+        const executable = ko.type_key == 81 or ko.type_key == 82 or ko.type_key == 83 or ko.type_key == 87 or ko.type_key == 88 or ko.type_key == 89 or ko.type_key == 165;
+        if (!executable or ko.parent_obj < 0) continue;
+        const kp: usize = @intCast(ko.parent_obj);
+        if (kp >= n) continue;
+        kids[kp].append(alloc, ki) catch {};
+    }
+    graph.kids = kids;
 
     for (r.objects[span.start..span.end], span.start..) |o, i| {
         const ii: i64 = @intCast(i);
@@ -13747,13 +13775,25 @@ fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
                 }
             }
             cell.world = matMul(slabParentWorldFinal(r, st, oi), localStep);
-            // Constraint children in authored child order: object-table order,
-            // filtered by parent. Each primitive mutates the slab world before
-            // the next child runs; descendants have not been reached yet in the
-            // dependency walk, so they observe this final state when composed.
-            for (r.objects) |*c| {
-                if (c.parent_obj != @as(i64, @intCast(oi))) continue;
-                applyConstraintPrimitive(r, st, oi, frame, c, &cell.world);
+            // The world is final the moment it composes — mark the cell
+            // filled BEFORE constraints run: an IK solve at this node's
+            // position reads its own tip cell (a chain bone) and must not
+            // trip the not-final guard.
+            cell.flags = 1;
+            // Constraint children in authored child order, from the load-time
+            // adjacency (§6.2). Each primitive mutates the slab world before
+            // the next child runs; descendants have not been reached yet in
+            // the dependency walk, so they observe this final state when
+            // composed. IK(81) is not special in when it runs — it executes
+            // here at the tip's position — only in what it writes: chain bone
+            // rotations and recomposed chain worlds across the slab (A5).
+            for (graph.kids[oi].items) |ci| {
+                const c = &r.objects[ci];
+                if (c.type_key == 81) {
+                    ikSolveInline(r, st, ci, frame);
+                } else {
+                    applyConstraintPrimitive(r, st, oi, frame, c, &cell.world);
+                }
             }
         }
         cell.opacity = shadowOpacityValue(r, oi, frame);
