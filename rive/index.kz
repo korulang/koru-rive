@@ -1541,21 +1541,11 @@ fn matInvert(m: Mat2) Mat2 {
 // Mat2 layout matches rive Mat2D buffer order exactly.
 
 fn boneWorldMat(r: *const Riv, boneIdx: usize, frame: i64) Mat2 {
-    // Bones are TransformComponents too — a TranslationConstraint(87)/
-    // ScaleConstraint(88)/etc child adjusts the bone's world (coin bone13
-    // y=-0.25). constrainedWorld's worldNoConstraints base matches this
-    // function's parent-chain walk for bone parents, so route through it.
-    if (hasConstraintChild(r, boneIdx)) return constrainedWorld(r, boneIdx, frame);
-    var world = localMatA(r, &r.objects[boneIdx], frame);
-    var p = r.objects[boneIdx].parent_obj;
-    var depth: usize = 0;
-    while (p >= 0 and depth < 32) : (depth += 1) {
-        const po = &r.objects[@intCast(p)];
-        // Artboard(1) x/y is scene placement, not applied to children world.
-        if (isNodeType(po.type_key) and po.type_key != 1) world = matMul(localMatA(r, po, frame), world);
-        p = po.parent_obj;
-    }
-    return world;
+    // A6: skins read the final dependency-order slab world — post-constraint,
+    // post-IK (the inline solve wrote chain bone worlds at the tip's
+    // dependency position). The legacy constrainedWorld recursion is gone.
+    _ = frame;
+    return slabWorldRead(r, boneIdx);
 }
 
 fn slotToIndex(r: *const Riv, slot: i64, nearIdx: usize) ?usize {
@@ -2975,24 +2965,8 @@ fn dumpPathOps(r: *Riv) void {
 }
 
 
-fn shapeWorld(r: *const Riv, idx: usize) Mat2 {
-    const o = &r.objects[idx];
-    var world = localMat(o);
-    var p = o.parent_obj;
-    var depth: usize = 0;
-    while (p >= 0 and depth < 32) : (depth += 1) {
-        const po = &r.objects[@intCast(p)];
-        // Artboard (type_key 1) is the coordinate root for its content: its
-        // authored Node.x/y is where the artboard sits on the editor canvas,
-        // not an offset its children see. Baking it put data_viz's Pie Chart
-        // shape at (-565, 1168) — its artboard is authored at (-780, 968) —
-        // and every follow-path label on top of that wrong target. Same rule
-        // as effectiveWorld.
-        if (isNodeType(po.type_key) and po.type_key != 1) world = matMul(localMat(po), world);
-        p = po.parent_obj;
-    }
-    return world;
-}
+// A6: shapeWorld's static localMat walk is gone — transform consumers read
+// the final dependency-order slab world via slabWorldRead/effectiveWorld.
 
 fn propU(props: []const Prop, key: u16, default: i64) i64 {
     if (propByKey(props, key)) |v| return switch (v) { .uint => |u| if (u > @as(u64, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(u), else => default };
@@ -5242,13 +5216,6 @@ fn wrapPi(a: f32) f32 {
 fn decompSX(m: Mat2) f32 { return @sqrt(m[0] * m[0] + m[1] * m[1]); }
 fn decompSY(m: Mat2) f32 { return @sqrt(m[2] * m[2] + m[3] * m[3]); }
 
-// world transform of an object's PARENT (getParentWorld)
-fn parentWorld(r: *const Riv, idx: usize) Mat2 {
-    const o = &r.objects[idx];
-    if (o.parent_obj < 0) return matIdent();
-    return shapeWorld(r, @intCast(o.parent_obj));
-}
-
 // find object holding `slot` within the artboard containing constraintIdx
 fn findBySlot(r: *const Riv, constraintIdx: usize, slot: i64) ?usize {
     var artStart: usize = 0;
@@ -5348,66 +5315,12 @@ fn effectiveWorldNoLayout(r: *const Riv, idx: usize) Mat2 {
     }
     return acc;
 }
+// A6: thin accessor over final slab state — the slab world IS the
+// post-constraint world (constraints and IK mutate cell.world in place
+// during the dependency-ordered fill). Never an independent evaluator.
 fn effectiveWorld(r: *const Riv, idx: usize, frame: i64) Mat2 {
-    if (hasConstraintChild(r, idx)) return constrainedWorld(r, idx, frame);
-    const o = &r.objects[idx];
-    var acc = if (isNodeType(o.type_key)) localMatA(r, o, frame) else matIdent();
-    if (std.posix.getenv("RIVE_TRACE_EW") != null) {
-        if (std.posix.getenv("RIVE_TRACE_EW_OBJ")) |ws| {
-            const tgt = std.fmt.parseInt(i64, ws, 10) catch -1;
-            if (tgt >= 0 and idx == @as(usize, @intCast(tgt))) {
-                std.debug.print("EW SELF idx={d} ty={d} slot={d} lm={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} kf13={} kf14={} kf16={} kf17={}\n", .{ idx, o.type_key, o.slot, acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], hasKeyframed(r, o.slot, 13), hasKeyframed(r, o.slot, 14), hasKeyframed(r, o.slot, 16), hasKeyframed(r, o.slot, 17) });
-            }
-        }
-    }
-    if (o.parent_obj >= 0) {
-        const pt = r.objects[@intCast(o.parent_obj)].type_key;
-        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
-            acc = matMul(layoutOffsetOf(r, idx), acc);
-        }
-    }
-    var p = o.parent_obj;
-    var depth: usize = 0;
-    var rootAb: i64 = -1;
-    while (p >= 0 and depth < 32) : (depth += 1) {
-        const po = &r.objects[@intCast(p)];
-        if (isNodeType(po.type_key)) {
-            if (hasConstraintChild(r, @intCast(p))) {
-                return matMul(constrainedWorld(r, @intCast(p), frame), acc);
-            }
-            if (po.type_key == 1) rootAb = p;
-            // Artboard (type_key 1) is the coordinate root for its
-            // content — its own Node.x/y applies only in the PARENT's
-            // instantiation space, not internally. Do NOT bake the
-            // artboard origin here: collectOps omits the origin wrapper,
-            // and layoutOffsetOf already carries the pad to each child;
-            // adding (pad - origin) shifted leaf text left/up (cl2 /
-            // clfp_item).
-            if (po.type_key == 1) {
-                // coordinate root: no transform
-            } else if (po.type_key == 409) {
-                acc = matMul(layoutOffsetOf(r, @intCast(p)), acc);
-            } else {
-                const lm = localMatA(r, po, frame);
-                if (std.posix.getenv("RIVE_TRACE_EW") != null) {
-                    if (std.posix.getenv("RIVE_TRACE_EW_OBJ")) |ws| {
-                        const tgt = std.fmt.parseInt(i64, ws, 10) catch -1;
-                        if (tgt >= 0 and (idx == @as(usize, @intCast(tgt)) or p == tgt)) {
-                            const sx = propF(po.props, 16, 1); const sy = propF(po.props, 17, 1);
-                            const kx: u16 = if (po.type_key == 41) 90 else 13;
-                            const ky: u16 = if (po.type_key == 41) 91 else 14;
-                            const kf16 = hasKeyframed(r, po.slot, 16); const kf17 = hasKeyframed(r, po.slot, 17);
-                            const kf13 = hasKeyframed(r, po.slot, kx); const kf14 = hasKeyframed(r, po.slot, ky);
-                            std.debug.print("EW anc={d} ty={d} slot={d} lm={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} | static sx={d:.3} sy={d:.3} x={d:.3} y={d:.3} kf16={} kf17={} kfX={} kfY={}\n", .{ p, po.type_key, po.slot, lm[0], lm[1], lm[2], lm[3], lm[4], lm[5], sx, sy, propF(po.props, kx, 0), propF(po.props, ky, 0), kf16, kf17, kf13, kf14 });
-                        }
-                    }
-                }
-                acc = matMul(lm, acc);
-            }
-        }
-        p = po.parent_obj;
-    }
-    return acc;
+    _ = frame;
+    return slabWorldRead(r, idx);
 }
 
 // Diagnostic: mirror effectiveWorld's ancestor walk, printing each level's
@@ -5449,50 +5362,17 @@ fn dumpWorldChain(r: *const Riv, idx: usize, frame: i64, tag: i64) void {
     std.debug.print("CHAIN tag={d} ACC={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ tag, acc[0], acc[1], acc[2], acc[3], acc[4], acc[5] });
 }
 
-// Pre-constraint world: layout offsets applied, Node transforms applied, no
-// constraint eval. rive runs constraints on component->worldTransform()
-// after Yoga, and targetTransform() reads the target's post-layout world.
-fn worldNoConstraints(r: *const Riv, idx: usize, frame: i64) Mat2 {
-    const o = &r.objects[idx];
-    var acc = if (isNodeType(o.type_key)) localMatA(r, o, frame) else matIdent();
-    if (o.parent_obj >= 0) {
-        const pt = r.objects[@intCast(o.parent_obj)].type_key;
-        if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
-            acc = matMul(layoutOffsetOf(r, idx), acc);
-        }
-    }
-    var p = o.parent_obj;
-    var depth: usize = 0;
-    while (p >= 0 and depth < 32) : (depth += 1) {
-        const po = &r.objects[@intCast(p)];
-        if (isNodeType(po.type_key)) {
-            if (po.type_key == 1) {
-                // artboard is the coordinate root
-            } else if (po.type_key == 409) {
-                acc = matMul(layoutOffsetOf(r, @intCast(p)), acc);
-            } else {
-                acc = matMul(localMatA(r, po, frame), acc);
-            }
-        }
-        p = po.parent_obj;
-    }
-    return acc;
+// Final-state input selectors for the constraint primitives. A4 made the
+// slab the only input source: targets and parents are already final in
+// dependency order when a constraint executes (INV-2/INV-5), so there is
+// no recursive fallback — reading one would recreate the ordering defect.
+fn constraintTargetWorldFor(r: *const Riv, st: *InstanceState, tgtIdx: usize, frame: i64, follow_path: bool) Mat2 {
+    _ = r; _ = frame; _ = follow_path;
+    return slabFinalWorld(st, tgtIdx);
 }
 
-// Final-state input selectors for the constraint primitives. `st == null`
-// is the legacy recursive evaluator (kept only until A6 retires draw-time
-// transform evaluation); a live instance slab supplies final dependency-ordered
-// worlds. The primitive below is the single implementation of the constraint
-// maths — both callers only choose where its inputs come from.
-fn constraintTargetWorldFor(r: *const Riv, st: ?*InstanceState, tgtIdx: usize, frame: i64, follow_path: bool) Mat2 {
-    if (st) |ist| return slabFinalWorld(ist, tgtIdx);
-    if (follow_path) return shapeWorld(r, tgtIdx);
-    return worldNoConstraints(r, tgtIdx, frame);
-}
-
-fn constraintParentWorldFor(r: *const Riv, st: ?*InstanceState, idx: usize) Mat2 {
-    if (st) |ist| return slabParentWorldFinal(r, ist, idx);
-    return parentWorld(r, idx);
+fn constraintParentWorldFor(r: *const Riv, st: *InstanceState, idx: usize) Mat2 {
+    return slabParentWorldFinal(r, st, idx);
 }
 
 // One non-IK constraint application against mutable frame state. This is the
@@ -5500,7 +5380,7 @@ fn constraintParentWorldFor(r: *const Riv, st: ?*InstanceState, idx: usize) Mat2
 // authored child order, with target/parent matrices supplied by the caller.
 // Types covered: Transform(83), Translation(87), Scale(88), Rotation(89),
 // Distance(82), FollowPath(165). IK(81) is deliberately absent — A5.
-fn applyConstraintPrimitive(r: *const Riv, st: ?*InstanceState, nodeIdx: usize, frame: i64, c: *const RivObj, world: *Mat2) void {
+fn applyConstraintPrimitive(r: *const Riv, st: *InstanceState, nodeIdx: usize, frame: i64, c: *const RivObj, world: *Mat2) void {
     const alloc = std.heap.page_allocator;
     if (c.type_key == 83) {
         // TransformConstraint (constraints/transform_constraint.cpp):
@@ -5783,14 +5663,8 @@ fn applyConstraintPrimitive(r: *const Riv, st: ?*InstanceState, nodeIdx: usize, 
     world.* = matCompose(cB);
 }
 
-fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
-    var world = worldNoConstraints(r, nodeIdx, frame);
-    for (r.objects) |*c| {
-        if (c.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
-        applyConstraintPrimitive(r, null, nodeIdx, frame, c, &world);
-    }
-    return world;
-}
+// A6: constrainedWorld is gone as an evaluator — the slab world already IS
+// the post-constraint world. boneWorldMat reads it through slabWorldRead.
 
 // Nearest Artboard ancestor via parent_obj chain (stream indices).
 // Solo(147)/ScriptedTransition(110) collapse: a drawable is collapsed when any
@@ -6718,6 +6592,17 @@ fn tracing() bool {
 fn emitOps(r: *Riv, frame: i64, abIdx: usize, scoped: bool, rows: bool, scaffold: bool) void {
     if (!tracing()) return;
     const alloc = std.heap.page_allocator;
+    // A6: this diagnostic path never runs collectArtboardOps, so fill the
+    // slabs its transform consumers read — scoped: this artboard's root
+    // instance; unscoped: every artboard (emitOps iterates them all).
+    if (scoped) {
+        shadowFillCurrent(r, abIdx, frame);
+    } else {
+        for (r.objects, 0..) |fo, fi| {
+            if (fo.type_key != 1) continue;
+            shadowFillInstance(r, fi, frame, r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, fi)));
+        }
+    }
     if (scoped and scaffold) {
         std.debug.print("save\n", .{});
         // Artboard origin offset: Rive wraps artboard draws in
@@ -7968,22 +7853,14 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
 // the nested-mount gate — a bound/static/keyframed opacity of 0 on the
 // 559 or any ancestor hides every row (kl Main: SM-unfocused state
 // collapses the keyboard list -> golden emits 0 row draws).
-fn listHostCollapsed(r: *const Riv, li: usize, frame: i64) bool {
-    var mop: f32 = 1;
-    var manc: i64 = @intCast(li);
-    var mhop: usize = 0;
-    while (manc >= 0 and mhop < 64) : (mhop += 1) {
-        const mao = &r.objects[@intCast(manc)];
-        if (mao.type_key == 1) break;
-        const mkf = frame >= 0 and hasKeyframed(r, mao.slot, 18);
-        const mv: f32 = if (mkf) keyframedValue(r, mao.slot, 18, frame)
-            else if (boundStaticProp(r, @intCast(manc), 18, frame)) |bv| bv
-            else propF(mao.props, 18, 1);
-        mop *= mv;
-        if (mop <= 0) return true;
-        manc = mao.parent_obj;
-    }
-    return false;
+fn listHostCollapsed(r: *Riv, li: usize, frame: i64) bool {
+    // A6/A3-flagged: the visibility gate reads the slab's final
+    // renderOpacity for the 559 — own op18 x ancestor chain x artboard
+    // opacity x hostOpacity, computed once in dependency order. The legacy
+    // per-ancestor keyframe/bound walk is gone (it also could not see
+    // constraint/SM-scoped values the slab resolves in pass scope).
+    _ = frame;
+    return slabRenderOpacity(r, owningArtboard(r, li), li) <= 0;
 }
 
 // Viewport cull for component-list rows (artboard_component_list.cpp
@@ -9542,6 +9419,9 @@ fn materializeGraph(spec: []const u8) ?*Riv {
 const DrawRec = struct { style: i64, color: u32, thick: f64, join: i64, cap: i64, eo: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64, nv: usize, verbs: []u8, pts: []f64 };
 fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []DrawRec {
     const cf: i64 = if (frame >= 0) frame else if (g_cframe > 0) g_cframe else -1;
+    // A6: this path never runs collectArtboardOps — fill the slab its
+    // transform consumers (effectiveWorld/boneWorldMat) read.
+    shadowFillCurrent(r, abIdx, frame);
     var out = std.ArrayList(DrawRec).empty;
     errdefer out.deinit(alloc);
     var aw0: f32 = 0; var ah0: f32 = 0;
@@ -11856,7 +11736,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         const d = startOff + step * @as(f32, @floatFromInt(rowIdx));
                         const streams2 = pathStreamsFor(r, tgtIdx2, frame, alloc) orelse continue;
                         defer { if (streams2.verbs.len > 0) alloc.free(streams2.verbs); if (streams2.pts.len > 0) alloc.free(streams2.pts); }
-                        const tgtWorld2 = shapeWorld(r, tgtIdx2);
+                        const tgtWorld2 = slabWorldRead(r, tgtIdx2);
                         var wpts2 = std.ArrayList(V2).empty;
                         defer wpts2.deinit(alloc);
                         for (streams2.pts) |pp3| wpts2.append(alloc, matApply(tgtWorld2, pp3)) catch {};
@@ -13752,6 +13632,8 @@ fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
     const st = ensureInstanceState(r, pathId, abIdx) orelse return;
     if (abIdx >= r.dep_graphs.len) return;
     const graph = &r.dep_graphs[abIdx];
+    g_slabFillActive = true;
+    defer g_slabFillActive = false;
     for (st.slab) |*s| {
         s.flags = 0;
         s.opacity = 1;
@@ -13822,6 +13704,72 @@ fn currentInstancePath(r: *Riv, abIdx: usize) u32 {
 
 fn shadowFillCurrent(r: *Riv, abIdx: usize, frame: i64) void {
     shadowFillInstance(r, abIdx, frame, currentInstancePath(r, abIdx));
+}
+
+// ---- advance-pass A6: transform consumers read final slab state ----
+// effectiveWorld/constrainedWorld/boneWorldMat are thin accessors over the
+// instance slab (design-advance-pass-v2 §9 A6; INV-2/INV-3/INV-5). The slab
+// world IS the post-constraint, post-IK world — constraints mutate
+// cell.world in place during the dependency-ordered fill, so a draw-time
+// read is final state, never a re-evaluation.
+//
+// g_slabFillActive marks the fill window: a world read DURING the fill
+// (FollowPath -> pathStreamsFor -> skin bone transforms) sees partially
+// composed cells and returns them as-is rather than recursing into a
+// re-entrant fill. Outside the fill an unfilled cell is a defect — a
+// consumer reached state the pass never produced — and fails loud.
+var g_slabFillActive: bool = false;
+
+fn findInstanceStateC(r: *const Riv, pathId: u32, defIdx: usize) ?*const InstanceState {
+    for (r.inst_states.items, 0..) |st0, i| {
+        const s = st0 orelse continue;
+        if (s.path_id == pathId and s.def_idx == defIdx) return &r.inst_states.items[i].?;
+    }
+    return null;
+}
+
+// Const twin of currentInstancePath: stack top when expanding, else the
+// reserved root key for abIdx's ordinal — interned at buildInstanceTree,
+// so this is a read-only scan of the path arena.
+fn currentInstancePathC(r: *const Riv, abIdx: usize) u32 {
+    if (g_instPathLen > 0) return g_instPathStack[g_instPathLen - 1];
+    const key = ROOT_KEY_BASE + artboardOrdinal(r, abIdx);
+    for (r.inst_paths.pairs.items, 0..) |p, i| {
+        if (p == @as(u64, key)) return @intCast(i + 1);
+    }
+    return 0;
+}
+
+// Final world transform of idx in the currently-expanding instance.
+// Non-node objects carry no slab state: world = nearest node ancestor's
+// final world (identity local + ancestor chain — the composition the
+// legacy walk produced). Out-of-span/missing instance fails loud.
+fn slabWorldRead(r: *const Riv, idx: usize) Mat2 {
+    const o = &r.objects[idx];
+    if (!isNodeType(o.type_key)) {
+        var p = o.parent_obj;
+        var depth: usize = 0;
+        while (p >= 0 and depth < 32) : (depth += 1) {
+            const pi: usize = @intCast(p);
+            if (pi < r.objects.len and isNodeType(r.objects[pi].type_key)) return slabWorldRead(r, pi);
+            p = r.objects[pi].parent_obj;
+        }
+        return matIdent();
+    }
+    const abIdx = owningArtboard(r, idx);
+    const pathId = currentInstancePathC(r, abIdx);
+    const st = findInstanceStateC(r, pathId, abIdx) orelse {
+        std.debug.print("SLAB-NO-INSTANCE object={d} ab={d} path={d}\n", .{ idx, abIdx, pathId });
+        std.process.exit(2);
+    };
+    if (idx >= st.slab_base and idx < st.slab_base + st.slab.len) {
+        const cell = &st.slab[idx - st.slab_base];
+        if (cell.flags != 0 or g_slabFillActive) return cell.world;
+        std.debug.print("SLAB-WORLD-NOT-FINAL object={d} ab={d} path={d}\n", .{ idx, abIdx, pathId });
+        std.process.exit(2);
+    }
+    std.debug.print("SLAB-WORLD-OUT-OF-SPAN object={d} ab={d} base={} len={}\n", .{ idx, abIdx, st.slab_base, st.slab.len });
+    std.process.exit(2);
 }
 
 // ---- advance-pass A3: the opacity plane reads final state ----
