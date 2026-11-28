@@ -5474,290 +5474,315 @@ fn worldNoConstraints(r: *const Riv, idx: usize, frame: i64) Mat2 {
     return acc;
 }
 
-fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
+// Final-state input selectors for the constraint primitives. `st == null`
+// is the legacy recursive evaluator (kept only until A6 retires draw-time
+// transform evaluation); a live instance slab supplies final dependency-ordered
+// worlds. The primitive below is the single implementation of the constraint
+// maths — both callers only choose where its inputs come from.
+fn constraintTargetWorldFor(r: *const Riv, st: ?*InstanceState, tgtIdx: usize, frame: i64, follow_path: bool) Mat2 {
+    if (st) |ist| return slabFinalWorld(ist, tgtIdx);
+    if (follow_path) return shapeWorld(r, tgtIdx);
+    return worldNoConstraints(r, tgtIdx, frame);
+}
+
+fn constraintParentWorldFor(r: *const Riv, st: ?*InstanceState, idx: usize) Mat2 {
+    if (st) |ist| return slabParentWorldFinal(r, ist, idx);
+    return parentWorld(r, idx);
+}
+
+// One non-IK constraint application against mutable frame state. This is the
+// reference primitive shape: mutate component->worldTransform() in place, in
+// authored child order, with target/parent matrices supplied by the caller.
+// Types covered: Transform(83), Translation(87), Scale(88), Rotation(89),
+// Distance(82), FollowPath(165). IK(81) is deliberately absent — A5.
+fn applyConstraintPrimitive(r: *const Riv, st: ?*InstanceState, nodeIdx: usize, frame: i64, c: *const RivObj, world: *Mat2) void {
     const alloc = std.heap.page_allocator;
+    if (c.type_key == 83) {
+        // TransformConstraint (constraints/transform_constraint.cpp):
+        // tB = targetWorld * translate(bounds + size*origin), then blend
+        // the decomposed transforms by strength (shortest-arc rotation).
+        const tgtSlot = propU(c.props, 173, -1);
+        if (tgtSlot < 0) return;
+        const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse return;
+        const tgtWorld = constraintTargetWorldFor(r, st, tgtIdx, frame, false);
+        const ts = layoutSizeOf(r, tgtIdx);
+        const ox = propF(c.props, 372, 0);
+        const oy = propF(c.props, 373, 0);
+        const strength = propF(c.props, 172, 1.0);
+        var tB = matMul(tgtWorld, .{ 1, 0, 0, 1, ts.w * ox, ts.h * oy });
+        if (propU(c.props, 179, 0) == 1) {
+            if (matInverse(constraintParentWorldFor(r, st, tgtIdx))) |inv| tB = matMul(inv, tB);
+        }
+        if (propU(c.props, 180, 0) == 1) tB = matMul(constraintParentWorldFor(r, st, nodeIdx), tB);
+        const cA = matDecompose(world.*);
+        var cB = matDecompose(tB);
+        const tt = strength;
+        const ti = 1 - tt;
+        const pi: f32 = std.math.pi;
+        const aA = fmod2pi(cA.rot);
+        var diff = fmod2pi(cB.rot) - aA;
+        if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
+        cB.rot = aA + diff * tt;
+        cB.x = cA.x * ti + cB.x * tt;
+        cB.y = cA.y * ti + cB.y * tt;
+        cB.sx = cA.sx * ti + cB.sx * tt;
+        cB.sy = cA.sy * ti + cB.sy * tt;
+        cB.skew = cA.skew * ti + cB.skew * tt;
+        world.* = matCompose(cB);
+        return;
+    }
+    if (c.type_key == 87 or c.type_key == 88) {
+        // TranslationConstraint / ScaleConstraint — both extend
+        // TransformComponentConstraintY, sharing keys 172-195.
+        // translation_constraint.cpp / scale_constraint.cpp.
+        const tgtSlot = propU(c.props, 173, -1);
+        if (tgtSlot < 0) return;
+        const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse return;
+        const strength = propF(c.props, 172, 1.0);
+        const t = strength;
+        const ti = 1.0 - t;
+        var tB = constraintTargetWorldFor(r, st, tgtIdx, frame, false);
+        const srcLocal = propU(c.props, 179, 0) == 1;
+        const dstLocal = propU(c.props, 180, 0) == 1;
+        const minMaxLocal = propU(c.props, 195, 0) == 1;
+        if (srcLocal) {
+            if (matInverse(constraintParentWorldFor(r, st, tgtIdx))) |inv| tB = matMul(inv, tB);
+        }
+        const nodeObj = &r.objects[nodeIdx];
+        const nodeLocal = if (isNodeType(nodeObj.type_key)) localMatA(r, nodeObj, frame) else matIdent();
+        const nodeLocalC = matDecompose(nodeLocal);
+        const nodeParentW = constraintParentWorldFor(r, st, nodeIdx);
+        if (std.posix.getenv("RIVE_TRACE_CON") != null) std.debug.print("CON node={d} ty={d} tgt={d} str={d:.3} world=({d:.3},{d:.3})\n", .{ nodeIdx, c.type_key, tgtIdx, strength, world.*[4], world.*[5] });
+        if (c.type_key == 87) {
+            // ---- TranslationConstraint ----
+            var tb = V2{ .x = tB[4], .y = tB[5] };
+            const doesCopy = propB(c.props, 189, true);
+            const doesCopyY = propB(c.props, 192, true);
+            const offset = propB(c.props, 188, false);
+            const copyF = propF(c.props, 182, 1.0);
+            const copyFY = propF(c.props, 185, 1.0);
+            var lx: f32 = 0;
+            var ly: f32 = 0;
+            if (offset and (doesCopy or doesCopyY)) { lx = nodeLocalC.x; ly = nodeLocalC.y; }
+            if (!doesCopy) {
+                tb.x = if (dstLocal) 0 else world.*[4];
+            } else {
+                tb.x *= copyF;
+                if (offset) tb.x += lx;
+            }
+            if (!doesCopyY) {
+                tb.y = if (dstLocal) 0 else world.*[5];
+            } else {
+                tb.y *= copyFY;
+                if (offset) tb.y += ly;
+            }
+            if (dstLocal) tb = matApply(nodeParentW, tb);
+            if (minMaxLocal) {
+                if (matInverse(nodeParentW)) |inv| tb = matApply(inv, tb);
+            }
+            const maxV = propF(c.props, 184, 0); const minV = propF(c.props, 183, 0);
+            const maxVY = propF(c.props, 187, 0); const minVY = propF(c.props, 186, 0);
+            if (propB(c.props, 191, false) and tb.x > maxV) tb.x = maxV;
+            if (propB(c.props, 190, false) and tb.x < minV) tb.x = minV;
+            if (propB(c.props, 194, false) and tb.y > maxVY) tb.y = maxVY;
+            if (propB(c.props, 193, false) and tb.y < minVY) tb.y = minVY;
+            if (minMaxLocal) tb = matApply(nodeParentW, tb);
+            world.*[4] = world.*[4] * ti + tb.x * t;
+            world.*[5] = world.*[5] * ti + tb.y * t;
+        } else {
+            // ---- ScaleConstraint ----
+            const cA = matDecompose(world.*);
+            var cB = matDecompose(tB);
+            const doesCopy = propB(c.props, 189, true);
+            const doesCopyY = propB(c.props, 192, true);
+            const offset = propB(c.props, 188, false);
+            const copyF = propF(c.props, 182, 1.0);
+            const copyFY = propF(c.props, 185, 1.0);
+            if (!doesCopy) {
+                cB.sx = if (dstLocal) 1 else cA.sx;
+            } else {
+                cB.sx *= copyF;
+                if (offset) cB.sx *= nodeLocalC.sx;
+            }
+            if (!doesCopyY) {
+                cB.sy = if (dstLocal) 1 else cA.sy;
+            } else {
+                cB.sy *= copyFY;
+                if (offset) cB.sy *= nodeLocalC.sy;
+            }
+            if (dstLocal) {
+                const tbn = matMul(nodeParentW, matCompose(cB));
+                cB = matDecompose(tbn);
+            }
+            if (minMaxLocal) {
+                if (matInverse(nodeParentW)) |inv| {
+                    const tb2 = matMul(inv, matCompose(cB));
+                    cB = matDecompose(tb2);
+                }
+            }
+            const maxV = propF(c.props, 184, 0); const minV = propF(c.props, 183, 0);
+            const maxVY = propF(c.props, 187, 0); const minVY = propF(c.props, 186, 0);
+            if (propB(c.props, 191, false) and cB.sx > maxV) cB.sx = maxV;
+            if (propB(c.props, 190, false) and cB.sx < minV) cB.sx = minV;
+            if (propB(c.props, 194, false) and cB.sy > maxVY) cB.sy = maxVY;
+            if (propB(c.props, 193, false) and cB.sy < minVY) cB.sy = minVY;
+            if (minMaxLocal) {
+                const tbn = matMul(nodeParentW, matCompose(cB));
+                cB = matDecompose(tbn);
+            }
+            cB.rot = cA.rot; cB.x = cA.x; cB.y = cA.y;
+            cB.sx = cA.sx * ti + cB.sx * t;
+            cB.sy = cA.sy * ti + cB.sy * t;
+            cB.skew = cA.skew;
+            world.* = matCompose(cB);
+        }
+        return;
+    }
+    if (c.type_key == 89) {
+        // RotationConstraint — constraints/rotation_constraint.cpp.
+        // Decompose own world (A) and target world (B), rotate B by
+        // copy/offset, clamp min/max, blend shortest-arc by strength,
+        // keep A's x/y/scale/skew, write back (anchor=0 for non-layout).
+        const pi: f32 = std.math.pi;
+        const cA = matDecompose(world.*);
+        var cB = cA;
+        const tgtSlot = propU(c.props, 173, -1);
+        if (tgtSlot >= 0) {
+            if (findBySlot(r, nodeIdx, tgtSlot)) |tgtIdx| {
+                const srcLocal = propU(c.props, 179, 0) == 1;
+                const dstLocal = propU(c.props, 180, 0) == 1;
+                var tB = constraintTargetWorldFor(r, st, tgtIdx, frame, false);
+                if (srcLocal) {
+                    if (matInverse(constraintParentWorldFor(r, st, tgtIdx))) |inv| tB = matMul(inv, tB);
+                }
+                cB = matDecompose(tB);
+                const doesCopy = propB(c.props, 189, true);
+                const copyF = propF(c.props, 182, 1.0);
+                const offset = propB(c.props, 188, false);
+                if (!doesCopy) {
+                    cB.rot = if (dstLocal) 0 else cA.rot;
+                } else {
+                    cB.rot *= copyF;
+                    if (offset) {
+                        const nodeObj = &r.objects[nodeIdx];
+                        const nodeLocal = if (isNodeType(nodeObj.type_key)) localMatA(r, nodeObj, frame) else matIdent();
+                        cB.rot += matDecompose(nodeLocal).rot;
+                    }
+                }
+                if (dstLocal) {
+                    const tbn = matMul(constraintParentWorldFor(r, st, nodeIdx), matCompose(cB));
+                    cB = matDecompose(tbn);
+                }
+            }
+        }
+        // min/max clamp — wraps within the turn centered on the limits.
+        const hasMin = propB(c.props, 190, false);
+        const hasMax = propB(c.props, 191, false);
+        const minV = propF(c.props, 183, 0);
+        const maxV = propF(c.props, 184, 0);
+        const center: f32 = if (hasMin and hasMax) (minV + maxV) * 0.5 else if (hasMax) maxV else minV;
+        var rot = cB.rot - center;
+        rot -= 2 * pi * @floor((rot + pi) / (2 * pi));
+        rot += center;
+        if (hasMax and rot > maxV) rot = maxV;
+        if (hasMin and rot < minV) rot = minV;
+        cB.rot = rot;
+        if (propU(c.props, 195, 0) == 1) {
+            const tbn = matMul(constraintParentWorldFor(r, st, nodeIdx), matCompose(cB));
+            cB = matDecompose(tbn);
+        }
+        const strength = propF(c.props, 172, 1.0);
+        const aA = fmod2pi(cA.rot);
+        const aB = fmod2pi(cB.rot);
+        var diff = aB - aA;
+        if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
+        cB.rot = cA.rot + diff * strength;
+        cB.x = cA.x; cB.y = cA.y; cB.sx = cA.sx; cB.sy = cA.sy; cB.skew = cA.skew;
+        world.* = matCompose(cB);
+        return;
+    }
+    if (c.type_key == 82) {
+        // DistanceConstraint — constraints/distance_constraint.cpp.
+        // Hold the component's anchor `distance` from the target along
+        // the current separation; mode Closer/Further/Exact gates, then
+        // lerp by strength. localAnchor=0 for non-layout components.
+        const tgtSlot = propU(c.props, 173, -1);
+        if (tgtSlot < 0) return;
+        const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse return;
+        const distance = propF(c.props, 177, 0);
+        const mode = propU(c.props, 178, 2);
+        const strength = propF(c.props, 172, 1.0);
+        const tgtW = constraintTargetWorldFor(r, st, tgtIdx, frame, false);
+        const ourX = world.*[4];
+        const ourY = world.*[5];
+        const dx = ourX - tgtW[4];
+        const dy = ourY - tgtW[5];
+        const cur = @sqrt(dx * dx + dy * dy);
+        if (mode == 0 and cur < distance) return;   // Closer: already nearer
+        if (mode == 1 and cur > distance) return;   // Further: already farther
+        if (cur < 0.001) return;
+        const k = distance / cur;
+        const posX = tgtW[4] + dx * k;
+        const posY = tgtW[5] + dy * k;
+        world.*[4] = ourX + (posX - ourX) * strength;
+        world.*[5] = ourY + (posY - ourY) * strength;
+        return;
+    }
+    if (c.type_key != 165) return; // FollowPathConstraint
+    const tgtSlot = propU(c.props, 173, -1);
+    if (tgtSlot < 0) return;
+    const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse return;
+    const tgtWorld = constraintTargetWorldFor(r, st, tgtIdx, frame, true);
+    const strength = propF(c.props, 172, 1.0);
+    const orient = if (propByKey(c.props, 364)) |v| switch (v) { .boolean => |b| b, else => true } else true;
+    // distance() is a plain property unless the file keyframes it.
+    // keyframedValue returns 0 for an unkeyframed property, which pinned
+    // every Pie Chart label at the path start (atPercentage(0)).
+    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
+    const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse return;
+    defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
+    var wpts = std.ArrayList(V2).empty;
+    defer wpts.deinit(alloc);
+    for (streams.pts) |p| wpts.append(alloc, matApply(tgtWorld, p)) catch {};
+    const pm = pathMeasureAt(streams.verbs, wpts.items, distance);
+    if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FP node={d} slot={d} tgt={d} tgtSlot={d} dist={d:.3} npts={d} pm=({d:.2},{d:.2}) tw=({d:.2},{d:.2}) tgtW=({d:.2},{d:.2})\n", .{ nodeIdx, c.slot, tgtIdx, tgtSlot, distance, wpts.items.len, pm.pos.x, pm.pos.y, world.*[4], world.*[5], tgtWorld[4], tgtWorld[5] });
+    var tB = tgtWorld;
+    if (orient) {
+        const tangentRot = std.math.atan2(pm.tan.y, pm.tan.x);
+        const angleB = wrapPi(decompRot(tgtWorld));
+        var diff = tangentRot - angleB;
+        const pi: f32 = std.math.pi;
+        while (diff > pi) diff -= 2 * pi;
+        while (diff < -pi) diff += 2 * pi;
+        tB = trsCompose(angleB + diff * strength, 1, 1, 0, 0);
+    }
+    tB[4] = pm.pos.x;
+    tB[5] = pm.pos.y;
+    const tgtParentWorld = constraintParentWorldFor(r, st, tgtIdx);
+    const compParentWorld = constraintParentWorldFor(r, st, nodeIdx);
+    if (matInverse(tgtParentWorld)) |inv| tB = matMul(inv, tB);
+    tB = matMul(compParentWorld, tB);
+    // constrainHelper: decompose A(node world) + B(transformB),
+    // blend x/y by strength, take A's scale+skew, keep B's rot
+    // (orient) — then compose() is the node's new worldTransform.
+    const cA = matDecompose(world.*);
+    var cB = matDecompose(tB);
+    const t = strength;
+    const ti = 1 - t;
+    if (!orient) cB.rot = fmod2pi(cA.rot);
+    cB.x = cA.x * ti + cB.x * t;
+    cB.y = cA.y * ti + cB.y * t;
+    cB.sx = cA.sx;
+    cB.sy = cA.sy;
+    cB.skew = cA.skew;
+    world.* = matCompose(cB);
+}
+
+fn constrainedWorld(r: *const Riv, nodeIdx: usize, frame: i64) Mat2 {
     var world = worldNoConstraints(r, nodeIdx, frame);
     for (r.objects) |*c| {
         if (c.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
-        if (c.type_key == 83) {
-            // TransformConstraint (constraints/transform_constraint.cpp):
-            // tB = targetWorld * translate(bounds + size*origin), then blend
-            // the decomposed transforms by strength (shortest-arc rotation).
-            const tgtSlot = propU(c.props, 173, -1);
-            if (tgtSlot < 0) continue;
-            const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
-            const tgtWorld = worldNoConstraints(r, tgtIdx, frame);
-            const ts = layoutSizeOf(r, tgtIdx);
-            const ox = propF(c.props, 372, 0);
-            const oy = propF(c.props, 373, 0);
-            const strength = propF(c.props, 172, 1.0);
-            var tB = matMul(tgtWorld, .{ 1, 0, 0, 1, ts.w * ox, ts.h * oy });
-            if (propU(c.props, 179, 0) == 1) {
-                if (matInverse(parentWorld(r, tgtIdx))) |inv| tB = matMul(inv, tB);
-            }
-            if (propU(c.props, 180, 0) == 1) tB = matMul(parentWorld(r, nodeIdx), tB);
-            const cA = matDecompose(world);
-            var cB = matDecompose(tB);
-            const tt = strength;
-            const ti = 1 - tt;
-            const pi: f32 = std.math.pi;
-            const aA = fmod2pi(cA.rot);
-            var diff = fmod2pi(cB.rot) - aA;
-            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
-            cB.rot = aA + diff * tt;
-            cB.x = cA.x * ti + cB.x * tt;
-            cB.y = cA.y * ti + cB.y * tt;
-            cB.sx = cA.sx * ti + cB.sx * tt;
-            cB.sy = cA.sy * ti + cB.sy * tt;
-            cB.skew = cA.skew * ti + cB.skew * tt;
-            world = matCompose(cB);
-            continue;
-        }
-        if (c.type_key == 87 or c.type_key == 88) {
-            // TranslationConstraint / ScaleConstraint — both extend
-            // TransformComponentConstraintY, sharing keys 172-195.
-            // translation_constraint.cpp / scale_constraint.cpp.
-            const tgtSlot = propU(c.props, 173, -1);
-            if (tgtSlot < 0) continue;
-            const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
-            const strength = propF(c.props, 172, 1.0);
-            const t = strength;
-            const ti = 1.0 - t;
-            var tB = worldNoConstraints(r, tgtIdx, frame);
-            const srcLocal = propU(c.props, 179, 0) == 1;
-            const dstLocal = propU(c.props, 180, 0) == 1;
-            const minMaxLocal = propU(c.props, 195, 0) == 1;
-            if (srcLocal) {
-                if (matInverse(parentWorld(r, tgtIdx))) |inv| tB = matMul(inv, tB);
-            }
-            const nodeObj = &r.objects[nodeIdx];
-            const nodeLocal = if (isNodeType(nodeObj.type_key)) localMatA(r, nodeObj, frame) else matIdent();
-            const nodeLocalC = matDecompose(nodeLocal);
-            const nodeParentW = parentWorld(r, nodeIdx);
-            if (std.posix.getenv("RIVE_TRACE_CON") != null) std.debug.print("CON node={d} ty={d} tgt={d} str={d:.3} world=({d:.3},{d:.3})\n", .{ nodeIdx, c.type_key, tgtIdx, strength, world[4], world[5] });
-            if (c.type_key == 87) {
-                // ---- TranslationConstraint ----
-                var tb = V2{ .x = tB[4], .y = tB[5] };
-                const doesCopy = propB(c.props, 189, true);
-                const doesCopyY = propB(c.props, 192, true);
-                const offset = propB(c.props, 188, false);
-                const copyF = propF(c.props, 182, 1.0);
-                const copyFY = propF(c.props, 185, 1.0);
-                var lx: f32 = 0;
-                var ly: f32 = 0;
-                if (offset and (doesCopy or doesCopyY)) { lx = nodeLocalC.x; ly = nodeLocalC.y; }
-                if (!doesCopy) {
-                    tb.x = if (dstLocal) 0 else world[4];
-                } else {
-                    tb.x *= copyF;
-                    if (offset) tb.x += lx;
-                }
-                if (!doesCopyY) {
-                    tb.y = if (dstLocal) 0 else world[5];
-                } else {
-                    tb.y *= copyFY;
-                    if (offset) tb.y += ly;
-                }
-                if (dstLocal) tb = matApply(nodeParentW, tb);
-                if (minMaxLocal) {
-                    if (matInverse(nodeParentW)) |inv| tb = matApply(inv, tb);
-                }
-                const maxV = propF(c.props, 184, 0); const minV = propF(c.props, 183, 0);
-                const maxVY = propF(c.props, 187, 0); const minVY = propF(c.props, 186, 0);
-                if (propB(c.props, 191, false) and tb.x > maxV) tb.x = maxV;
-                if (propB(c.props, 190, false) and tb.x < minV) tb.x = minV;
-                if (propB(c.props, 194, false) and tb.y > maxVY) tb.y = maxVY;
-                if (propB(c.props, 193, false) and tb.y < minVY) tb.y = minVY;
-                if (minMaxLocal) tb = matApply(nodeParentW, tb);
-                world[4] = world[4] * ti + tb.x * t;
-                world[5] = world[5] * ti + tb.y * t;
-            } else {
-                // ---- ScaleConstraint ----
-                const cA = matDecompose(world);
-                var cB = matDecompose(tB);
-                const doesCopy = propB(c.props, 189, true);
-                const doesCopyY = propB(c.props, 192, true);
-                const offset = propB(c.props, 188, false);
-                const copyF = propF(c.props, 182, 1.0);
-                const copyFY = propF(c.props, 185, 1.0);
-                if (!doesCopy) {
-                    cB.sx = if (dstLocal) 1 else cA.sx;
-                } else {
-                    cB.sx *= copyF;
-                    if (offset) cB.sx *= nodeLocalC.sx;
-                }
-                if (!doesCopyY) {
-                    cB.sy = if (dstLocal) 1 else cA.sy;
-                } else {
-                    cB.sy *= copyFY;
-                    if (offset) cB.sy *= nodeLocalC.sy;
-                }
-                if (dstLocal) {
-                    const tbn = matMul(nodeParentW, matCompose(cB));
-                    cB = matDecompose(tbn);
-                }
-                if (minMaxLocal) {
-                    if (matInverse(nodeParentW)) |inv| {
-                        const tb2 = matMul(inv, matCompose(cB));
-                        cB = matDecompose(tb2);
-                    }
-                }
-                const maxV = propF(c.props, 184, 0); const minV = propF(c.props, 183, 0);
-                const maxVY = propF(c.props, 187, 0); const minVY = propF(c.props, 186, 0);
-                if (propB(c.props, 191, false) and cB.sx > maxV) cB.sx = maxV;
-                if (propB(c.props, 190, false) and cB.sx < minV) cB.sx = minV;
-                if (propB(c.props, 194, false) and cB.sy > maxVY) cB.sy = maxVY;
-                if (propB(c.props, 193, false) and cB.sy < minVY) cB.sy = minVY;
-                if (minMaxLocal) {
-                    const tbn = matMul(nodeParentW, matCompose(cB));
-                    cB = matDecompose(tbn);
-                }
-                cB.rot = cA.rot; cB.x = cA.x; cB.y = cA.y;
-                cB.sx = cA.sx * ti + cB.sx * t;
-                cB.sy = cA.sy * ti + cB.sy * t;
-                cB.skew = cA.skew;
-                world = matCompose(cB);
-            }
-            continue;
-        }
-        if (c.type_key == 89) {
-            // RotationConstraint — constraints/rotation_constraint.cpp.
-            // Decompose own world (A) and target world (B), rotate B by
-            // copy/offset, clamp min/max, blend shortest-arc by strength,
-            // keep A's x/y/scale/skew, write back (anchor=0 for non-layout).
-            const pi: f32 = std.math.pi;
-            const cA = matDecompose(world);
-            var cB = cA;
-            const tgtSlot = propU(c.props, 173, -1);
-            if (tgtSlot >= 0) {
-                if (findBySlot(r, nodeIdx, tgtSlot)) |tgtIdx| {
-                    const srcLocal = propU(c.props, 179, 0) == 1;
-                    const dstLocal = propU(c.props, 180, 0) == 1;
-                    var tB = worldNoConstraints(r, tgtIdx, frame);
-                    if (srcLocal) {
-                        if (matInverse(parentWorld(r, tgtIdx))) |inv| tB = matMul(inv, tB);
-                    }
-                    cB = matDecompose(tB);
-                    const doesCopy = propB(c.props, 189, true);
-                    const copyF = propF(c.props, 182, 1.0);
-                    const offset = propB(c.props, 188, false);
-                    if (!doesCopy) {
-                        cB.rot = if (dstLocal) 0 else cA.rot;
-                    } else {
-                        cB.rot *= copyF;
-                        if (offset) {
-                            const nodeObj = &r.objects[nodeIdx];
-                            const nodeLocal = if (isNodeType(nodeObj.type_key)) localMatA(r, nodeObj, frame) else matIdent();
-                            cB.rot += matDecompose(nodeLocal).rot;
-                        }
-                    }
-                    if (dstLocal) {
-                        const tbn = matMul(parentWorld(r, nodeIdx), matCompose(cB));
-                        cB = matDecompose(tbn);
-                    }
-                }
-            }
-            // min/max clamp — wraps within the turn centered on the limits.
-            const hasMin = propB(c.props, 190, false);
-            const hasMax = propB(c.props, 191, false);
-            const minV = propF(c.props, 183, 0);
-            const maxV = propF(c.props, 184, 0);
-            const center: f32 = if (hasMin and hasMax) (minV + maxV) * 0.5 else if (hasMax) maxV else minV;
-            var rot = cB.rot - center;
-            rot -= 2 * pi * @floor((rot + pi) / (2 * pi));
-            rot += center;
-            if (hasMax and rot > maxV) rot = maxV;
-            if (hasMin and rot < minV) rot = minV;
-            cB.rot = rot;
-            if (propU(c.props, 195, 0) == 1) {
-                const tbn = matMul(parentWorld(r, nodeIdx), matCompose(cB));
-                cB = matDecompose(tbn);
-            }
-            const strength = propF(c.props, 172, 1.0);
-            const aA = fmod2pi(cA.rot);
-            const aB = fmod2pi(cB.rot);
-            var diff = aB - aA;
-            if (diff > pi) diff -= 2 * pi else if (diff < -pi) diff += 2 * pi;
-            cB.rot = cA.rot + diff * strength;
-            cB.x = cA.x; cB.y = cA.y; cB.sx = cA.sx; cB.sy = cA.sy; cB.skew = cA.skew;
-            world = matCompose(cB);
-            continue;
-        }
-        if (c.type_key == 82) {
-            // DistanceConstraint — constraints/distance_constraint.cpp.
-            // Hold the component's anchor `distance` from the target along
-            // the current separation; mode Closer/Further/Exact gates, then
-            // lerp by strength. localAnchor=0 for non-layout components.
-            const tgtSlot = propU(c.props, 173, -1);
-            if (tgtSlot < 0) continue;
-            const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
-            const distance = propF(c.props, 177, 0);
-            const mode = propU(c.props, 178, 2);
-            const strength = propF(c.props, 172, 1.0);
-            const tgtW = worldNoConstraints(r, tgtIdx, frame);
-            const ourX = world[4];
-            const ourY = world[5];
-            const dx = ourX - tgtW[4];
-            const dy = ourY - tgtW[5];
-            const cur = @sqrt(dx * dx + dy * dy);
-            if (mode == 0 and cur < distance) continue;   // Closer: already nearer
-            if (mode == 1 and cur > distance) continue;   // Further: already farther
-            if (cur < 0.001) continue;
-            const k = distance / cur;
-            const posX = tgtW[4] + dx * k;
-            const posY = tgtW[5] + dy * k;
-            world[4] = ourX + (posX - ourX) * strength;
-            world[5] = ourY + (posY - ourY) * strength;
-            continue;
-        }
-        if (c.type_key != 165) continue; // FollowPathConstraint
-        const tgtSlot = propU(c.props, 173, -1);
-        if (tgtSlot < 0) continue;
-        const tgtIdx = findBySlot(r, nodeIdx, tgtSlot) orelse continue;
-        const tgtWorld = shapeWorld(r, tgtIdx);
-        const strength = propF(c.props, 172, 1.0);
-        const orient = if (propByKey(c.props, 364)) |v| switch (v) { .boolean => |b| b, else => true } else true;
-        // distance() is a plain property unless the file keyframes it.
-        // keyframedValue returns 0 for an unkeyframed property, which pinned
-        // every Pie Chart label at the path start (atPercentage(0)).
-        const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
-        const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse continue;
-        defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
-        var wpts = std.ArrayList(V2).empty;
-        defer wpts.deinit(alloc);
-        for (streams.pts) |p| wpts.append(alloc, matApply(tgtWorld, p)) catch {};
-        const pm = pathMeasureAt(streams.verbs, wpts.items, distance);
-        if (std.posix.getenv("RIVE_TRACE_FP") != null) std.debug.print("FP node={d} slot={d} tgt={d} tgtSlot={d} dist={d:.3} npts={d} pm=({d:.2},{d:.2}) tw=({d:.2},{d:.2}) tgtW=({d:.2},{d:.2})\n", .{ nodeIdx, c.slot, tgtIdx, tgtSlot, distance, wpts.items.len, pm.pos.x, pm.pos.y, world[4], world[5], tgtWorld[4], tgtWorld[5] });
-        var tB = tgtWorld;
-        if (orient) {
-            const tangentRot = std.math.atan2(pm.tan.y, pm.tan.x);
-            const angleB = wrapPi(decompRot(tgtWorld));
-            var diff = tangentRot - angleB;
-            const pi: f32 = std.math.pi;
-            while (diff > pi) diff -= 2 * pi;
-            while (diff < -pi) diff += 2 * pi;
-            tB = trsCompose(angleB + diff * strength, 1, 1, 0, 0);
-        }
-        tB[4] = pm.pos.x;
-        tB[5] = pm.pos.y;
-        const tgtParentWorld = parentWorld(r, tgtIdx);
-        const compParentWorld = parentWorld(r, nodeIdx);
-        if (matInverse(tgtParentWorld)) |inv| tB = matMul(inv, tB);
-        tB = matMul(compParentWorld, tB);
-        // constrainHelper: decompose A(node world) + B(transformB),
-        // blend x/y by strength, take A's scale+skew, keep B's rot
-        // (orient) — then compose() is the node's new worldTransform.
-        const cA = matDecompose(world);
-        var cB = matDecompose(tB);
-        const t = strength;
-        const ti = 1 - t;
-        if (!orient) cB.rot = fmod2pi(cA.rot);
-        cB.x = cA.x * ti + cB.x * t;
-        cB.y = cA.y * ti + cB.y * t;
-        cB.sx = cA.sx;
-        cB.sy = cA.sy;
-        cB.skew = cA.skew;
-        world = matCompose(cB);
+        applyConstraintPrimitive(r, null, nodeIdx, frame, c, &world);
     }
     return world;
 }
@@ -13436,8 +13461,13 @@ fn buildDepGraph(r: *Riv, abIdx: usize) void {
         if ((isNodeType(o.type_key) or o.type_key == 645 or o.type_key == 493 or o.type_key == 1068 or o.type_key == 640 or o.type_key == 653) and o.parent_obj >= 0) {
             depAddEdge(adj, o.parent_obj, ii, span.start, span.end);
         }
-        // Row 2: constrained node -> constraint object.
-        if (depIsConstraintType(o.type_key) and o.parent_obj >= 0) {
+        // Row 2: constrained node -> constraint object — only for constraints
+        // that inherit Constraint::buildDependencies unchanged. TargetedConstraint
+        // overrides it and does NOT call Super (targeted_constraint.cpp), so
+        // types 81/82/83/87/88/89/165 never add parent->constraint. Adding it
+        // here inverts FollowPath's required constraint->parent edge into a
+        // two-node cycle (follow_path_constraint obj14<->obj17).
+        if (depIsConstraintType(o.type_key) and !depIsTargetedConstraintType(o.type_key) and o.type_key != 165 and o.type_key != 81 and o.parent_obj >= 0) {
             depAddEdge(adj, o.parent_obj, ii, span.start, span.end);
         }
         // Row 3: target -> constrained node for targeted constraints.
@@ -13663,11 +13693,32 @@ fn shadowParentTransform(r: *const Riv, idx: usize) i64 {
     return -1;
 }
 
-// Fill one instance slab in dependency order. `effectiveWorld` and the opacity
-// value chain are deliberately the existing sources: A2 is a mirror. If their
-// recursive/upfront ordering disagrees with the dependency-ordered reference,
-// the disagreement is exactly what the slab dump exposes; it is not repaired
-// here and it cannot leak into draw output.
+// A4 final-state accessors. These are intentionally loud on a missing/unfilled
+// node: by the time a constraint executes, §6's target->constrained-node and
+// parent->child edges must already have made both inputs final. Inventing a
+// recursive fallback here would recreate exactly the ordering defect A4 removes.
+fn slabFinalWorld(st: *InstanceState, idx: usize) Mat2 {
+    if (idx >= st.slab_base and idx < st.slab_base + st.slab.len) {
+        const cell = &st.slab[idx - st.slab_base];
+        if (cell.flags != 0) return cell.world;
+    }
+    std.debug.print("SLAB-WORLD-NOT-FINAL object={d} base={} len={}\n", .{ idx, st.slab_base, st.slab.len });
+    std.process.exit(2);
+}
+
+fn slabParentWorldFinal(r: *const Riv, st: *InstanceState, idx: usize) Mat2 {
+    const pi = shadowParentTransform(r, idx);
+    if (pi < 0) return matIdent();
+    return slabFinalWorld(st, @intCast(pi));
+}
+
+// Fill one instance slab in dependency order. A4 changes the transform half
+// from a mirror of `effectiveWorld` into the reference-shaped in-place walk:
+// compose parent-final-world x local at the node's own dependency position,
+// then execute its non-IK constraint children in authored object order. Those
+// mutations are immediately visible to descendants and later constrained nodes
+// because they all read the slab cells (INV-2/INV-5). The legacy recursive
+// evaluator remains only for draw-time consumers until A6.
 fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
     buildDepGraph(r, abIdx);
     const st = ensureInstanceState(r, pathId, abIdx) orelse return;
@@ -13685,7 +13736,26 @@ fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
         if (!isNodeType(o.type_key)) continue;
         const cell = &st.slab[oi - st.slab_base];
         cell.local = if (o.type_key == 1) matIdent() else localMatA(r, o, frame);
-        cell.world = if (o.type_key == 1) matIdent() else effectiveWorld(r, oi, frame);
+        if (o.type_key == 1) {
+            cell.world = matIdent();
+        } else {
+            var localStep = cell.local;
+            if (o.parent_obj >= 0) {
+                const pt = r.objects[@intCast(o.parent_obj)].type_key;
+                if ((pt == 409 and isLayoutPositioned(o.type_key)) or (o.type_key == 409 and pt == 1)) {
+                    localStep = matMul(layoutOffsetOf(r, oi), localStep);
+                }
+            }
+            cell.world = matMul(slabParentWorldFinal(r, st, oi), localStep);
+            // Constraint children in authored child order: object-table order,
+            // filtered by parent. Each primitive mutates the slab world before
+            // the next child runs; descendants have not been reached yet in the
+            // dependency walk, so they observe this final state when composed.
+            for (r.objects) |*c| {
+                if (c.parent_obj != @as(i64, @intCast(oi))) continue;
+                applyConstraintPrimitive(r, st, oi, frame, c, &cell.world);
+            }
+        }
         cell.opacity = shadowOpacityValue(r, oi, frame);
         var parentChild: f32 = 1;
         if (o.type_key != 1) {
