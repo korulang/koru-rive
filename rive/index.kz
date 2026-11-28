@@ -3557,7 +3557,7 @@ fn syncActiveAnims() void {
 // RIVE_INPUTS="Hover:true@5;Speed:2.5@3" — name:val@frame events; a bool
 // input holds its latest value at-or-before the render frame (default
 // false), mirroring render_browser.mjs's schedule.
-const SmInputEvent = struct { name: []const u8, val: bool, frame: i64 };
+const SmInputEvent = struct { name: []const u8, val: bool, fval: f64, frame: i64 };
 fn ensureSmInputs(r: *Riv) void {
     if (r.inputs_seeded) return;
     r.inputs_seeded = true;
@@ -3572,8 +3572,9 @@ fn ensureSmInputs(r: *Riv) void {
         const valStr = e[colon.? + 1 .. at.?];
         const fr = std.fmt.parseInt(i64, e[at.? + 1 ..], 10) catch 0;
         const val = std.mem.eql(u8, valStr, "true") or std.mem.eql(u8, valStr, "1");
+        const fv = std.fmt.parseFloat(f64, valStr) catch if (val) @as(f64, 1.0) else 0.0;
         const nm = std.heap.page_allocator.dupe(u8, e[0..colon.?]) catch continue;
-        r.inputs.append(std.heap.page_allocator, .{ .name = nm, .val = val, .frame = fr }) catch {};
+        r.inputs.append(std.heap.page_allocator, .{ .name = nm, .val = val, .fval = fv, .frame = fr }) catch {};
     }
 }
 
@@ -3592,6 +3593,16 @@ fn smInputEventFrame(r: *const Riv, name: []const u8, frame: i64) i64 {
         if (ev.frame <= frame and std.mem.eql(u8, ev.name, name)) f = ev.frame;
     }
     return f;
+}
+
+// Trigger inputs are edge events: ref consumes a fired trigger on the first
+// SM advance after fire(), so a scheduled event is visible to condition eval
+// on its own frame only. Returns the event's frame for blend timing.
+fn smTriggerEventFrame(r: *const Riv, name: []const u8, frame: i64) i64 {
+    for (r.inputs.items) |ev| {
+        if (ev.frame == frame and std.mem.eql(u8, ev.name, name)) return ev.frame;
+    }
+    return -1;
 }
 
 // ---- pointer input channel (INPUT_STACK.md slice 1) ----
@@ -3815,9 +3826,13 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         if (std.posix.getenv("RIVE_TRACE_SMWIN") != null) std.debug.print("smwin smi={d} smAb={d} wantAb={d} match={}\n", .{ smi, sab, abIdx, sab == @as(i64, @intCast(abIdx)) });
         if (sab != @as(i64, @intCast(abIdx))) continue;
         const end = smSectionEnd(r, smi);
-        // input names: StateMachineBool(59) objects in section order
+        // input names: StateMachineNumber(56)/Trigger(58)/Bool(59) objects
+        // in section order — iid is positional across ALL input types, so
+        // collecting bools only misindexed every input after a number/trigger.
         var inputNames = std.ArrayList([]const u8).empty;
         defer inputNames.deinit(std.heap.page_allocator);
+        var inputTypes = std.ArrayList(u64).empty;
+        defer inputTypes.deinit(std.heap.page_allocator);
         // states: LayerState objects in stream order -> stateToId index
         var stateAnimId = std.ArrayList(i64).empty;
         defer stateAnimId.deinit(std.heap.page_allocator);
@@ -3861,11 +3876,12 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         while (si < end) : (si += 1) {
             const so = &r.objects[si];
             if (g_traceSm and std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  smsec smi={d} si={d} type={d} parent={d}\n", .{ smi, si, so.type_key, so.parent_obj });
-            if (so.type_key == 59) {
+            if (so.type_key == 56 or so.type_key == 58 or so.type_key == 59) {
                 if (propByKey(so.props, 138)) |v| switch (v) {
                     .bytes => |s| {
                         if (g_nestInOvr.items.len > 0 and std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  sminput smi={d} idx={d} slot={d} name={s}\n", .{ smi, inputNames.items.len, so.slot, s });
                         inputNames.append(std.heap.page_allocator, s) catch {};
+                        inputTypes.append(std.heap.page_allocator, so.type_key) catch {};
                     },
                     else => {},
                 };
@@ -3931,6 +3947,14 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
                 var tpass = false;
                 for (g_nestTrig.items) |tid| {
                     if (tid == @as(i64, @intCast(iid))) { tpass = true; break; }
+                }
+                // SM-level trigger inputs fired via the input schedule
+                // (RIVE_INPUTS / input.fire): edge event on its own frame.
+                // curTrig = the fire frame so the duration blend times from
+                // the event, not the state-gated -2 sentinel.
+                if (!tpass and iid >= 0 and iid < @as(i64, @intCast(inputTypes.items.len)) and inputTypes.items[@intCast(iid)] == 58) {
+                    const tf = smTriggerEventFrame(r, inputNames.items[@intCast(iid)], frame);
+                    if (tf >= 0) { tpass = true; if (curTrig < 0) curTrig = tf; }
                 }
                 if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null) std.debug.print("  trigcond smi={d} iid={d} pass={}\n", .{ smi, iid, tpass });
                 if (!tpass) curOk = false;
@@ -8830,7 +8854,7 @@ fn dumpGraph(r: *Riv) void {
         std.debug.print("input.fire: oom\n", .{});
         return;
     };
-    r.inputs.append(std.heap.page_allocator, .{ .name = nm, .val = val != 0, .frame = frame }) catch {
+    r.inputs.append(std.heap.page_allocator, .{ .name = nm, .val = val != 0, .fval = @floatFromInt(val), .frame = frame }) catch {
         std.debug.print("input.fire: oom\n", .{});
         return;
     };
@@ -8938,7 +8962,7 @@ fn dumpGraph(r: *Riv) void {
     const a_in = a.inputs.items.len;
     const b_in = b.inputs.items.len;
     const stnm = std.heap.page_allocator.dupe(u8, "__selftest__") catch return;
-    a.inputs.append(std.heap.page_allocator, .{ .name = stnm, .val = true, .frame = 0 }) catch {};
+    a.inputs.append(std.heap.page_allocator, .{ .name = stnm, .val = true, .fval = 1.0, .frame = 0 }) catch {};
     a.ptr_log.events.append(std.heap.page_allocator, .{ .ab = -1, .x = 0, .y = 0, .frame = 0, .id = 0 }) catch {};
     var leaks_input = b.inputs.items.len != b_in;
     var leaks_ptr = b.ptr_log.events.items.len != 0;
