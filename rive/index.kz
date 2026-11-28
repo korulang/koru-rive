@@ -1206,6 +1206,10 @@ const Riv = struct {
     inst_states: std.ArrayList(?InstanceState) = .empty,
     inst_span_ok: bool = true,
     inst_built: bool = false,
+    // A2: per-definition dependency graphs, indexed by artboard object index.
+    // Built lazily once per artboard and shared by every instance of that
+    // definition (design-advance-pass-v2 §6). Empty until ensureDepGraph runs.
+    dep_graphs: []DepGraph = &.{},
 };
 
 fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
@@ -1397,7 +1401,10 @@ fn decodeImpl(path: []const u8) ?*Riv {
     for (oowned) |*oo| {
         if (oo.type_key == 43) { hs = true; break; }
     }
-    riv.* = .{ .bytes = bytes, .objects = oowned, .has_skin = hs };
+    var dgs: []DepGraph = &.{};
+    if (std.heap.page_allocator.alloc(DepGraph, oowned.len)) |v| { dgs = v; } else |_| {}
+    for (dgs) |*dg| dg.* = .{};
+    riv.* = .{ .bytes = bytes, .objects = oowned, .has_skin = hs, .dep_graphs = dgs };
     return riv;
 }
 
@@ -3096,6 +3103,11 @@ var g_abDepth: u8 = 0; // nested-artboard expansion depth guard
 var g_clipHostStack = std.ArrayList(usize).empty;
 var g_abStack: [24]usize = undefined; // expansion-path cycle guard
 var g_abStackLen: usize = 0;
+// A2 shadow instance-path stack, index-aligned with the expansion recursion.
+// Draw never reads it; it only lets the shadow pass address the per-instance
+// slab that this mount expansion is already evaluating.
+var g_instPathStack: [24]u32 = undefined;
+var g_instPathLen: usize = 0;
 // Per-depth scope tick, index-aligned with g_abStack: the animation
 // timebase in effect for that artboard's scope (-1 = root -> use frame).
 // VM-bound keyframe tracks are owned by an ANCESTOR artboard's animation;
@@ -10703,7 +10715,21 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // restore on unwind so sibling mounts/top-level draws stay at 1.
         const hostMountOp = g_mountOpacity;
         g_mountOpacity *= mop;
+        // A2: cross exactly one scalar over the instance boundary. The child
+        // path key is the host object's defIdx (§3.3); hostOpacity is the
+        // mount node's final renderOpacity in the host slab. This is shadow
+        // state only — the legacy g_mountOpacity threading above is unchanged.
+        const parentPath = currentInstancePath(r, abIdx);
+        const childPath = r.inst_paths.intern(parentPath, @intCast(ni));
+        var hostRenderOp: f32 = mop;
+        if (findInstanceState(r, parentPath, abIdx)) |hs| {
+            if (ni >= hs.slab_base and ni < hs.slab_base + hs.slab.len) hostRenderOp = hs.slab[ni - hs.slab_base].render_opacity;
+        }
+        if (ensureInstanceState(r, childPath, @intCast(target))) |cs| cs.aux.host_opacity = hostRenderOp;
+        const instLenSave = g_instPathLen;
+        if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = childPath; g_instPathLen += 1; }
         collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        g_instPathLen = instLenSave;
         g_mountOpacity = hostMountOp;
         if (census) {
             var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
@@ -10981,6 +11007,9 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // IKConstraint(81): solve this artboard's bone chains once per pass;
     // solved rotations land in g_ikSols for localMatA to read.
     ikSolveAll(r, abIdx, frame);
+    // A2 shadow mirror: fill this instance's local/world/opacity slab in
+    // dependency order from the existing evaluators. No draw path reads it.
+    shadowFillCurrent(r, abIdx, frame);
     if (std.posix.getenv("RIVE_TRACE_ABIND") != null) {
         for (r.objects, 0..) |so, si| {
             if (so.type_key == 621 and owningArtboard(r, si) == @as(i64, @intCast(abIdx))) {
@@ -11803,6 +11832,9 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     }
     g_abStackLen = 0;
     if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
+    g_instPathLen = 0;
+    const rootPath = r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
+    if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
     g_scopeTicks[0] = -1; // root scope -> owner tracks eval on the outer frame
     g_vmStash.clearRetainingCapacity(); // write-once values re-resolve per render
     g_ikSols.clearRetainingCapacity(); // IK bone rotations re-solve per render
@@ -13414,6 +13446,413 @@ fn buildInstanceTree(r: *Riv) void {
         for (r.inst_states.items) |st| {
             const s = st orelse continue;
             std.debug.print("  inst path={d} def={d} slabBase={} slabLen={} auxHostOp={}\n", .{ s.path_id, s.def_idx, s.slab_base, s.slab.len, s.aux.host_opacity });
+        }
+    }
+}
+
+// ---- advance-pass A2: dependency construction + shadow transform/opacity ----
+// The graph is definition state (shared by instances); the slabs it fills are
+// instance state. Draw paths never read either. This pass intentionally uses
+// the existing evaluators as value sources so the shadow is a mirror, not a
+// behavior migration: ordering defects show up in slab/depdump comparison
+// without touching a single emitted op.
+
+const DepGraph = struct {
+    order: []usize = &.{},
+    built: bool = false,
+    cycle: bool = false,
+};
+
+fn depAddEdge(adj: []std.ArrayList(usize), provider: i64, consumer: i64, start: usize, end: usize) void {
+    if (provider < 0 or consumer < 0 or provider == consumer) return;
+    const p: usize = @intCast(provider);
+    const c: usize = @intCast(consumer);
+    if (p < start or p >= end or c < start or c >= end) return;
+    for (adj[p].items) |old| { if (old == c) return; }
+    adj[p].append(std.heap.page_allocator, c) catch {};
+}
+
+fn depSortUsize(items: []usize) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const v = items[i];
+        var j = i;
+        while (j > 0 and items[j - 1] > v) : (j -= 1) items[j] = items[j - 1];
+        items[j] = v;
+    }
+}
+
+fn depIsConstraintType(k: u64) bool {
+    return (k >= 79 and k <= 90) or k == 165 or k == 520 or k == 521 or k == 522 or k == 625;
+}
+
+fn depIsTargetedConstraintType(k: u64) bool {
+    return k == 82 or k == 83 or k == 87 or k == 88 or k == 89;
+}
+
+fn depTargetIndex(r: *const Riv, ci: usize) ?usize {
+    const c = &r.objects[ci];
+    const ts = propU(c.props, 173, -1);
+    if (ts < 0) return null;
+    return findBySlot(r, ci, ts);
+}
+
+// Shape.pathComposer is not a file object in this flat runtime. Its ordering
+// content is: after the shape and after each composing path, before the
+// consumer. Emit those edges directly to the consumer.
+fn depAddComposerEdges(r: *const Riv, adj: []std.ArrayList(usize), shapeIdx: i64, consumer: usize, start: usize, end: usize) void {
+    if (shapeIdx < 0) return;
+    const si: usize = @intCast(shapeIdx);
+    if (si < start or si >= end) return;
+    depAddEdge(adj, @intCast(si), @intCast(consumer), start, end);
+    for (r.objects[start..end], start..) |p, pi| {
+        if (p.type_key != 12 and p.type_key != 16 and p.type_key != 619 and p.type_key != 620) continue;
+        var q = p.parent_obj;
+        var depth: usize = 0;
+        var under = false;
+        while (q >= 0 and depth < 32) : (depth += 1) {
+            if (q == @as(i64, @intCast(si))) { under = true; break; }
+            q = r.objects[@intCast(q)].parent_obj;
+        }
+        if (under) depAddEdge(adj, @intCast(pi), @intCast(consumer), start, end);
+    }
+}
+
+fn depVisit(adj: []std.ArrayList(usize), idx: usize, marks: []u8, order: *std.ArrayList(usize), cycle_at: *usize) bool {
+    if (marks[idx] == 2) return true;
+    if (marks[idx] == 1) {
+        cycle_at.* = idx;
+        return false;
+    }
+    marks[idx] = 1;
+    for (adj[idx].items) |d| {
+        if (!depVisit(adj, d, marks, order, cycle_at)) return false;
+    }
+    marks[idx] = 2;
+    order.append(std.heap.page_allocator, idx) catch {};
+    return true;
+}
+
+// Port of the reference buildDependencies edge table (v2 §6.1), flattened
+// into file-object indices. PathComposer is virtual here; its edges are
+// expanded by depAddComposerEdges. Constraint execution itself remains inline
+// in the constrained node; these constraint nodes still participate in the
+// graph so the ordering surface is complete and inspectable.
+fn buildDepGraph(r: *Riv, abIdx: usize) void {
+    if (abIdx >= r.dep_graphs.len) return;
+    const graph = &r.dep_graphs[abIdx];
+    if (graph.built) return;
+    graph.built = true;
+    const span = artboardSpan(r, abIdx) orelse return;
+    const n = r.objects.len;
+    const alloc = std.heap.page_allocator;
+    const adj = alloc.alloc(std.ArrayList(usize), n) catch return;
+    for (adj) |*a| a.* = .empty;
+
+    for (r.objects[span.start..span.end], span.start..) |o, i| {
+        const ii: i64 = @intCast(i);
+        // Rows 1/7/11/16/18-parent: transform/layout/group-effect/slicer/
+        // placement/scripted-effect/focus parent->child shape. Transform row
+        // covers every concrete transform node this runtime can express.
+        if ((isNodeType(o.type_key) or o.type_key == 645 or o.type_key == 493 or o.type_key == 1068 or o.type_key == 640 or o.type_key == 653) and o.parent_obj >= 0) {
+            depAddEdge(adj, o.parent_obj, ii, span.start, span.end);
+        }
+        // Row 2: constrained node -> constraint object.
+        if (depIsConstraintType(o.type_key) and o.parent_obj >= 0) {
+            depAddEdge(adj, o.parent_obj, ii, span.start, span.end);
+        }
+        // Row 3: target -> constrained node for targeted constraints.
+        if (depIsTargetedConstraintType(o.type_key)) {
+            if (depTargetIndex(r, i)) |ti| depAddEdge(adj, @intCast(ti), o.parent_obj, span.start, span.end);
+        }
+        // Row 4: FollowPath target's composer -> constraint; constraint ->
+        // constrained node. A path target resolves through its owning shape
+        // when it has one, otherwise the path itself.
+        if (o.type_key == 165) {
+            if (depTargetIndex(r, i)) |ti| {
+                const to = &r.objects[ti];
+                if (to.type_key == 3) {
+                    depAddComposerEdges(r, adj, @intCast(ti), i, span.start, span.end);
+                } else if (to.type_key == 12 or to.type_key == 16 or to.type_key == 619 or to.type_key == 620) {
+                    var sh: i64 = -1;
+                    var q = to.parent_obj;
+                    var depth: usize = 0;
+                    while (q >= 0 and depth < 32) : (depth += 1) {
+                        if (r.objects[@intCast(q)].type_key == 3) { sh = q; break; }
+                        q = r.objects[@intCast(q)].parent_obj;
+                    }
+                    if (sh >= 0) depAddComposerEdges(r, adj, sh, i, span.start, span.end) else depAddEdge(adj, @intCast(ti), ii, span.start, span.end);
+                }
+            }
+            depAddEdge(adj, ii, o.parent_obj, span.start, span.end);
+        }
+        // Row 5: IK target -> constraint; non-chain first-level children of
+        // each ancestor bone -> tip. This second edge is what puts the tip's
+        // solve before siblings/attachments that must see the recomposed chain.
+        if (o.type_key == 81) {
+            if (depTargetIndex(r, i)) |ti| {
+                depAddEdge(adj, @intCast(ti), ii, span.start, span.end);
+                // IKConstraint::buildDependencies calls Super first in the
+                // reference, so the inherited TargetedConstraint edge is also
+                // present: target -> constrained tip. The explicit target ->
+                // constraint edge above is the IK-specific addition.
+                depAddEdge(adj, @intCast(ti), o.parent_obj, span.start, span.end);
+            }
+            if (o.parent_obj >= 0) {
+                const tip = o.parent_obj;
+                var chain: [16]usize = undefined;
+                var cn: usize = 0;
+                if (tip >= 0 and cn < chain.len) { chain[cn] = @intCast(tip); cn += 1; }
+                var bone = tip;
+                var count = propU(o.props, 175, 0);
+                while (bone >= 0 and count > 0 and cn < chain.len) {
+                    const bo = &r.objects[@intCast(bone)];
+                    if (bo.parent_obj < 0) break;
+                    const pi: usize = @intCast(bo.parent_obj);
+                    if (r.objects[pi].type_key != 40 and r.objects[pi].type_key != 41) break;
+                    chain[cn] = pi; cn += 1;
+                    bone = @intCast(pi);
+                    count -= 1;
+                }
+                if (cn > 1) {
+                    var ai: usize = 1;
+                    while (ai < cn) : (ai += 1) {
+                        const ancestor = chain[ai];
+                        const chainChild = chain[ai - 1];
+                        for (r.objects[span.start..span.end], span.start..) |ch, chi| {
+                            if (ch.parent_obj != @as(i64, @intCast(ancestor))) continue;
+                            if (chi == chainChild or !isNodeType(ch.type_key)) continue;
+                            depAddEdge(adj, tip, @intCast(chi), span.start, span.end);
+                        }
+                    }
+                }
+            }
+        }
+        // Row 6: tendon bones -> skin; each tendon bone's peer-constraint tip
+        // -> skin. Peer constraints are recovered structurally: an IK object
+        // parented to a bone in the chain writes the chain this skin reads.
+        if (o.type_key == 43) {
+            for (r.objects[span.start..span.end]) |t| {
+                if (t.type_key != 44 or t.parent_obj != ii) continue;
+                const boneIdx = slotToIndex(r, propU(t.props, 95, -1), i) orelse continue;
+                depAddEdge(adj, @intCast(boneIdx), ii, span.start, span.end);
+                for (r.objects[span.start..span.end], span.start..) |ik, iki| {
+                    if (ik.type_key == 81 and ik.parent_obj >= 0) depAddEdge(adj, ik.parent_obj, ii, span.start, span.end);
+                    _ = iki;
+                }
+            }
+        }
+        // Rows 8/9: shape path builder -> fill-with-effects/stroke.
+        if (o.type_key == 20 or o.type_key == 24) {
+            var effects = o.type_key == 24;
+            if (o.type_key == 20) {
+                for (r.objects[span.start..span.end]) |e| {
+                    if (e.parent_obj == ii and (e.type_key == 47 or e.type_key == 506 or e.type_key == 507 or e.type_key == 640 or e.type_key == 645)) effects = true;
+                }
+            }
+            if (effects and o.parent_obj >= 0) depAddComposerEdges(r, adj, o.parent_obj, i, span.start, span.end);
+        }
+        // Row 10: shape composer (or non-shape container) -> feather. Feather
+        // is a child of the paint, so the paint's parent is the container.
+        if (o.type_key == 533 and o.parent_obj >= 0) {
+            const paint = &r.objects[@intCast(o.parent_obj)];
+            if (paint.parent_obj >= 0) {
+                if (r.objects[@intCast(paint.parent_obj)].type_key == 3) depAddComposerEdges(r, adj, paint.parent_obj, i, span.start, span.end) else depAddEdge(adj, paint.parent_obj, ii, span.start, span.end);
+            }
+        }
+        // Row 12: first enclosing Node -> gradient; no enclosing node falls
+        // back to the paint container (grandparent).
+        if (o.type_key == 17 or o.type_key == 22) {
+            var q = o.parent_obj;
+            var depth: usize = 0;
+            var node: i64 = -1;
+            while (q >= 0 and depth < 32) : (depth += 1) {
+                if (isNodeType(r.objects[@intCast(q)].type_key) and r.objects[@intCast(q)].type_key != 1) { node = q; break; }
+                q = r.objects[@intCast(q)].parent_obj;
+            }
+            if (node >= 0) depAddEdge(adj, node, ii, span.start, span.end) else if (o.parent_obj >= 0) {
+                const p = &r.objects[@intCast(o.parent_obj)];
+                depAddEdge(adj, p.parent_obj, ii, span.start, span.end);
+            }
+        }
+        // Row 13 (+ Mesh's equivalent in the reference): skin -> path/mesh.
+        if (o.type_key == 16 or o.type_key == 109 or o.type_key == 620) {
+            for (r.objects[span.start..span.end], span.start..) |s, si| {
+                if (s.type_key == 43 and s.parent_obj == ii) depAddEdge(adj, @intCast(si), ii, span.start, span.end);
+            }
+        }
+        // Row 14: artboard -> PaintImage, unconditionally.
+        if (o.type_key == 113) depAddEdge(adj, @intCast(abIdx), ii, span.start, span.end);
+        // Row 15 deliberately adds no ordering edge (ForegroundLayoutDrawable).
+        // Row 17 scroll edges: constraint -> layout/list children it scrolls;
+        // scrollbar -> scroll constraint. The viewport proxy stamping is draw
+        // metadata, not an ordering edge, so there is nothing further to port here.
+        if (o.type_key == 521 and o.parent_obj >= 0) {
+            for (r.objects[span.start..span.end], span.start..) |ch, chi| {
+                if (ch.parent_obj == o.parent_obj and (ch.type_key == 409 or ch.type_key == 559)) depAddEdge(adj, ii, @intCast(chi), span.start, span.end);
+            }
+        }
+        if (o.type_key == 522) {
+            const scid = propU(o.props, 684, -1);
+            if (scid >= 0) {
+                if (findBySlot(r, i, scid)) |sci| depAddEdge(adj, @intCast(sci), ii, span.start, span.end);
+            }
+        }
+        // ClippingShape's reference override: source shape composer and any
+        // fill-with-effects it reads sort before the clip object.
+        if (o.type_key == 42) {
+            const src = propU(o.props, 92, -1);
+            if (src >= 0) {
+                if (findBySlot(r, i, src)) |si| depAddComposerEdges(r, adj, @intCast(si), i, span.start, span.end);
+            }
+        }
+    }
+
+    // Dependents iterate in ascending defIdx order (§6.3.1). The DFS append is
+    // finish order; reverse once, exactly like DependencySorter::sort.
+    for (adj) |*a| depSortUsize(a.items);
+    const marks = alloc.alloc(u8, n) catch return;
+    @memset(marks, 0);
+    var finish = std.ArrayList(usize).empty;
+    var cycle_at: usize = 0;
+    const ok = depVisit(adj, abIdx, marks, &finish, &cycle_at);
+    if (!ok) {
+        graph.cycle = true;
+        std.debug.print("DEPENDENCY-CYCLE artboard={d} object={d}\n", .{ abIdx, cycle_at });
+        std.process.exit(2);
+    }
+    var ord = alloc.alloc(usize, finish.items.len) catch return;
+    var j: usize = 0;
+    while (j < finish.items.len) : (j += 1) ord[j] = finish.items[finish.items.len - 1 - j];
+    graph.order = ord;
+    if (std.posix.getenv("RIVE_TRACE_DEP") != null) {
+        std.debug.print("DEPORDER ab={d} n={} [", .{ abIdx, ord.len });
+        for (ord) |oi| std.debug.print("{d} ", .{oi});
+        std.debug.print("]\n", .{});
+    }
+}
+
+fn artboardOrdinal(r: *const Riv, abIdx: usize) u32 {
+    var ord: u32 = 0;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        if (i == abIdx) return ord;
+        ord += 1;
+    }
+    return 0;
+}
+
+fn findInstanceState(r: *Riv, pathId: u32, defIdx: usize) ?*InstanceState {
+    for (r.inst_states.items) |*st| {
+        if (st.*) |*s| {
+            if (s.path_id == pathId and s.def_idx == defIdx) return s;
+        }
+    }
+    return null;
+}
+
+fn ensureInstanceState(r: *Riv, pathId: u32, defIdx: usize) ?*InstanceState {
+    if (findInstanceState(r, pathId, defIdx)) |s| return s;
+    const span = artboardSpan(r, defIdx) orelse return null;
+    const slab = std.heap.page_allocator.alloc(ObjState, span.end - span.start) catch return null;
+    for (slab) |*s| s.* = .{};
+    r.inst_states.append(std.heap.page_allocator, .{
+        .path_id = pathId,
+        .epoch = r.epoch,
+        .def_idx = defIdx,
+        .slab_base = span.start,
+        .slab = slab,
+    }) catch return null;
+    return findInstanceState(r, pathId, defIdx);
+}
+
+fn shadowOpacityValue(r: *const Riv, idx: usize, frame: i64) f32 {
+    const o = &r.objects[idx];
+    if (frame >= 0 and hasKeyframed(r, o.slot, 18)) return keyframedValue(r, o.slot, 18, frame);
+    if (boundStaticProp(r, idx, 18, frame)) |bv| return bv;
+    return propF(o.props, 18, 1);
+}
+
+fn shadowParentTransform(r: *const Riv, idx: usize) i64 {
+    var p = r.objects[idx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 64) : (depth += 1) {
+        const pi: usize = @intCast(p);
+        if (isNodeType(r.objects[pi].type_key)) return p;
+        p = r.objects[pi].parent_obj;
+    }
+    return -1;
+}
+
+// Fill one instance slab in dependency order. `effectiveWorld` and the opacity
+// value chain are deliberately the existing sources: A2 is a mirror. If their
+// recursive/upfront ordering disagrees with the dependency-ordered reference,
+// the disagreement is exactly what the slab dump exposes; it is not repaired
+// here and it cannot leak into draw output.
+fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
+    buildDepGraph(r, abIdx);
+    const st = ensureInstanceState(r, pathId, abIdx) orelse return;
+    if (abIdx >= r.dep_graphs.len) return;
+    const graph = &r.dep_graphs[abIdx];
+    for (st.slab) |*s| {
+        s.flags = 0;
+        s.opacity = 1;
+        s.render_opacity = 1;
+        s.child_opacity = 1;
+    }
+    for (graph.order) |oi| {
+        if (oi < st.slab_base or oi >= st.slab_base + st.slab.len) continue;
+        const o = &r.objects[oi];
+        if (!isNodeType(o.type_key)) continue;
+        const cell = &st.slab[oi - st.slab_base];
+        cell.local = if (o.type_key == 1) matIdent() else localMatA(r, o, frame);
+        cell.world = if (o.type_key == 1) matIdent() else effectiveWorld(r, oi, frame);
+        cell.opacity = shadowOpacityValue(r, oi, frame);
+        var parentChild: f32 = 1;
+        if (o.type_key != 1) {
+            const pi = shadowParentTransform(r, oi);
+            if (pi >= 0) {
+                const pu: usize = @intCast(pi);
+                if (pu >= st.slab_base and pu < st.slab_base + st.slab.len) parentChild = st.slab[pu - st.slab_base].child_opacity;
+            }
+        }
+        cell.render_opacity = cell.opacity * parentChild;
+        cell.child_opacity = cell.render_opacity;
+        if (o.type_key == 1) cell.child_opacity *= st.aux.host_opacity;
+        cell.flags = 1;
+    }
+    if (std.posix.getenv("RIVE_TRACE_SHADOW") != null) {
+        std.debug.print("SHADOW-FILL path={d} ab={d} frame={d} hostOp={d:.4}\n", .{ pathId, abIdx, frame, st.aux.host_opacity });
+    }
+}
+
+fn currentInstancePath(r: *Riv, abIdx: usize) u32 {
+    if (g_instPathLen > 0) return g_instPathStack[g_instPathLen - 1];
+    return r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
+}
+
+fn shadowFillCurrent(r: *Riv, abIdx: usize, frame: i64) void {
+    shadowFillInstance(r, abIdx, frame, currentInstancePath(r, abIdx));
+}
+
+~pub tor slabdump { r: *Riv<loaded>, ab: i64, frame: i64 }
+~proc slabdump|zig {
+    // Drive the normal render path once so the shadow fills at exactly the
+    // same nested expansion positions and with exactly the same live scopes as
+    // production evaluation. The op records themselves are discarded here.
+    const recs = $mod.collectOps(r, @intCast(ab), frame + 1, std.heap.page_allocator);
+    if (recs.len > 0) std.heap.page_allocator.free(recs);
+    for (r.inst_states.items) |st0| {
+        const st = st0 orelse continue;
+        var touched = false;
+        for (st.slab) |cell| { if (cell.flags != 0) { touched = true; break; } }
+        if (!touched) continue;
+        std.debug.print("HOSTOP path={d} def={d} value={d:.6}\n", .{ st.path_id, st.def_idx, st.aux.host_opacity });
+        for (st.slab, 0..) |cell, off| {
+            if (cell.flags == 0) continue;
+            const oi = st.slab_base + off;
+            const o = &r.objects[oi];
+            std.debug.print("SLAB frame={d} path={d} def={d} obj={d} type={d} local={d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6} world={d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6} renderOpacity={d:.6} childOpacity={d:.6}\n", .{ frame, st.path_id, st.def_idx, oi, o.type_key, cell.local[0], cell.local[1], cell.local[2], cell.local[3], cell.local[4], cell.local[5], cell.world[0], cell.world[1], cell.world[2], cell.world[3], cell.world[4], cell.world[5], cell.render_opacity, cell.child_opacity });
         }
     }
 }
