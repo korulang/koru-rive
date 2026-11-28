@@ -1152,3 +1152,22 @@ explicitly ruled out-of-lane tonight. Parked: zombie_skins, ik_anim_test
 produce rotated transforms but wrong angles — need exact cpp constraint
 ordering. Same family as the parked VM-instance-scope questions (rung4,
 rung7 LEG2).
+
+## RASTERIZER LIMIT — clip-mask path atlas (2026-11-27 filed, RESOLVED 2026-11-28)
+
+hunter_x_demo Main Menu (artboard idx=26, 3387x1905) could not
+rasterize: `metal: draw.clip.push.path mask doesn't fit the path
+atlas` panic on frame 0. Mechanism: ~460 atlas slots/frame (130
+clip.push.path masks + 331 path rasters) against a shared 4096 shelf;
+clip.push.path cannot skip-retry like draw.path, so overflow panics.
+Dual trigger — unnormalized ops also rasterize paths at NATIVE res
+(~26MB/path at 3387px) vs viewport scale.
+
+RESOLVED: (a) oshun f2eeef2 — Shelf gained per-owner max, PathAtlas
+gets path_atlas_max=8192 eager-init (deferred grow can't rescue —
+clip panic precedes needs_reset); glyph/image stay 4096.
+(b) contain-fit transform.push/pop normalization (PIXEL_ORACLE.md
+recipe) shrinks rasters to viewport scale. Verified: all 6 sample
+frames render, 7453-11601 ops, distinct bitmaps.
+Follow-up: PathAtlas lazy-init — 256MB eager texture per surface is
+heavy for windowed apps.
