@@ -3456,6 +3456,34 @@ fn advanceEvalIsolated(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, anim
     return v;
 }
 
+// Regular-prop twin of advanceEvalIsolated: evaluates a (slot,key) track
+// group under the pinned from-animation context and returns null when that
+// animation keys nothing for it — a phantom 0.0 would mix a false base
+// into the blend (the VM path gets away without the check because emit
+// re-resolves its addresses at mix 1; regular-prop writes reach draw reads
+// directly). Same save/pin/restore shape as advanceEvalIsolated.
+fn advanceEvalIsolatedKF(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, animIdx: i64) ?f32 {
+    const saveAnim = g_activeAnim;
+    var saveAnims = std.ArrayList(i64).empty;
+    saveAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+    defer saveAnims.deinit(std.heap.page_allocator);
+    var saveTicks = std.ArrayList(f32).empty;
+    saveTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
+    defer saveTicks.deinit(std.heap.page_allocator);
+    g_activeAnim = animIdx;
+    g_activeAnims.clearRetainingCapacity();
+    g_activeAnims.append(std.heap.page_allocator, animIdx) catch {};
+    g_activeAnimTicks.clearRetainingCapacity();
+    const has = hasKeyframed(r, objSlot, propKey);
+    const v = if (has) keyframedValueT(r, objSlot, propKey, tIn, false) else @as(f32, 0.0);
+    g_activeAnim = saveAnim;
+    g_activeAnims.clearRetainingCapacity();
+    g_activeAnims.appendSlice(std.heap.page_allocator, saveAnims.items) catch {};
+    g_activeAnimTicks.clearRetainingCapacity();
+    g_activeAnimTicks.appendSlice(std.heap.page_allocator, saveTicks.items) catch {};
+    return if (has) v else null;
+}
+
 // The instance's apply write pass + SM step, run under the instance's own
 // resolved animation context. Writes st's keyframed VM values (owner ==
 // st.def_idx -> st.path_id; ownerless file-level values -> path 0, the
@@ -5493,15 +5521,21 @@ fn defSlotObjFor(r: *const Riv) *std.AutoHashMap(DefSlotKey, i64) {
 // blend included); 122 -> WP_ID via keyframedIdValueAmbient; 70/181/
 // 280/631/1068/bound -> WP_SCALAR via keyframedValueAmbient. A group with
 // no typed value props still writes WP_SCALAR (valueless positioned
-// keyframes evaluate to 0.0, matching keyframedValueT). Values arrive
-// already composed by the ambient evaluators — mode-A mix=1 writes, the
-// same "composed at read time" shape VM values had before GAP-1; faithful
-// mode-B/C decomposition for regular props is remaining work.
+// keyframes evaluate to 0.0, matching keyframedValueT). Mid-transition
+// (0<g_blendT<1) the WP_SCALAR write decomposes into the transition's real
+// writers — base seed + from-state at mix (1-blendT) under the pinned
+// g_blendFrom context + to-state at mix blendT (§7 mode-B/C, mirroring
+// advanceApplyInstance's VM-value writes); WP_COLOR/WP_ID keep
+// last-write-wins single writes — color's ambient lerp and id's
+// to-state resolve ARE the flush result on discrete planes.
 // frame is the instance tick the draw pass reads (collectArtboardOps'
 // frame / the instance's aux.tick); frame<0 (static probe / row expansion)
 // writes nothing — those paths evaluate ambient exactly as before.
 fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) void {
     if (frame < 0 or g_rowIdx >= 0) return;
+    if (std.posix.getenv("RIVE_TRACE_KFBLEND") != null and g_blendT > 0 and g_blendT < 1) {
+        std.debug.print("KFBLEND-SCOPE def={d} path={d} frame={d} blendT={d:.3} from={d} static={}\n", .{ defIdx, pathId, frame, g_blendT, g_blendFrom, g_blendStaticFrom });
+    }
     var it = kfTracksFor(r).iterator();
     while (it.next()) |en| {
         const kk = en.key_ptr.*;
@@ -5525,8 +5559,47 @@ fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) 
                 propByKey(ko.props, 1068) != null) cNum = true;
         }
         if (cNum or (!c88 and !c122)) {
-            const v = keyframedValueAmbient(r, slot, key, frame);
-            writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, v, 0, 1.0, WW_ANIM);
+            // §7 mode-B/C collection: mid-transition (0<blendT<1) the
+            // scalar write decomposes into the transition's real writers —
+            // base seed, from-state at mix (1-blendT) evaluated under the
+            // pinned g_blendFrom context, to-state at mix blendT — the same
+            // shape advanceApplyInstance gives VM values (444db4d). The
+            // discrete planes (WP_COLOR/WP_ID below) keep last-write-wins:
+            // their ambient-composed writes are already the flush result.
+            // Scrub overrides keep top precedence (the WW_JOY read-side
+            // twin), matching keyframedValueAmbient's check order.
+            var scrubV: ?f32 = null;
+            for (g_scrubOverrides.items) |ov| {
+                if (ov.slot == slot and ov.key == key) { scrubV = ov.val; break; }
+            }
+            const blending = g_blendT > 0 and g_blendT < 1;
+            if (scrubV) |sv| {
+                writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, sv, 0, 1.0, WW_ANIM);
+            } else if (!blending) {
+                const v = keyframedValueAmbient(r, slot, key, frame);
+                writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, v, 0, 1.0, WW_ANIM);
+            } else {
+                const tIn = @as(f32, @floatFromInt(frame));
+                const base = propF(r.objects[j].props, key, 0);
+                writeStoreReseed(pathId, @intCast(j), key, base);
+                var fromV: ?f32 = null;
+                if (g_blendFrom >= 0) {
+                    fromV = advanceEvalIsolatedKF(r, slot, key, tIn, g_blendFrom);
+                    if (fromV) |fv| {
+                        writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, fv, 0, 1.0 - g_blendT, WW_ANIM);
+                    }
+                }
+                // g_blendFrom == -2 (EntryState/AnyState origin) or an
+                // unkeyed from-state: the seed IS the from-value, so only
+                // the to-write at blendT is needed (mixKeyedDouble(base,
+                // to, t) — the same result smBlendScalar's static lerp
+                // produced pre-decomposition).
+                const tv = keyframedValueT(r, slot, key, tIn, false);
+                writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, tv, 0, g_blendT, WW_ANIM);
+                if (std.posix.getenv("RIVE_TRACE_KFBLEND") != null) {
+                    std.debug.print("KFBLEND path={d} obj={d} key={d} frame={d} blendT={d:.3} from={d} base={d:.3} fromV={d:.3} toV={d:.3}\n", .{ pathId, j, key, frame, g_blendT, g_blendFrom, base, fromV orelse -999.0, tv });
+                }
+            }
         }
         if (c88) {
             const c = propColorAnimAmbient(r, &r.objects[j], key, frame);
