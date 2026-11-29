@@ -1210,6 +1210,10 @@ const Riv = struct {
     // Built lazily once per artboard and shared by every instance of that
     // definition (design-advance-pass-v2 §6). Empty until ensureDepGraph runs.
     dep_graphs: []DepGraph = &.{},
+    // B2: per-smi SM section plans (positional scan, conditions deferred to
+    // per-tick eval). Definition state — shared by all instances of the
+    // file; indexed by StateMachine object index, lazily sized.
+    sm_plans: []?*SmPlan = &.{},
 };
 
 fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
@@ -4406,6 +4410,7 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
     // re-entering SM eval recurses without bound. Inside eval, the
     // current scope's winner is already in g_activeAnim/g_smAnimList.
     const active = if (g_smEvalDepth > 0) g_activeAnim else blk: {
+        if (frame >= 0) break :blk smResolveEmit(r, smInstanceForAb(r, abIdx), abIdx, frame, -1);
         g_smCaller = 1;
         const a = smActiveAnimIdx(r, abIdx, frame, -1);
         g_smCaller = -1;
@@ -10354,6 +10359,14 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         var onPath = false;
         for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; return; } }
         if (onPath) return; // cycle: target already on expansion path
+        // B2: the mounted instance's clock — aux.tick of the (parentPath,
+        // ni)-keyed instance state. Equals `frame` for instances that have
+        // existed since load; a mount first materializing this tick reads
+        // the current tick (its clocks start now — it missed earlier
+        // advances, which is the genuine semantics §4.3 wants).
+        const childPathEarly = r.inst_paths.intern(currentInstancePath(r, abIdx), @intCast(ni));
+        const childStEarly = findInstanceState(r, childPathEarly, @intCast(target));
+        const childTick: i64 = if (childStEarly) |cs| cs.aux.tick else frame;
         const w = effectiveWorld(r, ni, frame);
         if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest xf ni={d} target={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1}\n", .{ ni, target, w[0], w[1], w[2], w[3], w[4], w[5] });
         var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
@@ -10425,7 +10438,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         g_nestedTicks = -1;
         g_ancKf = false;
         g_smCaller = 2;
-        g_activeAnim = smActiveAnimIdx(r, @intCast(target), frame, -1);
+        g_activeAnim = smResolveEmit(r, childStEarly, @intCast(target), frame, -1);
         g_smCaller = -1;
         syncActiveAnims();
             var nKind: u64 = 0;
@@ -10466,7 +10479,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                     g_nestInHits = 0;
                     g_traceSm = std.posix.getenv("RIVE_TRACE_NESTANIM") != null;
                     g_smCaller = 3;
-                    const resolved = if (smi >= 0) smActiveAnimIdx(r, @intCast(target), frame, smi) else -1;
+                    const resolved = if (smi >= 0) smResolveEmit(r, childStEarly, @intCast(target), frame, smi) else -1;
                     g_smCaller = -1;
                     g_traceSm = false;
                     if (std.posix.getenv("RIVE_TRACE_NESTANIM") != null and (g_nestInOvr.items.len > 0 or g_nestInHits > 0)) {
@@ -10488,7 +10501,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                         defer keptAnims.deinit(std.heap.page_allocator);
                         defer keptTicks.deinit(std.heap.page_allocator);
                         for (g_smAnimList.items) |wa| {
-                            const nt2 = nestedAnimTicks(r, nIdx, wa, frame, g_timeScale);
+                            const nt2 = nestedAnimTicks(r, nIdx, wa, childTick, g_timeScale);
                             if (nt2 >= 0) {
                                 keptAnims.append(std.heap.page_allocator, wa) catch {};
                                 keptTicks.append(std.heap.page_allocator, nt2) catch {};
@@ -10505,10 +10518,10 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                     // constant tracks (car_widgets gauge states) stay local
                     // while real ramps (hunter_x 9509) still hide subtrees.
                     g_ancKf = g_activeAnims.items.len > 0;
-                    g_nestedTicks = @as(f32, @floatFromInt(frame)) * g_timeScale;
+                    g_nestedTicks = @as(f32, @floatFromInt(childTick)) * g_timeScale;
                 } else {
                     const aidx = artboardAnimAt(r, @intCast(target), animId);
-                    const nt = nestedAnimTicks(r, nIdx, aidx, frame, g_timeScale);
+                    const nt = nestedAnimTicks(r, nIdx, aidx, childTick, g_timeScale);
                     g_activeAnim = if (nt >= 0) aidx else -1;
                     g_activeAnims.clearRetainingCapacity();
                     g_activeAnimTicks.clearRetainingCapacity();
@@ -10602,10 +10615,16 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // The legacy g_mountOpacity threading is gone.
         const parentPath = currentInstancePath(r, abIdx);
         const childPath = r.inst_paths.intern(parentPath, @intCast(ni));
-        if (ensureInstanceState(r, childPath, @intCast(target))) |cs| cs.aux.host_opacity = hostRenderOp;
+        const hadChildInst = findInstanceState(r, childPath, @intCast(target)) != null;
+        if (ensureInstanceState(r, childPath, @intCast(target))) |cs| {
+            cs.aux.host_opacity = hostRenderOp;
+            // B2: a mount materializing mid-timeline starts its clocks at
+            // the current tick — it did not exist for earlier advances.
+            if (!hadChildInst) cs.aux.tick = frame;
+        }
         const instLenSave = g_instPathLen;
         if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = childPath; g_instPathLen += 1; }
-        collectArtboardOps(r, @intCast(target), frame, alloc, out);
+        collectArtboardOps(r, @intCast(target), childTick, alloc, out);
         g_instPathLen = instLenSave;
         if (census) {
             var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
@@ -11646,26 +11665,568 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
 }
 
 
+// ---- advance-pass B2: per-instance clocks and the ops() driver ----
+// design-advance-pass-v2 §4. ops(ab, frame) is random access over a
+// stateful machine; the frame-indexed form is a driver over advance():
+// frame==cur emits only, forward advances one tick at a time (NO TICK
+// SKIPPING — §4.3 rule 1), backward is reset+replay on that root's
+// instance subtree (§4.3 rule 3: ops returns the canonical-timeline
+// state). Instance identity is the interned path (§3.3); the root
+// instance's aux.tick is `cur`. frame<0 remains the static/bind-pose
+// probe and never touches machine state.
+
+// pathId is rootPath itself or a descendant (walk the parent chain).
+fn instPathUnder(r: *const Riv, pathId: u32, rootPath: u32) bool {
+    var p = pathId;
+    var hops: usize = 0;
+    while (p != 0 and hops < 32) : (hops += 1) {
+        if (p == rootPath) return true;
+        p = instPathParent(r, p);
+    }
+    return false;
+}
+
+// One machine step for every instance under rootPath. aux.tick IS the
+// instance clock (§4.2, INV-17): it advances by delta, and no read site
+// derives time from a frame counter — the nestedAnimTicks call sites
+// read aux.tick. SM layer records and per-animation clocks advance here
+// per tick; the emit side reads the resulting state.
+fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
+    for (r.inst_states.items) |*st0| {
+        if (st0.*) |*st| {
+            if (st.epoch != r.epoch) continue;
+            if (!instPathUnder(r, st.path_id, rootPath)) continue;
+            st.aux.tick = tick;
+            smAdvanceInstance(r, st);
+        }
+    }
+}
+
+// §4.3 backward access: reset this root's instance subtree to the load
+// state, then the driver replays forward. Slab cells are per-frame
+// scratch (refilled by the shadow fill) and path interning is
+// content-addressed, so zeroing the machine fields is the whole reset.
+fn resetInstanceSubtree(r: *Riv, rootPath: u32) void {
+    for (r.inst_states.items) |*st0| {
+        if (st0.*) |*st| {
+            if (st.epoch != r.epoch) continue;
+            if (!instPathUnder(r, st.path_id, rootPath)) continue;
+            st.aux.tick = 0;
+            st.aux.sms.clearRetainingCapacity();
+            st.aux.smReady = false;
+        }
+    }
+    // g_smVmPrev / g_smFireFrame carry condition-edge history across
+    // calls; leaving entries would leak the pre-reset timeline into the
+    // replay (§4.4 determinism). They are keyed by (defIdx, smi, trans)
+    // — not path — so a subtree reset cannot surgically drop one def's
+    // entries without a map walk Koru's for-loop cannot express; both
+    // maps re-baseline on the next condition eval, which is the correct
+    // post-reset state for every def anyway.
+    if (g_smVmPrevReady) {
+        g_smVmPrev = std.AutoHashMap(u64, i8).init(std.heap.page_allocator);
+    }
+    if (g_smFireReady) {
+        g_smFireFrame = std.AutoHashMap(u64, i64).init(std.heap.page_allocator);
+    }
+}
+
+// Positional scan of one StateMachine section -> SmPlan (cached per smi).
+// Mirrors the walk inside smActiveAnimIdx but records condition object
+// references instead of evaluating them: the same condZone/condEnd stray
+// bookkeeping is kept so structOk is a pure function of the file.
+fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
+    if (r.sm_plans.len == 0) {
+        r.sm_plans = std.heap.page_allocator.alloc(?*SmPlan, r.objects.len) catch return null;
+        for (r.sm_plans) |*p| p.* = null;
+    }
+    if (smi >= r.sm_plans.len) return null;
+    if (r.sm_plans[smi]) |p| return p;
+    const end = smSectionEnd(r, smi);
+    var inputNames = std.ArrayList([]const u8).empty;
+    var inputTypes = std.ArrayList(u64).empty;
+    var stateAnimId = std.ArrayList(i64).empty;
+    var stateIsAnim = std.ArrayList(bool).empty;
+    const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, structOk: bool, conds: std.ArrayList(SmCondRef) };
+    var trans = std.ArrayList(TransB).empty;
+    var curTo: i64 = -1;
+    var curDur: i64 = 0;
+    var curId: i64 = -1;
+    var curFrom: i64 = -1;
+    var curHasVm = false;
+    var curStructOk = true;
+    var curConds = std.ArrayList(SmCondRef).empty;
+    var haveTrans = false;
+    var condEnd: usize = 0;
+    var condZone = false;
+    var curLayerBase: usize = 0;
+    var transBase: usize = 0;
+    var layerBases = std.ArrayList(usize).empty;
+    layerBases.append(std.heap.page_allocator, 0) catch {};
+    var entryIdxs = std.ArrayList(SmPlanEntry).empty;
+    var si = smi + 1;
+    while (si < end) : (si += 1) {
+        const so = &r.objects[si];
+        if (so.type_key == 56 or so.type_key == 58 or so.type_key == 59) {
+            if (propByKey(so.props, 138)) |v| switch (v) {
+                .bytes => |s| {
+                    inputNames.append(std.heap.page_allocator, s) catch {};
+                    inputTypes.append(std.heap.page_allocator, so.type_key) catch {};
+                },
+                else => {},
+            };
+            continue;
+        }
+        if (isLayerStateType(so.type_key)) {
+            if (so.type_key == 63) entryIdxs.append(std.heap.page_allocator, .{ .base = curLayerBase, .idx = @intCast(stateAnimId.items.len) }) catch {};
+            stateAnimId.append(std.heap.page_allocator, if (so.type_key == 61) propU(so.props, 149, -1) else -1) catch {};
+            stateIsAnim.append(std.heap.page_allocator, so.type_key == 61) catch {};
+            condZone = false;
+            continue;
+        }
+        if (so.type_key == 57) {
+            curLayerBase = stateAnimId.items.len;
+            var seenBase = false;
+            for (layerBases.items) |b| { if (b == curLayerBase) { seenBase = true; break; } }
+            if (!seenBase) layerBases.append(std.heap.page_allocator, curLayerBase) catch {};
+            condZone = false;
+            continue;
+        }
+        if (so.type_key == 65) {
+            if (haveTrans) {
+                trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds }) catch {};
+                curConds = std.ArrayList(SmCondRef).empty;
+            }
+            curTo = propU(so.props, 151, -1);
+            curDur = propU(so.props, 158, 0);
+            curId = @intCast(si);
+            curFrom = if (stateAnimId.items.len > 0) @as(i64, @intCast(stateAnimId.items.len - 1)) else -1;
+            curHasVm = false;
+            curStructOk = true;
+            haveTrans = true;
+            condZone = true;
+            transBase = curLayerBase;
+            continue;
+        }
+        if ((so.type_key == 71 or so.type_key == 68) and haveTrans) {
+            curConds.append(std.heap.page_allocator, .{ .kind = so.type_key, .obj = si, .aux = propU(so.props, 155, -1) }) catch {};
+            continue;
+        }
+        if (so.type_key == 482 and haveTrans) {
+            curHasVm = true;
+            curConds.append(std.heap.page_allocator, .{ .kind = 482, .obj = si, .aux = propU(so.props, 650, 0) }) catch {};
+            // condEnd = first boundary object after the condition head —
+            // the same break set the value scan uses (65/482/71/state).
+            var ci = si + 1;
+            while (ci < end) : (ci += 1) {
+                const co = &r.objects[ci];
+                if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
+            }
+            condEnd = ci;
+            continue;
+        }
+        // stray VM-cluster fail-close — identical predicate to the legacy
+        // scan: inside the condition zone, at/after the last consumed
+        // cluster end, an unclaimed cluster object kills the transition.
+        if (haveTrans and condZone and si >= condEnd and (so.type_key == 447 or so.type_key == 472 or so.type_key == 473 or so.type_key == 479 or so.type_key == 484 or so.type_key == 667 or so.type_key == 483 or so.type_key == 485 or so.type_key == 486 or so.type_key == 481 or so.type_key == 505 or so.type_key == 593 or so.type_key == 496 or so.type_key == 601 or so.type_key == 602 or so.type_key == 630)) {
+            curStructOk = false;
+        }
+    }
+    if (haveTrans) {
+        trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds }) catch {};
+    }
+    // trans bases not covered by a 57 boundary still own layers.
+    for (trans.items) |t| {
+        var seenBase = false;
+        for (layerBases.items) |b| { if (b == t.base) { seenBase = true; break; } }
+        if (!seenBase) layerBases.append(std.heap.page_allocator, t.base) catch {};
+    }
+    const plan = std.heap.page_allocator.create(SmPlan) catch return null;
+    plan.* = .{
+        .smi = @intCast(smi),
+        .inputNames = inputNames.items,
+        .inputTypes = inputTypes.items,
+        .stateAnimId = stateAnimId.items,
+        .stateIsAnim = stateIsAnim.items,
+        .entryIdxs = entryIdxs.items,
+        .layerBases = layerBases.items,
+        .trans = blk: {
+            var out = std.ArrayList(SmPlanTrans).empty;
+            for (trans.items) |t| {
+                out.append(std.heap.page_allocator, .{ .to = t.to, .base = t.base, .from = t.from, .dur = t.dur, .id = t.id, .hasVm = t.hasVm, .structOk = t.structOk, .conds = t.conds.items }) catch {};
+            }
+            break :blk out.items;
+        },
+    };
+    r.sm_plans[smi] = plan;
+    return plan;
+}
+
+// ---- per-tick SM condition evaluation (B2) ----
+// One condition object's pass result at instance tick `tick`. Mirrors the
+// three condition kinds the legacy scan evaluates inline.
+fn smCondPassAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt: *const SmRt, c: SmCondRef, tick: i64) bool {
+    if (c.kind == 71) {
+        const iid = c.aux;
+        if (iid < 0 or iid >= @as(i64, @intCast(plan.inputNames.len))) return false;
+        var val = false;
+        var found = false;
+        for (rt.inOvr) |ov| {
+            if (ov.idx == iid) { val = ov.val; found = true; break; }
+        }
+        if (!found) val = smInputBoolAt(r, plan.inputNames[@intCast(iid)], tick);
+        const op = propU(r.objects[c.obj].props, 156, 0);
+        return if (op == 0) val else !val;
+    }
+    if (c.kind == 68) {
+        const iid = c.aux;
+        for (rt.trig) |tid| {
+            if (tid == iid) return true;
+        }
+        if (iid >= 0 and iid < @as(i64, @intCast(plan.inputTypes.len)) and plan.inputTypes[@intCast(iid)] == 58) {
+            return smTriggerEventFrame(r, plan.inputNames[@intCast(iid)], tick) >= 0;
+        }
+        return false;
+    }
+    // 482 VM condition — same comparator-cluster walk as the legacy scan,
+    // evaluated at this instance's tick.
+    const end = smSectionEnd(r, @intCast(plan.smi));
+    const op = c.aux;
+    var left: ?SmCondVal = null;
+    var right: ?SmCondVal = null;
+    var bindIdx: ?usize = null;
+    var bindPk: i64 = 0;
+    var ci = c.obj + 1;
+    const abIdx = st.def_idx;
+    while (ci < end) : (ci += 1) {
+        const co = &r.objects[ci];
+        if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
+        if ((co.type_key == 473 or co.type_key == 472) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+            const pk = propU(r.objects[ci + 1].props, 586, 0);
+            if (smCondVmScalar(r, ci, @intCast(pk), tick, abIdx)) |vs| {
+                left = switch (vs) {
+                    .num => |x| .{ .num = x },
+                    .boolean => |b| .{ .boolean = b },
+                    .enumv => |v| .{ .enumv = @intCast(v) },
+                    .str => |b| .{ .str = b },
+                    .color => |cc| .{ .color = cc },
+                    .symbol => null,
+                };
+            }
+            bindIdx = ci;
+            bindPk = @intCast(pk);
+        } else if (co.type_key == 484) {
+            right = .{ .num = propF(co.props, 652, 0) };
+            continue;
+        } else if (co.type_key == 481) {
+            right = .{ .boolean = false };
+            if (propByKey(co.props, 647)) |bv| {
+                right = .{ .boolean = switch (bv) {
+                    .boolean => |b| b,
+                    .uint => |u| u != 0,
+                    .dbl => |x| x != 0,
+                    else => false,
+                } };
+            }
+            continue;
+        } else if (isSmBindableType(co.type_key) and ci + 1 < end and r.objects[ci + 1].type_key == 447) {
+            bindIdx = ci;
+            bindPk = propU(r.objects[ci + 1].props, 586, 0);
+            continue;
+        }
+        if (!isSmComparatorType(co.type_key)) continue;
+        const v = smCondComparatorValue(r, ci, bindIdx, bindPk, abIdx, tick);
+        if (left == null) left = v else right = v;
+    }
+    return if (left != null and right != null) smCondCompare(op, left.?, right.?) else false;
+}
+
+// Aggregate pass for one transition at tick — structOk AND every
+// condition, then the VM edge gate (482 conditions fire on false->true
+// edges; smVmEdgeStep owns that history and must see every tick's result
+// for eligible transitions).
+fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64) bool {
+    var pass = t.structOk;
+    if (pass) {
+        for (t.conds) |c| {
+            if (!smCondPassAt(r, plan, st, rt, c, tick)) { pass = false; break; }
+        }
+    }
+    if (t.hasVm) {
+        const vfire = smVmEdgeStep(st.def_idx, @intCast(plan.smi), t.id, pass);
+        return pass and vfire;
+    }
+    return pass;
+}
+
+// Blend-timing trigger for a fired transition — replicates the legacy
+// curTrig precedence over the condition list: first input event frame
+// wins; state-gated conditions record -2.
+fn smFireTrigAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64) i64 {
+    var trig: i64 = -1;
+    for (t.conds) |c| {
+        if (trig >= 0) break;
+        if (c.kind == 71) {
+            const iid = c.aux;
+            if (iid < 0 or iid >= @as(i64, @intCast(plan.inputNames.len))) continue;
+            if (!smCondPassAt(r, plan, st, rt, c, tick)) continue;
+            const ev = smInputEventFrame(r, plan.inputNames[@intCast(iid)], tick);
+            if (ev >= 0) trig = ev;
+        } else if (c.kind == 68) {
+            const iid = c.aux;
+            var tpass = false;
+            for (rt.trig) |tid| { if (tid == iid) { tpass = true; break; } }
+            if (tpass) { trig = -2; continue; }
+            if (iid >= 0 and iid < @as(i64, @intCast(plan.inputTypes.len)) and plan.inputTypes[@intCast(iid)] == 58) {
+                const tf = smTriggerEventFrame(r, plan.inputNames[@intCast(iid)], tick);
+                if (tf >= 0) trig = tf;
+            }
+        } else if (c.kind == 482) {
+            if (smCondPassAt(r, plan, st, rt, c, tick)) trig = -2;
+        }
+    }
+    return trig;
+}
+
+// Select which SM(s) this instance runs and build the runtime records.
+// Mount structure is static: root instances take the def's first SM;
+// NestedStateMachine(95) mounts take the SM its animationId selects and
+// inherit the NestedBool/Trigger overrides; simple-animation mounts
+// (96/97/98) run no SM — the emit path discards SM resolution for them.
+fn smEnsureRt(r: *Riv, st: *InstanceState) void {
+    if (st.aux.smReady) return;
+    st.aux.smReady = true;
+    const def = st.def_idx;
+    var smi: i64 = -1;
+    var inOvr = std.ArrayList(NestInOvr).empty;
+    var trig = std.ArrayList(i64).empty;
+    const parent = instPathParent(r, st.path_id);
+    var nKind: u64 = 0;
+    var nIdx: i64 = -1;
+    if (parent != 0) {
+        const ni = r.inst_paths.keys.items[@as(usize, @intCast(st.path_id)) - 1];
+        for (r.objects, 0..) |ch, ci| {
+            if (ch.parent_obj != @as(i64, @intCast(ni))) continue;
+            if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
+                nKind = ch.type_key;
+                nIdx = @intCast(ci);
+            }
+        }
+    }
+    if (nKind == 95 and nIdx >= 0) {
+        const na = &r.objects[@intCast(nIdx)];
+        smi = artboardSmAt(r, def, propU(na.props, 198, -1));
+        if (smi >= 0) {
+            for (r.objects) |ch| {
+                if (ch.parent_obj != nIdx) continue;
+                if (ch.type_key == 122) {
+                    const iidx = propU(ch.props, 237, -1);
+                    if (iidx >= 0) trig.append(std.heap.page_allocator, iidx) catch {};
+                    continue;
+                }
+                if (ch.type_key != 123) continue;
+                const iidx = propU(ch.props, 237, -1);
+                if (iidx < 0) continue;
+                if (propByKey(ch.props, 238) == null) continue;
+                var bv = false;
+                if (propByKey(ch.props, 238)) |v| switch (v) { .boolean => |b| bv = b, .dbl => |x| bv = x != 0, .uint => |u| bv = u != 0, else => {} };
+                inOvr.append(std.heap.page_allocator, .{ .idx = iidx, .val = bv }) catch {};
+            }
+        }
+    } else if (nKind == 96 or nKind == 97 or nKind == 98) {
+        return; // simple-animation mount: no SM instance advances
+    } else {
+        smi = artboardSmAt(r, def, 0);
+    }
+    if (smi < 0) return;
+    const plan = smPlanFor(r, @intCast(smi)) orelse return;
+    var layers = std.ArrayList(SmLayerRt).empty;
+    for (plan.layerBases) |base| {
+        var cur: i64 = -1;
+        for (plan.entryIdxs) |e| {
+            if (e.base == base) { cur = e.idx; break; }
+        }
+        layers.append(std.heap.page_allocator, .{ .cur = cur }) catch {};
+    }
+    st.aux.sms.append(std.heap.page_allocator, .{
+        .smi = smi,
+        .plan = plan,
+        .layers = layers.items,
+        .inOvr = inOvr.items,
+        .trig = trig.items,
+    }) catch {};
+}
+
+// One machine step for this instance's SMs: each layer evaluates only the
+// outgoing transitions of its CURRENT state (from-gating — the genuine
+// change vs the legacy steady-state heuristic), first passing transition
+// in stream order fires, and the layer's current state becomes the target.
+fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
+    smEnsureRt(r, st);
+    if (st.aux.sms.items.len == 0) return;
+    const tick = st.aux.tick;
+    for (st.aux.sms.items) |*rt| {
+        const plan = rt.plan;
+        for (rt.layers, 0..) |*lr, li| {
+            const base = plan.layerBases[li];
+            for (plan.trans) |t| {
+                if (t.base != base) continue;
+                if (t.from >= 0 and t.from != lr.cur) continue;
+                if (!smTransPassAt(r, plan, st, rt, t, tick)) continue;
+                lr.hasTr = true;
+                lr.trTo = @as(i64, @intCast(t.base)) + t.to;
+                lr.trFrom = t.from;
+                lr.trDur = t.dur;
+                lr.trFire = tick;
+                lr.trEvent = smFireTrigAt(r, plan, st, rt, t, tick);
+                lr.cur = @as(i64, @intCast(t.base)) + t.to;
+                break;
+            }
+        }
+    }
+}
+
+// blendT for a layer's active transition at tick — same elapsed-ms/dur
+// formula the legacy path applies to the winning transition.
+fn smLayerBlendT(lr: SmLayerRt, tick: i64) f32 {
+    if (!lr.hasTr or lr.trDur <= 0) return 1;
+    const base = if (lr.trEvent >= 0) lr.trEvent else lr.trFire;
+    if (base < 0) return 1;
+    const el = @as(f32, @floatFromInt(tick - base)) * (1000.0 / 30.0);
+    return @min(@max(el / @as(f32, @floatFromInt(lr.trDur)), 0), 1);
+}
+
+// Emit-side SM resolution: read the instance's advanced layer state and
+// fill the same globals smActiveAnimIdx produced (g_smAnimList,
+// g_blendFrom/T/StaticFrom) plus the return value. Winner per layer =
+// the animation of its current state, suppressed while blendT<=0 (the
+// "transition just fired -> prior state holds" rule).
+fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i64) i64 {
+    g_smAnimList.clearRetainingCapacity();
+    g_blendFrom = -1;
+    g_blendT = 0;
+    g_blendStaticFrom = false;
+    // smEnsureRt runs during advance; a never-advanced instance has no
+    // records and correctly resolves to no-animation (EntryState pose).
+    var rt: ?*const SmRt = null;
+    for (st.aux.sms.items) |*x| {
+        if (onlySm >= 0) {
+            if (x.smi == onlySm) { rt = x; break; }
+        } else if (rt == null) {
+            rt = x;
+        }
+    }
+    const rtv = rt orelse {
+        g_blendT = 1;
+        return -1;
+    };
+    const plan = rtv.plan;
+    const tick = st.aux.tick;
+    var animId: i64 = -1;
+    var haveWin = false;
+    var winLi: usize = 0;
+    for (rtv.layers, 0..) |lr, li| {
+        if (lr.cur < 0 or lr.cur >= @as(i64, @intCast(plan.stateIsAnim.len))) continue;
+        if (!plan.stateIsAnim[@intCast(lr.cur)]) continue;
+        if (smLayerBlendT(lr, tick) <= 0) continue;
+        const aid = plan.stateAnimId[@intCast(lr.cur)];
+        g_smAnimList.append(std.heap.page_allocator, artboardAnimAt(r, abIdx, aid)) catch {};
+        animId = aid;
+        winLi = li;
+        haveWin = true;
+    }
+    var blendT: f32 = 1;
+    var blendFromAnim: i64 = -1;
+    if (haveWin) {
+        const wlr = rtv.layers[winLi];
+        g_blendStaticFrom = wlr.trEvent == -2;
+        if (wlr.hasTr and wlr.trDur > 0) {
+            const base = if (wlr.trEvent >= 0) wlr.trEvent else wlr.trFire;
+            const elapsedMs = @as(f32, @floatFromInt(tick - base)) * (1000.0 / 30.0);
+            blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(wlr.trDur)), 0), 1);
+            if (wlr.trFrom >= 0 and wlr.trFrom < @as(i64, @intCast(plan.stateIsAnim.len)) and plan.stateIsAnim[@intCast(wlr.trFrom)]) {
+                blendFromAnim = artboardAnimAt(r, abIdx, plan.stateAnimId[@intCast(wlr.trFrom)]);
+            } else {
+                blendFromAnim = -2;
+            }
+        }
+    }
+    g_blendFrom = blendFromAnim;
+    g_blendT = blendT;
+    if (std.posix.getenv("RIVE_NO_ANIM") != null) return -1;
+    if (std.posix.getenv("RIVE_AUTOPLAY") != null) appendLinearAutoPlay(r, abIdx);
+    if (animId >= 0) return artboardAnimAt(r, abIdx, animId);
+    return -1;
+}
+
+// Resolve the instance of def `abIdx` on the current expansion path —
+// innermost g_instPathStack match wins; off-path falls back to that
+// def's root instance (whose aux.tick is its own canonical clock).
+fn smInstanceForAb(r: *const Riv, abIdx: usize) ?*const InstanceState {
+    var i = g_instPathLen;
+    while (i > 0) : (i -= 1) {
+        if (findInstanceStateC(r, g_instPathStack[i - 1], abIdx)) |s| return s;
+    }
+    // root path for this def's ordinal — interned at buildInstanceTree;
+    // scan the arena read-only (same lookup currentInstancePathC does).
+    const key = ROOT_KEY_BASE + artboardOrdinal(r, abIdx);
+    for (r.inst_paths.pairs.items, 0..) |p, pi| {
+        if (p == @as(u64, key)) {
+            if (findInstanceStateC(r, @intCast(pi + 1), abIdx)) |s| return s;
+            break;
+        }
+    }
+    return null;
+}
+
+// SM resolution for emit sites: frame>=0 reads the instance's advanced
+// runtime state; frame<0 (the static/bind-pose probe) keeps the legacy
+// frame-derived resolver, which at -1 yields the no-animation pose.
+fn smResolveEmit(r: *const Riv, st: ?*const InstanceState, abIdx: usize, frame: i64, onlySm: i64) i64 {
+    if (frame >= 0) {
+        const s = st orelse return -1;
+        return smEmitFromRt(r, s, abIdx, onlySm);
+    }
+    return smActiveAnimIdx(r, abIdx, frame, onlySm);
+}
+
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
     g_smCaller = 4;
-    g_activeAnim = smActiveAnimIdx(r, abIdx, frame, -1);
+    // §4.3 driver: resolve the root instance for this artboard and make
+    // the machine's canonical tick equal `frame` before emitting.
+    // instTick is the instance clock the emit path reads; it equals
+    // frame on every driven call and is -1 only for the static probe.
+    var instTick: i64 = frame;
+    var drvRoot: u32 = 0;
+    var drvSt: ?*InstanceState = null;
+    if (frame >= 0) {
+        buildInstanceTree(r);
+        drvRoot = r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
+        drvSt = ensureInstanceState(r, drvRoot, abIdx);
+        if (drvSt) |st| {
+            if (frame < st.aux.tick) resetInstanceSubtree(r, drvRoot);
+            while (st.aux.tick < frame) advanceInstanceTree(r, drvRoot, st.aux.tick + 1);
+            instTick = st.aux.tick;
+        }
+    }
+    g_activeAnim = smResolveEmit(r, drvSt, abIdx, instTick, -1);
     g_smCaller = -1;
     syncActiveAnims();
     if (std.posix.getenv("RIVE_TRACE_SM") != null) {
-        std.debug.print("sm ab={d} frame={d} activeAnim={d} winners=[", .{ abIdx, frame, g_activeAnim });
+        std.debug.print("sm ab={d} frame={d} activeAnim={d} winners=[", .{ abIdx, instTick, g_activeAnim });
         for (g_activeAnims.items) |wa| std.debug.print("{d} ", .{wa});
         std.debug.print("]\n", .{});
     }
     g_abStackLen = 0;
     if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
     g_instPathLen = 0;
-    const rootPath = r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
+    const rootPath = if (frame >= 0) drvRoot else r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
     g_scopeTicks[0] = -1; // root scope -> owner tracks eval on the outer frame
     g_writeStore.clearRetainingCapacity(); // write-once values re-resolve per render
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
-    collectArtboardOps(r, abIdx, frame, alloc, &out);
+    collectArtboardOps(r, abIdx, instTick, alloc, &out);
     // Component-list rows: ArtboardComponentList(559) items(427) with a
     // ViewModel id -> embedded artboard (prop 583) renders at its own
     // layout transform — same composed pass as emitOps rows mode.
@@ -13103,8 +13664,81 @@ const ObjState = struct {
 
 const AuxState = struct {
     host_opacity: f32 = 1,
+    // B2 (design-advance-pass-v2 §3.1/§4.2, INV-17): the instance's tick on
+    // the canonical timeline — advance() increments it once per machine
+    // step; emit reads it instead of a caller-supplied frame counter.
+    // Animation clocks and SM layer records land on this record with
+    // their consumers; `tick` is `cur` for the §4.3 ops() driver.
+    tick: i64 = 0,
     // clock / smInstance / inputs / joystick / scriptCtx / versions land
     // with the consumers in A2+; the slots exist so the shape is stable.
+    // B2: the instance's StateMachine runtime records — one per selected
+    // SM, holding per-layer current state and the transition that brought
+    // it there. Advanced once per tick by advanceInstanceTree; emit reads
+    // the resulting winners/blend instead of re-deriving at `frame`.
+    sms: std.ArrayList(SmRt) = .empty,
+    smReady: bool = false,
+};
+
+// ---- B2 SM runtime (design-advance-pass-v2 §4/§5.2) ----
+// SmPlan is the positional scan of a StateMachine section — a pure
+// function of the file, cached per smi on the handle. Conditions are NOT
+// evaluated at plan time: each transition records the object indices of
+// its condition objects (71 bool / 68 trigger / 482 VM) so advance can
+// evaluate them once per tick against the instance's inputs.
+const SmCondRef = struct {
+    kind: u64, // 71 | 68 | 482
+    obj: usize,
+    aux: i64, // 71/68: input iid (prop155); 482: comparison op (prop650)
+};
+
+const SmPlanTrans = struct {
+    to: i64,
+    base: usize,
+    from: i64,
+    dur: i64,
+    id: i64,
+    hasVm: bool,
+    // stray VM-cluster fail-close result — time-invariant, folded out of
+    // the per-tick condition eval.
+    structOk: bool,
+    conds: []SmCondRef,
+};
+
+const SmPlanEntry = struct { base: usize, idx: i64 };
+
+const SmPlan = struct {
+    smi: i64,
+    inputNames: [][]const u8,
+    inputTypes: []u64,
+    stateAnimId: []i64,
+    stateIsAnim: []bool,
+    entryIdxs: []SmPlanEntry,
+    // layer bases in first-appearance order (57 boundaries + trans bases).
+    layerBases: []usize,
+    trans: []SmPlanTrans,
+};
+
+const SmLayerRt = struct {
+    // flat stateAnimId index of the current state; -1 = no EntryState.
+    cur: i64 = -1,
+    hasTr: bool = false,
+    trTo: i64 = -1,
+    trFrom: i64 = -1,
+    trDur: i64 = 0,
+    trFire: i64 = -1, // tick the transition fired
+    trEvent: i64 = -1, // input event frame; -2 state-gated; -1 none
+};
+
+const SmRt = struct {
+    smi: i64,
+    plan: *SmPlan,
+    layers: []SmLayerRt,
+    // per-instance input overrides — NestedBool(123 k237/k238) and
+    // NestedTrigger(122 k237) children of the driving NestedStateMachine,
+    // resolved once at selection (they are static mount props).
+    inOvr: []NestInOvr,
+    trig: []i64,
 };
 
 const InstanceState = struct {
