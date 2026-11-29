@@ -9,12 +9,27 @@
 //     HOSTOPACITY <path> <f>
 //   --check adds self-consistency verdicts: world == parent.world * local.
 //
+// SM arm: when the artboard carries a state machine (stateMachineCount()>0 —
+// including the auto-generated one Artboard::initialize adds to empty
+// artboards), each advance step runs the reference pair
+//     sm->advanceAndApply(dt); inst->advance(dt);
+// in that order — the same sequence oracle/dump uses per frame and the one
+// rive-cpp's own state_machine_test.cpp and command_server's
+// advanceStateMachine command use. advanceAndApply internally runs the
+// artboard's advanceInternal(Animate|AdvanceNested|NewFrame)+updatePass;
+// inst->advance then runs the plain IsRoot pass. Without it the dump is
+// blind to every SM-driven value (state animations, nested SMs).
+// stateMachineAt() mints a fresh StateMachineInstance per call, so it is
+// created once per artboard instance and kept across the whole replay —
+// the machine's state must persist between advances.
+//
 // librive.a is built without RTTI: type dispatch uses Core::is<T>() (coreType).
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -171,7 +186,19 @@ int main(int argc, char** argv)
     for (int f = 0; f <= frames; f++)
     {
       auto inst = artboard->instance();
-      for (int s = 0; s < f; s++) inst->advance(dt);
+      std::unique_ptr<StateMachineInstance> sm;
+      if (inst->stateMachineCount() > 0)
+      {
+        sm = inst->stateMachineAt(0);
+      }
+      for (int s = 0; s < f; s++)
+      {
+        if (sm != nullptr)
+        {
+          sm->advanceAndApply(dt);
+        }
+        inst->advance(dt);
+      }
       printf("FRAME %d\n", f);
       ctx.fails = 0;
       walk(static_cast<Component*>(inst.get()), "", ctx);
