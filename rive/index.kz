@@ -3469,7 +3469,8 @@ fn advanceEvalIsolated(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, anim
     g_activeAnims.clearRetainingCapacity();
     g_activeAnims.append(std.heap.page_allocator, animIdx) catch {};
     g_activeAnimTicks.clearRetainingCapacity();
-    const v = keyframedValueT(r, objSlot, propKey, tIn, false);
+    const holdT = if (g_blendHoldT >= 0) g_blendHoldT else tIn;
+    const v = keyframedValueT(r, objSlot, propKey, holdT, false);
     g_activeAnim = saveAnim;
     g_activeAnims.clearRetainingCapacity();
     g_activeAnims.appendSlice(std.heap.page_allocator, saveAnims.items) catch {};
@@ -3497,7 +3498,8 @@ fn advanceEvalIsolatedKF(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, an
     g_activeAnims.append(std.heap.page_allocator, animIdx) catch {};
     g_activeAnimTicks.clearRetainingCapacity();
     const has = hasKeyframed(r, objSlot, propKey);
-    const v = if (has) keyframedValueT(r, objSlot, propKey, tIn, false) else @as(f32, 0.0);
+    const holdT = if (g_blendHoldT >= 0) g_blendHoldT else tIn;
+    const v = if (has) keyframedValueT(r, objSlot, propKey, holdT, false) else @as(f32, 0.0);
     g_activeAnim = saveAnim;
     g_activeAnims.clearRetainingCapacity();
     g_activeAnims.appendSlice(std.heap.page_allocator, saveAnims.items) catch {};
@@ -3922,6 +3924,11 @@ var g_blendT: f32 = 0;
 // keyframes lerp static-prop -> winner-keyframe. AnimationState-origin
 // blends keep the animation-to-animation path (g_blendFrom).
 var g_blendStaticFrom = false;
+// PauseOnExit hold: while a pause-on-exit transition blends, the FROM
+// animation's playhead is pinned at exitTimeSeconds(absolute=true) —
+// in 30fps ticks, -1 = no hold. Set by smEmitFromRt beside g_blendFrom;
+// advanceEvalIsolated{,KF} substitute it for tIn.
+var g_blendHoldT: f32 = -1;
 var g_slotObjIdx: std.AutoHashMap(i64, i64) = undefined;
 var g_slotObjRiv: *const Riv = undefined;
 fn slotObjIdx(r: *const Riv, slot: i64) ?usize {
@@ -12457,8 +12464,9 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
     var inputNumDefs = std.ArrayList(f64).empty;
     var stateAnimId = std.ArrayList(i64).empty;
     var stateIsAnim = std.ArrayList(bool).empty;
-    const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, structOk: bool, conds: std.ArrayList(SmCondRef) };
+    const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, structOk: bool, conds: std.ArrayList(SmCondRef), flags: u64, exitRaw: i64, fromAnim: i64, fromDurSec: f32, fromStartSec: f32, fromLoopAdj: bool, exitRate: f32, exitTimeSec: f32, exitHoldTicks: f32 };
     var trans = std.ArrayList(TransB).empty;
+    var stateObjIdx = std.ArrayList(i64).empty;
     var curTo: i64 = -1;
     var curDur: i64 = 0;
     var curId: i64 = -1;
@@ -12472,6 +12480,8 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
     var lastStateAny = false;
     var curHasVm = false;
     var curStructOk = true;
+    var curFlags: u64 = 0;
+    var curExitRaw: i64 = 0;
     var curConds = std.ArrayList(SmCondRef).empty;
     var haveTrans = false;
     var condEnd: usize = 0;
@@ -12499,6 +12509,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
             if (so.type_key == 63) entryIdxs.append(std.heap.page_allocator, .{ .base = curLayerBase, .idx = @intCast(stateAnimId.items.len) }) catch {};
             stateAnimId.append(std.heap.page_allocator, if (so.type_key == 61) propU(so.props, 149, -1) else -1) catch {};
             stateIsAnim.append(std.heap.page_allocator, so.type_key == 61) catch {};
+            stateObjIdx.append(std.heap.page_allocator, @intCast(si)) catch {};
             lastStateAny = so.type_key == 62;
             condZone = false;
             continue;
@@ -12513,15 +12524,20 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         }
         if (so.type_key == 65) {
             if (haveTrans) {
-                trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds }) catch {};
+                trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
                 curConds = std.ArrayList(SmCondRef).empty;
             }
             curTo = propU(so.props, 151, -1);
             curDur = propU(so.props, 158, 0);
+            curFlags = @intCast(propU(so.props, 152, 0));
+            curExitRaw = propU(so.props, 160, 0);
             curId = @intCast(si);
             curFrom = if (lastStateAny) -1 else if (stateAnimId.items.len > 0) @as(i64, @intCast(stateAnimId.items.len - 1)) else -1;
             curHasVm = false;
             curStructOk = true;
+            // Disabled(1): the transition can never pass (ref allowed()'s
+            // isDisabled() early-out) — fail it closed at plan time.
+            if (curFlags & 1 != 0) curStructOk = false;
             haveTrans = true;
             condZone = true;
             transBase = curLayerBase;
@@ -12560,7 +12576,20 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         }
     }
     if (haveTrans) {
-        trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds }) catch {};
+        trans.append(std.heap.page_allocator, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
+    }
+    // Exit-time / mix-duration resolution: fill each transition's
+    // from-animation params (file-static) — see SmPlanTrans.
+    const smAbIdx = smArtboard(r, smi);
+    for (trans.items) |*tb| {
+        const tm = smTransTimingFor(r, smAbIdx, tb.from, stateObjIdx.items, stateAnimId.items, tb.flags, tb.exitRaw);
+        tb.fromAnim = tm.fromAnim;
+        tb.fromDurSec = tm.fromDurSec;
+        tb.fromStartSec = tm.fromStartSec;
+        tb.fromLoopAdj = tm.fromLoopAdj;
+        tb.exitRate = tm.exitRate;
+        tb.exitTimeSec = tm.exitTimeSec;
+        tb.exitHoldTicks = tm.exitHoldTicks;
     }
     // trans bases not covered by a 57 boundary still own layers.
     for (trans.items) |t| {
@@ -12581,7 +12610,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         .trans = blk: {
             var out = std.ArrayList(SmPlanTrans).empty;
             for (trans.items) |t| {
-                out.append(std.heap.page_allocator, .{ .to = t.to, .base = t.base, .from = t.from, .dur = t.dur, .id = t.id, .hasVm = t.hasVm, .structOk = t.structOk, .conds = t.conds.items }) catch {};
+                out.append(std.heap.page_allocator, .{ .to = t.to, .base = t.base, .from = t.from, .dur = t.dur, .id = t.id, .hasVm = t.hasVm, .structOk = t.structOk, .conds = t.conds.items, .flags = t.flags, .fromAnim = t.fromAnim, .fromDurSec = t.fromDurSec, .fromStartSec = t.fromStartSec, .fromLoopAdj = t.fromLoopAdj, .exitRate = t.exitRate, .exitTimeSec = t.exitTimeSec, .exitHoldTicks = t.exitHoldTicks }) catch {};
             }
             break :blk out.items;
         },
@@ -12684,6 +12713,93 @@ fn smCondPassAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt
         if (left == null) left = v else right = v;
     }
     return if (left != null and right != null) smCondCompare(op, left.?, right.?) else false;
+}
+
+// Exit-time / mix-duration resolution for one planned transition,
+// against the FROM state's animation — the file-static half of
+// state_transition.cpp's exitTimeSeconds()/mixTime(). from<0 is the
+// AnyState wildcard: ref evaluates it against the AnyState instance,
+// never an AnimationStateInstance, so both gates skip (fromAnim=-1).
+const SmTransTiming = struct {
+    fromAnim: i64 = -1,
+    fromDurSec: f32 = 0,
+    fromStartSec: f32 = 0,
+    fromLoopAdj: bool = false,
+    exitRate: f32 = 0,
+    exitTimeSec: f32 = 0,
+    exitHoldTicks: f32 = -1,
+};
+
+fn smTransTimingFor(r: *const Riv, abIdx: i64, from: i64, stateObj: []i64, animIds: []i64, flags: u64, exitRaw: i64) SmTransTiming {
+    var tm: SmTransTiming = .{};
+    if (from < 0 or from >= @as(i64, @intCast(stateObj.len))) return tm;
+    const sob = &r.objects[@intCast(stateObj[@intCast(from)])];
+    if (sob.type_key != 61) return tm; // only AnimationState backs an animation instance
+    const animIdx = artboardAnimAt(r, @intCast(abIdx), animIds[@intCast(from)]);
+    tm.fromAnim = animIdx;
+    const stateSpeed = propF(sob.props, 292, 1); // AdvanceableState.speed
+    var animSpeed: f32 = 1;
+    var fps: f32 = 60;
+    var durSec: f32 = 0;
+    var startSec: f32 = 0;
+    if (animIdx >= 0) {
+        const ao = &r.objects[@intCast(animIdx)];
+        animSpeed = propF(ao.props, 58, 1);
+        fps = animFps(r, animIdx);
+        if (propU(ao.props, 62, 0) != 0) {
+            const lo = @as(f32, @floatFromInt(propU(ao.props, 60, 0)));
+            const hi = @as(f32, @floatFromInt(propU(ao.props, 61, 0)));
+            durSec = @abs(hi - lo) / fps;
+            startSec = lo / fps;
+        } else {
+            durSec = animDurationFrames(r, animIdx) / fps;
+        }
+        tm.fromLoopAdj = propU(ao.props, 59, 0) != 0; // loop != oneShot
+    }
+    tm.fromDurSec = durSec;
+    tm.fromStartSec = startSec;
+    tm.exitRate = @abs(stateSpeed * animSpeed);
+    const pct = (flags & 8) != 0; // ExitTimeIsPercentage
+    const ex = @as(f32, @floatFromInt(exitRaw));
+    // exitTimeSeconds(stateFrom, absolute=false): percentage -> fraction
+    // of durationSeconds (work-area start only when absolute=true);
+    // otherwise raw ms / 1000 (state_transition.cpp:112-133).
+    tm.exitTimeSec = if (pct) ex / 100.0 * durSec else ex / 1000.0;
+    tm.exitHoldTicks = (if (pct) startSec + ex / 100.0 * durSec else ex / 1000.0) * 30.0;
+    return tm;
+}
+
+// Exit-time gate (state_transition.cpp allowed():171-210): an
+// EnableExitTime transition out of an AnimationState waits until the
+// source animation instance's totalTime reaches exitTimeSeconds —
+// totalTime accumulates |dt * stateSpeed * animSpeed| since the layer
+// entered the state; lr.trFire is that entry tick on the 30fps clock,
+// and rt.smStart (first advance tick) is the base while the layer is
+// still in its initial state — matching restart() zeroing totalTime
+// at instance creation (linear_animation_instance.cpp:519).
+// Looping sources re-base the threshold into the current loop
+// (floor(lastTotalTime/duration)*duration).
+fn smExitTimeOk(lr: *const SmLayerRt, t: SmPlanTrans, tick: i64, smStart: i64) bool {
+    if ((t.flags & 4) == 0) return true; // !EnableExitTime
+    if (t.fromAnim < 0) return true;     // from-state has no animation instance -> ref skips the check
+    const entry = if (lr.hasTr) lr.trFire else smStart;
+    const elapsed = @max(@as(i64, 0), tick - entry);
+    const rate = t.exitRate / 30.0;
+    const total = @as(f32, @floatFromInt(elapsed)) * rate;
+    var exitT = t.exitTimeSec;
+    if (t.fromLoopAdj and t.fromDurSec > 0 and exitT <= t.fromDurSec) {
+        const last = @as(f32, @floatFromInt(@max(@as(i64, 0), elapsed - 1))) * rate;
+        exitT += @floor(last / t.fromDurSec) * t.fromDurSec;
+    }
+    return total >= exitT;
+}
+
+// Effective blend duration in ms: DurationIsPercentage(2) makes dur a
+// percentage of the FROM animation's durationSeconds (mixTime,
+// state_transition.cpp:86-110); otherwise the raw ms prop158.
+fn smTransDurMs(t: SmPlanTrans) i64 {
+    if ((t.flags & 2) == 0) return t.dur;
+    return @intFromFloat(@round(@as(f32, @floatFromInt(t.dur)) * t.fromDurSec * 10.0));
 }
 
 // Aggregate pass for one transition at tick — structOk AND every
@@ -12812,18 +12928,32 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
     const tick = st.aux.tick;
     for (st.aux.sms.items) |*rt| {
         const plan = rt.plan;
+        if (rt.smStart < 0) rt.smStart = tick;
         for (rt.layers, 0..) |*lr, li| {
             const base = plan.layerBases[li];
+            // EnableEarlyExit: ref's isTransitioning() blocks updateState
+            // while a nonzero-duration mix is in flight unless the ACTIVE
+            // transition carries the flag (state_machine_instance.cpp:640).
+            if (lr.hasTr and lr.trDur > 0 and !lr.trEarlyExit and smLayerBlendT(lr.*, tick) < 1.0) continue;
             for (plan.trans) |t| {
                 if (t.base != base) continue;
                 if (t.from >= 0 and t.from != lr.cur) continue;
                 if (!smTransPassAt(r, plan, st, rt, t, tick)) continue;
+                // Exit-time gate runs AFTER conditions (ref allowed()
+                // order): a waitingForExit transition still evaluated
+                // its conditions this tick.
+                if (!smExitTimeOk(lr, t, tick, rt.smStart)) continue;
                 lr.hasTr = true;
                 lr.trTo = @as(i64, @intCast(t.base)) + t.to;
                 lr.trFrom = t.from;
-                lr.trDur = t.dur;
+                lr.trDur = smTransDurMs(t);
                 lr.trFire = tick;
                 lr.trEvent = smFireTrigAt(r, plan, st, rt, t, tick);
+                lr.trEarlyExit = (t.flags & 32) != 0;
+                // PauseOnExit(16)+EnableExitTime(4) from an AnimationState:
+                // hold the from-animation at exitTimeSeconds(absolute=true)
+                // through the blend (applyExitCondition, state_transition.cpp:214).
+                lr.holdT = if ((t.flags & 20) == 20 and t.fromAnim >= 0) t.exitHoldTicks else -1;
                 lr.cur = @as(i64, @intCast(t.base)) + t.to;
                 break;
             }
@@ -12882,9 +13012,11 @@ fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i
     }
     var blendT: f32 = 1;
     var blendFromAnim: i64 = -1;
+    g_blendHoldT = -1;
     if (haveWin) {
         const wlr = rtv.layers[winLi];
         g_blendStaticFrom = wlr.trEvent == -2;
+        g_blendHoldT = wlr.holdT;
         if (wlr.hasTr and wlr.trDur > 0) {
             const base = if (wlr.trEvent >= 0) wlr.trEvent else wlr.trFire;
             const elapsedMs = @as(f32, @floatFromInt(tick - base)) * (1000.0 / 30.0);
@@ -14474,6 +14606,20 @@ const SmPlanTrans = struct {
     // the per-tick condition eval.
     structOk: bool,
     conds: []SmCondRef,
+    // StateTransition.flags (prop152): Disabled=1, DurationIsPercentage=2,
+    // EnableExitTime=4, ExitTimeIsPercentage=8, PauseOnExit=16,
+    // EnableEarlyExit=32 (rive state_transition_flags.hpp).
+    flags: u64 = 0,
+    // Exit-time / mix-duration resolution against the FROM state's
+    // animation (state_transition.cpp exitTimeSeconds/mixTime). All
+    // file-static, computed once in smPlanFor's post-pass.
+    fromAnim: i64 = -1, // LinearAnimation obj idx of from-state's anim; -1 = no animation instance (exit/mix-pct gates skip, matching ref's null exitTimeAnimationInstance)
+    fromDurSec: f32 = 0, // durationSeconds of from-animation
+    fromStartSec: f32 = 0, // startSeconds (work-area start / fps)
+    fromLoopAdj: bool = false, // from-animation loop != oneShot
+    exitRate: f32 = 0, // |AnimationState.speed(292) * anim.speed(58)| — totalTime seconds per elapsed second
+    exitTimeSec: f32 = 0, // exitTimeSeconds(absolute=false)
+    exitHoldTicks: f32 = -1, // exitTimeSeconds(absolute=true) in 30fps ticks; -1 = no PauseOnExit hold
 };
 
 const SmPlanEntry = struct { base: usize, idx: i64 };
@@ -14501,14 +14647,20 @@ const SmLayerRt = struct {
     trTo: i64 = -1,
     trFrom: i64 = -1,
     trDur: i64 = 0,
-    trFire: i64 = -1, // tick the transition fired
+    trFire: i64 = -1, // tick the transition fired — also the entry tick of trTo's state (exit-time totalTime base)
     trEvent: i64 = -1, // input event frame; -2 state-gated; -1 none
+    trEarlyExit: bool = false, // fired transition's EnableEarlyExit flag
+    holdT: f32 = -1, // PauseOnExit hold playhead (30fps ticks) for the from-animation during this blend; -1 = none
 };
 
 const SmRt = struct {
     smi: i64,
     plan: *SmPlan,
     layers: []SmLayerRt,
+    // first advance tick seen for this instance — the totalTime base for
+    // exit-time checks on layers still in their initial state (ref's
+    // animation instance restarts at instance creation, totalTime=0).
+    smStart: i64 = -1,
     // per-instance input overrides — NestedBool(123 k237/k238) and
     // NestedTrigger(122 k237) children of the driving NestedStateMachine,
     // resolved once at selection (they are static mount props).
