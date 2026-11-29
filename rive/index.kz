@@ -3119,10 +3119,53 @@ var g_instPathLen: usize = 0;
 // interned path of the instance of the value object's owning artboard on
 // the live expansion; file-level VM values (§3.8: addressed by the
 // binding, not an artboard) and values whose owner is off the current
-// expansion path take sentinel pathId 0. First write wins per key —
-// arbitration modes (direct/blend/layer, §7) land in B4.
-const WriteEntry = struct { path: u32, obj: u32, key: u16, val: f32 };
+// expansion path take sentinel pathId 0.
+//
+// B4 (design-advance-pass-v2 §7): the store is the write-arbitrator. Each
+// entry is a WrittenProperty — {address (path,obj,key), kind, value, mix,
+// writer class, first-write order} — and writeStoreWriteEx resolves
+// competing writes the way the reference's BlendAccumulator does:
+//   - mode A (direct): a numeric write at mix m composes
+//     cur*(1-m) + value*m against the value already in the store, in write
+//     order (INV-18 — order is semantic);
+//   - INV-19: discrete kinds (uint/id/bool/string) replace, last writer
+//     wins, at any mix;
+//   - §7.3: two DIFFERENT writer classes writing one address outside an
+//     accumulator is logged to the trace (RIVE_TRACE_ARBITRATE) and
+//     counted — never resolved silently.
+// Modes B (blend state) and C (SM layer collection) govern how animation
+// writes group before they reach the store; the animation-side writers
+// still resolve at read time today (layer-collapse + transition lerp), so
+// their store entries arrive already composed — the arbitration below is
+// what decides between writers once they do arrive.
+const WK_NUMBER: u8 = 0;
+const WK_DISCRETE: u8 = 2; // uint/id/bool/string payloads (uval)
+
+const WW_ANIM: u8 = 1;   // linear animation / SM-resolved keyframes
+const WW_BLEND: u8 = 2;  // blend-state accumulator output
+const WW_BIND: u8 = 3;   // data bind
+const WW_JOY: u8 = 4;    // joystick scrub
+const WW_SCRIPT: u8 = 5; // script / VM-direct write
+
+const WriteEntry = struct {
+    path: u32,
+    obj: u32,
+    key: u16,
+    kind: u8,
+    fval: f32,   // WK_NUMBER payload (also mirrors discrete as float)
+    uval: u32,   // WK_DISCRETE payload
+    mix: f32,    // mix of the write that last composed this entry
+    writer: u8,  // WW_* — last writer (§7 WrittenProperty.writerOrdinal)
+    wprev: u8,   // WW_* — previous writer, for the §7.3 diagnostic pair
+    worder: u32, // first-write sequence (INV-21 flush order)
+    accum: u8,   // accumulator id; 0 = direct write (modes B/C grouping)
+};
 var g_writeStore = std.ArrayList(WriteEntry){};
+var g_writeSeq: u32 = 0;
+// §7.3 cross-class collision count — surfaced via RIVE_TRACE_ARBITRATE and
+// the end-of-render summary; a nonzero count means two writer classes
+// contested one address outside an accumulator this frame.
+var g_arbitrateCross: usize = 0;
 
 fn vmValueKey(key: u64) ?u16 {
     return switch (key) {
@@ -3131,13 +3174,11 @@ fn vmValueKey(key: u64) ?u16 {
     };
 }
 
-// Instance path addressing voIdx's owning-artboard instance on the live
+// Instance path of the instance of artboard def `abO` on the live
 // expansion (g_abStack/g_instPathStack are index-aligned). The innermost
 // match wins so a definition mounted twice resolves to the deeper
-// instance; ownerless (file-level) or off-path owners take the Riv-scope
-// sentinel 0 — §3.8's "addressed by the binding, not an artboard".
-fn vmValuePathId(r: *const Riv, voIdx: usize) u32 {
-    const abO = owningArtboardOpt(r, voIdx) orelse return 0;
+// instance; off-path owners take the Riv-scope sentinel 0.
+fn abInstancePathId(abO: usize) u32 {
     var path: u32 = 0;
     var found = false;
     for (g_abStack[0..g_abStackLen], 0..) |sa, i| {
@@ -3146,16 +3187,80 @@ fn vmValuePathId(r: *const Riv, voIdx: usize) u32 {
     return if (found) path else 0;
 }
 
-fn writeStoreLookup(path: u32, obj: u32, key: u16) ?f32 {
-    for (g_writeStore.items) |s| {
-        if (s.path == path and s.obj == obj and s.key == key) return s.val;
+// Instance path addressing voIdx's owning-artboard instance on the live
+// expansion. Ownerless (file-level) or off-path owners take sentinel 0 —
+// §3.8's "addressed by the binding, not an artboard".
+fn vmValuePathId(r: *const Riv, voIdx: usize) u32 {
+    const abO = owningArtboardOpt(r, voIdx) orelse return 0;
+    return abInstancePathId(abO);
+}
+
+fn writeStoreFind(path: u32, obj: u32, key: u16) ?usize {
+    for (g_writeStore.items, 0..) |s, i| {
+        if (s.path == path and s.obj == obj and s.key == key) return i;
     }
     return null;
 }
 
+fn writeStoreLookup(path: u32, obj: u32, key: u16) ?f32 {
+    const i = writeStoreFind(path, obj, key) orelse return null;
+    return g_writeStore.items[i].fval;
+}
+
+// §7.3 diagnostic: two different writer classes on one address outside an
+// accumulator. Logs (address, key, writers, winner); the counter lets a
+// sweep assert "no cross-class silent wins" without parsing stderr.
+fn arbitrateCrossClass(path: u32, obj: u32, key: u16, prevW: u8, newW: u8, val: f32) void {
+    g_arbitrateCross += 1;
+    if (std.posix.getenv("RIVE_TRACE_ARBITRATE") != null) {
+        std.debug.print("ARBITRATE path={d} obj={d} key={d} writers={d}->{d} winner={d} val={d:.4}\n", .{ path, obj, key, prevW, newW, newW, val });
+    }
+}
+
+// One arbitrated write. kind is WK_NUMBER or WK_DISCRETE; `mix` is the
+// writer's apply mix (1 for resolved/set writes). Discrete writes replace
+// at any mix (INV-19); numeric writes compose mode-A style (INV-18).
+// A kind mismatch is treated as a discrete-class contest: last writer
+// wins and the collision is diagnosed.
+fn writeStoreWriteEx(path: u32, obj: u32, key: u16, kind: u8, fval: f32, uval: u32, mix: f32, writer: u8) void {
+    g_writeSeq +%= 1;
+    const seq = g_writeSeq;
+    const i = writeStoreFind(path, obj, key) orelse {
+        g_writeStore.append(std.heap.page_allocator, .{
+            .path = path, .obj = obj, .key = key, .kind = kind,
+            .fval = fval, .uval = uval, .mix = mix, .writer = writer,
+            .wprev = 0, .worder = seq, .accum = 0,
+        }) catch {};
+        return;
+    };
+    var e = &g_writeStore.items[i];
+    const cross = e.writer != 0 and e.writer != writer;
+    if (e.kind == WK_DISCRETE or kind == WK_DISCRETE or e.kind != kind) {
+        // INV-19 last-write-wins — discrete replaces at any mix, and a
+        // kind change is a contest the last writer takes.
+        e.kind = kind;
+        e.fval = fval;
+        e.uval = uval;
+        e.mix = mix;
+        e.wprev = e.writer;
+        e.writer = writer;
+        // worder keeps the FIRST-write position (INV-21).
+        if (cross) arbitrateCrossClass(path, obj, key, e.wprev, writer, fval);
+        return;
+    }
+    // Mode A (INV-18): numeric writes compose against the stored value in
+    // write order. mix==1 collapses to replace; mix==0 is a no-op write.
+    const composed = e.fval * (1.0 - mix) + fval * mix;
+    e.fval = composed;
+    e.uval = uval;
+    e.mix = mix;
+    e.wprev = e.writer;
+    e.writer = writer;
+    if (cross) arbitrateCrossClass(path, obj, key, e.wprev, writer, composed);
+}
+
 fn writeStoreWrite(path: u32, obj: u32, key: u16, val: f32) void {
-    if (writeStoreLookup(path, obj, key) != null) return; // first write wins
-    g_writeStore.append(std.heap.page_allocator, .{ .path = path, .obj = obj, .key = key, .val = val }) catch {};
+    writeStoreWriteEx(path, obj, key, WK_NUMBER, val, 0, 1.0, WW_ANIM);
 }
 
 // Evaluate every keyframed VM-instance value owned by the CURRENT scope's
@@ -3175,7 +3280,14 @@ fn writeActiveVmValues(r: *const Riv, frame: i64) void {
         const val = keyframedValue(r, vo.slot, vk, frame - 1);
         const wpid = vmValuePathId(r, j);
         if (std.posix.getenv("RIVE_TRACE_VMSTORE_WRITE") != null) std.debug.print("vmstore WRITE obj={d} key={d} path={d} frame={d} val={d:.4} scopeAb={d} slot={d}\n", .{ j, vk, wpid, frame, val, g_kfScopeAb, vo.slot });
-        writeStoreWrite(wpid, @intCast(j), vk, val);
+        // B4: Boolean(449)/Enum(432) VM values are discrete kinds — they
+        // replace last-write-wins at any mix (INV-19); numbers compose
+        // mode-A. The writer is the owner scope's resolved animation set.
+        if (vo.type_key == 449 or vo.type_key == 432) {
+            writeStoreWriteEx(wpid, @intCast(j), vk, WK_DISCRETE, val, @as(u32, @intCast(@max(0, @min(@as(i64, 0xFFFFFFFF), @as(i64, @intFromFloat(val)))))), 1.0, WW_ANIM);
+        } else {
+            writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, val, 0, 1.0, WW_ANIM);
+        }
     }
 }
 
@@ -3690,6 +3802,19 @@ fn ptrMoveAt(r: *const Riv, ab: i64, id: i64, frame: i64) ?PtrEvent {
         if (best == null or ev.frame >= best.?.frame) best = ev;
     }
     return best;
+}
+
+// slotObjIdx scoped to one artboard def — slots are per-artboard
+// namespaces, so the unscoped first-match can return another artboard's
+// object when several defs share a slot number (B4 store addressing).
+fn slotObjIdxInAb(r: *const Riv, slot: i64, abIdx: i64) ?usize {
+    for (r.objects, 0..) |o, i| {
+        if (o.slot != slot) continue;
+        if (owningArtboard(r, i) != abIdx) continue;
+        if (isVmInstanceValueType(o.type_key)) continue;
+        return i;
+    }
+    return null;
 }
 
 // slot -> owning artboard, via the object that carries the slot.
@@ -9633,6 +9758,18 @@ fn scrubAnimAxis(r: *const Riv, animIdx: i64, axis: f32) void {
                 if (pendSlot >= 0 and key >= 0 and animOwnerOf(r, mi) == animIdx) {
                     const val = keyframedValueT(r, pendSlot, @as(u16, @intCast(key)), scrubT, true);
                     g_scrubOverrides.append(std.heap.page_allocator, .{ .slot = pendSlot, .key = @as(u16, @intCast(key)), .val = val }) catch {};
+                    // B4 §7.2/§5.3: the joystick is a non-animation writer —
+                    // its write lands in the object-keyed store directly
+                    // (writer=joystick) at the scrub-evaluated value. The
+                    // updatePass-after-advance phase order is what makes it
+                    // beat animation writes; the store records the contest
+                    // so a second writer class on the same address is
+                    // diagnosed, never silent.
+                    const joyAb = animArtboard(r, @intCast(animIdx));
+                    if (slotObjIdxInAb(r, pendSlot, joyAb)) |joi| {
+                        const jpath = abInstancePathId(@intCast(owningArtboard(r, joi)));
+                        writeStoreWriteEx(jpath, @intCast(joi), @as(u16, @intCast(key)), WK_NUMBER, val, 0, 1.0, WW_JOY);
+                    }
                     if (std.posix.getenv("RIVE_TRACE_SCRUB") != null) std.debug.print("scrub anim={d} slot={d} key={d} t={d:.2} val={d:.3}\n", .{ animIdx, pendSlot, key, scrubTAnim, val });
                 }
             }
@@ -12251,6 +12388,8 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     const rootPath = if (frame >= 0) drvRoot else r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
     g_writeStore.clearRetainingCapacity(); // write-once values re-resolve per render
+    g_writeSeq = 0;
+    g_arbitrateCross = 0; // §7.3 diagnostics are per-frame
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
     collectArtboardOps(r, abIdx, instTick, alloc, &out);
