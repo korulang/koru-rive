@@ -2266,10 +2266,10 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         // namespace.
                         const vpid = vmValuePathId(r, j);
                         if (writeStoreLookup(vpid, @intCast(j), vk)) |sv| {
-                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  bsp obj={d} key={d} path={d} frame={d} val={d:.4} abStack={d} nt={d:.2}\n", .{ j, vk, vpid, frame, sv, g_abStackLen, g_nestedTicks });
+                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  bsp obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid, frame, sv, g_instPathLen, g_nestedTicks });
                             return sv;
                         }
-                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS bsp obj={d} key={d} path={d} frame={d} abStack={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid, frame, g_abStackLen, g_nestedTicks, g_smCaller });
+                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS bsp obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
                     return switch (scalar) {
@@ -2395,11 +2395,11 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         // never propagated a value for this address.
                         const vpid2 = vmValuePathId(r, j);
                         if (writeStoreLookup(vpid2, @intCast(j), vk)) |kv| {
-                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} abStack={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_abStackLen, g_nestedTicks });
+                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_instPathLen, g_nestedTicks });
                             if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
                             return .{ .num = @floatCast(kv) };
                         }
-                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS cond obj={d} key={d} path={d} frame={d} abStack={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid2, frame, g_abStackLen, g_nestedTicks, g_smCaller });
+                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS cond obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid2, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
                     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, scalar });
@@ -3098,8 +3098,10 @@ var g_abDepth: u8 = 0; // nested-artboard expansion depth guard
 // drawables inside a nested artboard inherit every CS covering the
 // host node (CLIP_INSTANCE_COVERAGE.md). wantCs unions this stack.
 var g_clipHostStack = std.ArrayList(usize).empty;
-var g_abStack: [24]usize = undefined; // expansion-path cycle guard
-var g_abStackLen: usize = 0;
+// g_abStack/g_abStackLen: DELETED in advance-pass Step 8. The expansion
+// path's mounted definitions are derived from the interned instance paths
+// on g_instPathStack (instPathMountedDef) — one source of truth, no
+// parallel def stack to drift out of alignment.
 // A2 shadow instance-path stack, index-aligned with the expansion recursion.
 // Draw never reads it; it only lets the shadow pass address the per-instance
 // slab that this mount expansion is already evaluating.
@@ -3174,15 +3176,41 @@ fn vmValueKey(key: u64) ?u16 {
     };
 }
 
+// Mounted-definition lookup for an interned instance path — the value the
+// retired g_abStack carried per expansion level, derived instead of
+// paralleled (Step 8). Root paths (parent 0) key ROOT_KEY_BASE+ordinal, so
+// the def is the ordinal-th type-1 artboard; nested paths key the mount
+// node object, whose artboardId(197) resolves through artboardTargetByAid —
+// the same resolution emitNestedMountOps and buildInstanceTree run. Row
+// (component-list) expansions never push a path, matching the old stack,
+// which likewise only saw real mount defs.
+fn instPathMountedDef(r: *const Riv, pathId: u32) i64 {
+    if (pathId == 0 or pathId > r.inst_paths.pairs.items.len) return -1;
+    if (instPathParent(r, pathId) == 0) {
+        const ord = r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1] - ROOT_KEY_BASE;
+        var seen: i64 = 0;
+        for (r.objects, 0..) |o, i| {
+            if (o.type_key != 1) continue;
+            if (seen == @as(i64, @intCast(ord))) return @intCast(i);
+            seen += 1;
+        }
+        return -1;
+    }
+    const niL = @as(i64, @intCast(r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1]));
+    if (niL < 0 or niL >= @as(i64, @intCast(r.objects.len))) return -1;
+    const t = artboardTargetByAid(r, propU(r.objects[@intCast(niL)].props, 197, -1)) orelse return -1;
+    return @intCast(t);
+}
+
 // Instance path of the instance of artboard def `abO` on the live
-// expansion (g_abStack/g_instPathStack are index-aligned). The innermost
+// expansion (g_instPathStack is the expansion path). The innermost
 // match wins so a definition mounted twice resolves to the deeper
 // instance; off-path owners take the Riv-scope sentinel 0.
-fn abInstancePathId(abO: usize) u32 {
+fn abInstancePathId(r: *const Riv, abO: usize) u32 {
     var path: u32 = 0;
     var found = false;
-    for (g_abStack[0..g_abStackLen], 0..) |sa, i| {
-        if (sa == abO) { path = g_instPathStack[i]; found = true; }
+    for (g_instPathStack[0..g_instPathLen]) |pid| {
+        if (instPathMountedDef(r, pid) == @as(i64, @intCast(abO))) { path = pid; found = true; }
     }
     return if (found) path else 0;
 }
@@ -3192,7 +3220,7 @@ fn abInstancePathId(abO: usize) u32 {
 // §3.8's "addressed by the binding, not an artboard".
 fn vmValuePathId(r: *const Riv, voIdx: usize) u32 {
     const abO = owningArtboardOpt(r, voIdx) orelse return 0;
-    return abInstancePathId(abO);
+    return abInstancePathId(r, abO);
 }
 
 fn writeStoreFind(path: u32, obj: u32, key: u16) ?usize {
@@ -10031,7 +10059,7 @@ fn scrubAnimAxis(r: *const Riv, animIdx: i64, axis: f32) void {
                     // diagnosed, never silent.
                     const joyAb = animArtboard(r, @intCast(animIdx));
                     if (slotObjIdxInAb(r, pendSlot, joyAb)) |joi| {
-                        const jpath = abInstancePathId(@intCast(owningArtboard(r, joi)));
+                        const jpath = abInstancePathId(r, @intCast(owningArtboard(r, joi)));
                         writeStoreWriteEx(jpath, @intCast(joi), @as(u16, @intCast(key)), WK_NUMBER, val, 0, 1.0, WW_JOY);
                     }
                     if (std.posix.getenv("RIVE_TRACE_SCRUB") != null) std.debug.print("scrub anim={d} slot={d} key={d} t={d:.2} val={d:.3}\n", .{ animIdx, pendSlot, key, scrubTAnim, val });
@@ -10746,9 +10774,12 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
         if (target < 0) return;
         if (target == @as(i64, @intCast(abIdx))) return; // self-reference guard
-        var onPath = false;
-        for (g_abStack[0..g_abStackLen]) |sa| { if (sa == @as(usize, @intCast(target))) { onPath = true; return; } }
-        if (onPath) return; // cycle: target already on expansion path
+        // Cycle guard (Step 8): the mounted def of every expansion level is
+        // derived from its interned instance path — the same ancestor-def
+        // check buildInstanceTree runs at load, no parallel def stack.
+        for (g_instPathStack[0..g_instPathLen]) |pid| {
+            if (instPathMountedDef(r, pid) == target) return; // target def already on expansion path
+        }
         // B2: the mounted instance's clock — aux.tick of the (parentPath,
         // ni)-keyed instance state. Equals `frame` for instances that have
         // existed since load; a mount first materializing this tick reads
@@ -10997,7 +11028,6 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
         }
         g_abDepth += 1;
-        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
         const census = std.posix.getenv("RIVE_MOUNT_CENSUS") != null;
         const outBase = out.items.len;
         // A3: exactly one scalar crosses the instance boundary — the mount
@@ -11026,7 +11056,6 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             }
             std.debug.print("MOUNTOPS d={d} aid={d} target={d} ni={d} draw={d} clip={d} other={d} totalOps={d}\n", .{ g_abDepth, aid, target, ni, n8, n9, nother, out.items.len - outBase });
         }
-        g_abStackLen -%= 1;
         g_abDepth -= 1;
         g_clipHostStack.items.len = hostCsBase;
         out.append(alloc, op0(7)) catch {};
@@ -12656,8 +12685,6 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
         for (g_activeAnims.items) |wa| std.debug.print("{d} ", .{wa});
         std.debug.print("]\n", .{});
     }
-    g_abStackLen = 0;
-    if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = abIdx; g_abStackLen += 1; }
     g_instPathLen = 0;
     const rootPath = if (frame >= 0) drvRoot else r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
