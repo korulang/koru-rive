@@ -1717,7 +1717,7 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
         return localMat(o);
     }
     if (std.posix.getenv("RIVE_TRACE_BONE") != null and o.slot == 16) {
-        std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o.slot, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o.slot, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
+        std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
     }
     // A VM-bound transform prop resolves through boundStaticProp (the bind
     // applies post-apply — csv2's mounted star rotates because its
@@ -1727,26 +1727,26 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     // degrees-unit value — csv2's keyframed 0->360 deg over 60f reads as
     // 12.0/frame); the matrix math needs radians, so the bound value
     // converts deg->rad here.
-    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o.slot, 15, frame)) else propF(o.props, 15, 0);
+    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o, 15, frame)) else propF(o.props, 15, 0);
     // IKConstraint(81) solved rotation overrides the authored/keyed bone
     // rotation — the inline solve wrote it into this instance's slab cell
     // (constrainRotation rewrites bone->transform() in the reference).
     if (ikIsBone(o.type_key)) {
         if (slabIkRotation(r, oi)) |sr| rot = sr;
     }
-    const sx = if (boundStaticProp(r, oi, 16, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o.slot, 16, frame)) else propF(o.props, 16, 1);
-    const sy = if (boundStaticProp(r, oi, 17, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o.slot, 17, frame)) else propF(o.props, 17, 1);
+    const sx = if (boundStaticProp(r, oi, 16, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 16)) @as(f32, keyframedValue(r, o, 16, frame)) else propF(o.props, 16, 1);
+    const sy = if (boundStaticProp(r, oi, 17, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 17)) @as(f32, keyframedValue(r, o, 17, frame)) else propF(o.props, 17, 1);
     const kx: u16 = if (o.type_key == 41) 90 else 13;
     const ky: u16 = if (o.type_key == 41) 91 else 14;
-    var x = if (boundStaticProp(r, oi, kx, frame)) |bv| bv else if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o.slot, kx, frame)) else propF(o.props, kx, 0);
-    var y = if (boundStaticProp(r, oi, ky, frame)) |bv| bv else if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o.slot, ky, frame)) else propF(o.props, ky, 0);
+    var x = if (boundStaticProp(r, oi, kx, frame)) |bv| bv else if (hasKeyframed(r, o.slot, kx)) @as(f32, keyframedValue(r, o, kx, frame)) else propF(o.props, kx, 0);
+    var y = if (boundStaticProp(r, oi, ky, frame)) |bv| bv else if (hasKeyframed(r, o.slot, ky)) @as(f32, keyframedValue(r, o, ky, frame)) else propF(o.props, ky, 0);
     // Bone::x()=parentBone.length(), y()=0 — the bone sits at its parent's
     // tip; Node.x/y props are not the bone's position (bone.cpp:28-30).
     if (o.type_key == 40 and o.parent_obj >= 0) {
         const par = &r.objects[@intCast(o.parent_obj)];
         if (par.type_key == 40 or par.type_key == 41) {
             const poi: usize = @divExact(@as(usize, @intCast(@intFromPtr(par) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
-            x = if (boundStaticProp(r, poi, 89, frame)) |bv| bv else if (hasKeyframed(r, par.slot, 89)) @as(f32, keyframedValue(r, par.slot, 89, frame)) else propF(par.props, 89, 0);
+            x = if (boundStaticProp(r, poi, 89, frame)) |bv| bv else if (hasKeyframed(r, par.slot, 89)) @as(f32, keyframedValue(r, par, 89, frame)) else propF(par.props, 89, 0);
             y = 0;
         }
     }
@@ -2470,7 +2470,7 @@ fn smCondComponentValue(r: *const Riv, compIdx: usize, abIdx: usize, frame: i64)
     const to = &r.objects[@intCast(tidx)];
     const pk: u16 = @intCast(pkey);
     if (frame >= 0 and hasKeyframed(r, to.slot, pk)) {
-        return .{ .num = @floatCast(keyframedValue(r, to.slot, pk, frame)) };
+        return .{ .num = @floatCast(keyframedValue(r, to, pk, frame)) };
     }
     if (propByKey(to.props, pk)) |pv| {
         return switch (pv) {
@@ -2615,7 +2615,7 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
 }
 
 fn propFAnim(r: *const Riv, v: *const RivObj, key: u16, dflt: f32, frame: i64) f32 {
-    if (frame >= 0 and hasKeyframed(r, v.slot, key)) return @as(f32, keyframedValue(r, v.slot, key, frame));
+    if (frame >= 0 and hasKeyframed(r, v.slot, key)) return @as(f32, keyframedValue(r, v, key, frame));
     const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
     if (boundStaticProp(r, vidx, key, frame)) |bv| return bv;
     return propF(v.props, key, dflt);
@@ -3149,13 +3149,24 @@ const WW_BIND: u8 = 3;   // data bind
 const WW_JOY: u8 = 4;    // joystick scrub
 const WW_SCRIPT: u8 = 5; // script / VM-direct write
 
+// Property planes (Lane B keyed-property slice): a (slot,key) track group
+// can carry mixed keyframe kinds, and the draw readers are typed — scalar
+// (keyframedValue family, f32), packed color (propColorAnim, u32 in uval),
+// id (keyframedIdValue, i64 bit-pattern in uval). The plane is part of the
+// §3.1 address so each reader resolves its own kind; plane 0 is the VM
+// value / scalar plane every pre-existing entry lives on.
+const WP_SCALAR: u8 = 0;
+const WP_COLOR: u8 = 1;
+const WP_ID: u8 = 2;
+
 const WriteEntry = struct {
     path: u32,
     obj: u32,
     key: u16,
+    plane: u8,   // WP_* — property plane, part of the address
     kind: u8,
     fval: f32,   // WK_NUMBER payload (also mirrors discrete as float)
-    uval: u32,   // WK_DISCRETE payload
+    uval: u64,   // WK_DISCRETE payload (color u32 / id i64 bit-pattern)
     mix: f32,    // mix of the write that last composed this entry
     writer: u8,  // WW_* — last writer (§7 WrittenProperty.writerOrdinal)
     wprev: u8,   // WW_* — previous writer, for the §7.3 diagnostic pair
@@ -3223,16 +3234,30 @@ fn vmValuePathId(r: *const Riv, voIdx: usize) u32 {
     return abInstancePathId(r, abO);
 }
 
-fn writeStoreFind(path: u32, obj: u32, key: u16) ?usize {
+fn writeStoreFindP(path: u32, obj: u32, key: u16, plane: u8) ?usize {
     for (g_writeStore.items, 0..) |s, i| {
-        if (s.path == path and s.obj == obj and s.key == key) return i;
+        if (s.path == path and s.obj == obj and s.key == key and s.plane == plane) return i;
     }
     return null;
 }
 
-fn writeStoreLookup(path: u32, obj: u32, key: u16) ?f32 {
-    const i = writeStoreFind(path, obj, key) orelse return null;
+fn writeStoreFind(path: u32, obj: u32, key: u16) ?usize {
+    return writeStoreFindP(path, obj, key, WP_SCALAR);
+}
+
+fn writeStoreLookupP(path: u32, obj: u32, key: u16, plane: u8) ?f32 {
+    const i = writeStoreFindP(path, obj, key, plane) orelse return null;
     return g_writeStore.items[i].fval;
+}
+
+fn writeStoreLookup(path: u32, obj: u32, key: u16) ?f32 {
+    return writeStoreLookupP(path, obj, key, WP_SCALAR);
+}
+
+// Discrete-plane read (WP_COLOR / WP_ID): the payload lives in uval.
+fn writeStoreLookupUP(path: u32, obj: u32, key: u16, plane: u8) ?u64 {
+    const i = writeStoreFindP(path, obj, key, plane) orelse return null;
+    return g_writeStore.items[i].uval;
 }
 
 // §7.3 diagnostic: two different writer classes on one address outside an
@@ -3250,12 +3275,12 @@ fn arbitrateCrossClass(path: u32, obj: u32, key: u16, prevW: u8, newW: u8, val: 
 // at any mix (INV-19); numeric writes compose mode-A style (INV-18).
 // A kind mismatch is treated as a discrete-class contest: last writer
 // wins and the collision is diagnosed.
-fn writeStoreWriteEx(path: u32, obj: u32, key: u16, kind: u8, fval: f32, uval: u32, mix: f32, writer: u8) void {
+fn writeStoreWriteExP(path: u32, obj: u32, key: u16, plane: u8, kind: u8, fval: f32, uval: u64, mix: f32, writer: u8) void {
     g_writeSeq +%= 1;
     const seq = g_writeSeq;
-    const i = writeStoreFind(path, obj, key) orelse {
+    const i = writeStoreFindP(path, obj, key, plane) orelse {
         g_writeStore.append(std.heap.page_allocator, .{
-            .path = path, .obj = obj, .key = key, .kind = kind,
+            .path = path, .obj = obj, .key = key, .plane = plane, .kind = kind,
             .fval = fval, .uval = uval, .mix = mix, .writer = writer,
             .wprev = 0, .worder = seq, .accum = 0,
         }) catch {};
@@ -3287,6 +3312,12 @@ fn writeStoreWriteEx(path: u32, obj: u32, key: u16, kind: u8, fval: f32, uval: u
     if (cross) arbitrateCrossClass(path, obj, key, e.wprev, writer, composed);
 }
 
+// Plane-0 (scalar/VM) spelling of writeStoreWriteExP — every pre-existing
+// caller addresses the scalar plane.
+fn writeStoreWriteEx(path: u32, obj: u32, key: u16, kind: u8, fval: f32, uval: u32, mix: f32, writer: u8) void {
+    writeStoreWriteExP(path, obj, key, WP_SCALAR, kind, fval, @as(u64, uval), mix, writer);
+}
+
 fn writeStoreWrite(path: u32, obj: u32, key: u16, val: f32) void {
     writeStoreWriteEx(path, obj, key, WK_NUMBER, val, 0, 1.0, WW_ANIM);
 }
@@ -3304,7 +3335,7 @@ fn writeStoreReseed(path: u32, obj: u32, key: u16, base: f32) void {
     const i = writeStoreFind(path, obj, key) orelse {
         g_writeSeq +%= 1;
         g_writeStore.append(std.heap.page_allocator, .{
-            .path = path, .obj = obj, .key = key, .kind = WK_NUMBER,
+            .path = path, .obj = obj, .key = key, .plane = WP_SCALAR, .kind = WK_NUMBER,
             .fval = base, .uval = 0, .mix = 0.0, .writer = 0,
             .wprev = 0, .worder = g_writeSeq, .accum = 0,
         }) catch {};
@@ -3345,7 +3376,7 @@ fn writeActiveVmValues(r: *const Riv, frame: i64) void {
         // (LinearAnimationInstance::m_time) — the first rendered frame is
         // m_time 0, so elapsed = frame - 1. (rung4: frame=1 gave teff=1 ->
         // 22.667; frame-1 -> teff=0 -> golden's 20.)
-        const val = keyframedValue(r, vo.slot, vk, frame - 1);
+        const val = keyframedValueAmbient(r, vo.slot, vk, frame - 1);
         const wpid = vmValuePathId(r, j);
         if (std.posix.getenv("RIVE_TRACE_VMSTORE_WRITE") != null) std.debug.print("vmstore WRITE obj={d} key={d} path={d} frame={d} val={d:.4} scopeAb={d} slot={d}\n", .{ j, vk, wpid, frame, val, g_kfScopeAb, vo.slot });
         // B4: Boolean(449)/Enum(432) VM values are discrete kinds — they
@@ -3550,7 +3581,7 @@ fn advanceApplyInstance(r: *Riv, st: *InstanceState, rootPath: u32) void {
         writeStoreReseed(wpid, @intCast(j), vk, base);
         const blending = g_blendT > 0 and g_blendT < 1;
         if (!blending) {
-            const val = keyframedValue(r, vo.slot, vk, tick - 1);
+            const val = keyframedValueAmbient(r, vo.slot, vk, tick - 1);
             if (isDiscrete) {
                 writeStoreWriteEx(wpid, @intCast(j), vk, WK_DISCRETE, val, @as(u32, @intCast(@max(0, @min(@as(i64, 0xFFFFFFFF), @as(i64, @intFromFloat(val)))))), 1.0, WW_ANIM);
             } else {
@@ -3578,6 +3609,11 @@ fn advanceApplyInstance(r: *Riv, st: *InstanceState, rootPath: u32) void {
             writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, toVal, 0, g_blendT, WW_ANIM);
         }
     }
+    // Regular keyed properties: the same owner apply-pass write for this
+    // instance's def — transforms/colors/ids resolve on this instance's
+    // clock into the store at (st.path_id, obj, key, plane); the SM step
+    // below and the emit draw read them there.
+    writeActiveKeyedProps(r, st.def_idx, st.path_id, tick);
     // SM step LAST: its condition reads (482 VM / 667 component) see this
     // tick's writes under this instance's resolved animation context.
     smAdvanceInstance(r, st);
@@ -5254,7 +5290,11 @@ fn smBlendScalar(r: *const Riv, objSlot: i64, propKey: u16, toVal: f32) f32 {
     return fromVal + (toVal - fromVal) * g_blendT;
 }
 
-fn keyframedValue(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) f32 {
+// Ambient scalar evaluation — the pre-store body. Writer paths
+// (writeActiveVmValues / advanceApplyInstance / advanceEvalIsolated) and
+// the store-miss fallback call this directly; draw reads go through the
+// store-aware keyframedValue wrapper below.
+fn keyframedValueAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) f32 {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return ov.val;
     }
@@ -5265,7 +5305,8 @@ fn keyframedValueF(r: *const Riv, objSlot: i64, propKey: u16, t: f32) f32 {
     return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, t, false));
 }
 
-fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
+// Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
+fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
     var kf = std.ArrayList(struct { f: f32, v: u32, own: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
     var curSlot: i64 = -1;
@@ -5369,26 +5410,166 @@ fn lerpColor(c0: u32, c1: u32, t: f32) u32 {
     return (lerpChan(a0, a1, t) << 24) | (lerpChan(r0, r1, t) << 16) | (lerpChan(g0, g1, t) << 8) | lerpChan(b0, b1, t);
 }
 
-fn propColorAnim(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
+// Ambient color-property resolution — pre-store body. The store-aware
+// propColorAnim wrapper below reads the WP_COLOR plane first; this body
+// evaluates tracks directly (used by the write pass and store misses).
+fn propColorAnimAmbient(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
     if (frame >= 0 and hasKeyframed(r, v.slot, key)) {
         // Blend-from-static sentinel (-2): the SM transitioned from a
         // non-anim source (Entry/AnyState) — sweep the serialized value
         // to the keyframed target over the transition duration. t=0
         // emits the static value (cl2 Item fr0 fill stays cccccc).
         if (g_blendFrom == -2 and g_blendT >= 0 and g_blendT < 1) {
-            return lerpColor(propColor(v.props, key), keyframedColor(r, v.slot, key, frame), g_blendT);
+            return lerpColor(propColor(v.props, key), keyframedColorAmbient(r, v.slot, key, frame), g_blendT);
         }
         if (g_blendT > 0 and g_blendT < 1 and g_blendFrom >= 0) {
             const save = g_activeAnim;
             g_activeAnim = g_blendFrom;
-            const c0 = keyframedColor(r, v.slot, key, frame);
+            const c0 = keyframedColorAmbient(r, v.slot, key, frame);
             g_activeAnim = save;
-            const c1 = keyframedColor(r, v.slot, key, frame);
+            const c1 = keyframedColorAmbient(r, v.slot, key, frame);
             return lerpColor(c0, c1, g_blendT);
         }
-        return keyframedColor(r, v.slot, key, frame);
+        return keyframedColorAmbient(r, v.slot, key, frame);
     }
     return propColor(v.props, key);
+}
+
+// ---- Lane B: regular keyed properties through the write store ----
+// Draw reads resolve through the store (design-advance-pass-v2 §5.2/§7);
+// the ambient evaluators above remain only as the off-path / row-scope /
+// static-probe fallback. Row scope (the g_rowVmid/g_rowInstOrd/g_rowIdx
+// family) is a separate instance-semantics gap — rows re-evaluate per-row
+// on their own clocks, which the (path,obj,key) address cannot express —
+// so every store read AND write is gated on g_rowIdx < 0.
+
+// RivObj pointer -> object index (same idiom the file uses inline).
+fn rivObjIdx(r: *const Riv, o: *const RivObj) usize {
+    return @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
+}
+
+// §3.1 address of a regular object's keyed property: the instance path of
+// the object's owning-artboard instance on the live expansion (abInstancePathId
+// — innermost mount wins; off-path owners take sentinel 0, the same scope
+// file-level VM values use).
+fn keyedPropPathId(r: *const Riv, objIdx: usize) u32 {
+    return abInstancePathId(r, owningArtboard(r, objIdx));
+}
+
+// (defIdx, slot) -> object index, file-static (objects never move). Slots
+// are per-artboard namespaces, so the key carries the owning def — the same
+// scoping slotObjIdxInAb applies, precomputed once per Riv like kfTracksFor.
+// First match wins, matching slotObjIdxInAb's stream-order scan; VM value
+// objects are excluded for the same reason.
+const DefSlotKey = struct { def: u32, slot: i64 };
+var g_defSlotObj: std.AutoHashMap(DefSlotKey, i64) = undefined;
+var g_defSlotObjBuilt = false;
+var g_defSlotObjKey: usize = 0;
+
+fn defSlotObjFor(r: *const Riv) *std.AutoHashMap(DefSlotKey, i64) {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_defSlotObjBuilt and g_defSlotObjKey == key) return &g_defSlotObj;
+    const alloc = std.heap.page_allocator;
+    g_defSlotObj = std.AutoHashMap(DefSlotKey, i64).init(alloc);
+    for (r.objects, 0..) |o, j| {
+        if (o.slot < 0) continue;
+        if (isVmInstanceValueType(o.type_key)) continue;
+        const ow = owningArtboardOpt(r, j) orelse continue;
+        const gop = g_defSlotObj.getOrPut(.{ .def = @intCast(ow), .slot = o.slot }) catch continue;
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(j);
+    }
+    g_defSlotObjBuilt = true;
+    g_defSlotObjKey = key;
+    return &g_defSlotObj;
+}
+
+// The apply-pass write for REGULAR keyed properties: every active
+// (slot,key) track group owned by defIdx resolves once under the caller's
+// ambient animation context (g_activeAnim(s), g_activeAnimTicks,
+// g_nestedTicks, g_kfScopeAb=defIdx, g_blend*) and writes the store at
+// (pathId, objIdx, key, plane) — the same addresses the draw readers
+// resolve. Plane coverage follows the group's keyframe value props:
+// 88=color -> WP_COLOR via propColorAnimAmbient (the full read path,
+// blend included); 122 -> WP_ID via keyframedIdValueAmbient; 70/181/
+// 280/631/1068/bound -> WP_SCALAR via keyframedValueAmbient. A group with
+// no typed value props still writes WP_SCALAR (valueless positioned
+// keyframes evaluate to 0.0, matching keyframedValueT). Values arrive
+// already composed by the ambient evaluators — mode-A mix=1 writes, the
+// same "composed at read time" shape VM values had before GAP-1; faithful
+// mode-B/C decomposition for regular props is remaining work.
+// frame is the instance tick the draw pass reads (collectArtboardOps'
+// frame / the instance's aux.tick); frame<0 (static probe / row expansion)
+// writes nothing — those paths evaluate ambient exactly as before.
+fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) void {
+    if (frame < 0 or g_rowIdx >= 0) return;
+    var it = kfTracksFor(r).iterator();
+    while (it.next()) |en| {
+        const kk = en.key_ptr.*;
+        const slot = kk.slot;
+        const key = kk.key;
+        // Active under THIS context: owner in the resolved animation set
+        // and (via g_kfScopeAb) owned by defIdx's animations — the same
+        // gate every draw read applies.
+        if (!hasKeyframed(r, slot, key)) continue;
+        const j64 = defSlotObjFor(r).get(.{ .def = @intCast(defIdx), .slot = slot }) orelse continue;
+        const j: usize = @intCast(j64);
+        var c88 = false;
+        var c122 = false;
+        var cNum = false;
+        for (en.value_ptr.items) |tr| {
+            const ko = &r.objects[@intCast(tr.kf)];
+            if (propByKey(ko.props, 88) != null) c88 = true;
+            if (propByKey(ko.props, 122) != null) c122 = true;
+            if (propByKey(ko.props, 70) != null or propByKey(ko.props, 181) != null or
+                propByKey(ko.props, 280) != null or propByKey(ko.props, 631) != null or
+                propByKey(ko.props, 1068) != null) cNum = true;
+        }
+        if (cNum or (!c88 and !c122)) {
+            const v = keyframedValueAmbient(r, slot, key, frame);
+            writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, v, 0, 1.0, WW_ANIM);
+        }
+        if (c88) {
+            const c = propColorAnimAmbient(r, &r.objects[j], key, frame);
+            writeStoreWriteExP(pathId, @intCast(j), key, WP_COLOR, WK_DISCRETE, 0, @as(u64, @intCast(c)), 1.0, WW_ANIM);
+        }
+        if (c122) {
+            const idv = keyframedIdValueAmbient(r, slot, key, frame, propU(r.objects[j].props, key, -1));
+            writeStoreWriteExP(pathId, @intCast(j), key, WP_ID, WK_DISCRETE, 0, @as(u64, @bitCast(idv)), 1.0, WW_ANIM);
+        }
+    }
+}
+
+// Store-aware scalar draw read: the apply pass already resolved this
+// (instance, prop) on the owning instance's clock — read it. Scrub
+// overrides keep top precedence (they are the WW_JOY writes' read-side
+// twin); row scope and store misses evaluate ambient.
+fn keyframedValue(r: *const Riv, o: *const RivObj, propKey: u16, frame: i64) f32 {
+    for (g_scrubOverrides.items) |ov| {
+        if (ov.slot == o.slot and ov.key == propKey) return ov.val;
+    }
+    if (g_rowIdx < 0) {
+        const oi = rivObjIdx(r, o);
+        if (writeStoreLookupP(keyedPropPathId(r, oi), @intCast(oi), propKey, WP_SCALAR)) |sv| return sv;
+    }
+    return keyframedValueAmbient(r, o.slot, propKey, frame);
+}
+
+// Store-aware color draw read (WP_COLOR plane; packed u32 in uval).
+fn propColorAnim(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
+    if (g_rowIdx < 0) {
+        const oi = rivObjIdx(r, v);
+        if (writeStoreLookupUP(keyedPropPathId(r, oi), @intCast(oi), key, WP_COLOR)) |sc| return @as(u32, @intCast(sc));
+    }
+    return propColorAnimAmbient(r, v, key, frame);
+}
+
+// Store-aware id draw read (WP_ID plane; i64 bit-pattern in uval).
+fn keyframedIdValue(r: *const Riv, o: *const RivObj, propKey: u16, frame: i64, fallback: i64) i64 {
+    if (frame >= 0 and g_rowIdx < 0) {
+        const oi = rivObjIdx(r, o);
+        if (writeStoreLookupUP(keyedPropPathId(r, oi), @intCast(oi), propKey, WP_ID)) |si| return @as(i64, @bitCast(si));
+    }
+    return keyframedIdValueAmbient(r, o.slot, propKey, frame, fallback);
 }
 
 fn v2sub2(a: V2, b: V2) V2 { return .{ .x = a.x - b.x, .y = a.y - b.y }; }
@@ -6067,7 +6248,7 @@ fn applyConstraintPrimitive(r: *const Riv, st: *InstanceState, nodeIdx: usize, f
     // distance() is a plain property unless the file keyframes it.
     // keyframedValue returns 0 for an unkeyframed property, which pinned
     // every Pie Chart label at the path start (atPercentage(0)).
-    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
+    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
     const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse return;
     defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
     var wpts = std.ArrayList(V2).empty;
@@ -8265,7 +8446,7 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
         if (i > 0) total += @sqrt(@as(f32, @floatCast(v2dist2(p, wpts.items[i - 1]))));
     }
     if (total <= 0) return null;
-    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c.slot, 363, frame) else propF(c.props, 363, 0);
+    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
     const dEnd = propF(c.props, 888, 1.0);
     const dOff = propF(c.props, 889, 0.0);
     const startOffset = dOff + distance;
@@ -9932,7 +10113,7 @@ fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []D
             }
             // WorldTransformComponent.opacity(18) keyframes scale alpha;
             // opacity 0 = object hidden by SM — skip the draw entirely.
-            const op: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so.slot, 18, frame)
+            const op: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so, 18, frame)
                 else if (boundStaticProp(r, si, 18, frame)) |bv| bv
                 else propF(so.props, 18, 1);
             if (op <= 0) continue;
@@ -10127,7 +10308,8 @@ fn computeScrubOverrides(r: *const Riv, abIdx: i64, frame: i64) void {
     }
 }
 
-fn keyframedIdValue(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, fallback: i64) i64 {
+// Ambient id-track evaluation — pre-store body (see keyframedValueAmbient).
+fn keyframedIdValueAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, fallback: i64) i64 {
     if (frame < 0) return fallback;
     const t: f32 = if (g_nestedTicks >= 0) g_nestedTicks else @floatFromInt(frame);
     var kf = std.ArrayList(struct { f: f32, v: i64, own: i64 }).empty;
@@ -10398,7 +10580,7 @@ fn buildDrawOrder(r: *const Riv, abIdx: usize, frame: i64, alloc: std.mem.Alloca
         var activeTi: i64 = -1;
         if (d.rules_idx >= 0) {
             const robj = &r.objects[@intCast(d.rules_idx)];
-            const tid = keyframedIdValue(r, robj.slot, 121, frame, propU(robj.props, 121, -1));
+            const tid = keyframedIdValue(r, robj, 121, frame, propU(robj.props, 121, -1));
             if (tid >= 0) {
                 for (targets.items, 0..) |t, ti| {
                     if (r.objects[t.obj_idx].slot == tid and t.target_di >= 0) {
@@ -11218,7 +11400,7 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                     .dbl => |x| if (x == 0) continue,
                     else => {},
                 };
-                const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c.slot, 47, frame) else propF(c.props, 47, 1)) else 0;
+                const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, &r.objects[pi], 47, frame) else propF(c.props, 47, 1)) else 0;
                 if (c.type_key == 24 and lthick <= 0) continue;
                 var lcolor: u32 = 0;
                 for (r.objects) |*g| {
@@ -11312,6 +11494,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // read these, never re-time the tracks on their own clock
     // (design-vm-timebase, advance-pass B1).
     writeActiveVmValues(r, frame);
+    // Regular keyed properties: emit-side re-resolution under THIS
+    // expansion's mount context (the same globals every draw read below
+    // uses), so store values are bit-identical to the ambient evaluation
+    // they replace — advance-phase writes cover SM-condition reads.
+    writeActiveKeyedProps(r, abIdx, currentInstancePathC(r, abIdx), frame);
     // A5 dependency-ordered fill: composes every node's world from final
     // parent state and executes its constraint children inline — including
     // IK at the tip's position, which writes frame-local bone rotations back
@@ -11659,7 +11846,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 }
             }
             if ((col >> 24) == 0) continue;
-            const cop: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so.slot, 18, frame)
+            const cop: f32 = if (frame >= 0 and hasKeyframed(r, so.slot, 18)) keyframedValue(r, so, 18, frame)
                 else if (boundStaticProp(r, si, 18, frame)) |bv| bv
                 else propF(so.props, 18, 1);
             if (cop <= 0) continue;
@@ -11906,7 +12093,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // opacity 0 = object hidden by SM — skip the draw entirely.
             const kf18 = frame >= 0 and hasKeyframed(r, so.slot, 18);
             if (std.posix.getenv("RIVE_TRACE_KF2") != null and (propByKey(so.props, 18) == null or kf18)) {
-                const kv = if (kf18) keyframedValue(r, so.slot, 18, frame) else @as(f32, -1);
+                const kv = if (kf18) keyframedValue(r, so, 18, frame) else @as(f32, -1);
                 std.debug.print("KF2 obj={d} slot={d} kf={} kv={d:.3} prop18={} anim={d}\n", .{ si, so.slot, kf18, kv, propByKey(so.props, 18) != null, g_activeAnim });
             }
             // A3: final opacity is the instance slab's renderOpacity — own
@@ -11937,7 +12124,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // Stroke thickness is keyframe-animatable (prop47): hunter_x's
             // FUI_nested strokes carry owner=5315 tracks v0=8.0 that ref
             // evaluates to ~7.958 while the static prop reads 2.0.
-            const thick = if (isStroke) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c.slot, 47, frame) else propF(c.props, 47, 1)) else 0;
+            const thick = if (isStroke) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c, 47, frame) else propF(c.props, 47, 1)) else 0;
             const join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1);
             const cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
             const fr = if (pathFR >= 0) pathFR else if (isStroke) @as(i64, 2) else propU(c.props, 40, 0);
@@ -12789,7 +12976,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         const tgtSlot2 = propU(lc2.props, 173, -1);
                         if (tgtSlot2 < 0) continue;
                         const tgtIdx2 = findBySlot(r, li, tgtSlot2) orelse continue;
-                        const dist = if (frame >= 0 and hasKeyframed(r, lc2.slot, 363)) keyframedValue(r, lc2.slot, 363, frame) else propF(lc2.props, 363, 0);
+                        const dist = if (frame >= 0 and hasKeyframed(r, lc2.slot, 363)) keyframedValue(r, lc2, 363, frame) else propF(lc2.props, 363, 0);
                         const distEnd = propF(lc2.props, 888, 1.0); // base default m_DistanceEnd = 1.0
                         const distOff = propF(lc2.props, 889, 0);
                         const nrows = items.len;
@@ -14731,7 +14918,7 @@ fn ensureInstanceState(r: *Riv, pathId: u32, defIdx: usize) ?*InstanceState {
 
 fn shadowOpacityValue(r: *const Riv, idx: usize, frame: i64) f32 {
     const o = &r.objects[idx];
-    if (frame >= 0 and hasKeyframed(r, o.slot, 18)) return keyframedValue(r, o.slot, 18, frame);
+    if (frame >= 0 and hasKeyframed(r, o.slot, 18)) return keyframedValue(r, o, 18, frame);
     if (boundStaticProp(r, idx, 18, frame)) |bv| return bv;
     return propF(o.props, 18, 1);
 }
