@@ -10366,7 +10366,10 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // advances, which is the genuine semantics §4.3 wants).
         const childPathEarly = r.inst_paths.intern(currentInstancePath(r, abIdx), @intCast(ni));
         const childStEarly = findInstanceState(r, childPathEarly, @intCast(target));
-        const childTick: i64 = if (childStEarly) |cs| cs.aux.tick else frame;
+        // frame<0 is the static/bind-pose probe: the nested clock reads
+        // the passed frame exactly as the legacy path did (-1), never a
+        // stale aux.tick left by an earlier driven timeline.
+        const childTick: i64 = if (frame < 0) frame else if (childStEarly) |cs| cs.aux.tick else frame;
         const w = effectiveWorld(r, ni, frame);
         if (std.posix.getenv("RIVE_TRACE_NEST") != null) std.debug.print("nest xf ni={d} target={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1}\n", .{ ni, target, w[0], w[1], w[2], w[3], w[4], w[5] });
         var so = op0(6); so.a = w[0]; so.b = w[1]; so.c = w[2]; so.d = w[3]; so.e = w[4]; so.g = w[5];
@@ -11711,7 +11714,7 @@ fn resetInstanceSubtree(r: *Riv, rootPath: u32) void {
         if (st0.*) |*st| {
             if (st.epoch != r.epoch) continue;
             if (!instPathUnder(r, st.path_id, rootPath)) continue;
-            st.aux.tick = 0;
+            st.aux.tick = -1;
             st.aux.sms.clearRetainingCapacity();
             st.aux.smReady = false;
         }
@@ -13669,7 +13672,11 @@ const AuxState = struct {
     // step; emit reads it instead of a caller-supplied frame counter.
     // Animation clocks and SM layer records land on this record with
     // their consumers; `tick` is `cur` for the §4.3 ops() driver.
-    tick: i64 = 0,
+    // -1 = no machine step has run yet: ops(ab,0) advances tick 0 (the
+    // initial SM transition evaluation — Koru frame N samples the state
+    // ref reaches after its (N+1)-th advance), while the frame<0 static
+    // probe reads -1, exactly the legacy `frame` value.
+    tick: i64 = -1,
     // clock / smInstance / inputs / joystick / scriptCtx / versions land
     // with the consumers in A2+; the slots exist so the shape is stable.
     // B2: the instance's StateMachine runtime records — one per selected
