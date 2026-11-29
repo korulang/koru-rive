@@ -11748,6 +11748,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
     const end = smSectionEnd(r, smi);
     var inputNames = std.ArrayList([]const u8).empty;
     var inputTypes = std.ArrayList(u64).empty;
+    var inputNumDefs = std.ArrayList(f64).empty;
     var stateAnimId = std.ArrayList(i64).empty;
     var stateIsAnim = std.ArrayList(bool).empty;
     const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, structOk: bool, conds: std.ArrayList(SmCondRef) };
@@ -11782,6 +11783,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
                 .bytes => |s| {
                     inputNames.append(std.heap.page_allocator, s) catch {};
                     inputTypes.append(std.heap.page_allocator, so.type_key) catch {};
+                    inputNumDefs.append(std.heap.page_allocator, if (so.type_key == 56) @floatCast(propF(so.props, 140, 0)) else 0) catch {};
                 },
                 else => {},
             };
@@ -11819,8 +11821,16 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
             transBase = curLayerBase;
             continue;
         }
-        if ((so.type_key == 71 or so.type_key == 68) and haveTrans) {
+        if ((so.type_key == 71 or so.type_key == 68 or so.type_key == 70) and haveTrans) {
             curConds.append(std.heap.page_allocator, .{ .kind = so.type_key, .obj = si, .aux = propU(so.props, 155, -1) }) catch {};
+            continue;
+        }
+        // ScriptedTransitionCondition(647): the fire decision belongs to a
+        // script this runtime never executes — the transition can never
+        // pass, so fail it closed at plan time (same shape as the stray
+        // VM-cluster rule below).
+        if (so.type_key == 647 and haveTrans and condZone) {
+            curStructOk = false;
             continue;
         }
         if (so.type_key == 482 and haveTrans) {
@@ -11857,6 +11867,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         .smi = @intCast(smi),
         .inputNames = inputNames.items,
         .inputTypes = inputTypes.items,
+        .inputNumDefs = inputNumDefs.items,
         .stateAnimId = stateAnimId.items,
         .stateIsAnim = stateIsAnim.items,
         .entryIdxs = entryIdxs.items,
@@ -11898,6 +11909,23 @@ fn smCondPassAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt
             return smTriggerEventFrame(r, plan.inputNames[@intCast(iid)], tick) >= 0;
         }
         return false;
+    }
+    if (c.kind == 70) {
+        // TransitionNumberCondition — SMINumber::value() vs prop157 under
+        // the TransitionConditionOp in prop156 (0 eq,1 neq,2 <=,3 >=,
+        // 4 <,5 > — the same enum smCondCompare encodes). Value = latest
+        // scheduled input event's fval, else the input's configured
+        // default (inputNumDefs, prop140; absent = 0).
+        const iid = c.aux;
+        if (iid < 0 or iid >= @as(i64, @intCast(plan.inputNames.len))) return false;
+        const nm = plan.inputNames[@intCast(iid)];
+        var num: f64 = if (iid < @as(i64, @intCast(plan.inputNumDefs.len))) plan.inputNumDefs[@intCast(iid)] else 0;
+        for (r.inputs.items) |ev| {
+            if (ev.frame <= tick and std.mem.eql(u8, ev.name, nm)) num = ev.fval;
+        }
+        const want: f64 = @floatCast(propF(r.objects[c.obj].props, 157, 0));
+        const op = propU(r.objects[c.obj].props, 156, 0);
+        return smCondCompare(op, .{ .num = num }, .{ .num = want });
     }
     // 482 VM condition — same comparator-cluster walk as the legacy scan,
     // evaluated at this instance's tick.
@@ -11992,7 +12020,7 @@ fn smFireTrigAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt
                 const tf = smTriggerEventFrame(r, plan.inputNames[@intCast(iid)], tick);
                 if (tf >= 0) trig = tf;
             }
-        } else if (c.kind == 482) {
+        } else if (c.kind == 482 or c.kind == 70) {
             if (smCondPassAt(r, plan, st, rt, c, tick)) trig = -2;
         }
     }
@@ -13699,12 +13727,14 @@ const AuxState = struct {
 // SmPlan is the positional scan of a StateMachine section — a pure
 // function of the file, cached per smi on the handle. Conditions are NOT
 // evaluated at plan time: each transition records the object indices of
-// its condition objects (71 bool / 68 trigger / 482 VM) so advance can
-// evaluate them once per tick against the instance's inputs.
+// its condition objects (71 bool / 68 trigger / 70 number / 482 VM) so
+// advance can evaluate them once per tick against the instance's inputs.
+// ScriptedTransitionCondition(647) never becomes a cond — it fails the
+// transition closed at plan time (no script engine runs conditions).
 const SmCondRef = struct {
-    kind: u64, // 71 | 68 | 482
+    kind: u64, // 71 | 68 | 70 | 482
     obj: usize,
-    aux: i64, // 71/68: input iid (prop155); 482: comparison op (prop650)
+    aux: i64, // 71/68/70: input iid (prop155); 482: comparison op (prop650)
 };
 
 const SmPlanTrans = struct {
@@ -13726,6 +13756,10 @@ const SmPlan = struct {
     smi: i64,
     inputNames: [][]const u8,
     inputTypes: []u64,
+    // StateMachineNumber's configured value (prop140) per input index —
+    // SMINumber's initial m_Value; number conditions compare against it
+    // until a scheduled input event overrides. 0 for non-number inputs.
+    inputNumDefs: []f64,
     stateAnimId: []i64,
     stateIsAnim: []bool,
     entryIdxs: []SmPlanEntry,
