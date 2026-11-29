@@ -5487,11 +5487,13 @@ fn propColorAnimAmbient(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u
 
 // ---- Lane B: regular keyed properties through the write store ----
 // Draw reads resolve through the store (design-advance-pass-v2 §5.2/§7);
-// the ambient evaluators above remain only as the off-path / row-scope /
-// static-probe fallback. Row scope (the g_rowVmid/g_rowInstOrd/g_rowIdx
-// family) is a separate instance-semantics gap — rows re-evaluate per-row
-// on their own clocks, which the (path,obj,key) address cannot express —
-// so every store read AND write is gated on g_rowIdx < 0.
+// the ambient evaluators above remain only as the off-path / static-probe
+// fallback. Row scope is no longer gated out: rows materialize as real
+// instances (ItemKey paths, slice a), so a row-scope read resolves
+// (rowPath, obj, key) like any other instance. Row WRITE passes still
+// wait on the row-clock slice — rows emit at frame=-1, so
+// writeActiveKeyedProps' frame<0 early-out stands and row store reads
+// currently miss to ambient exactly as before.
 
 // RivObj pointer -> object index (same idiom the file uses inline).
 fn rivObjIdx(r: *const Riv, o: *const RivObj) usize {
@@ -5554,7 +5556,7 @@ fn defSlotObjFor(r: *const Riv) *std.AutoHashMap(DefSlotKey, i64) {
 // frame / the instance's aux.tick); frame<0 (static probe / row expansion)
 // writes nothing — those paths evaluate ambient exactly as before.
 fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) void {
-    if (frame < 0 or g_rowIdx >= 0) return;
+    if (frame < 0) return;
     if (std.posix.getenv("RIVE_TRACE_KFBLEND") != null and g_blendT > 0 and g_blendT < 1) {
         std.debug.print("KFBLEND-SCOPE def={d} path={d} frame={d} blendT={d:.3} from={d} static={}\n", .{ defIdx, pathId, frame, g_blendT, g_blendFrom, g_blendStaticFrom });
     }
@@ -5637,30 +5639,26 @@ fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) 
 // Store-aware scalar draw read: the apply pass already resolved this
 // (instance, prop) on the owning instance's clock — read it. Scrub
 // overrides keep top precedence (they are the WW_JOY writes' read-side
-// twin); row scope and store misses evaluate ambient.
+// twin); store misses evaluate ambient.
 fn keyframedValue(r: *const Riv, o: *const RivObj, propKey: u16, frame: i64) f32 {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == o.slot and ov.key == propKey) return ov.val;
     }
-    if (g_rowIdx < 0) {
-        const oi = rivObjIdx(r, o);
-        if (writeStoreLookupP(keyedPropPathId(r, oi), @intCast(oi), propKey, WP_SCALAR)) |sv| return sv;
-    }
+    const oi = rivObjIdx(r, o);
+    if (writeStoreLookupP(keyedPropPathId(r, oi), @intCast(oi), propKey, WP_SCALAR)) |sv| return sv;
     return keyframedValueAmbient(r, o.slot, propKey, frame);
 }
 
 // Store-aware color draw read (WP_COLOR plane; packed u32 in uval).
 fn propColorAnim(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
-    if (g_rowIdx < 0) {
-        const oi = rivObjIdx(r, v);
-        if (writeStoreLookupUP(keyedPropPathId(r, oi), @intCast(oi), key, WP_COLOR)) |sc| return @as(u32, @intCast(sc));
-    }
+    const oi = rivObjIdx(r, v);
+    if (writeStoreLookupUP(keyedPropPathId(r, oi), @intCast(oi), key, WP_COLOR)) |sc| return @as(u32, @intCast(sc));
     return propColorAnimAmbient(r, v, key, frame);
 }
 
 // Store-aware id draw read (WP_ID plane; i64 bit-pattern in uval).
 fn keyframedIdValue(r: *const Riv, o: *const RivObj, propKey: u16, frame: i64, fallback: i64) i64 {
-    if (frame >= 0 and g_rowIdx < 0) {
+    if (frame >= 0) {
         const oi = rivObjIdx(r, o);
         if (writeStoreLookupUP(keyedPropPathId(r, oi), @intCast(oi), propKey, WP_ID)) |si| return @as(i64, @bitCast(si));
     }
