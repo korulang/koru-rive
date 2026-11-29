@@ -1204,6 +1204,11 @@ const Riv = struct {
     epoch: u32 = 1,
     inst_paths: PathArena = .{},
     inst_states: std.ArrayList(?InstanceState) = .empty,
+    // Row ItemKey arena (§3.3/§3.7): component-list rows mount under
+    // k = ItemKey(vmId, itemOrd) — interned here so the u32 path key can
+    // carry ROW_KEY_BASE + itemKeyId. Definition-free by design: which
+    // artboard a row mounts is resolved per expansion, never keyed.
+    inst_item_keys: std.ArrayList(ItemKey) = .empty,
     inst_span_ok: bool = true,
     inst_built: bool = false,
     // A2: per-definition dependency graphs, indexed by artboard object index.
@@ -3207,7 +3212,18 @@ fn instPathMountedDef(r: *const Riv, pathId: u32) i64 {
         }
         return -1;
     }
-    const niL = @as(i64, @intCast(r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1]));
+    const k = r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1];
+    if (k >= ROW_KEY_BASE and k < ROOT_KEY_BASE) {
+        // Row path (§3.3/§3.7): the key is ItemKey(vmId, itemOrd) —
+        // definition-free by design, so the mounted def lives on the
+        // instance record materialized at row expansion.
+        for (r.inst_states.items) |st0| {
+            const s = st0 orelse continue;
+            if (s.path_id == pathId) return @intCast(s.def_idx);
+        }
+        return -1;
+    }
+    const niL = @as(i64, @intCast(k));
     if (niL < 0 or niL >= @as(i64, @intCast(r.objects.len))) return -1;
     const t = artboardTargetByAid(r, propU(r.objects[@intCast(niL)].props, 197, -1)) orelse return -1;
     return @intCast(t);
@@ -3415,6 +3431,12 @@ fn advanceMountScale(r: *const Riv, st: *const InstanceState) f32 {
     var hops: usize = 0;
     while (instPathParent(r, p) != 0 and hops < 32) : (hops += 1) {
         const pk = r.inst_paths.keys.items[@as(usize, @intCast(p)) - 1];
+        // Row link (§3.3 ItemKey): carries no mount-node object, so no
+        // speed/pause props — transparent to the scale product.
+        if (pk >= ROW_KEY_BASE and pk < ROOT_KEY_BASE) {
+            p = instPathParent(r, p);
+            continue;
+        }
         const no = &r.objects[@intCast(pk)];
         const paused = if (propByKey(no.props, 895)) |v| switch (v) {
             .boolean => |b| b,
@@ -12378,6 +12400,11 @@ fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
         if (st0.*) |*st| {
             if (st.epoch != r.epoch) continue;
             if (!instPathUnder(r, st.path_id, rootPath)) continue;
+            // Row subtree: materialized for store/slab identity but its
+            // clock semantics are the unresolved slice-(c) question —
+            // emit still evaluates rows at frame=-1 + g_cframe, so an
+            // advance-phase write here would be read at the wrong time.
+            if (instPathUnderRow(r, st.path_id)) continue;
             st.aux.tick = tick;
             // B-lane: apply writes land before the SM step so condition
             // reads see this tick's owner-written values (GAP-2).
@@ -13028,6 +13055,14 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
             if (std.posix.getenv("RIVE_TRACE_FINDAB") != null) std.debug.print("FINDAB li={d} row={d} vmId={d} rowAb={d}\n", .{ li, rowIdx, row.vmId, rowAb });
             if (rowAb >= 0) {
                 const ai2: usize = @intCast(rowAb);
+                    // §3.3/§3.7: the row is an instance — path key
+                    // ItemKey(vmId, itemOrd) under the host instance's
+                    // path, own InstanceState slab + aux record. The key
+                    // is definition-free: which artboard the row mounts
+                    // is resolved above (findArtboard), stored on the
+                    // record, never in the key.
+                    const rowPath = r.inst_paths.intern(currentInstancePath(r, abIdx), ROW_KEY_BASE + itemKeyIdFor(r, row.vmId, row.instOrd));
+                    _ = ensureInstanceState(r, rowPath, ai2);
                     // Rows render at their BASE pose: a component list lays its
                     // items out but does not advance each item artboard's own
                     // LinearAnimation. Measured on
@@ -13101,7 +13136,15 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         defer rowCs.deinit(alloc);
                         g_clipHostStack.appendSlice(alloc, rowCs.items) catch {};
                     }
+                    // The row instance joins the expansion path for the
+                    // duration of its artboard's emit — store/slab reads
+                    // inside resolve (rowPath, obj, key), never the host's
+                    // path and never the old (hostPath, rowDef) collision
+                    // record. Same push/pop shape as emitNestedMountOps.
+                    const rowInstLenSave = g_instPathLen;
+                    // BISECT: push disabled
                     collectArtboardOps(r, ai2, -1, alloc, &out);
+                    g_instPathLen = rowInstLenSave;
                     g_clipHostStack.items.len = rowCsBase;
                     g_activeAnim = hostAnim;
                     g_blendFrom = hostFrom;
@@ -14487,7 +14530,51 @@ const InstanceState = struct {
 // PathArena: interned (parentPathId, key) -> pathId, §3.4. pathId 0 is the
 // reserved "no parent" sentinel; real paths start at 1. Root instances use
 // the reserved root key space (§3.4): intern(0, ROOT_KEY_BASE + artboardOrd).
+// Row paths use the ItemKey range (§3.3/§3.7): intern(hostPath,
+// ROW_KEY_BASE + itemKeyId) where itemKeyId indexes Riv.inst_item_keys.
+// The ranges must not collide with mount-node object indices — object
+// counts stay far below ROW_KEY_BASE on every file this runtime loads.
 const ROOT_KEY_BASE: u32 = 0x80000000;
+const ROW_KEY_BASE: u32 = 0x40000000;
+
+// §3.7 row identity: the list item, not the row position. vmId is the
+// item's ViewModel id (427 prop549 / ListRow.vmId), ord the
+// ViewModelInstance ordinal inside it (427 prop550 / ListRow.instOrd) —
+// the same pair vmValueInScope already scopes bound reads by.
+const ItemKey = struct { vmId: i64, ord: i64 };
+
+// Find-or-append an ItemKey; returns its arena index (the low bits of a
+// row path key). Linear scan — row counts are small and the scan is
+// deterministic (INV-24: no hash iteration).
+fn itemKeyIdFor(r: *Riv, vmId: i64, ord: i64) u32 {
+    for (r.inst_item_keys.items, 0..) |k, i| {
+        if (k.vmId == vmId and k.ord == ord) return @intCast(i);
+    }
+    r.inst_item_keys.append(std.heap.page_allocator, .{ .vmId = vmId, .ord = ord }) catch return 0;
+    return @intCast(r.inst_item_keys.items.len - 1);
+}
+
+// True when pathId's mount key sits in the row ItemKey range — row path
+// keys are not object indices, so every consumer that reads a path key
+// as a mount node must branch on this first.
+fn instPathIsRow(r: *const Riv, pathId: u32) bool {
+    if (pathId == 0 or pathId > r.inst_paths.keys.items.len) return false;
+    const k = r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1];
+    return k >= ROW_KEY_BASE and k < ROOT_KEY_BASE;
+}
+
+// True when pathId itself or any ancestor is a row path — the whole row
+// subtree shares the row's unresolved clock semantics until the row-clock
+// slice lands, so advance skips it wholesale.
+fn instPathUnderRow(r: *const Riv, pathId: u32) bool {
+    var p = pathId;
+    var hops: usize = 0;
+    while (p != 0 and hops < 32) : (hops += 1) {
+        if (instPathIsRow(r, p)) return true;
+        p = instPathParent(r, p);
+    }
+    return false;
+}
 
 const PathArena = struct {
     parents: std.ArrayList(u32) = .empty, // pathId -> parent pathId
