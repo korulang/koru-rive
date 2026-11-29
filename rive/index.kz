@@ -2253,16 +2253,23 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         else => 575,
                     };
                     if (frame >= 0 and hasKeyframedScoped(r, vo.slot, vk, owningArtboard(r, j), frame)) {
-                        // Write-once: if the owner scope already resolved this
-                        // VM value on its own clock, read the store — never
-                        // re-evaluate the track on the nested consumer tick.
+                        // B3: consumers read the propagated write — never
+                        // re-evaluate the track on the consumer's clock
+                        // (design-advance-pass-v2 §9 B3). A miss means the
+                        // owner scope never wrote this value on this
+                        // expansion (off-path owner, or an advance-phase
+                        // condition read before the owner pass ran); the
+                        // authored scalar below is the honest value — a
+                        // second evaluation is the 22.667-vs-20 bug class.
                         // B1: keyed by the object's (instancePath, defIdx,
                         // propKey) address, not the colliding (slot,key)
                         // namespace.
-                        if (writeStoreLookup(vmValuePathId(r, j), @intCast(j), vk)) |sv| return sv;
-                        // owner already verified against the value's own
-                        // artboard SM — eval ignores ambient g_activeAnim
-                        return keyframedValueT(r, vo.slot, vk, @as(f32, @floatFromInt(frame)), true, true);
+                        const vpid = vmValuePathId(r, j);
+                        if (writeStoreLookup(vpid, @intCast(j), vk)) |sv| {
+                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  bsp obj={d} key={d} path={d} frame={d} val={d:.4} abStack={d} nt={d:.2}\n", .{ j, vk, vpid, frame, sv, g_abStackLen, g_nestedTicks });
+                            return sv;
+                        }
+                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS bsp obj={d} key={d} path={d} frame={d} abStack={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid, frame, g_abStackLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
                     return switch (scalar) {
@@ -2380,12 +2387,19 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         else => 575,
                     };
                     if (frame >= 0 and hasKeyframedScoped(r, vo.slot, vk, owningArtboard(r, j), frame)) {
-                        // B1: the owner apply-pass already wrote this value
-                        // into the object-keyed store; read it rather than
-                        // re-timing the track on the consumer's clock.
-                        const kv = if (writeStoreLookup(vmValuePathId(r, j), @intCast(j), vk)) |sv| sv else keyframedValueT(r, vo.slot, vk, @as(f32, @floatFromInt(frame)), true, true);
-                        if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
-                        return .{ .num = @floatCast(kv) };
+                        // B1+B3: the owner apply-pass wrote this value into
+                        // the object-keyed store; read it — a consumer
+                        // never re-evaluates the track on its own clock
+                        // (the 22.667-vs-20 second-write class). A miss
+                        // falls through to the authored scalar: the owner
+                        // never propagated a value for this address.
+                        const vpid2 = vmValuePathId(r, j);
+                        if (writeStoreLookup(vpid2, @intCast(j), vk)) |kv| {
+                            if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} abStack={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_abStackLen, g_nestedTicks });
+                            if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
+                            return .{ .num = @floatCast(kv) };
+                        }
+                        if (std.posix.getenv("RIVE_TRACE_VMSTORE") != null) std.debug.print("vmstore MISS cond obj={d} key={d} path={d} frame={d} abStack={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid2, frame, g_abStackLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
                     if (std.posix.getenv("RIVE_TRACE_COND") != null) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, scalar });
@@ -3091,13 +3105,8 @@ var g_abStackLen: usize = 0;
 // slab that this mount expansion is already evaluating.
 var g_instPathStack: [24]u32 = undefined;
 var g_instPathLen: usize = 0;
-// Per-depth scope tick, index-aligned with g_abStack: the animation
-// timebase in effect for that artboard's scope (-1 = root -> use frame).
-// VM-bound keyframe tracks are owned by an ANCESTOR artboard's animation;
-// design-vm-timebase: consumers inherit the written value, never re-time
-// it on the nested clock — so boundStaticProp resolves the owner artboard's
-// tick here instead of g_nestedTicks.
-var g_scopeTicks: [24]f32 = undefined;
+// B3: g_scopeTicks is gone with scopeTickForAb — VM consumers read the
+// write store and never re-time a track on a foreign scope clock.
 // Write-once VM-value store (advance-pass B1, design-advance-pass-v2
 // §3.1/§3.8): during an owner scope's apply pass, keyframed
 // ViewModel-instance values resolve once on that scope's clock and write
@@ -3164,7 +3173,9 @@ fn writeActiveVmValues(r: *const Riv, frame: i64) void {
         // m_time 0, so elapsed = frame - 1. (rung4: frame=1 gave teff=1 ->
         // 22.667; frame-1 -> teff=0 -> golden's 20.)
         const val = keyframedValue(r, vo.slot, vk, frame - 1);
-        writeStoreWrite(vmValuePathId(r, j), @intCast(j), vk, val);
+        const wpid = vmValuePathId(r, j);
+        if (std.posix.getenv("RIVE_TRACE_VMSTORE_WRITE") != null) std.debug.print("vmstore WRITE obj={d} key={d} path={d} frame={d} val={d:.4} scopeAb={d} slot={d}\n", .{ j, vk, wpid, frame, val, g_kfScopeAb, vo.slot });
+        writeStoreWrite(wpid, @intCast(j), vk, val);
     }
 }
 
@@ -4570,22 +4581,7 @@ fn animFps(r: *const Riv, animIdx: i64) f32 {
     return 60;
 }
 
-// The animation timebase of the artboard scope that owns a VM-bound track.
-// g_scopeTicks is index-aligned with g_abStack (the expansion path); a
-// scope tick of -1 means root -> evaluate on the outer frame (tIn). An
-// owner artboard not on the current path falls back to tIn (its value was
-// written in an already-passed scope or is static here).
-fn scopeTickForAb(abIdx: i64, tIn: f32) f32 {
-    for (g_abStack[0..g_abStackLen], 0..) |sa, i| {
-        if (@as(i64, @intCast(sa)) == abIdx) {
-            const tk = g_scopeTicks[i];
-            return if (tk < 0) tIn else tk;
-        }
-    }
-    return tIn;
-}
-
-fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool, ownerScope: bool) f32 {
+fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOwner: bool) f32 {
     const t = if (g_nestedTicks >= 0) g_nestedTicks else tIn;
     var kf = std.ArrayList(struct { f: f32, v: f32, own: i64, itp: i64, iid: i64 }).empty;
     defer kf.deinit(std.heap.page_allocator);
@@ -4655,17 +4651,10 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             if (a == eo and ai < g_activeAnimTicks.items.len) { teff = g_activeAnimTicks.items[ai]; break; }
         };
     }
-    // VM-bound values (boundStaticProp / SM-condition reads): the track is
-    // owned by an ANCESTOR artboard's animation and was already evaluated on
-    // that scope's clock. Re-timing it on the consumer's nested tick is the
-    // rung4 bug — resolve the owner artboard's scope tick instead.
-    if (ownerScope and kf.items.len > 0) {
-        const ownAnim = kf.items[0].own;
-        if (ownAnim >= 0) {
-            const ownAb = animArtboard(r, @intCast(ownAnim));
-            teff = scopeTickForAb(ownAb, tIn);
-        }
-    }
+    // B3 (design-advance-pass-v2 §9): the ownerScope re-timing block is
+    // gone — VM consumers read the write store, never re-evaluate a track
+    // on a foreign clock. Every remaining caller evaluates on the ambient
+    // scope clock (g_nestedTicks else tIn) with owner filtering as before.
     if (std.posix.getenv("RIVE_TRACE_KF") != null and ((objSlot == 63 and propKey == 14) or objSlot == 2 or objSlot == 1876 or objSlot == 1919 or objSlot == 1962 or objSlot == 2005 or objSlot == 657 or objSlot == 53)) {
         std.debug.print("kf slot={d} key={d} t={d:.2} teff={d:.2} n={d} activeAnim={d} winOwn={d} anims=[", .{ objSlot, propKey, t, teff, kf.items.len, g_activeAnim, winOwnKF });
         for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
@@ -4852,11 +4841,11 @@ fn keyframedValue(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) f32 {
     for (g_scrubOverrides.items) |ov| {
         if (ov.slot == objSlot and ov.key == propKey) return ov.val;
     }
-    return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, @as(f32, @floatFromInt(frame)), false, false));
+    return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, @as(f32, @floatFromInt(frame)), false));
 }
 
 fn keyframedValueF(r: *const Riv, objSlot: i64, propKey: u16, t: f32) f32 {
-    return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, t, false, false));
+    return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, t, false));
 }
 
 fn keyframedColor(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
@@ -9642,7 +9631,7 @@ fn scrubAnimAxis(r: *const Riv, animIdx: i64, axis: f32) void {
             if (propByKey(mo.props, 53)) |v| {
                 const key: i64 = switch (v) { .uint => |u| @intCast(u), else => -1 };
                 if (pendSlot >= 0 and key >= 0 and animOwnerOf(r, mi) == animIdx) {
-                    const val = keyframedValueT(r, pendSlot, @as(u16, @intCast(key)), scrubT, true, false);
+                    const val = keyframedValueT(r, pendSlot, @as(u16, @intCast(key)), scrubT, true);
                     g_scrubOverrides.append(std.heap.page_allocator, .{ .slot = pendSlot, .key = @as(u16, @intCast(key)), .val = val }) catch {};
                     if (std.posix.getenv("RIVE_TRACE_SCRUB") != null) std.debug.print("scrub anim={d} slot={d} key={d} t={d:.2} val={d:.3}\n", .{ animIdx, pendSlot, key, scrubTAnim, val });
                 }
@@ -10607,7 +10596,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
             g_clipHostStack.appendSlice(alloc, hostCs.items) catch {};
         }
         g_abDepth += 1;
-        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_scopeTicks[g_abStackLen] = g_nestedTicks; g_abStackLen += 1; }
+        if (g_abStackLen < g_abStack.len) { g_abStack[g_abStackLen] = @as(usize, @intCast(target)); g_abStackLen += 1; }
         const census = std.posix.getenv("RIVE_MOUNT_CENSUS") != null;
         const outBase = out.items.len;
         // A3: exactly one scalar crosses the instance boundary — the mount
@@ -12261,7 +12250,6 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_instPathLen = 0;
     const rootPath = if (frame >= 0) drvRoot else r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
-    g_scopeTicks[0] = -1; // root scope -> owner tracks eval on the outer frame
     g_writeStore.clearRetainingCapacity(); // write-once values re-resolve per render
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
