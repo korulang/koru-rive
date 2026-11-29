@@ -3263,6 +3263,46 @@ fn writeStoreWrite(path: u32, obj: u32, key: u16, val: f32) void {
     writeStoreWriteEx(path, obj, key, WK_NUMBER, val, 0, 1.0, WW_ANIM);
 }
 
+// Reset one address to its base (pre-write) value so the current tick's
+// mixed writes compose fresh. writeStoreWriteEx seeds a NEW entry with
+// the written value itself — correct at mix 1, wrong for mode-B/C
+// accumulation where the first write must compose against the object's
+// current value (BlendAccumulator: "the first write since the last flush
+// seeds from the reset value if the state has one, else the object's
+// current value"). worder keeps the first-write position (INV-21);
+// writer=0 marks the seed so the next real write is not a cross-class
+// contest. No-op semantics when absent: creates the seeded entry.
+fn writeStoreReseed(path: u32, obj: u32, key: u16, base: f32) void {
+    const i = writeStoreFind(path, obj, key) orelse {
+        g_writeSeq +%= 1;
+        g_writeStore.append(std.heap.page_allocator, .{
+            .path = path, .obj = obj, .key = key, .kind = WK_NUMBER,
+            .fval = base, .uval = 0, .mix = 0.0, .writer = 0,
+            .wprev = 0, .worder = g_writeSeq, .accum = 0,
+        }) catch {};
+        return;
+    };
+    var e = &g_writeStore.items[i];
+    e.fval = base;
+    e.uval = 0;
+    e.kind = WK_NUMBER;
+    e.mix = 0.0;
+    e.writer = 0;
+    e.wprev = 0;
+}
+
+// f32 view of a VM scalar for store seeding (num/boolean/enumv carry a
+// numeric payload; string/color/symbol have none — seed 0, the discrete
+// write that follows replaces anyway).
+fn vmScalarSeedF32(s: VmScalar) f32 {
+    return switch (s) {
+        .num => |x| @as(f32, @floatCast(x)),
+        .boolean => |b| if (b) @as(f32, 1.0) else @as(f32, 0.0),
+        .enumv => |v| @as(f32, @floatFromInt(v)),
+        else => @as(f32, 0.0),
+    };
+}
+
 // Evaluate every keyframed VM-instance value owned by the CURRENT scope's
 // active animations and write the resolved scalar — the owner apply-pass
 // write. Runs while g_activeAnims/g_activeAnimTicks still describe this
@@ -3289,6 +3329,230 @@ fn writeActiveVmValues(r: *const Riv, frame: i64) void {
             writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, val, 0, 1.0, WW_ANIM);
         }
     }
+}
+
+// ---- advance-pass B-lane: per-instance apply write pass (v2 §5.2
+// advanceApply + §7 arbitration, GAP-1/GAP-2 closure) ----
+// Runs inside advanceInstanceTree after the instance's tick is set and
+// BEFORE smAdvanceInstance evaluates its conditions: resolves the
+// instance's animation set at this tick (the same SmRt records emit reads
+// via smResolveEmit) and writes the VM-instance values its animations
+// produce into the object-keyed store, addressed by the instance's own
+// §3.1 path. SM-condition reads during advance then see owner-written
+// values instead of missing an emit-scoped store (the B3 caveat); emit's
+// writeActiveVmValues re-resolves the same addresses under the fuller
+// mount context, so draw output is unchanged. Mid-transition the write
+// decomposes into the real writers — from-state at its mix, to-state at
+// its mix over a base seed — the mode-B/C collection shape, instead of a
+// pre-composed lerp (GAP-1). The store itself is cleared once per
+// collectOps, before advance, so these writes persist through emit.
+
+// Mount-chain speed product for instance st (§5.2 nested clocks): each
+// ancestor mount node's prop907 speed compounds; a prop895-paused mount
+// freezes the whole subtree (scale 0). Root instances return 1.
+fn advanceMountScale(r: *const Riv, st: *const InstanceState) f32 {
+    var scale: f32 = 1;
+    var p = st.path_id;
+    var hops: usize = 0;
+    while (instPathParent(r, p) != 0 and hops < 32) : (hops += 1) {
+        const pk = r.inst_paths.keys.items[@as(usize, @intCast(p)) - 1];
+        const no = &r.objects[@intCast(pk)];
+        const paused = if (propByKey(no.props, 895)) |v| switch (v) {
+            .boolean => |b| b,
+            .dbl => |x| x != 0,
+            else => false,
+        } else false;
+        if (paused) return 0;
+        var spd = propF(no.props, 907, 1);
+        if (spd < 0) spd = 1;
+        scale *= spd;
+        p = instPathParent(r, p);
+    }
+    return scale;
+}
+
+// Evaluate one keyframed VM value under an ISOLATED single-animation
+// context — the from-state's contribution during a transition blend
+// (propColorAnim's g_blendFrom trick, extended to the multi-layer owner
+// filter: g_activeAnims is pinned to the from-animation so kfOwnerOk
+// admits only its tracks). Shared clock (empty g_activeAnimTicks).
+fn advanceEvalIsolated(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, animIdx: i64) f32 {
+    const saveAnim = g_activeAnim;
+    var saveAnims = std.ArrayList(i64).empty;
+    saveAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+    defer saveAnims.deinit(std.heap.page_allocator);
+    var saveTicks = std.ArrayList(f32).empty;
+    saveTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
+    defer saveTicks.deinit(std.heap.page_allocator);
+    g_activeAnim = animIdx;
+    g_activeAnims.clearRetainingCapacity();
+    g_activeAnims.append(std.heap.page_allocator, animIdx) catch {};
+    g_activeAnimTicks.clearRetainingCapacity();
+    const v = keyframedValueT(r, objSlot, propKey, tIn, false);
+    g_activeAnim = saveAnim;
+    g_activeAnims.clearRetainingCapacity();
+    g_activeAnims.appendSlice(std.heap.page_allocator, saveAnims.items) catch {};
+    g_activeAnimTicks.clearRetainingCapacity();
+    g_activeAnimTicks.appendSlice(std.heap.page_allocator, saveTicks.items) catch {};
+    return v;
+}
+
+// The instance's apply write pass + SM step, run under the instance's own
+// resolved animation context. Writes st's keyframed VM values (owner ==
+// st.def_idx -> st.path_id; ownerless file-level values -> path 0, the
+// §3.8 binding scope) then advances the SM so its condition reads see
+// this tick's writes. All borrowed emit-scope globals are saved and
+// restored — advance never leaks one instance's context into the next.
+fn advanceApplyInstance(r: *Riv, st: *InstanceState, rootPath: u32) void {
+    const tick = st.aux.tick;
+    smEnsureRt(r, st);
+    const saveAnim = g_activeAnim;
+    const saveFrom = g_blendFrom;
+    const saveT = g_blendT;
+    const saveStatic = g_blendStaticFrom;
+    const saveScope = g_kfScopeAb;
+    const saveNT = g_nestedTicks;
+    const saveScale = g_timeScale;
+    var saveAnims = std.ArrayList(i64).empty;
+    saveAnims.appendSlice(std.heap.page_allocator, g_activeAnims.items) catch {};
+    defer saveAnims.deinit(std.heap.page_allocator);
+    var saveTicks = std.ArrayList(f32).empty;
+    saveTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
+    defer saveTicks.deinit(std.heap.page_allocator);
+    var saveSmList = std.ArrayList(i64).empty;
+    saveSmList.appendSlice(std.heap.page_allocator, g_smAnimList.items) catch {};
+    defer saveSmList.deinit(std.heap.page_allocator);
+    defer {
+        g_activeAnim = saveAnim;
+        g_blendFrom = saveFrom;
+        g_blendT = saveT;
+        g_blendStaticFrom = saveStatic;
+        g_kfScopeAb = saveScope;
+        g_nestedTicks = saveNT;
+        g_timeScale = saveScale;
+        g_activeAnims.clearRetainingCapacity();
+        g_activeAnims.appendSlice(std.heap.page_allocator, saveAnims.items) catch {};
+        g_activeAnimTicks.clearRetainingCapacity();
+        g_activeAnimTicks.appendSlice(std.heap.page_allocator, saveTicks.items) catch {};
+        g_smAnimList.clearRetainingCapacity();
+        g_smAnimList.appendSlice(std.heap.page_allocator, saveSmList.items) catch {};
+    }
+    g_kfScopeAb = @intCast(st.def_idx);
+    const isRoot = st.path_id == rootPath;
+    if (isRoot) {
+        // Root instance: canonical tick, no mount timebase — emit evaluates
+        // VM values at instTick-1 (the frame-1 keyframe convention).
+        g_activeAnim = smEmitFromRt(r, st, st.def_idx, -1);
+        syncActiveAnims();
+        g_nestedTicks = -1;
+        g_timeScale = 1;
+    } else {
+        // Nested instance: replicate emitNestedMountOps' clock resolution —
+        // the path key IS the mount node; its NestedAnimation child (95-98)
+        // selects the animation set and per-layer timebase.
+        const ni = @as(i64, @intCast(r.inst_paths.keys.items[@as(usize, @intCast(st.path_id)) - 1]));
+        const scale = advanceMountScale(r, st);
+        g_timeScale = scale;
+        var nKind: u64 = 0;
+        var nIdx: i64 = -1;
+        for (r.objects, 0..) |ch, ci| {
+            if (ch.parent_obj != ni) continue;
+            if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
+                nKind = ch.type_key;
+                nIdx = @intCast(ci);
+                break;
+            }
+        }
+        g_activeAnim = smEmitFromRt(r, st, st.def_idx, -1);
+        syncActiveAnims();
+        if (nIdx >= 0 and nKind == 95) {
+            // NestedStateMachine: per-layer nested timebases — keep only
+            // layers whose winning animation has a live nested clock, and
+            // record each kept layer's local ticks (emit lines ~10622-10643).
+            var keptAnims = std.ArrayList(i64).empty;
+            var keptTicks = std.ArrayList(f32).empty;
+            defer keptAnims.deinit(std.heap.page_allocator);
+            defer keptTicks.deinit(std.heap.page_allocator);
+            for (g_smAnimList.items) |wa| {
+                const nt2 = nestedAnimTicks(r, nIdx, wa, tick, scale);
+                if (nt2 >= 0) {
+                    keptAnims.append(std.heap.page_allocator, wa) catch {};
+                    keptTicks.append(std.heap.page_allocator, nt2) catch {};
+                }
+            }
+            g_activeAnims.clearRetainingCapacity();
+            g_activeAnims.appendSlice(std.heap.page_allocator, keptAnims.items) catch {};
+            g_activeAnimTicks.clearRetainingCapacity();
+            g_activeAnimTicks.appendSlice(std.heap.page_allocator, keptTicks.items) catch {};
+            g_activeAnim = if (keptAnims.items.len > 0) keptAnims.items[keptAnims.items.len - 1] else -1;
+            g_nestedTicks = @as(f32, @floatFromInt(tick)) * scale;
+        } else if (nIdx >= 0) {
+            // NestedSimple/Linear/RemapAnimation (96/97/98): single
+            // animation at its nested clock; the SM list stays empty
+            // (smEnsureRt selects no SM for these mounts).
+            const aidx = artboardAnimAt(r, st.def_idx, propU(r.objects[@intCast(nIdx)].props, 198, -1));
+            const nt = nestedAnimTicks(r, nIdx, aidx, tick, scale);
+            g_activeAnim = if (nt >= 0) aidx else -1;
+            g_activeAnims.clearRetainingCapacity();
+            g_activeAnimTicks.clearRetainingCapacity();
+            g_nestedTicks = nt;
+        } else {
+            // Plain nested artboard (no NestedAnimation child): its own SM
+            // still advances (artboardSmAt(def,0) via smEnsureRt); the
+            // canonical tick-1 convention applies like the root.
+            g_nestedTicks = -1;
+        }
+    }
+    // Owner apply-pass write for THIS instance: every keyframed VM value
+    // whose owning artboard is st.def_idx addresses (st.path_id, obj, key);
+    // ownerless (file-level) values address path 0 — §3.8's binding scope.
+    // Other defs' values are written by their own instance's pass.
+    const tIn = @as(f32, @floatFromInt(tick - 1));
+    for (r.objects, 0..) |*vo, j| {
+        if (!isVmInstanceValueType(vo.type_key)) continue;
+        const vk = vmValueKey(vo.type_key) orelse continue;
+        if (!hasKeyframed(r, vo.slot, vk)) continue;
+        const owner = owningArtboardOpt(r, j);
+        const wpid: u32 = if (owner) |o| blk: {
+            if (o != st.def_idx) continue;
+            break :blk st.path_id;
+        } else 0;
+        const isDiscrete = vo.type_key == 449 or vo.type_key == 432;
+        const base = if (vmScalarOf(vo)) |s| vmScalarSeedF32(s) else @as(f32, 0.0);
+        writeStoreReseed(wpid, @intCast(j), vk, base);
+        const blending = g_blendT > 0 and g_blendT < 1;
+        if (!blending) {
+            const val = keyframedValue(r, vo.slot, vk, tick - 1);
+            if (isDiscrete) {
+                writeStoreWriteEx(wpid, @intCast(j), vk, WK_DISCRETE, val, @as(u32, @intCast(@max(0, @min(@as(i64, 0xFFFFFFFF), @as(i64, @intFromFloat(val)))))), 1.0, WW_ANIM);
+            } else {
+                writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, val, 0, 1.0, WW_ANIM);
+            }
+            continue;
+        }
+        // §7 mode-B/C collection: the transition's real writers, not a
+        // pre-composed lerp. Discrete kinds replace last-write-wins — the
+        // to-state applies last, so only its write is needed. Numeric:
+        // from-state at mix (1-blendT), to-state at mix blendT, over the
+        // base seed — ref's sequential stateFrom->apply(fromMix) then
+        // currentState->apply(mix) through mixKeyedDouble.
+        const toVal = keyframedValueT(r, vo.slot, vk, tIn, false);
+        if (isDiscrete) {
+            writeStoreWriteEx(wpid, @intCast(j), vk, WK_DISCRETE, toVal, @as(u32, @intCast(@max(0, @min(@as(i64, 0xFFFFFFFF), @as(i64, @intFromFloat(toVal)))))), 1.0, WW_ANIM);
+        } else {
+            if (g_blendFrom >= 0) {
+                const fromVal = advanceEvalIsolated(r, vo.slot, vk, tIn, g_blendFrom);
+                writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, fromVal, 0, 1.0 - g_blendT, WW_ANIM);
+            }
+            // g_blendFrom == -2 (EntryState/AnyState origin): the seed IS
+            // the from-value — AnimationReset's base pose — so only the
+            // to-write at blendT is needed (mixKeyedDouble(base, to, t)).
+            writeStoreWriteEx(wpid, @intCast(j), vk, WK_NUMBER, toVal, 0, g_blendT, WW_ANIM);
+        }
+    }
+    // SM step LAST: its condition reads (482 VM / 667 component) see this
+    // tick's writes under this instance's resolved animation context.
+    smAdvanceInstance(r, st);
 }
 
 // ---- IKConstraint(81) — inline dependency-order execution (advance-pass A5) ----
@@ -11826,7 +12090,9 @@ fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
             if (st.epoch != r.epoch) continue;
             if (!instPathUnder(r, st.path_id, rootPath)) continue;
             st.aux.tick = tick;
-            smAdvanceInstance(r, st);
+            // B-lane: apply writes land before the SM step so condition
+            // reads see this tick's owner-written values (GAP-2).
+            advanceApplyInstance(r, st, rootPath);
         }
     }
 }
@@ -12357,6 +12623,14 @@ fn smResolveEmit(r: *const Riv, st: ?*const InstanceState, abIdx: usize, frame: 
 
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
     g_smCaller = 4;
+    // B-lane (v2 §5.1/§7): the write store is frame-persistent within the
+    // epoch, not emit-scoped — cleared ONCE here, before advance, so the
+    // per-instance apply writes of advanceInstanceTree survive to emit.
+    // Emit's writeActiveVmValues re-resolves the same addresses under the
+    // fuller mount context; arbitration sees advance-phase writers too.
+    g_writeStore.clearRetainingCapacity();
+    g_writeSeq = 0;
+    g_arbitrateCross = 0; // §7.3 diagnostics are per-frame
     // §4.3 driver: resolve the root instance for this artboard and make
     // the machine's canonical tick equal `frame` before emitting.
     // instTick is the instance clock the emit path reads; it equals
@@ -12387,9 +12661,6 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_instPathLen = 0;
     const rootPath = if (frame >= 0) drvRoot else r.inst_paths.intern(0, ROOT_KEY_BASE + artboardOrdinal(r, abIdx));
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
-    g_writeStore.clearRetainingCapacity(); // write-once values re-resolve per render
-    g_writeSeq = 0;
-    g_arbitrateCross = 0; // §7.3 diagnostics are per-frame
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
     collectArtboardOps(r, abIdx, instTick, alloc, &out);
