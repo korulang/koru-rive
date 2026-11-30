@@ -2180,6 +2180,38 @@ fn childrenOf(r: *const Riv, parent: i64) []const u32 {
     return g_children[p];
 }
 
+// Strict-ancestor set of every mount-type object (92/451/452/559), memoised
+// per file. emitLayoutPaintOps' empty-paint clip gate asks "is lci an
+// ancestor of a mount" — it rescanned all objects with a depth walk per
+// call, once per row per layout component.
+var g_mountAnc: []bool = &.{};
+var g_mountAncKey: usize = 0;
+
+fn mountAncestorOf(r: *const Riv, idx: usize) bool {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_mountAncKey != key or g_mountAnc.len != r.objects.len) {
+        const alloc = std.heap.page_allocator;
+        if (g_mountAnc.len > 0) alloc.free(g_mountAnc);
+        const set = alloc.alloc(bool, r.objects.len) catch return false;
+        @memset(set, false);
+        for (r.objects) |md| {
+            switch (md.type_key) { 92, 451, 452, 559 => {}, else => continue }
+            var anc = md.parent_obj;
+            var hops: usize = 0;
+            while (anc >= 0 and hops < 64) : (hops += 1) {
+                if (anc >= @as(i64, @intCast(r.objects.len))) break;
+                const ai: usize = @intCast(anc);
+                set[ai] = true;
+                anc = r.objects[ai].parent_obj;
+            }
+        }
+        g_mountAnc = set;
+        g_mountAncKey = key;
+    }
+    if (idx >= g_mountAnc.len) return false;
+    return g_mountAnc[idx];
+}
+
 fn bindListFor(r: *const Riv) []const BindEnt {
     const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
     if (g_bindListKey == key and g_bindList.len > 0) return g_bindList;
@@ -7803,8 +7835,104 @@ fn tag4(s: []const u8) u32 {
     return (@as(u32, s[0]) << 24) | (@as(u32, s[1]) << 16) | (@as(u32, s[2]) << 8) | s[3];
 }
 
-// cmap format-4: char code -> glyph index. Picks first fmt4 subtable.
+// ---- per-font sfnt metric/glyph caches -----------------------------------
+// Text emit re-parsed the same font tables per glyph per row — clfp's 16
+// rows ran cmap/hmtx/kern/gpos/glyf lookups ~16x each (~370us/frame of
+// tx=). Every wrapped function is pure in (font bytes, args) and font
+// bytes are immutable for the Riv's life, so results memoise safely.
+// Caches are never freed — bounded by distinct glyphs/pairs per font.
+const FontKey = struct { ptr: usize, len: usize };
+const GidKey = struct { f: FontKey, gid: u32 };
+const PairKey = struct { f: FontKey, l: u32, r: u32 };
+const CpKey = struct { f: FontKey, cp: u32 };
+const GlyfEnt = struct { pts: []const GlyfPt, ends: []const u32 };
+
+var g_cmapMap: std.AutoHashMap(CpKey, u32) = undefined;
+var g_hmtxMap: std.AutoHashMap(GidKey, f32) = undefined;
+var g_kernMap: std.AutoHashMap(PairKey, f32) = undefined;
+var g_gposMap: std.AutoHashMap(PairKey, f32) = undefined;
+var g_glyfMap: std.AutoHashMap(GidKey, GlyfEnt) = undefined;
+var g_fontMapsInit = false;
+
+fn fontCachesInit() void {
+    if (g_fontMapsInit) return;
+    g_fontMapsInit = true;
+    const a = std.heap.page_allocator;
+    g_cmapMap = std.AutoHashMap(CpKey, u32).init(a);
+    g_hmtxMap = std.AutoHashMap(GidKey, f32).init(a);
+    g_kernMap = std.AutoHashMap(PairKey, f32).init(a);
+    g_gposMap = std.AutoHashMap(PairKey, f32).init(a);
+    g_glyfMap = std.AutoHashMap(GidKey, GlyfEnt).init(a);
+}
+
+fn fontKeyOf(b: []const u8) FontKey {
+    return .{ .ptr = @intFromPtr(b.ptr), .len = b.len };
+}
+
 fn cmapGlyph(b: []const u8, cp: u32) u32 {
+    fontCachesInit();
+    const k = CpKey{ .f = fontKeyOf(b), .cp = cp };
+    if (g_cmapMap.get(k)) |v| return v;
+    const v = cmapGlyphRaw(b, cp);
+    g_cmapMap.put(k, v) catch {};
+    return v;
+}
+
+fn hmtxAdvance(b: []const u8, gid: u32) f32 {
+    fontCachesInit();
+    const k = GidKey{ .f = fontKeyOf(b), .gid = gid };
+    if (g_hmtxMap.get(k)) |v| return v;
+    const v = hmtxAdvanceRaw(b, gid);
+    g_hmtxMap.put(k, v) catch {};
+    return v;
+}
+
+fn kernAt(b: []const u8, left: u32, right: u32) f32 {
+    fontCachesInit();
+    const k = PairKey{ .f = fontKeyOf(b), .l = left, .r = right };
+    if (g_kernMap.get(k)) |v| return v;
+    const v = kernAtRaw(b, left, right);
+    g_kernMap.put(k, v) catch {};
+    return v;
+}
+
+fn gposPairAdvance(b: []const u8, left: u32, right: u32) f32 {
+    fontCachesInit();
+    const k = PairKey{ .f = fontKeyOf(b), .l = left, .r = right };
+    if (g_gposMap.get(k)) |v| return v;
+    const v = gposPairAdvanceRaw(b, left, right);
+    g_gposMap.put(k, v) catch {};
+    return v;
+}
+
+fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.Allocator) []GlyfPt {
+    fontCachesInit();
+    const k = GidKey{ .f = fontKeyOf(b), .gid = gid };
+    if (g_glyfMap.get(k)) |ent| {
+        // Fresh mutable copy — callers alloc.free() the result.
+        const cp = alloc.alloc(GlyfPt, ent.pts.len) catch return glyfGlyphRaw(b, gid, ends, alloc);
+        @memcpy(cp, ent.pts);
+        for (ent.ends) |e| ends.append(alloc, e) catch {};
+        return cp;
+    }
+    const endsStart = ends.items.len;
+    const pts = glyfGlyphRaw(b, gid, ends, alloc);
+    const ep = alloc.dupe(u32, ends.items[endsStart..]) catch &.{};
+    const pp = alloc.dupe(GlyfPt, pts) catch &.{};
+    if (ep.len == ends.items.len - endsStart and pp.len == pts.len) {
+        g_glyfMap.put(k, .{ .pts = pp, .ends = ep }) catch {
+            if (ep.len > 0) alloc.free(ep);
+            if (pp.len > 0) alloc.free(pp);
+        };
+    } else {
+        if (ep.len > 0) alloc.free(ep);
+        if (pp.len > 0) alloc.free(pp);
+    }
+    return pts;
+}
+
+// cmap format-4: char code -> glyph index. Picks first fmt4 subtable.
+fn cmapGlyphRaw(b: []const u8, cp: u32) u32 {
     const cm = sfntFind(b, tag4("cmap")) orelse return 0;
     const base = cm.off;
     if (base + 4 > b.len) return 0;
@@ -7852,7 +7980,7 @@ fn locaOff(b: []const u8, gid: u32, shortFmt: bool) u32 {
 // or quad control). Returns points in font units (y up).
 const GlyfPt = struct { x: i32, y: i32, on: bool };
 
-fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.Allocator) []GlyfPt {
+fn glyfGlyphRaw(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.Allocator) []GlyfPt {
     var out = std.ArrayList(GlyfPt).empty;
     const hd = sfntFind(b, tag4("head")) orelse return out.toOwnedSlice(alloc) catch out.items;
     const shortFmt = be16(b, hd.off + 50) == 0;
@@ -8097,7 +8225,7 @@ fn gposPairLookup(b: []const u8, lookList: usize, lookupIdx: u32, left: u32, rig
 var g_gposProbe = false;
 var g_gposPairs: u32 = 0;
 
-fn gposPairAdvance(b: []const u8, left: u32, right: u32) f32 {
+fn gposPairAdvanceRaw(b: []const u8, left: u32, right: u32) f32 {
     const gp = sfntFind(b, tag4("GPOS")) orelse return 0;
     const base: usize = @intCast(gp.off);
     if (base + 10 > b.len) return 0;
@@ -8143,7 +8271,7 @@ fn gposPairAdvance(b: []const u8, left: u32, right: u32) f32 {
     return 0;
 }
 
-fn kernAt(b: []const u8, left: u32, right: u32) f32 {
+fn kernAtRaw(b: []const u8, left: u32, right: u32) f32 {
     const kt = sfntFind(b, tag4("kern")) orelse {
         if (!g_kernProbe and std.posix.getenv("RIVE_TRACE_KERN") != null) {
             g_kernProbe = true;
@@ -8203,7 +8331,7 @@ fn kernAt(b: []const u8, left: u32, right: u32) f32 {
     return 0;
 }
 
-fn hmtxAdvance(b: []const u8, gid: u32) f32 {
+fn hmtxAdvanceRaw(b: []const u8, gid: u32) f32 {
     const hm = sfntFind(b, tag4("hmtx")) orelse return 0;
     const hh = sfntFind(b, tag4("hhea")) orelse return 0;
     const nmetrics: u32 = be16(b, @as(usize, @intCast(hh.off)) + 34);
@@ -11567,9 +11695,9 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
         // LayoutSizingStyle width/height units on the component's style (a 420
         // child). 3 = fill the parent box, which is how a row background ends
         // up 200x50 instead of its base 178x55.
-        for (r.objects) |st| {
+        for (childrenOf(r, @as(i64, @intCast(lci)))) |st32| {
+            const st = &r.objects[@intCast(st32)];
             if (st.type_key != 420) continue;
-            if (st.parent_obj != @as(i64, @intCast(lci))) continue;
             const wu = propU(st.props, 607, 0);
             const hu = propU(st.props, 608, 0);
             if (wu == 3 or hu == 3) {
@@ -11592,9 +11720,9 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                     // ~5px oversized: parent pad L+R/T+B).
                     var pp_x: f32 = 0;
                     var pp_y: f32 = 0;
-                    for (r.objects) |pst| {
+                    for (childrenOf(r, p)) |pst32| {
+                        const pst = &r.objects[@intCast(pst32)];
                         if (pst.type_key != 420) continue;
-                        if (pst.parent_obj != p) continue;
                         pp_x = propF(pst.props, 512, 0) + propF(pst.props, 513, 0);
                         pp_y = propF(pst.props, 514, 0) + propF(pst.props, 515, 0);
                         break;
@@ -11668,27 +11796,16 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
             // double-counts. Only clip layouts that actually paint.
             if (lclip) {
                 var hasPaintChild = false;
-                for (r.objects) |pc| {
-                    if ((pc.type_key == 20 or pc.type_key == 24) and pc.parent_obj == @as(i64, @intCast(lci))) { hasPaintChild = true; break; }
+                for (childrenOf(r, @as(i64, @intCast(lci)))) |pc32| {
+                    const pct = r.objects[@intCast(pc32)].type_key;
+                    if (pct == 20 or pct == 24) { hasPaintChild = true; break; }
                 }
                 if (!hasPaintChild) {
                     // Empty-paint clip: ref still emits the bare bracket, but
                     // only when no nested mount already clips this region
                     // (cl1 Main's 559 list self-clips — emitting both
                     // double-counts). Emit when the subtree has no mount.
-                    var hasMountDesc = false;
-                    for (r.objects) |md| {
-                        switch (md.type_key) { 92, 451, 452, 559 => {}, else => continue }
-                        var anc4 = md.parent_obj;
-                        var hops4: usize = 0;
-                        while (anc4 >= 0 and hops4 < 64) : (hops4 += 1) {
-                            if (anc4 == @as(i64, @intCast(lci))) { hasMountDesc = true; break; }
-                            if (anc4 >= @as(i64, @intCast(r.objects.len))) break;
-                            anc4 = r.objects[@intCast(anc4)].parent_obj;
-                        }
-                        if (hasMountDesc) break;
-                    }
-                    if (hasMountDesc) lclip = false;
+                    if (mountAncestorOf(r, lci)) lclip = false;
                 }
             }
             if (lclip and std.posix.getenv("RIVE_NO_LCLIP") == null) {
@@ -11699,10 +11816,11 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                 clipPops.append(alloc, lci) catch {};
                 if (std.posix.getenv("RIVE_TRACE_CLIP") != null) std.debug.print("LAYOUTCLIP lci={d} tk={d} parent={d}\n", .{ lci, lc.type_key, lc.parent_obj });
             }
-            for (r.objects, 0..) |c, pi| {
+            for (childrenOf(r, @as(i64, @intCast(lci)))) |c32| {
+                const pi: usize = @intCast(c32);
+                const c = &r.objects[pi];
                 const noLstroke = std.posix.getenv("RIVE_NO_LSTROKE") != null and c.type_key == 24;
                 if (c.type_key != 20 and (c.type_key != 24 or noLstroke)) continue;
-                if (c.parent_obj != @as(i64, @intCast(lci))) continue;
                 // ShapePaint::shouldDraw() gates on isVisible() before the
                 // mutator — VerticalBars' idx=3 pair is authored invisible.
                 if (propByKey(c.props, 41)) |v| switch (v) {
@@ -11713,16 +11831,18 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                 const lthick = if (c.type_key == 24) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, &r.objects[pi], 47, frame) else propF(c.props, 47, 1)) else 0;
                 if (c.type_key == 24 and lthick <= 0) continue;
                 var lcolor: u32 = 0;
-                for (r.objects) |*g| {
-                    if (g.parent_obj == @as(i64, @intCast(pi)) and g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
+                for (childrenOf(r, @intCast(pi))) |g32| {
+                    const g = &r.objects[@intCast(g32)];
+                    if (g.type_key == 18) lcolor = propColorAnimOr(r, g, 37, cf, 0xFF747474);
                 }
                 // Gradient paints record colour 0 while still drawing their
                 // shader — same rule as the shape pass (drawProxy's
                 // shouldDraw() keeps them). HorizontalBars' six inner bar
                 // layouts are exactly these: two LinearGradient fills each.
                 var hasGradChild = false;
-                for (r.objects) |*gg| {
-                    if (gg.parent_obj == @as(i64, @intCast(pi)) and (gg.type_key == 17 or gg.type_key == 22)) { hasGradChild = true; break; }
+                for (childrenOf(r, @intCast(pi))) |gg32| {
+                    const gtk = r.objects[@intCast(gg32)].type_key;
+                    if (gtk == 17 or gtk == 22) { hasGradChild = true; break; }
                 }
                 if (lop < 1) {
                     const la: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((lcolor >> 24) & 0xFF)) * lop))));
@@ -11738,8 +11858,9 @@ fn emitLayoutPaintOps(r: *Riv, lci: usize, abIdx: usize, frame: i64, cf: i64, al
                 // shape pass (Circles LC2415 Fill2553 strength=51 inner).
                 var featherInner = false;
                 var featherStrength: f64 = 12;
-                for (r.objects) |*f| {
-                    if (f.type_key != 533 or f.parent_obj != @as(i64, @intCast(pi))) continue;
+                for (childrenOf(r, @intCast(pi))) |fe32| {
+                    const f = &r.objects[@intCast(fe32)];
+                    if (f.type_key != 533) continue;
                     featherStrength = propF(f.props, 749, 12);
                     if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| featherInner = b, .dbl => |x| featherInner = x != 0, else => {} };
                     break;
