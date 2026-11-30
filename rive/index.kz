@@ -3112,6 +3112,35 @@ var g_clipHostStack = std.ArrayList(usize).empty;
 // slab that this mount expansion is already evaluating.
 var g_instPathStack: [24]u32 = undefined;
 var g_instPathLen: usize = 0;
+// ---- RIVE_PROF stage timers (env-gated diagnostics; ~free when unset) ----
+// Wall-ns accumulators only; each ops() call prints the per-frame deltas.
+// Inclusive call-site timers (nestfn/nestcao) nest inside the emitwalk
+// segment, so exclusive emitwalk-own = seg - (caoW - caoWtop).
+const Prof = struct {
+    setup: u64 = 0, drvbuild: u64 = 0, drvadv: u64 = 0, drvsm: u64 = 0,
+    advapply: u64 = 0, nadv: u64 = 0,
+    rootcao: u64 = 0, rows: u64 = 0, rowscao: u64 = 0, tail: u64 = 0,
+    caoW: u64 = 0, caoWtop: u64 = 0, ncao: u64 = 0,
+    pre: u64 = 0, shadow: u64 = 0, seg: u64 = 0,
+    proxy: u64 = 0, nestfn: u64 = 0, nestcao: u64 = 0, textops: u64 = 0, layoutops: u64 = 0,
+    shapeGather: u64 = 0, shapeClip: u64 = 0, shapePaint: u64 = 0, nshape: u64 = 0,
+    rowFind: u64 = 0, rowSlot: u64 = 0, rowVis: u64 = 0, rowSm: u64 = 0, rowCs: u64 = 0, rowRestore: u64 = 0,
+    pcollect: u64 = 0, pyield: u64 = 0, pfree: u64 = 0, nops: u64 = 0, ncalls: u64 = 0,
+};
+var g_prof = Prof{};
+var g_profLast = Prof{};
+var g_profCaoDepth: usize = 0;
+var g_profOn: ?bool = null;
+fn profOn() bool {
+    if (g_profOn == null) g_profOn = std.posix.getenv("RIVE_PROF") != null;
+    return g_profOn.?;
+}
+fn profNow() i128 {
+    return std.time.nanoTimestamp();
+}
+fn profUs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1000.0;
+}
 // B3: g_scopeTicks is gone with scopeTickForAb — VM consumers read the
 // write store and never re-time a track on a foreign scope clock.
 // Write-once VM-value store (advance-pass B1, design-advance-pass-v2
@@ -5989,27 +6018,136 @@ fn wrapPi(a: f32) f32 {
 fn decompSX(m: Mat2) f32 { return @sqrt(m[0] * m[0] + m[1] * m[1]); }
 fn decompSY(m: Mat2) f32 { return @sqrt(m[2] * m[2] + m[3] * m[3]); }
 
-// find object holding `slot` within the artboard containing constraintIdx
+// find object holding `slot` within the artboard containing constraintIdx.
+// Pure file function — the row loop re-asks it once per row per 625
+// constraint (clfp: ~32 O(objects) scans/frame). Memoised per file.
+const FindSlotKey = struct { cidx: usize, slot: i64 };
+var g_findSlot: std.AutoHashMap(FindSlotKey, i64) = undefined;
+var g_findSlotKey: usize = 0;
+
+fn findSlotMapFor(r: *const Riv) *std.AutoHashMap(FindSlotKey, i64) {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_findSlotKey == key) return &g_findSlot;
+    g_findSlot = std.AutoHashMap(FindSlotKey, i64).init(std.heap.page_allocator);
+    g_findSlotKey = key;
+    return &g_findSlot;
+}
+
 fn findBySlot(r: *const Riv, constraintIdx: usize, slot: i64) ?usize {
+    const m = findSlotMapFor(r);
+    const k = FindSlotKey{ .cidx = constraintIdx, .slot = slot };
+    if (m.get(k)) |hit| return if (hit < 0) null else @as(usize, @intCast(hit));
     var artStart: usize = 0;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 1) artStart = i;
         if (i >= constraintIdx) break;
     }
+    var res: i64 = -1;
     var i = artStart;
     while (i < r.objects.len) : (i += 1) {
         const o = &r.objects[i];
         if (o.type_key == 1 and i != artStart) break;
-        if (o.slot == slot) return i;
+        if (o.slot == slot) { res = @intCast(i); break; }
     }
-    return null;
+    m.put(k, res) catch {};
+    return if (res < 0) null else @as(usize, @intCast(res));
 }
 
 // verbs+pts for a Shape or Path target. Delegates to collectShapePaths so
 // each contributing child's pathSpaceMat (child->shape transform) is baked
 // into the PVs — ref's path->pathTransform()=worldTransform() includes the
 // path child's own local transform (ti=73 rect children at x=-89.5/+50).
+// ---- per-frame path-stream memo -----------------------------------------
+// Component-list rows re-resolve the SAME follow-path target once per row:
+// clfp's 16 rows rebuilt identical verbs/pts ~32x/frame (listFollowPathWorld
+// inside listRowSlot + the inline 625 loop in collectOps, plus any 165
+// constraint evals). The gather is a pure function of (file, target, frame)
+// plus the ambient eval scope — the key below captures every scope input the
+// walk can observe: row VM scope, instance path top, mount scope, the active
+// animation set + blend state, nested clocks, ancestor-kf flag, write-store
+// epoch, and scrub overrides. Cleared at each collectOps entry; entries hold
+// owned slices freed on clear. Callers still receive fresh dupes, so every
+// existing free-site stays correct.
+const PathStreamEnt = struct {
+    objsKey: usize,
+    idx: usize, frame: i64,
+    rowVmid: i64, rowOrd: i64, cframe: i64,
+    pathTop: u32, instObj: i64, instVmid: i64,
+    actAnim: i64, kfScope: i64, blendFrom: i64, blendStatic: bool,
+    blendT: f32, nestTicks: f32, timeScale: f32, ancKf: bool,
+    smHash: u64, anHash: u64, tickHash: u64, scrubHash: u64,
+    writeSeq: u32,
+    verbs: []const u8, pts: []const V2,
+};
+var g_psCache = std.ArrayList(PathStreamEnt).empty;
+
+fn psHashI(h: u64, v: i64) u64 { return (h *% 0x100000001b3) ^ @as(u64, @bitCast(v)); }
+fn psHashF(h: u64, v: f32) u64 { return (h *% 0x100000001b3) ^ @as(u64, @intCast(@as(u32, @bitCast(v)))); }
+fn psHashU(h: u64, v: u64) u64 { return (h *% 0x100000001b3) ^ v; }
+
+fn psScopeHashes() struct { sm: u64, an: u64, tk: u64, sc: u64 } {
+    var sm: u64 = 0xcbf29ce484222325;
+    for (g_smAnimList.items) |a| sm = psHashI(sm, a);
+    var an: u64 = 0x84222325cbf29ce4;
+    for (g_activeAnims.items) |a| an = psHashI(an, a);
+    var tk: u64 = 0x222325cbf29ce484;
+    for (g_activeAnimTicks.items) |t| tk = psHashF(tk, t);
+    var sc: u64 = 0x2325cbf29ce48422;
+    for (g_scrubOverrides.items) |ov| {
+        sc = psHashI(psHashI(sc, ov.slot), @as(i64, @intCast(ov.key)));
+        sc = psHashF(sc, ov.val);
+    }
+    return .{ .sm = sm, .an = an, .tk = tk, .sc = sc };
+}
+
+fn pathStreamKey(r: *const Riv, idx: usize, frame: i64) PathStreamEnt {
+    const hs = psScopeHashes();
+    return .{
+        .objsKey = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20),
+        .idx = idx, .frame = frame,
+        .rowVmid = g_rowVmid, .rowOrd = g_rowInstOrd, .cframe = g_cframe,
+        .pathTop = if (g_instPathLen > 0) g_instPathStack[g_instPathLen - 1] else 0,
+        .instObj = g_instObj, .instVmid = g_instVmid,
+        .actAnim = g_activeAnim, .kfScope = g_kfScopeAb, .blendFrom = g_blendFrom,
+        .blendStatic = g_blendStaticFrom,
+        .blendT = g_blendT, .nestTicks = g_nestedTicks, .timeScale = g_timeScale,
+        .ancKf = g_ancKf,
+        .smHash = hs.sm, .anHash = hs.an, .tickHash = hs.tk, .scrubHash = hs.sc,
+        .writeSeq = g_writeSeq,
+        .verbs = &.{}, .pts = &.{},
+    };
+}
+
+fn psEntEq(a: *const PathStreamEnt, b: *const PathStreamEnt) bool {
+    return a.objsKey == b.objsKey and a.idx == b.idx and a.frame == b.frame and
+        a.rowVmid == b.rowVmid and a.rowOrd == b.rowOrd and a.cframe == b.cframe and
+        a.pathTop == b.pathTop and a.instObj == b.instObj and a.instVmid == b.instVmid and
+        a.actAnim == b.actAnim and a.kfScope == b.kfScope and a.blendFrom == b.blendFrom and
+        a.blendStatic == b.blendStatic and
+        @as(u32, @bitCast(a.blendT)) == @as(u32, @bitCast(b.blendT)) and
+        @as(u32, @bitCast(a.nestTicks)) == @as(u32, @bitCast(b.nestTicks)) and
+        @as(u32, @bitCast(a.timeScale)) == @as(u32, @bitCast(b.timeScale)) and
+        a.ancKf == b.ancKf and a.smHash == b.smHash and a.anHash == b.anHash and
+        a.tickHash == b.tickHash and a.scrubHash == b.scrubHash and a.writeSeq == b.writeSeq;
+}
+
+fn psCacheClear(alloc: std.mem.Allocator) void {
+    for (g_psCache.items) |e| {
+        if (e.verbs.len > 0) alloc.free(e.verbs);
+        if (e.pts.len > 0) alloc.free(e.pts);
+    }
+    g_psCache.clearRetainingCapacity();
+}
+
 fn pathStreamsFor(r: *const Riv, idx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { verbs: []u8, pts: []V2 } {
+    const key = pathStreamKey(r, idx, frame);
+    for (g_psCache.items) |*e| {
+        if (psEntEq(e, &key)) {
+            const v = alloc.dupe(u8, e.verbs) catch return null;
+            const p = alloc.dupe(V2, e.pts) catch { alloc.free(v); return null; };
+            return .{ .verbs = v, .pts = p };
+        }
+    }
     var pvs = std.ArrayList(PV).empty;
     defer pvs.deinit(alloc);
     var verbs = std.ArrayList(u8).empty;
@@ -6022,6 +6160,28 @@ fn pathStreamsFor(r: *const Riv, idx: usize, frame: i64, alloc: std.mem.Allocato
     buildPath(pvs.items, closed, &verbs, &pts, alloc);
     const v = verbs.toOwnedSlice(alloc) catch verbs.items;
     const p = pts.toOwnedSlice(alloc) catch pts.items;
+    // Snapshot owned copies for the memo — the returned slices belong to
+    // the caller and are freed at their sites.
+    const cv = alloc.dupe(u8, v) catch &.{};
+    const cp = alloc.dupe(V2, p) catch &.{};
+    if (cv.len == v.len and cp.len == p.len) {
+        if (g_psCache.items.len >= 256) psCacheClear(alloc);
+        g_psCache.append(alloc, .{ .objsKey = key.objsKey, .idx = key.idx, .frame = key.frame,
+            .rowVmid = key.rowVmid, .rowOrd = key.rowOrd, .cframe = key.cframe,
+            .pathTop = key.pathTop, .instObj = key.instObj, .instVmid = key.instVmid,
+            .actAnim = key.actAnim, .kfScope = key.kfScope, .blendFrom = key.blendFrom,
+            .blendStatic = key.blendStatic, .blendT = key.blendT,
+            .nestTicks = key.nestTicks, .timeScale = key.timeScale, .ancKf = key.ancKf,
+            .smHash = key.smHash, .anHash = key.anHash, .tickHash = key.tickHash,
+            .scrubHash = key.scrubHash, .writeSeq = key.writeSeq,
+            .verbs = cv, .pts = cp }) catch {
+            if (cv.len > 0) alloc.free(cv);
+            if (cp.len > 0) alloc.free(cp);
+        };
+    } else {
+        if (cv.len > 0) alloc.free(cv);
+        if (cp.len > 0) alloc.free(cp);
+    }
     return .{ .verbs = v, .pts = p };
 }
 
@@ -11377,7 +11537,9 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         }
         const instLenSave = g_instPathLen;
         if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = childPath; g_instPathLen += 1; }
+        const ptNC = if (profOn()) profNow() else 0;
         collectArtboardOps(r, @intCast(target), childTick, alloc, out);
+        if (profOn()) g_prof.nestcao +%= @as(u64, @intCast(profNow() - ptNC));
         g_instPathLen = instLenSave;
         if (census) {
             var n8: i64 = 0; var n9: i64 = 0; var nother: i64 = 0;
@@ -11628,6 +11790,19 @@ fn hasSoloChild(r: *Riv, abIdx: usize) bool {
     return false;
 }
 fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) void {
+    const pOn = profOn();
+    const pt0 = if (pOn) profNow() else 0;
+    const pTop = g_profCaoDepth == 0;
+    g_profCaoDepth += 1;
+    defer {
+        g_profCaoDepth -= 1;
+        if (pOn) {
+            const w = @as(u64, @intCast(profNow() - pt0));
+            g_prof.caoW +%= w;
+            g_prof.ncao +%= 1;
+            if (pTop) g_prof.caoWtop +%= w;
+        }
+    }
     const scrubBase = g_scrubOverrides.items.len;
     // Keyframe lookups inside this artboard's draw pass scope to it —
     // slots are per-artboard namespaces; nested mounts re-scope via the
@@ -11651,7 +11826,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
     // parent state and executes its constraint children inline — including
     // IK at the tip's position, which writes frame-local bone rotations back
     // into the slab the draw-time recursion reads. No upfront solve remains.
+    if (pOn) g_prof.pre +%= @as(u64, @intCast(profNow() - pt0));
+    const ptSh = if (pOn) profNow() else 0;
     shadowFillCurrent(r, abIdx, frame);
+    if (pOn) g_prof.shadow +%= @as(u64, @intCast(profNow() - ptSh));
+    const ptSeg = if (pOn) profNow() else 0;
+    defer {
+        if (pOn) g_prof.seg +%= @as(u64, @intCast(profNow() - ptSeg));
+    }
     if (std.posix.getenv("RIVE_TRACE_ABIND") != null) {
         for (r.objects, 0..) |so, si| {
             if (so.type_key == 621 and owningArtboard(r, si) == @as(i64, @intCast(abIdx))) {
@@ -11910,6 +12092,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         while (vit.next()) |v| v.deinit(alloc);
         proxyAt.deinit();
     }
+    const ptPx = if (pOn) profNow() else 0;
     {
         var proxyTrig = std.AutoHashMap(usize, usize).init(alloc);
         defer proxyTrig.deinit();
@@ -11949,11 +12132,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             }
         }
     }
+    if (pOn) g_prof.proxy +%= @as(u64, @intCast(profNow() - ptPx));
     for (0..r.objects.len) |k| {
         const si = r.objects.len - 1 - k;
         const so = &r.objects[si];
         if (proxyAt.get(si)) |lcis| {
+            const ptL = if (pOn) profNow() else 0;
             for (lcis.items) |lci2| emitLayoutPaintOps(r, lci2, abIdx, frame, cf, alloc, out, &clipPops);
+            if (pOn) g_prof.layoutops +%= @as(u64, @intCast(profNow() - ptL));
         }
         // LayoutComponent::draw() restores the proxy's clip at the layout's
         // own m_Drawables slot — si == lci in this reverse walk.
@@ -11972,7 +12158,11 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         // interleave by index; a mount splices its whole subtree at its
         // own slot (emitNestedMountOps).
         if (so.type_key == 92 or so.type_key == 451 or so.type_key == 452) {
-            if (owningArtboard(r, si) == abIdx) emitNestedMountOps(r, si, abIdx, frame, alloc, out);
+            if (owningArtboard(r, si) == abIdx) {
+                const ptN = if (pOn) profNow() else 0;
+                emitNestedMountOps(r, si, abIdx, frame, alloc, out);
+                if (pOn) g_prof.nestfn +%= @as(u64, @intCast(profNow() - ptN));
+            }
             continue;
         }
         // TextInputCursor(571)/TextInputText(572): ref emits an empty-path
@@ -12018,10 +12208,14 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         if (owningArtboard(r, si) != abIdx) continue;
         if ((propU(so.props, 129, 0) & 1) != 0 and std.posix.getenv("RIVE_SHOW_HIDDEN") == null) continue;
         if (so.type_key == 134) {
+            const ptT = if (pOn) profNow() else 0;
             emitTextDrawableOps(r, si, frame, abIdx, alloc, out, &clipStack);
+            if (pOn) g_prof.textops +%= @as(u64, @intCast(profNow() - ptT));
             continue;
         }
         if (std.posix.getenv("RIVE_SKIP_TGT") != null and (si == 27 or si == 30)) continue;
+        const ptSh0 = if (pOn) profNow() else 0;
+        if (pOn) g_prof.nshape +%= 1;
         var verbs = std.ArrayList(u8).empty;
         var pts = std.ArrayList(V2).empty;
         defer verbs.deinit(alloc); defer pts.deinit(alloc);
@@ -12077,6 +12271,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             }
         }
         const w = effectiveWorld(r, si, frame);
+        if (pOn) {
+            g_prof.shapeGather +%= @as(u64, @intCast(profNow() - ptSh0));
+        }
+        const ptSh1 = if (pOn) profNow() else 0;
         // ClippingShape (type 42): the reference pushes ONE clip per
         // component wrapping its drawable subtree — consecutive shapes
         // under the same CS ancestors share the push. Detect this
@@ -12203,6 +12401,10 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             out.append(alloc, op0(7)) catch {};
             clipStack.append(alloc, wci) catch {};
         }
+        if (pOn) {
+            g_prof.shapeClip +%= @as(u64, @intCast(profNow() - ptSh1));
+        }
+        const ptSh2 = if (pOn) profNow() else 0;
         for (childrenOf(r, @as(i64, @intCast(si)))) |pi32| {
             const pi: usize = @intCast(pi32);
             const c = &r.objects[pi];
@@ -12412,6 +12614,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             clipStack.clearRetainingCapacity();
             clipStack.appendSlice(alloc, savedCs.items) catch {};
         }
+        if (pOn) g_prof.shapePaint +%= @as(u64, @intCast(profNow() - ptSh2));
     }
     // Close clips still held at end of the merged drawable pass —
     // shapes and texts share one stack now (ref: one clip chain).
@@ -12461,7 +12664,12 @@ fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
             st.aux.tick = tick;
             // B-lane: apply writes land before the SM step so condition
             // reads see this tick's owner-written values (GAP-2).
+            const ptAA = if (profOn()) profNow() else 0;
             advanceApplyInstance(r, st, rootPath);
+            if (profOn()) {
+                g_prof.advapply +%= @as(u64, @intCast(profNow() - ptAA));
+                g_prof.nadv +%= 1;
+            }
         }
     }
 }
@@ -13121,8 +13329,90 @@ fn smResolveEmit(r: *const Riv, st: ?*const InstanceState, abIdx: usize, frame: 
     return smActiveAnimIdx(r, abIdx, frame, onlySm);
 }
 
+// ---- per-frame row-SM memo ------------------------------------------------
+// Component-list rows re-resolve the SAME embedded-artboard SM at frame+1
+// once per row (clfp: 16 identical smActiveAnimIdx+syncActiveAnims passes,
+// ~222us/frame). The result is a pure function of (artboard def, eval
+// frame) plus the row VM scope and SM-eval ambient inputs — the key
+// captures them all. smVmEdgeStep/smBlendTFor side effects are
+// idempotent within one (abIdx, smi, tid, inputs) per frame, so skipping
+// repeat calls leaves the persistent maps in the same state. Cleared at
+// each collectOps entry; the cached smAnimList slice is owned by the
+// cache.
+const RowSmEnt = struct {
+    ai2: usize, feval: i64,
+    rowVmid: i64, rowOrd: i64,
+    pathTop: u32, instObj: i64, instVmid: i64,
+    nestHash: u64, trigHash: u64, writeSeq: u32,
+    ret: i64, blendFrom: i64, blendT: f32, blendStatic: bool,
+    smList: []const i64,
+};
+var g_rowSmCache = std.ArrayList(RowSmEnt).empty;
+
+fn rowSmKeyHash() u64 {
+    var h: u64 = 0x9e3779b97f4a7c15;
+    for (g_nestInOvr.items) |ov| { h = psHashI(psHashI(h, ov.idx), if (ov.val) 1 else 0); }
+    for (g_nestTrig.items) |t| h = psHashI(h, t);
+    return h;
+}
+
+fn rowSmCacheClear(alloc: std.mem.Allocator) void {
+    for (g_rowSmCache.items) |e| {
+        if (e.smList.len > 0) alloc.free(e.smList);
+    }
+    g_rowSmCache.clearRetainingCapacity();
+}
+
+// Row-scoped SM resolution with per-frame memo. Returns the active
+// animation index; on a hit the SM output globals (g_smAnimList,
+// g_blendFrom/g_blendT/g_blendStaticFrom) are restored and syncActiveAnims
+// re-run so g_activeAnims/g_activeAnimTicks match a fresh eval exactly.
+fn rowSmActiveAnimIdx(r: *Riv, ai2: usize, feval: i64) i64 {
+    const alloc = std.heap.page_allocator;
+    const nestH = rowSmKeyHash();
+    const trigH = nestH; // nestInOvr+nestTrig folded into one signature
+    for (g_rowSmCache.items) |*e| {
+        if (e.ai2 == ai2 and e.feval == feval and
+            e.rowVmid == g_rowVmid and e.rowOrd == g_rowInstOrd and
+            e.pathTop == (if (g_instPathLen > 0) g_instPathStack[g_instPathLen - 1] else 0) and
+            e.instObj == g_instObj and e.instVmid == g_instVmid and
+            e.nestHash == nestH and e.trigHash == trigH and e.writeSeq == g_writeSeq)
+        {
+            g_smAnimList.clearRetainingCapacity();
+            g_smAnimList.appendSlice(alloc, e.smList) catch {};
+            g_blendFrom = e.blendFrom;
+            g_blendT = e.blendT;
+            g_blendStaticFrom = e.blendStatic;
+            syncActiveAnims();
+            return e.ret;
+        }
+    }
+    g_smCaller = 5;
+    const ret = smActiveAnimIdx(r, ai2, feval, -1);
+    g_smCaller = -1;
+    syncActiveAnims();
+    const sl = alloc.dupe(i64, g_smAnimList.items) catch &.{};
+    if (sl.len == g_smAnimList.items.len) {
+        if (g_rowSmCache.items.len >= 64) rowSmCacheClear(alloc);
+        g_rowSmCache.append(alloc, .{ .ai2 = ai2, .feval = feval,
+            .rowVmid = g_rowVmid, .rowOrd = g_rowInstOrd,
+            .pathTop = if (g_instPathLen > 0) g_instPathStack[g_instPathLen - 1] else 0,
+            .instObj = g_instObj, .instVmid = g_instVmid,
+            .nestHash = nestH, .trigHash = trigH, .writeSeq = g_writeSeq,
+            .ret = ret, .blendFrom = g_blendFrom, .blendT = g_blendT,
+            .blendStatic = g_blendStaticFrom, .smList = sl }) catch {
+            if (sl.len > 0) alloc.free(sl);
+        };
+    } else if (sl.len > 0) {
+        alloc.free(sl);
+    }
+    return ret;
+}
+
 fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpRec {
     g_smCaller = 4;
+    const pOn = profOn();
+    const pt0 = if (pOn) profNow() else 0;
     // B-lane (v2 §5.1/§7): the write store is frame-persistent within the
     // epoch, not emit-scoped — cleared ONCE here, before advance, so the
     // per-instance apply writes of advanceInstanceTree survive to emit.
@@ -13131,6 +13421,10 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_writeStore.clearRetainingCapacity();
     g_writeSeq = 0;
     g_arbitrateCross = 0; // §7.3 diagnostics are per-frame
+    psCacheClear(std.heap.page_allocator);
+    rowSmCacheClear(std.heap.page_allocator);
+    if (pOn) g_prof.setup +%= @as(u64, @intCast(profNow() - pt0));
+    const ptB = if (pOn) profNow() else 0;
     // §4.3 driver: resolve the root instance for this artboard and make
     // the machine's canonical tick equal `frame` before emitting.
     // instTick is the instance clock the emit path reads; it equals
@@ -13144,13 +13438,18 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
         drvSt = ensureInstanceState(r, drvRoot, abIdx);
         if (drvSt) |st| {
             if (frame < st.aux.tick) resetInstanceSubtree(r, drvRoot);
+            const ptA = if (pOn) profNow() else 0;
             while (st.aux.tick < frame) advanceInstanceTree(r, drvRoot, st.aux.tick + 1);
+            if (pOn) g_prof.drvadv +%= @as(u64, @intCast(profNow() - ptA));
             instTick = st.aux.tick;
         }
     }
+    if (pOn) g_prof.drvbuild +%= @as(u64, @intCast(profNow() - ptB));
+    const ptS = if (pOn) profNow() else 0;
     g_activeAnim = smResolveEmit(r, drvSt, abIdx, instTick, -1);
     g_smCaller = -1;
     syncActiveAnims();
+    if (pOn) g_prof.drvsm +%= @as(u64, @intCast(profNow() - ptS));
     if (std.posix.getenv("RIVE_TRACE_SM") != null) {
         std.debug.print("sm ab={d} frame={d} activeAnim={d} winners=[", .{ abIdx, instTick, g_activeAnim });
         for (g_activeAnims.items) |wa| std.debug.print("{d} ", .{wa});
@@ -13161,7 +13460,10 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     if (g_instPathLen < g_instPathStack.len) { g_instPathStack[g_instPathLen] = rootPath; g_instPathLen += 1; }
     var out = std.ArrayList(OpRec).empty;
     errdefer out.deinit(alloc);
+    const ptR = if (pOn) profNow() else 0;
     collectArtboardOps(r, abIdx, instTick, alloc, &out);
+    if (pOn) g_prof.rootcao +%= @as(u64, @intCast(profNow() - ptR));
+    const ptRows = if (pOn) profNow() else 0;
     // Component-list rows: ArtboardComponentList(559) items(427) with a
     // ViewModel id -> embedded artboard (prop 583) renders at its own
     // layout transform — same composed pass as emitOps rows mode.
@@ -13217,6 +13519,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
             // findArtboard (artboard_component_list.cpp): ArtboardListMapRule
             // first — 935=viewModelId -> 934=artboardId (artboard-list index);
             // else first artboard whose viewModelId(583) matches; null -> no row.
+            const ptRF = if (pOn) profNow() else 0;
             var rowAb: i64 = -1;
             for (r.objects) |mo| {
                 if (mo.type_key != 648) continue;
@@ -13247,6 +13550,8 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // record, never in the key.
                     const rowPath = r.inst_paths.intern(currentInstancePath(r, abIdx), ROW_KEY_BASE + itemKeyIdFor(r, row.vmId, row.instOrd));
                     _ = ensureInstanceState(r, rowPath, ai2);
+                    if (pOn) g_prof.rowFind +%= @as(u64, @intCast(profNow() - ptRF));
+                    const ptRS = if (pOn) profNow() else 0;
                     // Rows render at their BASE pose: a component list lays its
                     // items out but does not advance each item artboard's own
                     // LinearAnimation. Measured on
@@ -13287,8 +13592,12 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                         slot[5] = @floatCast(pm2.pos.y);
                         if (std.posix.getenv("RIVE_TRACE_ROWS") != null) std.debug.print("ROWPATH li={d} row={d} d={d:.1} -> {d:.1},{d:.1}\n", .{ li, rowIdx, d, slot[4], slot[5] });
                     }
+                    if (pOn) g_prof.rowSlot +%= @as(u64, @intCast(profNow() - ptRS));
                     if (std.posix.getenv("RIVE_TRACE_BIGE") != null and (slot[4] > 1500 or slot[5] > 1500 or slot[4] < -1500 or slot[5] < -1500)) std.debug.print("bige ROW li={d} row={d} e={d:.1} g={d:.1}\n", .{ li, rowIdx, slot[4], slot[5] });
-                    if (!listRowVisible(r, li, ai2, slot, abIdx, frame)) continue;
+                    const ptRV = if (pOn) profNow() else 0;
+                    const rowVisOk = listRowVisible(r, li, ai2, slot, abIdx, frame);
+                    if (pOn) g_prof.rowVis +%= @as(u64, @intCast(profNow() - ptRV));
+                    if (!rowVisOk) continue;
                     var so = op0(6); so.a = slot[0]; so.b = slot[1]; so.c = slot[2]; so.d = slot[3]; so.e = slot[4]; so.g = slot[5];
                     out.append(alloc, so) catch {};
                     // Per-row SM scope: the embedded artboard's own state
@@ -13303,23 +13612,26 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     hostTicks.appendSlice(std.heap.page_allocator, g_activeAnimTicks.items) catch {};
                     defer hostAnims.deinit(std.heap.page_allocator);
                     defer hostTicks.deinit(std.heap.page_allocator);
-                    g_smCaller = 5;
+                    const ptRM = if (pOn) profNow() else 0;
                     // The row's embedded SM ticks one host frame ahead of a
                     // standalone dump — cl2's row Item shows its 300ms blend
-                    // at b5b5b5 (fr1) when the host is at fr0.
-                    g_activeAnim = smActiveAnimIdx(r, ai2, frame + 1, -1);
-                    g_smCaller = -1;
-                    syncActiveAnims();
+                    // at b5b5b5 (fr1) when the host is at fr0. Memoised per
+                    // (artboard def, eval frame, row scope) — rows sharing
+                    // the Item def skip the identical re-resolve.
+                    g_activeAnim = rowSmActiveAnimIdx(r, ai2, frame + 1);
+                    if (pOn) g_prof.rowSm +%= @as(u64, @intCast(profNow() - ptRM));
                     // Component-list rows are instance-expanded too: the
                     // embedded artboard inherits every CS covering the
                     // ArtboardComponentList host node (same add-time
                     // forAll stamping as the tk92 nested path).
                     const rowCsBase = g_clipHostStack.items.len;
+                    const ptRCs = if (pOn) profNow() else 0;
                     {
                         var rowCs = csListForObj(r, li, abIdx, alloc);
                         defer rowCs.deinit(alloc);
                         g_clipHostStack.appendSlice(alloc, rowCs.items) catch {};
                     }
+                    if (pOn) g_prof.rowCs +%= @as(u64, @intCast(profNow() - ptRCs));
                     // The row instance joins the expansion path for the
                     // duration of its artboard's emit — store/slab reads
                     // inside resolve (rowPath, obj, key), never the host's
@@ -13327,9 +13639,12 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // record. Same push/pop shape as emitNestedMountOps.
                     const rowInstLenSave = g_instPathLen;
                     // BISECT: push disabled
+                    const ptRC = if (pOn) profNow() else 0;
                     collectArtboardOps(r, ai2, -1, alloc, &out);
+                    if (pOn) g_prof.rowscao +%= @as(u64, @intCast(profNow() - ptRC));
                     g_instPathLen = rowInstLenSave;
                     g_clipHostStack.items.len = rowCsBase;
+                    const ptRR = if (pOn) profNow() else 0;
                     g_activeAnim = hostAnim;
                     g_blendFrom = hostFrom;
                     g_blendT = hostT;
@@ -13338,6 +13653,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     g_activeAnimTicks.clearRetainingCapacity();
                     g_activeAnimTicks.appendSlice(std.heap.page_allocator, hostTicks.items) catch {};
                     out.append(alloc, op0(7)) catch {};
+                    if (pOn) g_prof.rowRestore +%= @as(u64, @intCast(profNow() - ptRR));
                 }
             rowIdx += 1;
             g_rowVmid = -1;
@@ -13358,20 +13674,57 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_activeAnimTicks.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
-    return out.toOwnedSlice(alloc) catch out.items;
+    if (pOn) g_prof.rows +%= @as(u64, @intCast(profNow() - ptRows));
+    const ptT = if (pOn) profNow() else 0;
+    const res = out.toOwnedSlice(alloc) catch out.items;
+    if (pOn) g_prof.tail +%= @as(u64, @intCast(profNow() - ptT));
+    return res;
 }
 ~pub tor ops { r: *Riv<loaded>, ab: i64, frame: i64 }
 ! op OpRec
 | done usize
 
 ~proc ops|zig {
+    const pOn = $mod.profOn();
+    const ptC = if (pOn) $mod.profNow() else 0;
     const recs = $mod.collectOps(r, @intCast(ab), frame, std.heap.page_allocator);
+    if (pOn) $mod.g_prof.pcollect +%= @as(u64, @intCast($mod.profNow() - ptC));
+    const ptY = if (pOn) $mod.profNow() else 0;
     var n: usize = 0;
     for (recs) |rec| {
         op(rec);
         n += 1;
     }
+    if (pOn) {
+        $mod.g_prof.pyield +%= @as(u64, @intCast($mod.profNow() - ptY));
+        $mod.g_prof.nops +%= n;
+    }
+    const ptF = if (pOn) $mod.profNow() else 0;
     if (recs.len > 0) std.heap.page_allocator.free(recs);
+    if (pOn) {
+        $mod.g_prof.pfree +%= @as(u64, @intCast($mod.profNow() - ptF));
+        $mod.g_prof.ncalls +%= 1;
+        const gp = $mod.g_prof;
+        const gl = $mod.g_profLast;
+        const nestW = gp.caoW - gp.caoWtop;
+        const nestWd = (gp.caoW - gl.caoW) - (gp.caoWtop - gl.caoWtop);
+        const ownNs = if (gp.seg - gl.seg > nestWd) (gp.seg - gl.seg) - nestWd else 0;
+        std.debug.print("PROF n={d} ops={d} | setup={d:.0} drvB={d:.0} drvA={d:.0} drvS={d:.0} advAp={d:.0}/{d} | root={d:.0} rows={d:.0} rowsC={d:.0} tail={d:.0} | cao={d} top={d:.0} pre={d:.0} shad={d:.0} seg={d:.0} own={d:.0}\n", .{
+            $mod.g_prof.ncalls, n,
+            $mod.profUs(gp.setup - gl.setup), $mod.profUs(gp.drvbuild - gl.drvbuild), $mod.profUs(gp.drvadv - gl.drvadv), $mod.profUs(gp.drvsm - gl.drvsm),
+            $mod.profUs(gp.advapply - gl.advapply), gp.nadv - gl.nadv,
+            $mod.profUs(gp.rootcao - gl.rootcao), $mod.profUs(gp.rows - gl.rows), $mod.profUs(gp.rowscao - gl.rowscao), $mod.profUs(gp.tail - gl.tail),
+            gp.ncao - gl.ncao, $mod.profUs(gp.caoWtop - gl.caoWtop), $mod.profUs(gp.pre - gl.pre), $mod.profUs(gp.shadow - gl.shadow), $mod.profUs(gp.seg - gl.seg), $mod.profUs(ownNs),
+        });
+        std.debug.print("PROF2 | px={d:.0} nf={d:.0} nc={d:.0} tx={d:.0} ly={d:.0} gath={d:.0} clip={d:.0} paint={d:.0} shp={d} | rF={d:.0} rS={d:.0} rV={d:.0} rM={d:.0} rC={d:.0} rR={d:.0} | col={d:.0} yld={d:.0} fr={d:.0}\n", .{
+            $mod.profUs(gp.proxy - gl.proxy), $mod.profUs(gp.nestfn - gl.nestfn), $mod.profUs(gp.nestcao - gl.nestcao), $mod.profUs(gp.textops - gl.textops), $mod.profUs(gp.layoutops - gl.layoutops),
+            $mod.profUs(gp.shapeGather - gl.shapeGather), $mod.profUs(gp.shapeClip - gl.shapeClip), $mod.profUs(gp.shapePaint - gl.shapePaint), gp.nshape - gl.nshape,
+            $mod.profUs(gp.rowFind - gl.rowFind), $mod.profUs(gp.rowSlot - gl.rowSlot), $mod.profUs(gp.rowVis - gl.rowVis), $mod.profUs(gp.rowSm - gl.rowSm), $mod.profUs(gp.rowCs - gl.rowCs), $mod.profUs(gp.rowRestore - gl.rowRestore),
+            $mod.profUs(gp.pcollect - gl.pcollect), $mod.profUs(gp.pyield - gl.pyield), $mod.profUs(gp.pfree - gl.pfree),
+        });
+        $mod.g_profLast = $mod.g_prof;
+        _ = nestW;
+    }
     return .{ .done = n };
 }
 
