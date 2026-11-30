@@ -4066,16 +4066,41 @@ fn isKfClusterObj(o: *const RivObj) bool {
 // Animation membership: the exporter writes an animation's keyed objects
 // right after it (linear_animation.cpp:177), so the nearest preceding
 // LinearAnimation(31) owns the contiguous kf-cluster that follows.
-fn animOwnerOf(r: *const Riv, objIdx: usize) i64 {
+// owner[objIdx] is a pure function of the decoded stream — built once per
+// file in O(objects). writeActiveKeyedProps re-asks it per keyframe-track
+// candidate (~19 full-map passes per frame), so the O(objIdx) rescan was
+// the hunter_x hotspot.
+var g_animOwners: []i64 = &.{};
+var g_animOwnersKey: usize = 0;
+
+fn animOwnersFor(r: *const Riv) []const i64 {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_animOwnersKey == key and g_animOwners.len == r.objects.len) return g_animOwners;
+    const alloc = std.heap.page_allocator;
+    const n = r.objects.len;
+    if (g_animOwners.len > 0) alloc.free(g_animOwners);
+    const owners = alloc.alloc(i64, n) catch return &.{};
     var cur: i64 = -1;
-    var i: usize = 0;
-    while (i <= objIdx and i < r.objects.len) : (i += 1) {
-        const o = &r.objects[i];
-        if (o.type_key == 31) { cur = @intCast(i); continue; }
-        if (i == objIdx) return cur;
-        if (!isKfClusterObj(o)) cur = -1;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 31) {
+            cur = @intCast(i);
+            // A LinearAnimation queried at its own index scans past objIdx
+            // and returns -1 — it never owns itself.
+            owners[i] = -1;
+            continue;
+        }
+        owners[i] = cur;
+        if (!isKfClusterObj(&r.objects[i])) cur = -1;
     }
-    return -1;
+    g_animOwners = owners;
+    g_animOwnersKey = key;
+    return g_animOwners;
+}
+
+fn animOwnerOf(r: *const Riv, objIdx: usize) i64 {
+    const owners = animOwnersFor(r);
+    if (objIdx >= owners.len) return -1;
+    return owners[objIdx];
 }
 
 fn kfOwnerOk(r: *const Riv, keyedObjIdx: i64) bool {
@@ -4213,8 +4238,31 @@ fn slotArtboard(r: *const Riv, slot: i64) i64 {
 // Artboard a LinearAnimation belongs to: exporter groups
 // [artboard content][animations][SM], so the nearest preceding
 // type-1 artboard owns it (slots are artboard-scoped — objectId
-// can't resolve globally).
+// can't resolve globally). Pure file function — memoised once per file;
+// the backward scan ran per surviving keyframe candidate under g_kfScopeAb.
+var g_animAb: []i64 = &.{};
+var g_animAbKey: usize = 0;
+
+fn animArtboardsFor(r: *const Riv) []const i64 {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_animAbKey == key and g_animAb.len == r.objects.len) return g_animAb;
+    const alloc = std.heap.page_allocator;
+    const n = r.objects.len;
+    if (g_animAb.len > 0) alloc.free(g_animAb);
+    const abs = alloc.alloc(i64, n) catch return &.{};
+    if (n > 0) abs[0] = -1; // the backward scan never inspects index 0
+    var i: usize = 1;
+    while (i < n) : (i += 1) {
+        abs[i] = if (r.objects[i].type_key == 1) @intCast(i) else abs[i - 1];
+    }
+    g_animAb = abs;
+    g_animAbKey = key;
+    return g_animAb;
+}
+
 fn animArtboard(r: *const Riv, animIdx: usize) i64 {
+    const abs = animArtboardsFor(r);
+    if (animIdx < abs.len) return abs[animIdx];
     var i = animIdx;
     while (i > 0) : (i -= 1) {
         if (r.objects[i].type_key == 1) return @intCast(i);
