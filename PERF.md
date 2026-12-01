@@ -161,3 +161,35 @@ rather than an identity/epoch. A fixture that changes text geometry through an
 input outside the key would go stale silently — colour would still be correct,
 so only the op hash detects it. The 6-fixture fingerprint and the full gate
 both pass, but that is the risk to weigh.
+
+## Reproducing this
+
+Builds need the Koru compiler; on this machine it is
+`~/src/koru/zig-out/bin/koruc`.
+
+```sh
+# 1. the measured axis: eval + emit only, raster excluded
+koruc build perf_bench_clfp.k -O ReleaseFast -o /tmp/krv-rel
+PERF_EVAL=1 /tmp/krv-rel            # prints drain_ms per frame + an op hash
+
+# 2. A/B two builds (interleaved; min is the least-contended sample)
+./oracle/ab.sh /tmp/krv-before /tmp/krv-after 10
+
+# 3. the cheap behavioural gate, ~40 s
+./oracle/fingerprint.sh check       # against oracle/fp-reference.txt
+
+# 4. the milestone gate, ~7 min
+./oracle/check.sh                   # expects ALL INVARIANTS HOLD
+
+# 5. profiling: sample a long-running driver, then filter to eval
+koruc build perf_sustain.k -O ReleaseFast -o /tmp/krv-sus
+PERF_EVAL=1 /tmp/krv-sus & sleep 1; sample $! 2 -file /tmp/prof.txt
+```
+
+Two traps worth repeating, because they cost time to find:
+
+- **Filter the sample to the `collectOps` subtree.** Eval is only ~15% of this
+  process's CPU; whole-process percentages overstate it ~6×.
+- **`RIVE_PROF` stage timers lie on their own.** They only see what has timers
+  around them, and they inflate what they measure. They never showed `getenv`
+  or `artboardIntrinsicSize`; `sample(1)` did.
