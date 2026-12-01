@@ -7064,7 +7064,10 @@ fn applyConstraintPrimitive(r: *const Riv, st: *InstanceState, nodeIdx: usize, f
     // distance() is a plain property unless the file keyframes it.
     // keyframedValue returns 0 for an unkeyframed property, which pinned
     // every Pie Chart label at the path start (atPercentage(0)).
-    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
+    // frame >= 0 gate (same as listFollowPathWorld + the collectOps inline
+    // 625 fallback): the static/bind-pose pass must read the authored propF
+    // value — keyframedValue at frame=-1 clamps to the first keyframe.
+    const distance = if (frame >= 0 and hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
     const streams = pathStreamsFor(r, tgtIdx, frame, alloc) orelse return;
     defer { if (streams.verbs.len > 0) alloc.free(streams.verbs); if (streams.pts.len > 0) alloc.free(streams.pts); }
     var wpts = std.ArrayList(V2).empty;
@@ -9568,7 +9571,11 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
     }
     if (g_lfpChord <= 0) return null;
     const tgtWorld = effectiveWorld(r, tgtIdx, frame);
-    const distance = if (hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
+    // frame >= 0 gate: at the static/bind-pose pass (frame=-1) keyframedValue
+    // clamps to the first keyframe (0.25 on clfp-distance) instead of the
+    // authored propF distance (0.0) — the inline 625 fallback in collectOps
+    // always had this gate; the row-path cache made the unguarded read live.
+    const distance = if (frame >= 0 and hasKeyframed(r, c.slot, 363)) keyframedValue(r, c, 363, frame) else propF(c.props, 363, 0);
     const dEnd = propF(c.props, 888, 1.0);
     const dOff = propF(c.props, 889, 0.0);
     const startOffset = dOff + distance;
@@ -10281,6 +10288,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         tk = psHashI(tk, @as(i64, @bitCast(@as(f64, wp0.x))));
         tk = psHashI(tk, @as(i64, @bitCast(@as(f64, wp0.y))));
     }
+    // fpVerbs too: fpBuilt = buildMeasure(verbs, wpts) feeds every glyph's
+    // measureFrom — same points under a different verb stream measure
+    // differently, and the key must see it.
+    for (fpVerbs) |vb0| tk = psHashI(tk, @as(i64, @intCast(vb0)));
     tk = psHashI(tk, @as(i64, @intCast(fpShapedAdv.items.len)));
     for (g_textPathCache.items) |*e| {
         if (e.h != tk) continue;
