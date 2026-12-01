@@ -3185,6 +3185,9 @@ const Prof = struct {
     dlma: u64 = 0, ndlma: u64 = 0, dsmv: u64 = 0, ndsmv: u64 = 0,
     dpreS: u64 = 0, dpreV: u64 = 0, dpreK: u64 = 0,
     dtxR: u64 = 0, dtxP: u64 = 0, dtxM: u64 = 0, dtxC: u64 = 0,
+    // textDrawPath drill-down: VM style reads, follow-path setup+measure,
+    // per-glyph emit loop (dtxE includes the per-glyph pathMeasureAt in dtxPM).
+    dtxV: u64 = 0, ndtxV: u64 = 0, dtxW: u64 = 0, dtxPM: u64 = 0, dtxE: u64 = 0,
     dabc: u64 = 0, ndabc: u64 = 0,
     dwal: u64 = 0, nwalk: u64 = 0, dpmb: u64 = 0, dnalloc: u64 = 0,
     dnobj: u64 = 0, dnpath: u64 = 0, dnist: u64 = 0, dnkf: u64 = 0,
@@ -5118,10 +5121,14 @@ fn hasKeyframedScoped(r: *const Riv, objSlot: i64, propKey: u16, abIdx: usize, f
 // the file value). Same instance-resolution rules as boundRunText.
 fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
     const trace = std.posix.getenv("RIVE_TRACE_KF") != null;
-    var lastBindable: i64 = -1;
-    for (r.objects, 0..) |o, i| {
-        if (o.type_key == 446 or o.type_key == 447) {
-            if (lastBindable == @as(i64, @intCast(kfIdx)) and o.type_key == 447) {
+    // bindListFor indexes every 447 by its preceding bindable — the same
+    // (lastBindable == kfIdx) match the old O(objects) rescan applied, so
+    // hasKeyframed/keyframedValueT stop re-walking the stream per keyframe
+    // candidate. First match wins, exactly as the stream-order scan did.
+    for (bindListFor(r)) |be| {
+        if (be.target == @as(i64, @intCast(kfIdx))) {
+            const o = &r.objects[be.objIdx];
+            {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
                 var pb: ?[]const u8 = null;
@@ -5172,9 +5179,7 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
                 }
                 return null;
             }
-            continue;
         }
-        lastBindable = @as(i64, @intCast(i));
     }
     return null;
 }
@@ -5523,10 +5528,25 @@ fn keyframedValueF(r: *const Riv, objSlot: i64, propKey: u16, t: f32) f32 {
     return smBlendScalar(r, objSlot, propKey, keyframedValueT(r, objSlot, propKey, t, false));
 }
 
-// Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
-fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
-    var kf = std.ArrayList(struct { f: f32, v: u32, own: i64 }).empty;
-    defer kf.deinit(std.heap.page_allocator);
+// Color-track candidate index — file-static twin of kfTracksFor for the
+// prop88 (KeyFrameColor) plane. keyframedColorAmbient's raw O(objects)
+// rescan ran once per store-miss color read (~32x/frame on clfp rows,
+// each row a distinct propColorAnimAmbient scope so the memo misses);
+// the (slot,key)->keyframe collection is a pure function of the decoded
+// stream, so it is built once per file and the per-call body keeps only
+// the scope-dependent owner filter + interpolation. Collection mirrors
+// the old inline scan exactly: same 51/53 state machine, same prop88
+// .color gate, hdr = the prop51 object (kfOwnerOk's operand).
+const KfCtr = struct { kf: i64, hdr: i64 };
+var g_kfColorTracks: std.AutoHashMap(KfKey, std.ArrayList(KfCtr)) = undefined;
+var g_kfColorTracksBuilt = false;
+var g_kfColorTracksKey: usize = 0;
+
+fn kfColorTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfCtr)) {
+    const key = @intFromPtr(r.objects.ptr) ^ (r.objects.len << 20);
+    if (g_kfColorTracksBuilt and g_kfColorTracksKey == key) return &g_kfColorTracks;
+    const alloc = std.heap.page_allocator;
+    g_kfColorTracks = std.AutoHashMap(KfKey, std.ArrayList(KfCtr)).init(alloc);
     var curSlot: i64 = -1;
     var curKey: i64 = -1;
     var curObjIdx: i64 = -1;
@@ -5541,16 +5561,39 @@ fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) 
             curKey = switch (v) { .uint => |u| @intCast(u), else => -1 };
             continue;
         }
-        if (curSlot != objSlot or curKey != @as(i64, propKey) or !kfOwnerOk(r, curObjIdx)) continue;
+        if (curSlot < 0 or curKey < 0 or curKey > 65535) continue;
         if (propByKey(o.props, 88)) |v| switch (v) {
-            .color => |c| {
-                const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
-                const kfFps = animFps(r, kfOwner);
-                const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-                kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = c, .own = kfOwner }) catch {};
+            .color => {
+                const gop = g_kfColorTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curObjIdx }) catch {};
             },
             else => {},
         };
+    }
+    g_kfColorTracksBuilt = true;
+    g_kfColorTracksKey = key;
+    return &g_kfColorTracks;
+}
+
+// Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
+fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
+    var kf = std.ArrayList(struct { f: f32, v: u32, own: i64 }).empty;
+    defer kf.deinit(std.heap.page_allocator);
+    if (kfColorTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
+        for (cand.items) |tr| {
+            if (!kfOwnerOk(r, tr.hdr)) continue;
+            const ko = &r.objects[@intCast(tr.kf)];
+            if (propByKey(ko.props, 88)) |v| switch (v) {
+                .color => |c| {
+                    const kfOwner = if (tr.hdr >= 0) animOwnerOf(r, @intCast(tr.hdr)) else -1;
+                    const kfFps = animFps(r, kfOwner);
+                    const fTicks = @as(f32, @floatFromInt(propU(ko.props, 67, 0))) * 30.0 / kfFps;
+                    kf.append(std.heap.page_allocator, .{ .f = fTicks, .v = c, .own = kfOwner }) catch {};
+                },
+                else => {},
+            };
+        }
     }
     // Multi-layer SMs: topmost layer wins shared tracks (see keyframedValueT).
     var winOwnKC: i64 = -1;
@@ -8131,6 +8174,38 @@ fn glyfGlyph(b: []const u8, gid: u32, ends: *std.ArrayList(u32), alloc: std.mem.
     return pts;
 }
 
+// Read-only view into the glyf cache: same contents as glyfGlyph but zero
+// per-call allocation — the returned slices alias g_glyfMap's owned copies
+// (heap allocations that outlive the map's entry moves). For callers that
+// only inspect points/ends (textDrawPath's contour walk); mutating or
+// freeing them is a bug.
+const GlyfView = struct { pts: []const GlyfPt, ends: []const u32 };
+
+fn glyfGlyphView(b: []const u8, gid: u32, alloc: std.mem.Allocator) GlyfView {
+    fontCachesInit();
+    const k = GidKey{ .f = fontKeyOf(b), .gid = gid };
+    if (g_glyfMap.get(k)) |ent| return .{ .pts = ent.pts, .ends = ent.ends };
+    var ends = std.ArrayList(u32).empty;
+    const pts = glyfGlyphRaw(b, gid, &ends, alloc);
+    const nEnds = ends.items.len;
+    const nPts = pts.len;
+    const ep = alloc.dupe(u32, ends.items) catch &.{};
+    const pp = alloc.dupe(GlyfPt, pts) catch &.{};
+    ends.deinit(alloc);
+    if (pts.len > 0) alloc.free(pts);
+    if (ep.len == nEnds and pp.len == nPts) {
+        g_glyfMap.put(k, .{ .pts = pp, .ends = ep }) catch {
+            if (ep.len > 0) alloc.free(ep);
+            if (pp.len > 0) alloc.free(pp);
+            return .{ .pts = &.{}, .ends = &.{} };
+        };
+        return .{ .pts = pp, .ends = ep };
+    }
+    if (ep.len > 0) alloc.free(ep);
+    if (pp.len > 0) alloc.free(pp);
+    return .{ .pts = &.{}, .ends = &.{} };
+}
+
 // cmap format-4: char code -> glyph index. Picks first fmt4 subtable.
 fn cmapGlyphRaw(b: []const u8, cp: u32) u32 {
     const cm = sfntFind(b, tag4("cmap")) orelse return 0;
@@ -9504,7 +9579,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     // the authored 274 is only the default (smCondVmValue covers bound
     // scope + the auto-bound instance fallback).
     if (haveStyle and fontSize == 0) {
-        if (smCondVmValue(r, styleIdx, 274, frame, sres.textAb)) |bv| fontSize = bv;
+        const ptV1 = if (profOn()) profNow() else 0;
+        const bv274 = smCondVmValue(r, styleIdx, 274, frame, sres.textAb);
+        if (profOn()) { g_prof.dtxV +%= @as(u64, @intCast(profNow() - ptV1)); g_prof.ndtxV +%= 1; }
+        if (bv274) |bv| fontSize = bv;
     }
     // Paint-only styles (137 without 274): the TextInput's TextStyle(573)
     // carries the field's fontSize — same-artboard scope keeps it local.
@@ -9514,7 +9592,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     // after shaping; bound styles resolve through the VM like fontSize.
     var letterSpacing: f32 = sres.letterSpacing;
     if (haveStyle) {
-        if (smCondVmValue(r, styleIdx, 390, frame, sres.textAb)) |bv| letterSpacing = bv;
+        const ptV2 = if (profOn()) profNow() else 0;
+        const bv390 = smCondVmValue(r, styleIdx, 390, frame, sres.textAb);
+        if (profOn()) { g_prof.dtxV +%= @as(u64, @intCast(profNow() - ptV2)); g_prof.ndtxV +%= 1; }
+        if (bv390) |bv| letterSpacing = bv;
     }
     textColor.* = sres.textColor;
     // Glyph contours carry counters (O, e, 8); evenodd selects the
@@ -9711,6 +9792,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (fpVerbs.len > 0) alloc.free(fpVerbs);
         if (fpWpts.len > 0) alloc.free(fpWpts);
     }
+    const ptW = if (profOn()) profNow() else 0;
     for (r.objects, 0..) |*mo, mi| {
         if (mo.type_key != 547) continue;
         var anc = mo.parent_obj;
@@ -9782,6 +9864,8 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     var fpAdvIdx: usize = 0;
     var curLine: i64 = -1;
     var baseY: f64 = asc;
+    if (profOn()) g_prof.dtxW +%= @as(u64, @intCast(profNow() - ptW));
+    const ptE = if (profOn()) profNow() else 0;
     for (cps.items, cpsLine.items) |ch, cl| {
         if (cl != curLine) { curLine = cl; pen = 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
         if (ch < 0x20) continue;
@@ -9797,8 +9881,11 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             pen += @as(f64, (kernAt(font, pg, gid) + adj)) * scale;
         }
         prevGid = gid;
-        var ends = std.ArrayList(u32).empty; defer ends.deinit(alloc);
-        const gp = glyfGlyph(font, gid, &ends, alloc);
+        // glyfGlyphView: cache-aliased read — no per-glyph alloc/copy (the
+        // contour walk below only reads points and contour ends).
+        const gv = glyfGlyphView(font, gid, alloc);
+        const gp = gv.pts;
+        const gends = gv.ends;
         var on_cnt: usize = 0;
         var off_cnt: usize = 0;
         for (gp) |q| { if (q.on) on_cnt += 1 else off_cnt += 1; }
@@ -9809,7 +9896,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         const fpVM = verbs.items.len;
         // contour-split + TTF implied-midpoint + quad->cubic elevation
         var cstart: usize = 0;
-        for (ends.items) |e| {
+        for (gends) |e| {
             const cend: usize = @as(usize, @intCast(e)) + 1;
             const cn = cend - cstart;
             if (cn == 0) continue;
@@ -9875,7 +9962,9 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             const fpAdv = if (fpAdvIdx > 0 and fpAdvIdx <= fpShapedAdv.items.len) fpShapedAdv.items[fpAdvIdx - 1] else @as(f64, hmtxAdvance(font, gid)) * scale;
             const fpAnchorX = pen + fpAdv * 0.5;
             const fracRaw: f32 = @floatCast(fpAnchorX / fpTotal);
+            const ptPM = if (profOn()) profNow() else 0;
             const pm = pathMeasureAt(fpVerbs, fpWpts, @max(0, @min(1, fracRaw)));
+            if (profOn()) g_prof.dtxPM +%= @as(u64, @intCast(profNow() - ptPM));
             // ref extrapolates past path ends along the tangent
             // (transformGlyph: positionOnPath.x > validLength ->
             // termPosition + tangent*extra); this path is open so
@@ -9920,10 +10009,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 std.debug.print("\n", .{});
             }
         }
-        if (gp.len > 0) alloc.free(gp);
         pen += @as(f64, hmtxAdvance(font, gid)) * scale + @as(f64, letterSpacing) * scale;
         if (fpActive and std.posix.getenv("RIVE_TRACE_ADV") != null) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
+    if (profOn()) g_prof.dtxE +%= @as(u64, @intCast(profNow() - ptE));
     // Horizontal/vertical placement inside the authored text box. The
     // glyph path is built from the box's top-left, so offset it by the
     // alignment slack. autoWidth (0) has no box; center is 2, right 1,
@@ -14221,8 +14310,9 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
             $mod.profUs(gp.dpmb - gl.dpmb), $mod.profUs(gp.dwal - gl.dwal), gp.nwalk - gl.nwalk,
             gp.dnobj, gp.dnpath, gp.dnist, gp.dnkf, gp.dwsl,
         });
-        std.debug.print("PROF6 | txR={d:.0} txP={d:.0} txM={d:.0} txC={d:.0}\n", .{
+        std.debug.print("PROF6 | txR={d:.0} txP={d:.0} txM={d:.0} txC={d:.0} | txV={d:.0}/{d} txW={d:.0} txPM={d:.0} txE={d:.0}\n", .{
             $mod.profUs(gp.dtxR - gl.dtxR), $mod.profUs(gp.dtxP - gl.dtxP), $mod.profUs(gp.dtxM - gl.dtxM), $mod.profUs(gp.dtxC - gl.dtxC),
+            $mod.profUs(gp.dtxV - gl.dtxV), gp.ndtxV - gl.ndtxV, $mod.profUs(gp.dtxW - gl.dtxW), $mod.profUs(gp.dtxPM - gl.dtxPM), $mod.profUs(gp.dtxE - gl.dtxE),
         });
     }
     return .{ .done = n };
