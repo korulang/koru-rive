@@ -1,0 +1,37 @@
+// perfcard — frame-body helper for the windowed perf drivers. Mirrors
+// omni/rough/rive_card.kz exactly: kr/rive:open INSIDE the call (the app
+// re-decodes the .riv every frame), transform.push with the caller's
+// artboard->card mapping, ops drained through kr/perfprobe:dispatch.
+// Lives in its own tor because a `frame:` arg emitted inside a `! frame`
+// arm collides with the frames callback's own `frame` fn (Zig shadow
+// rule) — same reason rive_card is a separate tor.
+// Prints one line per call: fr, open_ms (decode), ops, drain_ms.
+~import libs/canvas
+~import kr/rive
+~import kr/perfprobe
+~import std/io
+~import std/time
+
+~pub tor card-frame {
+    f: *libs/canvas:Frame<frame>,
+    path: string,
+    ab: i64,
+    fr: i64,
+    sa: f64, sd: f64, tx: f64, ty: f64,
+}
+
+~card-frame =
+    |> std/time:now() : tOpen
+    |> kr/rive:open(path)
+    | loaded r
+        |> std/time:elapsed(start: tOpen) : eOpen
+        |> libs/canvas:transform.push(f, a: sa, b: 0.0, c: 0.0, d: sd, e: tx, g: ty)
+        |> std/time:now() : t0
+        |> kr/rive:ops(r, ab, frame: fr)
+            ! op o |> kr/perfprobe:bump() |> kr/perfprobe:dispatch(o, f)
+            | done n
+                |> std/time:elapsed(start: t0) : el
+                |> std/io:print.ln("fr{{ fr:d }} open_ms={{ eOpen.ms:f }} ops={{ n:d }} drain_ms={{ el.ms:f }}")
+                |> libs/canvas:transform.pop(f)
+                |> kr/rive:free(r)
+    | failed e |> std/io:print.ln("card open failed {{ e:s }}")

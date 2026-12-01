@@ -1,0 +1,65 @@
+// perfprobe — perf-harness consumer for kr/rive ops. Three modes selected
+// once at startup by env var (PERF_EVAL / PERF_LITE; unset = full):
+//   eval — drain ops with a no-op: measures collectOps + OpRec emit only.
+//   lite — path verbs + transform stack only; raster ops (draw.path,
+//          clip.push.path, image) skipped: measures op dispatch + path
+//          registry cost without CoreGraphics raster / atlas upload.
+//   full — delegates to kr/probe:step: the real app consume path.
+// Mode resolves ONCE into a grid cell — per-op cost is one grid read.
+~import libs/canvas
+~import kr/rive
+~import kr/probe
+~import std/grid
+~import std/env
+~import std/io
+~import std/void
+
+~std/grid:new(hcell, size: 1) { h: 0[i64] }
+~std/grid:new(modecell, size: 1) { m: 0[i64] } // 0=full 1=lite 2=eval
+~std/grid:new(ocell, size: 1) { n: 0[i64] }
+
+~pub tor report {}
+~report = std/io:print.ln("dispatch_calls={{ ocell[0].n:d }}")
+
+~pub tor bump {}
+~bump = std/grid:stored { ocell[0].n: ocell[0].n + 1 }
+
+~pub tor init-mode {}
+~init-mode =
+    |> std/env:is-set(name: "PERF_EVAL")
+    | yes |> std/grid:stored { modecell[0].m: 2 }
+    | no
+        |> std/env:is-set(name: "PERF_LITE")
+        | yes |> std/grid:stored { modecell[0].m: 1 }
+        | no |> std/grid:stored { modecell[0].m: 0 }
+
+~pub tor open-store {}
+~open-store = libs/canvas:path.open() : h |> std/grid:stored { hcell[0].h: h }
+
+~pub tor path-cycle {}
+~path-cycle =
+    |> if (hcell[0].h == 0)
+        | then |> open-store()
+        | else |> libs/canvas:path.reset(p: hcell[0].h)
+
+// lite consumer: identical to probe:step for kinds 0-7 (path build +
+// transform stack — the submission side), placeholder for everything that
+// rasterizes or uploads (8 draw, 9 clip.push.path, 10 clip.pop, 11 image,
+// unknown). clip push/pop skipped symmetrically so clip_depth stays 0.
+~pub tor step-lite { o: kr/rive:OpRec, f: *libs/canvas:Frame<frame> }
+~step-lite = switch()
+| [o.kind == 0] -> path-cycle()
+| [o.kind == 1] -> libs/canvas:path.move(p: hcell[0].h, x: o.x1, y: o.y1)
+| [o.kind == 2] -> libs/canvas:path.line(p: hcell[0].h, x: o.x1, y: o.y1)
+| [o.kind == 3] -> libs/canvas:path.quad(p: hcell[0].h, cx: o.x1, cy: o.y1, x: o.x2, y: o.y2)
+| [o.kind == 4] -> libs/canvas:path.cubic(p: hcell[0].h, c1x: o.x1, c1y: o.y1, c2x: o.x2, c2y: o.y2, x: o.x3, y: o.y3)
+| [o.kind == 5] -> libs/canvas:path.close(p: hcell[0].h)
+| [o.kind == 6] -> libs/canvas:transform.push(f, o.a, o.b, o.c, o.d, o.e, o.g)
+| [o.kind == 7] -> libs/canvas:transform.pop(f)
+| default -> std/void:placeholder()
+
+~pub tor dispatch { o: kr/rive:OpRec, f: *libs/canvas:Frame<frame> }
+~dispatch = switch()
+| [modecell[0].m == 2] -> std/void:placeholder()
+| [modecell[0].m == 1] -> step-lite(o, f)
+| default -> kr/probe:step(o, f)
