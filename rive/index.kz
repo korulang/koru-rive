@@ -9765,6 +9765,25 @@ const TextStyleEnt = struct {
     styleId: i64,
     res: TextStyleRes,
 };
+// ---- text geometry memo (across frames) --------------------------------
+// The component-list rows render 16 different strings, but each row renders
+// the SAME string every frame (verified: identical point counts and advances
+// across consecutive frames). Everything the glyph build depends on is in
+// scope just before the glyph loop — resolved text, style, font metrics, box,
+// wrap line assignment, and the follow-path points — so the key can be taken
+// from those directly instead of re-deriving them. Any change in content,
+// style, box or path moves the key and rebuilds.
+const TextPathEnt = struct { objs: usize, h: u64, verbs: []const u8, pts: []const V2, pen: f64 };
+var g_textPathCache = std.ArrayList(TextPathEnt).empty;
+var g_textPathObjs: usize = 0;
+fn textPathCacheClear() void {
+    for (g_textPathCache.items) |e| {
+        if (e.verbs.len > 0) hotHeap.free(@constCast(e.verbs));
+        if (e.pts.len > 0) hotHeap.free(@constCast(e.pts));
+    }
+    g_textPathCache.clearRetainingCapacity();
+}
+
 var g_textStyleCache = std.ArrayList(TextStyleEnt).empty;
 var g_textStyleKey: usize = 0;
 
@@ -10236,6 +10255,40 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     var curLine: i64 = -1;
     var baseY: f64 = asc;
     if (profOn()) g_prof.dtxW +%= @as(u64, @intCast(profNow() - ptW));
+    // Geometry memo key: every input the loop below reads.
+    const tcObjs = objsKeyFor(r);
+    if (g_textPathObjs != tcObjs) { textPathCacheClear(); g_textPathObjs = tcObjs; }
+    var tk: u64 = 0xcbf29ce484222325;
+    tk = psHashI(tk, @as(i64, @intCast(textIdx)));
+    tk = psHashI(tk, @as(i64, @intCast(runIdx)));
+    tk = psHashI(tk, runOverride);
+    tk = psHashI(tk, @as(i64, @intCast(@as(u32, @bitCast(fontSize)))));
+    tk = psHashI(tk, @as(i64, @intCast(@as(u32, @bitCast(letterSpacing)))));
+    tk = psHashI(tk, @as(i64, @intCast(@intFromPtr(font.ptr))));
+    tk = psHashI(tk, @as(i64, @intCast(font.len)));
+    tk = psHashI(tk, t_align);
+    tk = psHashI(tk, t_sizing);
+    tk = psHashI(tk, @as(i64, @bitCast(t_box_w)));
+    tk = psHashI(tk, @as(i64, @bitCast(t_box_h)));
+    tk = psHashI(tk, t_valign);
+    tk = psHashI(tk, @as(i64, @bitCast(lineHeight)));
+    tk = psHashI(tk, @as(i64, @bitCast(asc)));
+    for (cps.items) |ch0| tk = psHashI(tk, @as(i64, @intCast(ch0)));
+    for (cpsLine.items) |cl0| tk = psHashI(tk, cl0);
+    tk = psHashI(tk, if (fpActive) 1 else 0);
+    tk = psHashI(tk, @as(i64, @bitCast(@as(f64, @floatCast(fpTotal)))));
+    for (fpWpts) |wp0| {
+        tk = psHashI(tk, @as(i64, @bitCast(@as(f64, wp0.x))));
+        tk = psHashI(tk, @as(i64, @bitCast(@as(f64, wp0.y))));
+    }
+    tk = psHashI(tk, @as(i64, @intCast(fpShapedAdv.items.len)));
+    for (g_textPathCache.items) |*e| {
+        if (e.h != tk) continue;
+        verbs.appendSlice(alloc, e.verbs) catch {};
+        pts.appendSlice(alloc, e.pts) catch {};
+        advOut.* = e.pen;
+        return true;
+    }
     const ptE = if (profOn()) profNow() else 0;
     for (cps.items, cpsLine.items) |ch, cl| {
         if (cl != curLine) { curLine = cl; pen = 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
@@ -10446,6 +10499,13 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         }
     }
     if (envOn("RIVE_TRACE_TXT") and textIdx == 1495) std.debug.print("RADV ti={d} ri={d} pen={d:.4}\n", .{ textIdx, runIdx, pen });
+    if (g_textPathCache.items.len < 64) {
+        const cv = hotHeap.dupe(u8, verbs.items) catch &.{};
+        const cp = hotHeap.dupe(V2, pts.items) catch &.{};
+        if (cv.len == verbs.items.len and cp.len == pts.items.len) {
+            g_textPathCache.append(hotHeap, .{ .objs = tcObjs, .h = tk, .verbs = cv, .pts = cp, .pen = pen }) catch {};
+        }
+    }
     advOut.* = pen;
     return true;
 }
