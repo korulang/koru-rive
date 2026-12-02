@@ -80,6 +80,10 @@ rule: same thing is by NAME ONLY). The only obligation in the file is the scene:
    borrow.
 7. **Common contract = thin `tor`** (`render`/`free`), not a first-class
    interface — Omni's generic "draw any scene" hook, with nominal instances.
+   The interface is just a **phantom state** (`*Scene<common/interface>`), and a
+   scene publishes it with a zero-cost **borrow re-tag**
+   (`as-scene { s: *Scene<instance> } -> *Scene<common/interface>`) — no
+   ownership churn, no "un-cast" before `free`. Emerges when Omni needs it.
 8. **Distribution = compiled artifact** (dylib/exe), not `.riv` + runtime — a
    theme ships as a self-contained library.
 
