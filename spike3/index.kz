@@ -595,6 +595,92 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
 ~proc load-scene|zig {
     const ast = @import("ast");
 
+    // ---- SVG serializer (local to the transform; needs `ast` in scope) -----
+    // The render-verb stream is renderer-neutral: the SAME straight-line verbs
+    // that target the Metal vocabulary serialize 1:1 to SVG (transform.push ->
+    // <g transform>, path.* -> d=, draw.* -> <path>). This is the "backend is
+    // swappable / the format is just a front-end" thesis made visible: each
+    // build drops a spike3.svg next to the binary.
+    const svg = struct {
+        fn arg(args: []const ast.Arg, name: []const u8) ?[]const u8 {
+            for (args) |a| if (std.mem.eql(u8, a.name, name)) return a.value;
+            return null;
+        }
+        fn byte(alloc: std.mem.Allocator, s: []const u8) []const u8 {
+            const v = std.fmt.parseFloat(f64, s) catch 0.0;
+            const b: u8 = @intFromFloat(@round(v * 255.0));
+            return std.fmt.allocPrint(alloc, "{d}", .{b}) catch unreachable;
+        }
+        fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32) []const u8 {
+            var out = std.ArrayList(u8).empty;
+            const w = std.fmt.allocPrint(alloc, "{d}", .{abW}) catch unreachable;
+            const h = std.fmt.allocPrint(alloc, "{d}", .{abH}) catch unreachable;
+            out.appendSlice(alloc, "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"") catch unreachable;
+            out.appendSlice(alloc, w) catch unreachable;
+            out.appendSlice(alloc, "\" height=\"") catch unreachable;
+            out.appendSlice(alloc, h) catch unreachable;
+            out.appendSlice(alloc, "\" viewBox=\"0 0 ") catch unreachable;
+            out.appendSlice(alloc, w) catch unreachable;
+            out.appendSlice(alloc, " ") catch unreachable;
+            out.appendSlice(alloc, h) catch unreachable;
+            out.appendSlice(alloc, "\">\n<rect width=\"100%\" height=\"100%\" fill=\"#1b1b1f\"/>\n") catch unreachable;
+
+            var d = std.ArrayList(u8).empty;
+            for (invs) |inv| {
+                const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
+                const op = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "push")) {
+                    const a = arg(inv.args, "a") orelse "1.0";
+                    const b = arg(inv.args, "b") orelse "0.0";
+                    const c = arg(inv.args, "c") orelse "0.0";
+                    const dd = arg(inv.args, "d") orelse "1.0";
+                    const e = arg(inv.args, "e") orelse "0.0";
+                    const g = arg(inv.args, "g") orelse "0.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
+                    d.clearRetainingCapacity();
+                } else if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "pop")) {
+                    out.appendSlice(alloc, "</g>\n") catch unreachable;
+                } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "move")) {
+                    const x = arg(inv.args, "x") orelse "0.0";
+                    const y = arg(inv.args, "y") orelse "0.0";
+                    if (d.items.len > 0) d.appendSlice(alloc, " ") catch unreachable;
+                    d.appendSlice(alloc, std.fmt.allocPrint(alloc, "M {s} {s}", .{ x, y }) catch unreachable) catch unreachable;
+                } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "line")) {
+                    const x = arg(inv.args, "x") orelse "0.0";
+                    const y = arg(inv.args, "y") orelse "0.0";
+                    d.appendSlice(alloc, std.fmt.allocPrint(alloc, " L {s} {s}", .{ x, y }) catch unreachable) catch unreachable;
+                } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "cubic")) {
+                    const c1x = arg(inv.args, "c1x") orelse "0.0";
+                    const c1y = arg(inv.args, "c1y") orelse "0.0";
+                    const c2x = arg(inv.args, "c2x") orelse "0.0";
+                    const c2y = arg(inv.args, "c2y") orelse "0.0";
+                    const x = arg(inv.args, "x") orelse "0.0";
+                    const y = arg(inv.args, "y") orelse "0.0";
+                    d.appendSlice(alloc, std.fmt.allocPrint(alloc, " C {s} {s} {s} {s} {s} {s}", .{ c1x, c1y, c2x, c2y, x, y }) catch unreachable) catch unreachable;
+                } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "close")) {
+                    d.appendSlice(alloc, " Z") catch unreachable;
+                } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "fill")) {
+                    const rr = byte(alloc, arg(inv.args, "r") orelse "0.0");
+                    const gg = byte(alloc, arg(inv.args, "g") orelse "0.0");
+                    const bb = byte(alloc, arg(inv.args, "b") orelse "0.0");
+                    const al = arg(inv.args, "a") orelse "1.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
+                } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "stroke")) {
+                    const rr = byte(alloc, arg(inv.args, "r") orelse "0.0");
+                    const gg = byte(alloc, arg(inv.args, "g") orelse "0.0");
+                    const bb = byte(alloc, arg(inv.args, "b") orelse "0.0");
+                    const al = arg(inv.args, "a") orelse "1.0";
+                    const t = arg(inv.args, "thickness") orelse "1.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"rgb({s},{s},{s})\" stroke-opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al, t }) catch unreachable) catch unreachable;
+                }
+                // fillGradient / strokeGradient / clip.*: on the gradient/clip
+                // rung; art-2 is solid fills + strokes only.
+            }
+            out.appendSlice(alloc, "</svg>\n") catch unreachable;
+            return out.toOwnedSlice(alloc) catch unreachable;
+        }
+    };
+
     const flow = if (item.* == .flow) &item.flow else @panic("spike3 load-scene: expected a flow site");
     const home = ast.homeModule(program, item) orelse flow.module;
 
@@ -1201,6 +1287,18 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     }
 
     std.debug.print("spike3 load-scene: {d} objects, artboard {d}, {d} emitted verbs\n", .{ dec.objects.len, ab, invs.items.len });
+
+    // ---- visible artifact: serialize the SAME verb stream to SVG ----------
+    // Proves the lowering is renderer-neutral — one verb stream, two backends
+    // (Metal vocab today, SVG for eyeballs). Written next to the build output.
+    {
+        const abW = propF(dec.objects[ab].props, 7, 0);
+        const abH = propF(dec.objects[ab].props, 8, 0);
+        const svgDoc = svg.of(allocator, invs.items, abW, abH);
+        std.fs.cwd().writeFile(.{ .sub_path = "spike3.svg", .data = svgDoc }) catch |e|
+            std.debug.print("spike3: svg write failed: {}\n", .{e});
+        std.debug.print("spike3 load-scene: wrote spike3.svg ({d} bytes, artboard {d}x{d})\n", .{ svgDoc.len, abW, abH });
+    }
 
     // ---- chain the invocations into the replacement flow -----------------
     const n = invs.items.len;
