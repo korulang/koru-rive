@@ -225,8 +225,13 @@ The injection seam is the `mark-multiples` prior art: the transform returns
 the generated track data lands in the SAME module as the renderer and is
 directly referenceable. No new compiler mechanism needed.
 
-Remaining clock reconciliation (tick↔host-frame, `frame·30/fps` + speed/loop)
-is the injected-clock UNIT choice, not a substrate gap.
+Remaining clock reconciliation (tick↔host-frame, `frame·30/fps` + speed/loop) is
+DONE at the model level: `KfTrack` now bakes `speed`/`loop`/`duration` (from the
+owning `LinearAnimation`: props 58/59, duration = last keyframe tick), and
+`evalKf` applies `clock·speed` then loop-wraps (`posModF64`, `0`=clamp `1`=wrap
+`2`=ping-pong) — the exact `nestedAnimTicks` model. Still out of scope: the
+SM-state `speed` (prop 199) and the oracle harness's double-advance
+(`advanceAndApply` + `advance` in dump.cpp), both documented parity artifacts.
 
 ---
 

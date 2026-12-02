@@ -1334,7 +1334,10 @@ pub const KfTrack = struct {
     ab: i64,        // owning animation's artboard (scopes slot/key)
     obj_slot: u64,
     prop_key: u16,
-    keys: []KfKey, // sorted by frame
+    keys: []KfKey,  // sorted by frame (ticks = frame·30/fps)
+    speed: f64,     // LinearAnimation.speed (prop 58) — clock multiplier
+    loop: u8,       // LinearAnimation.loopValue (prop 59): 0 oneShot, 1 loop, 2 pingPong
+    duration: f64,  // work range in ticks (hiF - loF)·30/fps
 };
 
 fn cubicBezierAt(t: f32, a1: f32, a2: f32) f32 {
@@ -1397,7 +1400,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
     }
 
-    const TrackKey = struct { ab: i64, slot: u64, key: u16 };
+    const TrackKey = struct { ab: i64, slot: u64, key: u16, owner: i64 };
     var map = std.AutoHashMap(TrackKey, std.ArrayList(KfKey)).init(allocator);
     defer {
         var it = map.valueIterator();
@@ -1445,7 +1448,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
                 }
             }
         }
-        const gop = map.getOrPut(.{ .ab = trkAb, .slot = curSlot, .key = curKey }) catch continue;
+        const gop = map.getOrPut(.{ .ab = trkAb, .slot = curSlot, .key = curKey, .owner = curOwner }) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(KfKey).empty;
         gop.value_ptr.append(allocator, .{ .frame = ticks, .value = value, .interp = interp, .ease = ease }) catch {};
     }
@@ -1462,7 +1465,19 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
                 const tmp = keys.items[j - 1]; keys.items[j - 1] = keys.items[j]; keys.items[j] = tmp;
             }
         }
-        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items }) catch {};
+        // timing from the owning animation
+        const animIdx = entry.key_ptr.owner;
+        var speed: f64 = 1.0;
+        var loop: u8 = 1;
+        if (animIdx >= 0 and animIdx < n) {
+            const ao = &dec.objects[@intCast(animIdx)];
+            speed = propFK(ao.props, 58, 1.0);
+            loop = @intCast(propUK(ao.props, 59, 1));
+        }
+        // duration = last keyframe tick (max frame·30/fps); explicit
+        // duration(57)/work-area(60-62) is a later refinement.
+        const duration = keys.items[keys.items.len - 1].frame;
+        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
 }
@@ -1471,26 +1486,45 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
 pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
     const ks = track.keys;
     if (ks.len == 0) return 0;
-    if (clock <= ks[0].frame) return ks[0].value;
-    if (clock >= ks[ks.len - 1].frame) return ks[ks.len - 1].value;
+    // apply speed, then loop/clamp into the work range
+    var t = clock * track.speed;
+    if (track.duration > 0) {
+        switch (track.loop) {
+            0 => t = @min(@max(t, 0.0), track.duration), // oneShot clamp
+            1 => t = posModF64(t, track.duration), // loop wrap
+            2 => { // pingPong
+                const ph = posModF64(t, 2.0 * track.duration);
+                t = if (ph <= track.duration) ph else 2.0 * track.duration - ph;
+            },
+            else => {},
+        }
+    }
+    if (t <= ks[0].frame) return ks[0].value;
+    if (t >= ks[ks.len - 1].frame) return ks[ks.len - 1].value;
     var lo: usize = 0;
     var hi: usize = ks.len - 1;
     while (hi - lo > 1) {
         const mid = (lo + hi) / 2;
-        if (ks[mid].frame <= clock) lo = mid else hi = mid;
+        if (ks[mid].frame <= t) lo = mid else hi = mid;
     }
     const t0 = ks[lo]; const t1 = ks[hi];
     const span = t1.frame - t0.frame;
     if (span <= 0) return t1.value;
     if (t0.interp == 0) return t0.value; // hold
-    const u = (clock - t0.frame) / span;
+    const u = (t - t0.frame) / span;
     if (t0.interp == 3 and t0.ease != null) {
         const e = t0.ease.?;
-        const t = cubicSolverT(e.x1, e.x2, @floatCast(u));
+        const tt = cubicSolverT(e.x1, e.x2, @floatCast(u));
         const a = t1.value + 3.0 * (e.y1 - e.y2) - t0.value;
         const b = 3.0 * (e.y2 - 2.0 * e.y1 + t0.value);
         const c = 3.0 * (e.y1 - t0.value);
-        return ((a * t + b) * t + c) * t + t0.value;
+        return ((a * tt + b) * tt + c) * tt + t0.value;
     }
     return t0.value + (t1.value - t0.value) * u; // linear
+}
+
+fn posModF64(x: f64, m: f64) f64 {
+    if (m <= 0) return x;
+    const r = @mod(x, m);
+    return if (r < 0) r + m else r;
 }
