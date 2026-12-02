@@ -25,34 +25,63 @@ hand-coded leaf node. Rive becomes a compiler; Omni sees only ordinary leaves.
 - The decoder's *semantics* are already oracle-checked (rive/index.kz op
   stream). The new work is emission + variant resolution, not decode logic.
 
-## Interface (type-state — same pattern as today's `Riv<loaded>`/`Riv<!loaded>`)
+## Interface (SETTLED 2026-12-02 — one nominal `Scene`, one obligation)
+
+Each `.riv` compiles to its own module (e.g. `kr/scenes/hunter-x`) declaring its
+own `Scene`. The type is **nominal with module affinity** — `hunter-x:Scene` and
+`button-y:Scene` are distinct affinities that cannot interchange (the proto
+rule: same thing is by NAME ONLY). The only obligation in the file is the scene:
 
 ```
-pub tor create-my-scene {}                  →  *MyScene<instance!>   // obligation
-pub tor render-my-scene { scene: *MyScene<instance>, out, dt }       // borrow
-pub tor set-input.bool { scene: *MyScene<instance>, value: bool }    // per SM input
-pub tor free-my-scene  { scene: *MyScene<!instance> }                // discharge
+~pub tor create { } -> *Scene<instance!>            // mint; default SM active
+~pub tor render { s: *Scene<instance>, frame: *Frame<frame>, t: f64 }
+~pub tor set.hover { s: *Scene<instance>, value: bool }    // typed SM inputs
+~pub tor set.level { s: *Scene<instance>, value: f64 }
+~pub tor fire.click { s: *Scene<instance> }                 // trigger input
+~pub tor start-sm { s: *Scene<instance>, sm: string }       // SM selection (comptime switch)
+~pub tor stop-sm  { s: *Scene<instance> }
+~pub tor get-sm   { s: *Scene<instance>, sm: string } -> *Sm  // borrow, added on demand
+~pub tor free { s: *Scene<!instance> }
 ```
 
-- SM inputs → typed setters (`set-hover.bool`, `fire-click`, `set-level.number`)
-  derived from the file. Generic `set-input(name, value)` is a thin comptime
-  `switch` over these, for Rive-shaped / dynamic control.
-- ViewModel schema → typed binders, part of `*MyScene<instance>`.
-- Multiple SMs = N instances, one `*SM<instance!>` obligation each, composable
-  into `std/store` / `std/list` / `std/grid`.
+- **State machines are NOT first-class** — they are authored (fixed count), live
+  inside the scene struct as per-layer state (`{ current_state, elapsed }`), and
+  follow the scene's lifecycle. `start-sm`/`stop-sm` select among the authored
+  set; inputs route to the active SM. The `sm: string` forms are a comptime
+  `switch` over the authored names.
+- **`get-sm` is a bare borrow** (`*Sm`, no phantom) — a view into the scene's
+  memory; it mints no obligation. Phantom state tracks ownership only, so the
+  type-state stays one-dimensional (just `*Scene<instance!>`).
+- **The common contract is a thin `tor`** (`render`/`free`), the Koru equivalent
+  of an interface but not a first-class concept — it's what lets Omni treat "a
+  scene" as one kind of leaf without knowing which `.riv` it came from, while
+  the instance obligations stay nominal.
+- **Distribution**: a theme/package ships as a compiled artifact (dylib/exe),
+  not `.riv` + a runtime — the comptime compiler already produces
+  self-contained, monomorphized code, so "a scene" is just a library.
 
 ## Decisions
 
 1. **Static vs dynamic split** (comptime decides per property): bake static
    geometry/transforms/colors; leave keyframed/SM-driven values as parameters.
-2. **Keyframes-as-data vs keyframes-as-code**: per-property dial. Data = small
-   binary + one generic interpolator; code = specialized `eval_color(clock)`,
-   fully monomorphic, bigger binary. Both trivial to generate.
-3. **Inject, don't global**: clock/inputs are function args. Each leaf is its
-   own instance (own clock, own SM state). Purity/replay = absolute-time form.
+2. **Keyframes-as-data** (RESOLVED): `KfTrack` + one generic `evalKf`. Rive is
+   a *frontend* that produces a typed keyframe stream; the substrate outgrows
+   Rive. Code is a LATER hot-path specialization, not the default.
+3. **Inject, don't global**: `clock` is a `render` arg. Each leaf is its own
+   instance (own SM state + bound values). Purity/replay = absolute-time form.
 4. **No general expression language** in `.riv` (keyframes + easing + SM
-   conditions + finite data-binding converters). Everything compiles to plain
-   code; no runtime expression evaluator.
+   conditions + finite data-binding converters) — the stream is pure data, so
+   the "no expressions" surprise is a feature, not a gap.
+5. **Nominal `Scene` types** (module affinity): each `.riv`'s `Scene` is a
+   distinct affinity; non-interchangeable by construction. The type system does
+   the work the runtime used to.
+6. **SMs are scene-internal** (authored, fixed count) — never a first-class
+   obligation. `start-sm`/`set.*` route through the scene; `get-sm` is a bare
+   borrow.
+7. **Common contract = thin `tor`** (`render`/`free`), not a first-class
+   interface — Omni's generic "draw any scene" hook, with nominal instances.
+8. **Distribution = compiled artifact** (dylib/exe), not `.riv` + runtime — a
+   theme ships as a self-contained library.
 
 ## What goes away
 
