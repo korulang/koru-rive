@@ -1,0 +1,1496 @@
+// rive_core — comptime Rive wire-format decoder (extracted from rive/index.kz).
+//
+// Self-contained Zig: ".riv" bytes -> object graph. No Koru dependency; the
+// ONLY thing a [transform] needs to `@import` to turn a .riv into a typed
+// object list at compile time. The tables and helpers below are verbatim from
+// rive/index.kz (oracle-checked); `decode` is decodeImpl with the runtime
+// state (PtrLog/SmInputEvent/DepGraph) dropped and a caller allocator threaded
+// through in place of the global `hotHeap`.
+const std = @import("std");
+
+const TypeKeyEntry = struct { key: u64, name: [:0]const u8 };
+const PropEntry = struct { key: u16, field: i8, name: [:0]const u8 };
+
+fn zsearch(comptime T: type, key: u64, items: []const T, keyOf: fn(T) u64) ?T {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (keyOf(items[mid]) < key) lo = mid + 1 else hi = mid;
+    }
+    if (lo < items.len and keyOf(items[lo]) == key) return items[lo];
+    return null;
+}
+
+const type_keys = [_]TypeKeyEntry{
+    .{ .key = 1, .name = "Artboard" },
+    .{ .key = 2, .name = "Node" },
+    .{ .key = 3, .name = "Shape" },
+    .{ .key = 4, .name = "Ellipse" },
+    .{ .key = 5, .name = "StraightVertex" },
+    .{ .key = 6, .name = "CubicDetachedVertex" },
+    .{ .key = 7, .name = "Rectangle" },
+    .{ .key = 8, .name = "Triangle" },
+    .{ .key = 9, .name = "BindableProperty" },
+    .{ .key = 10, .name = "Component" },
+    .{ .key = 11, .name = "ContainerComponent" },
+    .{ .key = 12, .name = "Path" },
+    .{ .key = 13, .name = "Drawable" },
+    .{ .key = 14, .name = "PathVertex" },
+    .{ .key = 15, .name = "ParametricPath" },
+    .{ .key = 16, .name = "PointsPath" },
+    .{ .key = 17, .name = "RadialGradient" },
+    .{ .key = 18, .name = "SolidColor" },
+    .{ .key = 19, .name = "GradientStop" },
+    .{ .key = 20, .name = "Fill" },
+    .{ .key = 21, .name = "ShapePaint" },
+    .{ .key = 22, .name = "LinearGradient" },
+    .{ .key = 23, .name = "Backboard" },
+    .{ .key = 24, .name = "Stroke" },
+    .{ .key = 25, .name = "KeyedObject" },
+    .{ .key = 26, .name = "KeyedProperty" },
+    .{ .key = 27, .name = "Animation" },
+    .{ .key = 28, .name = "CubicEaseInterpolator" },
+    .{ .key = 29, .name = "KeyFrame" },
+    .{ .key = 30, .name = "KeyFrameDouble" },
+    .{ .key = 31, .name = "LinearAnimation" },
+    .{ .key = 34, .name = "CubicAsymmetricVertex" },
+    .{ .key = 35, .name = "CubicMirroredVertex" },
+    .{ .key = 36, .name = "CubicVertex" },
+    .{ .key = 37, .name = "KeyFrameColor" },
+    .{ .key = 38, .name = "TransformComponent" },
+    .{ .key = 39, .name = "SkeletalComponent" },
+    .{ .key = 40, .name = "Bone" },
+    .{ .key = 41, .name = "RootBone" },
+    .{ .key = 42, .name = "ClippingShape" },
+    .{ .key = 43, .name = "Skin" },
+    .{ .key = 44, .name = "Tendon" },
+    .{ .key = 45, .name = "Weight" },
+    .{ .key = 46, .name = "CubicWeight" },
+    .{ .key = 47, .name = "TrimPath" },
+    .{ .key = 48, .name = "DrawTarget" },
+    .{ .key = 49, .name = "DrawRules" },
+    .{ .key = 50, .name = "KeyFrameId" },
+    .{ .key = 51, .name = "Polygon" },
+    .{ .key = 52, .name = "Star" },
+    .{ .key = 53, .name = "StateMachine" },
+    .{ .key = 54, .name = "StateMachineComponent" },
+    .{ .key = 55, .name = "StateMachineInput" },
+    .{ .key = 56, .name = "StateMachineNumber" },
+    .{ .key = 57, .name = "StateMachineLayer" },
+    .{ .key = 58, .name = "StateMachineTrigger" },
+    .{ .key = 59, .name = "StateMachineBool" },
+    .{ .key = 60, .name = "LayerState" },
+    .{ .key = 61, .name = "AnimationState" },
+    .{ .key = 62, .name = "AnyState" },
+    .{ .key = 63, .name = "EntryState" },
+    .{ .key = 64, .name = "ExitState" },
+    .{ .key = 65, .name = "StateTransition" },
+    .{ .key = 66, .name = "StateMachineLayerComponent" },
+    .{ .key = 67, .name = "TransitionInputCondition" },
+    .{ .key = 68, .name = "TransitionTriggerCondition" },
+    .{ .key = 69, .name = "TransitionValueCondition" },
+    .{ .key = 70, .name = "TransitionNumberCondition" },
+    .{ .key = 71, .name = "TransitionBoolCondition" },
+    .{ .key = 72, .name = "BlendState" },
+    .{ .key = 73, .name = "BlendStateDirect" },
+    .{ .key = 74, .name = "BlendAnimation" },
+    .{ .key = 75, .name = "BlendAnimation1D" },
+    .{ .key = 76, .name = "BlendState1DInput" },
+    .{ .key = 77, .name = "BlendAnimationDirect" },
+    .{ .key = 78, .name = "BlendStateTransition" },
+    .{ .key = 79, .name = "Constraint" },
+    .{ .key = 80, .name = "TargetedConstraint" },
+    .{ .key = 81, .name = "IKConstraint" },
+    .{ .key = 82, .name = "DistanceConstraint" },
+    .{ .key = 83, .name = "TransformConstraint" },
+    .{ .key = 84, .name = "KeyFrameBool" },
+    .{ .key = 85, .name = "TransformComponentConstraint" },
+    .{ .key = 86, .name = "TransformComponentConstraintY" },
+    .{ .key = 87, .name = "TranslationConstraint" },
+    .{ .key = 88, .name = "ScaleConstraint" },
+    .{ .key = 89, .name = "RotationConstraint" },
+    .{ .key = 90, .name = "TransformSpaceConstraint" },
+    .{ .key = 91, .name = "WorldTransformComponent" },
+    .{ .key = 92, .name = "NestedArtboard" },
+    .{ .key = 93, .name = "NestedAnimation" },
+    .{ .key = 95, .name = "NestedStateMachine" },
+    .{ .key = 96, .name = "NestedSimpleAnimation" },
+    .{ .key = 97, .name = "NestedLinearAnimation" },
+    .{ .key = 98, .name = "NestedRemapAnimation" },
+    .{ .key = 99, .name = "Asset" },
+    .{ .key = 100, .name = "Image" },
+    .{ .key = 103, .name = "FileAsset" },
+    .{ .key = 104, .name = "DrawableAsset" },
+    .{ .key = 105, .name = "ImageAsset" },
+    .{ .key = 106, .name = "FileAssetContents" },
+    .{ .key = 107, .name = "Vertex" },
+    .{ .key = 108, .name = "MeshVertex" },
+    .{ .key = 109, .name = "Mesh" },
+    .{ .key = 110, .name = "ScriptedTransition" },
+    .{ .key = 111, .name = "ContourMeshVertex" },
+    .{ .key = 113, .name = "PaintImage" },
+    .{ .key = 114, .name = "StateMachineListenerSingle" },
+    .{ .key = 115, .name = "ListenerTriggerChange" },
+    .{ .key = 116, .name = "ListenerInputChange" },
+    .{ .key = 117, .name = "ListenerBoolChange" },
+    .{ .key = 118, .name = "ListenerNumberChange" },
+    .{ .key = 121, .name = "NestedInput" },
+    .{ .key = 122, .name = "NestedTrigger" },
+    .{ .key = 123, .name = "NestedBool" },
+    .{ .key = 124, .name = "NestedNumber" },
+    .{ .key = 125, .name = "ListenerAction" },
+    .{ .key = 126, .name = "ListenerAlignTarget" },
+    .{ .key = 127, .name = "CustomPropertyNumber" },
+    .{ .key = 128, .name = "Event" },
+    .{ .key = 129, .name = "CustomPropertyBoolean" },
+    .{ .key = 130, .name = "CustomPropertyString" },
+    .{ .key = 131, .name = "OpenUrlEvent" },
+    .{ .key = 134, .name = "Text" },
+    .{ .key = 135, .name = "TextValueRun" },
+    .{ .key = 136, .name = "BitmapCache" },
+    .{ .key = 137, .name = "TextStylePaint" },
+    .{ .key = 138, .name = "CubicValueInterpolator" },
+    .{ .key = 139, .name = "CubicInterpolator" },
+    .{ .key = 141, .name = "FontAsset" },
+    .{ .key = 142, .name = "KeyFrameString" },
+    .{ .key = 144, .name = "TextStyleAxis" },
+    .{ .key = 145, .name = "AdvanceableState" },
+    .{ .key = 147, .name = "Solo" },
+    .{ .key = 148, .name = "Joystick" },
+    .{ .key = 153, .name = "SelectionStyle" },
+    .{ .key = 154, .name = "LayerMask" },
+    .{ .key = 155, .name = "ListenerInputTypePointerButton" },
+    .{ .key = 156, .name = "StringTemplateArgument" },
+    .{ .key = 157, .name = "StringTemplateArgumentString" },
+    .{ .key = 158, .name = "TextModifierRange" },
+    .{ .key = 159, .name = "TextModifierGroup" },
+    .{ .key = 160, .name = "TextModifier" },
+    .{ .key = 161, .name = "TextShapeModifier" },
+    .{ .key = 162, .name = "TextVariationModifier" },
+    .{ .key = 163, .name = "CubicInterpolatorComponent" },
+    .{ .key = 164, .name = "TextStyleFeature" },
+    .{ .key = 165, .name = "FollowPathConstraint" },
+    .{ .key = 167, .name = "CustomProperty" },
+    .{ .key = 168, .name = "ListenerFireEvent" },
+    .{ .key = 169, .name = "StateMachineFireEvent" },
+    .{ .key = 170, .name = "InterpolatingKeyFrame" },
+    .{ .key = 171, .name = "KeyFrameCallback" },
+    .{ .key = 174, .name = "ElasticInterpolator" },
+    .{ .key = 175, .name = "KeyFrameInterpolator" },
+    .{ .key = 176, .name = "StringTemplateArgumentNumber" },
+    .{ .key = 177, .name = "DataConverterStringTemplate" },
+    .{ .key = 406, .name = "AudioAsset" },
+    .{ .key = 407, .name = "AudioEvent" },
+    .{ .key = 409, .name = "LayoutComponent" },
+    .{ .key = 420, .name = "LayoutComponentStyle" },
+    .{ .key = 422, .name = "ExportAudio" },
+    .{ .key = 426, .name = "ViewModelInstanceColor" },
+    .{ .key = 427, .name = "ViewModelInstanceListItem" },
+    .{ .key = 428, .name = "ViewModelInstanceValue" },
+    .{ .key = 429, .name = "ViewModelComponent" },
+    .{ .key = 430, .name = "ViewModelProperty" },
+    .{ .key = 431, .name = "ViewModelPropertyNumber" },
+    .{ .key = 432, .name = "ViewModelInstanceEnum" },
+    .{ .key = 433, .name = "ViewModelInstanceString" },
+    .{ .key = 434, .name = "ViewModelPropertyList" },
+    .{ .key = 435, .name = "ViewModel" },
+    .{ .key = 436, .name = "ViewModelPropertyViewModel" },
+    .{ .key = 437, .name = "ViewModelInstance" },
+    .{ .key = 438, .name = "DataEnumCustom" },
+    .{ .key = 439, .name = "ViewModelPropertyEnumCustom" },
+    .{ .key = 440, .name = "ViewModelPropertyColor" },
+    .{ .key = 441, .name = "ViewModelInstanceList" },
+    .{ .key = 442, .name = "ViewModelInstanceNumber" },
+    .{ .key = 443, .name = "ViewModelPropertyString" },
+    .{ .key = 444, .name = "ViewModelInstanceViewModel" },
+    .{ .key = 445, .name = "DataEnumValue" },
+    .{ .key = 446, .name = "DataBind" },
+    .{ .key = 447, .name = "DataBindContext" },
+    .{ .key = 448, .name = "ViewModelPropertyBoolean" },
+    .{ .key = 449, .name = "ViewModelInstanceBoolean" },
+    .{ .key = 450, .name = "KeyFrameUint" },
+    .{ .key = 451, .name = "NestedArtboardLeaf" },
+    .{ .key = 452, .name = "NestedArtboardLayout" },
+    .{ .key = 471, .name = "BindablePropertyString" },
+    .{ .key = 472, .name = "BindablePropertyBoolean" },
+    .{ .key = 473, .name = "BindablePropertyNumber" },
+    .{ .key = 474, .name = "BindablePropertyEnum" },
+    .{ .key = 475, .name = "BindablePropertyColor" },
+    .{ .key = 476, .name = "TransitionCondition" },
+    .{ .key = 477, .name = "TransitionComparator" },
+    .{ .key = 478, .name = "TransitionPropertyComparator" },
+    .{ .key = 479, .name = "TransitionPropertyViewModelComparator" },
+    .{ .key = 480, .name = "TransitionValueComparator" },
+    .{ .key = 481, .name = "TransitionValueBooleanComparator" },
+    .{ .key = 482, .name = "TransitionViewModelCondition" },
+    .{ .key = 483, .name = "TransitionValueColorComparator" },
+    .{ .key = 484, .name = "TransitionValueNumberComparator" },
+    .{ .key = 485, .name = "TransitionValueEnumComparator" },
+    .{ .key = 486, .name = "TransitionValueStringComparator" },
+    .{ .key = 487, .name = "ListenerViewModelChange" },
+    .{ .key = 488, .name = "DataConverter" },
+    .{ .key = 489, .name = "DataConverterRounder" },
+    .{ .key = 490, .name = "DataConverterToString" },
+    .{ .key = 491, .name = "NSlicerTileMode" },
+    .{ .key = 492, .name = "Axis" },
+    .{ .key = 493, .name = "NSlicer" },
+    .{ .key = 494, .name = "AxisY" },
+    .{ .key = 495, .name = "AxisX" },
+    .{ .key = 496, .name = "TransitionPropertyArtboardComparator" },
+    .{ .key = 497, .name = "TransitionArtboardCondition" },
+    .{ .key = 498, .name = "DataConverterGroupItem" },
+    .{ .key = 499, .name = "DataConverterGroup" },
+    .{ .key = 500, .name = "DataConverterOperationValue" },
+    .{ .key = 501, .name = "ViewModelInstanceTrigger" },
+    .{ .key = 502, .name = "ViewModelPropertyTrigger" },
+    .{ .key = 503, .name = "BindablePropertyTrigger" },
+    .{ .key = 504, .name = "DataConverterTrigger" },
+    .{ .key = 505, .name = "TransitionValueTriggerComparator" },
+    .{ .key = 506, .name = "DashPath" },
+    .{ .key = 507, .name = "Dash" },
+    .{ .key = 508, .name = "NSlicedNode" },
+    .{ .key = 509, .name = "ViewModelPropertyEnum" },
+    .{ .key = 510, .name = "DataEnum" },
+    .{ .key = 511, .name = "ViewModelPropertyEnumSystem" },
+    .{ .key = 512, .name = "DataEnumSystem" },
+    .{ .key = 513, .name = "ForegroundLayoutDrawable" },
+    .{ .key = 514, .name = "DataConverterSystemDegsToRads" },
+    .{ .key = 515, .name = "DataConverterSystemNormalizer" },
+    .{ .key = 516, .name = "DataConverterOperation" },
+    .{ .key = 517, .name = "DataConverterOperationViewModel" },
+    .{ .key = 519, .name = "DataConverterRangeMapper" },
+    .{ .key = 520, .name = "DraggableConstraint" },
+    .{ .key = 521, .name = "ScrollConstraint" },
+    .{ .key = 522, .name = "ScrollBarConstraint" },
+    .{ .key = 523, .name = "ScrollPhysics" },
+    .{ .key = 524, .name = "ClampedScrollPhysics" },
+    .{ .key = 525, .name = "ElasticScrollPhysics" },
+    .{ .key = 527, .name = "BlendState1D" },
+    .{ .key = 528, .name = "BlendState1DViewModel" },
+    .{ .key = 529, .name = "ScriptAsset" },
+    .{ .key = 530, .name = "DataConverterStringPad" },
+    .{ .key = 531, .name = "DataConverterStringRemoveZeros" },
+    .{ .key = 532, .name = "DataConverterStringTrim" },
+    .{ .key = 533, .name = "Feather" },
+    .{ .key = 534, .name = "DataConverterInterpolator" },
+    .{ .key = 535, .name = "DataConverterBooleanNegate" },
+    .{ .key = 536, .name = "DataConverterFormula" },
+    .{ .key = 537, .name = "FormulaToken" },
+    .{ .key = 538, .name = "FormulaTokenArgumentSeparator" },
+    .{ .key = 539, .name = "FormulaTokenParenthesis" },
+    .{ .key = 540, .name = "FormulaTokenParenthesisClose" },
+    .{ .key = 541, .name = "FormulaTokenOperation" },
+    .{ .key = 542, .name = "FormulaTokenFunction" },
+    .{ .key = 543, .name = "FormulaTokenValue" },
+    .{ .key = 544, .name = "FormulaTokenParenthesisOpen" },
+    .{ .key = 545, .name = "FormulaTokenInput" },
+    .{ .key = 546, .name = "TextTargetModifier" },
+    .{ .key = 547, .name = "TextFollowPathModifier" },
+    .{ .key = 548, .name = "CustomPropertyGroup" },
+    .{ .key = 559, .name = "ArtboardComponentList" },
+    .{ .key = 563, .name = "ViewModelPropertySymbol" },
+    .{ .key = 564, .name = "ViewModelPropertySymbolListIndex" },
+    .{ .key = 565, .name = "ViewModelInstanceSymbol" },
+    .{ .key = 566, .name = "ViewModelInstanceSymbolListIndex" },
+    .{ .key = 567, .name = "BindablePropertyInteger" },
+    .{ .key = 568, .name = "DataConverterNumberToList" },
+    .{ .key = 569, .name = "TextInput" },
+    .{ .key = 570, .name = "TextInputDrawable" },
+    .{ .key = 571, .name = "TextInputCursor" },
+    .{ .key = 572, .name = "TextInputText" },
+    .{ .key = 573, .name = "TextStyle" },
+    .{ .key = 574, .name = "TextInputSelection" },
+    .{ .key = 575, .name = "TextInputSelectedText" },
+    .{ .key = 584, .name = "ViewModelPropertyAsset" },
+    .{ .key = 585, .name = "ViewModelPropertyAssetImage" },
+    .{ .key = 586, .name = "ViewModelInstanceAsset" },
+    .{ .key = 587, .name = "ViewModelInstanceAssetImage" },
+    .{ .key = 588, .name = "BindablePropertyAsset" },
+    .{ .key = 590, .name = "BindablePropertyList" },
+    .{ .key = 591, .name = "DataConverterListToLength" },
+    .{ .key = 592, .name = "CustomPropertyColor" },
+    .{ .key = 593, .name = "TransitionSelfComparator" },
+    .{ .key = 596, .name = "BindablePropertyId" },
+    .{ .key = 597, .name = "BindablePropertyArtboard" },
+    .{ .key = 598, .name = "ViewModelPropertyArtboard" },
+    .{ .key = 599, .name = "ViewModelInstanceArtboard" },
+    .{ .key = 601, .name = "TransitionValueIdComparator" },
+    .{ .key = 602, .name = "TransitionValueAssetComparator" },
+    .{ .key = 603, .name = "ScriptedDrawable" },
+    .{ .key = 606, .name = "ArtboardComponentListOverride" },
+    .{ .key = 611, .name = "ScriptInputNumber" },
+    .{ .key = 612, .name = "ScriptInputViewModelProperty" },
+    .{ .key = 613, .name = "CustomPropertyTrigger" },
+    .{ .key = 614, .name = "StateMachineFireTrigger" },
+    .{ .key = 615, .name = "StateMachineFireAction" },
+    .{ .key = 616, .name = "CustomPropertyEnum" },
+    .{ .key = 617, .name = "DataConverterToNumber" },
+    .{ .key = 618, .name = "ScriptInputTrigger" },
+    .{ .key = 619, .name = "ListPath" },
+    .{ .key = 620, .name = "PointsCommonPath" },
+    .{ .key = 621, .name = "ScriptInputArtboard" },
+    .{ .key = 625, .name = "ListFollowPathConstraint" },
+    .{ .key = 626, .name = "ScriptInputColor" },
+    .{ .key = 627, .name = "ScriptInputString" },
+    .{ .key = 629, .name = "ScriptedDataConverter" },
+    .{ .key = 630, .name = "TransitionValueArtboardComparator" },
+    .{ .key = 631, .name = "ScriptInputBoolean" },
+    .{ .key = 637, .name = "ScriptedLayout" },
+    .{ .key = 640, .name = "ScriptedPathEffect" },
+    .{ .key = 642, .name = "ManifestAsset" },
+    .{ .key = 643, .name = "DataBindPath" },
+    .{ .key = 644, .name = "TargetEffect" },
+    .{ .key = 645, .name = "GroupEffect" },
+    .{ .key = 646, .name = "ScriptedListenerAction" },
+    .{ .key = 647, .name = "ScriptedTransitionCondition" },
+    .{ .key = 648, .name = "ArtboardListMapRule" },
+    .{ .key = 649, .name = "BlobAsset" },
+    .{ .key = 652, .name = "FocusActionTarget" },
+    .{ .key = 653, .name = "FocusData" },
+    .{ .key = 654, .name = "StateMachineListener" },
+    .{ .key = 658, .name = "ListenerInputType" },
+    .{ .key = 659, .name = "ListenerInputTypeEvent" },
+    .{ .key = 660, .name = "ListenerInputTypeViewModel" },
+    .{ .key = 662, .name = "BindablePropertyViewModel" },
+    .{ .key = 663, .name = "UserInput" },
+    .{ .key = 664, .name = "KeyboardInput" },
+    .{ .key = 665, .name = "ListenerInputTypeKeyboard" },
+    .{ .key = 666, .name = "ListenerInputTypeText" },
+    .{ .key = 667, .name = "TransitionPropertyComponentComparator" },
+    .{ .key = 668, .name = "SemanticData" },
+    .{ .key = 669, .name = "ListenerInputTypeSemantic" },
+    .{ .key = 670, .name = "SemanticInput" },
+    .{ .key = 671, .name = "FocusAction" },
+    .{ .key = 672, .name = "FocusActionTraversal" },
+    .{ .key = 970, .name = "ShaderAsset" },
+    .{ .key = 971, .name = "TextAsset" },
+    .{ .key = 972, .name = "ScriptedInterpolator" },
+    .{ .key = 973, .name = "ListenerInputTypeGamepad" },
+    .{ .key = 974, .name = "GamepadInput" },
+    .{ .key = 1034, .name = "ViewModelPropertyAssetFont" },
+    .{ .key = 1035, .name = "ViewModelInstanceAssetFont" },
+    .{ .key = 1037, .name = "FocusActionClear" },
+    .{ .key = 1038, .name = "TransitionFocusCondition" },
+    .{ .key = 1039, .name = "ComponentOrigin" },
+    .{ .key = 1043, .name = "ViewModelPropertyAssetBlob" },
+    .{ .key = 1044, .name = "ViewModelInstanceAssetBlob" },
+    .{ .key = 1056, .name = "LayoutSizingStyle" },
+    .{ .key = 1057, .name = "LayoutNodeStyle" },
+    .{ .key = 1058, .name = "GridTrack" },
+    .{ .key = 1066, .name = "LayoutParticipant" },
+    .{ .key = 1067, .name = "KeyFrameInt" },
+    .{ .key = 1068, .name = "GridItemPlacement" },
+    .{ .key = 1069, .name = "TextStyleBackground" },
+    .{ .key = 1071, .name = "ScriptModuleAsset" },
+    .{ .key = 1089, .name = "AngularGradient" },
+    .{ .key = 1100, .name = "TextStyleReference" },
+    .{ .key = 1101, .name = "TextStyleGlobal" },
+};
+
+const prop_entries = [_]PropEntry{
+    .{ .key = 4, .field = 1, .name = "Component.name" },
+    .{ .key = 5, .field = 0, .name = "Component.parentId" },
+    .{ .key = 7, .field = 2, .name = "LayoutComponent.width" },
+    .{ .key = 8, .field = 2, .name = "LayoutComponent.height" },
+    .{ .key = 9, .field = 2, .name = "Node.xArtboard" },
+    .{ .key = 10, .field = 2, .name = "Node.yArtboard" },
+    .{ .key = 11, .field = 2, .name = "Artboard.originX" },
+    .{ .key = 12, .field = 2, .name = "Artboard.originY" },
+    .{ .key = 13, .field = 2, .name = "Node.x" },
+    .{ .key = 14, .field = 2, .name = "Node.y" },
+    .{ .key = 15, .field = 2, .name = "TransformComponent.rotation" },
+    .{ .key = 16, .field = 2, .name = "TransformComponent.scaleX" },
+    .{ .key = 17, .field = 2, .name = "TransformComponent.scaleY" },
+    .{ .key = 18, .field = 2, .name = "WorldTransformComponent.opacity" },
+    .{ .key = 20, .field = 2, .name = "ParametricPath.width" },
+    .{ .key = 21, .field = 2, .name = "ParametricPath.height" },
+    .{ .key = 23, .field = 0, .name = "Drawable.blendModeValue" },
+    .{ .key = 24, .field = 2, .name = "Vertex.x" },
+    .{ .key = 25, .field = 2, .name = "Vertex.y" },
+    .{ .key = 26, .field = 2, .name = "StraightVertex.radius" },
+    .{ .key = 31, .field = 2, .name = "Rectangle.cornerRadiusTL" },
+    .{ .key = 32, .field = 4, .name = "PointsCommonPath.isClosed" },
+    .{ .key = 33, .field = 2, .name = "LinearGradient.startY" },
+    .{ .key = 34, .field = 2, .name = "LinearGradient.endX" },
+    .{ .key = 35, .field = 2, .name = "LinearGradient.endY" },
+    .{ .key = 37, .field = 3, .name = "SolidColor.colorValue" },
+    .{ .key = 38, .field = 3, .name = "GradientStop.colorValue" },
+    .{ .key = 39, .field = 2, .name = "GradientStop.position" },
+    .{ .key = 40, .field = 0, .name = "Fill.fillRule" },
+    .{ .key = 41, .field = 4, .name = "ShapePaint.isVisible" },
+    .{ .key = 42, .field = 2, .name = "LinearGradient.startX" },
+    .{ .key = 46, .field = 2, .name = "LinearGradient.opacity" },
+    .{ .key = 47, .field = 2, .name = "Stroke.thickness" },
+    .{ .key = 48, .field = 0, .name = "Stroke.cap" },
+    .{ .key = 49, .field = 0, .name = "Stroke.join" },
+    .{ .key = 50, .field = 4, .name = "Stroke.transformAffectsStroke" },
+    .{ .key = 51, .field = 0, .name = "KeyedObject.objectId" },
+    .{ .key = 53, .field = 0, .name = "KeyedProperty.propertyKey" },
+    .{ .key = 55, .field = 1, .name = "Animation.name" },
+    .{ .key = 56, .field = 0, .name = "LinearAnimation.fps" },
+    .{ .key = 57, .field = 0, .name = "LinearAnimation.duration" },
+    .{ .key = 58, .field = 2, .name = "LinearAnimation.speed" },
+    .{ .key = 59, .field = 0, .name = "LinearAnimation.loopValue" },
+    .{ .key = 60, .field = 0, .name = "LinearAnimation.workStart" },
+    .{ .key = 61, .field = 0, .name = "LinearAnimation.workEnd" },
+    .{ .key = 62, .field = 4, .name = "LinearAnimation.enableWorkArea" },
+    .{ .key = 63, .field = 2, .name = "CubicInterpolator.x1" },
+    .{ .key = 64, .field = 2, .name = "CubicInterpolator.y1" },
+    .{ .key = 65, .field = 2, .name = "CubicInterpolator.x2" },
+    .{ .key = 66, .field = 2, .name = "CubicInterpolator.y2" },
+    .{ .key = 67, .field = 0, .name = "KeyFrame.frame" },
+    .{ .key = 68, .field = 0, .name = "InterpolatingKeyFrame.interpolationType" },
+    .{ .key = 69, .field = 0, .name = "InterpolatingKeyFrame.interpolatorId" },
+    .{ .key = 70, .field = 2, .name = "KeyFrameDouble.value" },
+    .{ .key = 79, .field = 2, .name = "CubicAsymmetricVertex.rotation" },
+    .{ .key = 80, .field = 2, .name = "CubicAsymmetricVertex.inDistance" },
+    .{ .key = 81, .field = 2, .name = "CubicAsymmetricVertex.outDistance" },
+    .{ .key = 82, .field = 2, .name = "CubicMirroredVertex.rotation" },
+    .{ .key = 83, .field = 2, .name = "CubicMirroredVertex.distance" },
+    .{ .key = 84, .field = 2, .name = "CubicDetachedVertex.inRotation" },
+    .{ .key = 85, .field = 2, .name = "CubicDetachedVertex.inDistance" },
+    .{ .key = 86, .field = 2, .name = "CubicDetachedVertex.outRotation" },
+    .{ .key = 87, .field = 2, .name = "CubicDetachedVertex.outDistance" },
+    .{ .key = 88, .field = 3, .name = "KeyFrameColor.value" },
+    .{ .key = 89, .field = 2, .name = "Bone.length" },
+    .{ .key = 90, .field = 2, .name = "RootBone.x" },
+    .{ .key = 91, .field = 2, .name = "RootBone.y" },
+    .{ .key = 92, .field = 0, .name = "ClippingShape.sourceId" },
+    .{ .key = 93, .field = 0, .name = "ClippingShape.fillRule" },
+    .{ .key = 94, .field = 4, .name = "ClippingShape.isVisible" },
+    .{ .key = 95, .field = 0, .name = "Tendon.boneId" },
+    .{ .key = 96, .field = 2, .name = "Tendon.xx" },
+    .{ .key = 97, .field = 2, .name = "Tendon.yx" },
+    .{ .key = 98, .field = 2, .name = "Tendon.xy" },
+    .{ .key = 99, .field = 2, .name = "Tendon.yy" },
+    .{ .key = 100, .field = 2, .name = "Tendon.tx" },
+    .{ .key = 101, .field = 2, .name = "Tendon.ty" },
+    .{ .key = 102, .field = 0, .name = "Weight.values" },
+    .{ .key = 103, .field = 0, .name = "Weight.indices" },
+    .{ .key = 104, .field = 2, .name = "Skin.xx" },
+    .{ .key = 105, .field = 2, .name = "Skin.yx" },
+    .{ .key = 106, .field = 2, .name = "Skin.xy" },
+    .{ .key = 107, .field = 2, .name = "Skin.yy" },
+    .{ .key = 108, .field = 2, .name = "Skin.tx" },
+    .{ .key = 109, .field = 2, .name = "Skin.ty" },
+    .{ .key = 110, .field = 0, .name = "CubicWeight.inValues" },
+    .{ .key = 111, .field = 0, .name = "CubicWeight.inIndices" },
+    .{ .key = 112, .field = 0, .name = "CubicWeight.outValues" },
+    .{ .key = 113, .field = 0, .name = "CubicWeight.outIndices" },
+    .{ .key = 114, .field = 2, .name = "TrimPath.start" },
+    .{ .key = 115, .field = 2, .name = "TrimPath.end" },
+    .{ .key = 116, .field = 2, .name = "TrimPath.offset" },
+    .{ .key = 117, .field = 0, .name = "TrimPath.modeValue" },
+    .{ .key = 118, .field = 0, .name = "ColorChannels.colorRed" },
+    .{ .key = 119, .field = 0, .name = "DrawTarget.drawableId" },
+    .{ .key = 120, .field = 0, .name = "DrawTarget.placementValue" },
+    .{ .key = 121, .field = 0, .name = "DrawRules.drawTargetId" },
+    .{ .key = 122, .field = 0, .name = "KeyFrameId.value" },
+    .{ .key = 123, .field = 2, .name = "ParametricPath.originX" },
+    .{ .key = 124, .field = 2, .name = "ParametricPath.originY" },
+    .{ .key = 125, .field = 0, .name = "Polygon.points" },
+    .{ .key = 126, .field = 2, .name = "Polygon.cornerRadius" },
+    .{ .key = 127, .field = 2, .name = "Star.innerRadius" },
+    .{ .key = 128, .field = 0, .name = "Path.pathFlags" },
+    .{ .key = 129, .field = 0, .name = "Drawable.drawableFlags" },
+    .{ .key = 136, .field = 0, .name = "ColorChannels.colorGreen" },
+    .{ .key = 138, .field = 1, .name = "StateMachineComponent.name" },
+    .{ .key = 140, .field = 2, .name = "StateMachineNumber.value" },
+    .{ .key = 141, .field = 4, .name = "StateMachineBool.value" },
+    .{ .key = 149, .field = 0, .name = "AnimationState.animationId" },
+    .{ .key = 151, .field = 0, .name = "StateTransition.stateToId" },
+    .{ .key = 152, .field = 0, .name = "StateTransition.flags" },
+    .{ .key = 155, .field = 0, .name = "TransitionInputCondition.inputId" },
+    .{ .key = 156, .field = 0, .name = "TransitionValueCondition.opValue" },
+    .{ .key = 157, .field = 2, .name = "TransitionNumberCondition.value" },
+    .{ .key = 158, .field = 0, .name = "StateTransition.duration" },
+    .{ .key = 160, .field = 0, .name = "StateTransition.exitTime" },
+    .{ .key = 161, .field = 2, .name = "Rectangle.cornerRadiusTR" },
+    .{ .key = 162, .field = 2, .name = "Rectangle.cornerRadiusBL" },
+    .{ .key = 163, .field = 2, .name = "Rectangle.cornerRadiusBR" },
+    .{ .key = 164, .field = 4, .name = "Rectangle.linkCornerRadius" },
+    .{ .key = 165, .field = 0, .name = "BlendAnimation.animationId" },
+    .{ .key = 166, .field = 2, .name = "BlendAnimation1D.value" },
+    .{ .key = 167, .field = 0, .name = "BlendState1DInput.inputId" },
+    .{ .key = 168, .field = 0, .name = "BlendAnimationDirect.inputId" },
+    .{ .key = 171, .field = 0, .name = "BlendStateTransition.exitBlendAnimationId" },
+    .{ .key = 172, .field = 2, .name = "Constraint.strength" },
+    .{ .key = 173, .field = 0, .name = "TargetedConstraint.targetId" },
+    .{ .key = 174, .field = 4, .name = "IKConstraint.invertDirection" },
+    .{ .key = 175, .field = 0, .name = "IKConstraint.parentBoneCount" },
+    .{ .key = 177, .field = 2, .name = "DistanceConstraint.distance" },
+    .{ .key = 178, .field = 0, .name = "DistanceConstraint.modeValue" },
+    .{ .key = 179, .field = 0, .name = "TransformSpaceConstraint.sourceSpaceValue" },
+    .{ .key = 180, .field = 0, .name = "TransformSpaceConstraint.destSpaceValue" },
+    .{ .key = 181, .field = 4, .name = "KeyFrameBool.value" },
+    .{ .key = 182, .field = 2, .name = "TransformComponentConstraint.copyFactor" },
+    .{ .key = 183, .field = 2, .name = "TransformComponentConstraint.minValue" },
+    .{ .key = 184, .field = 2, .name = "TransformComponentConstraint.maxValue" },
+    .{ .key = 185, .field = 2, .name = "TransformComponentConstraintY.copyFactorY" },
+    .{ .key = 186, .field = 2, .name = "TransformComponentConstraintY.minValueY" },
+    .{ .key = 187, .field = 2, .name = "TransformComponentConstraintY.maxValueY" },
+    .{ .key = 188, .field = 4, .name = "TransformComponentConstraint.offset" },
+    .{ .key = 189, .field = 4, .name = "TransformComponentConstraint.doesCopy" },
+    .{ .key = 190, .field = 4, .name = "TransformComponentConstraint.min" },
+    .{ .key = 191, .field = 4, .name = "TransformComponentConstraint.max" },
+    .{ .key = 192, .field = 4, .name = "TransformComponentConstraintY.doesCopyY" },
+    .{ .key = 193, .field = 4, .name = "TransformComponentConstraintY.minY" },
+    .{ .key = 194, .field = 4, .name = "TransformComponentConstraintY.maxY" },
+    .{ .key = 195, .field = 0, .name = "TransformComponentConstraint.minMaxSpaceValue" },
+    .{ .key = 196, .field = 4, .name = "LayoutComponent.clip" },
+    .{ .key = 197, .field = 0, .name = "NestedArtboard.artboardId" },
+    .{ .key = 198, .field = 0, .name = "NestedAnimation.animationId" },
+    .{ .key = 199, .field = 2, .name = "NestedSimpleAnimation.speed" },
+    .{ .key = 200, .field = 2, .name = "NestedLinearAnimation.mix" },
+    .{ .key = 201, .field = 4, .name = "NestedSimpleAnimation.isPlaying" },
+    .{ .key = 202, .field = 2, .name = "NestedRemapAnimation.time" },
+    .{ .key = 203, .field = 1, .name = "Asset.name" },
+    .{ .key = 204, .field = 0, .name = "FileAsset.assetId" },
+    .{ .key = 206, .field = 0, .name = "Image.assetId" },
+    .{ .key = 207, .field = 2, .name = "DrawableAsset.height" },
+    .{ .key = 208, .field = 2, .name = "DrawableAsset.width" },
+    .{ .key = 210, .field = 0, .name = "ColorChannels.colorBlue" },
+    .{ .key = 212, .field = 1, .name = "FileAssetContents.bytes" },
+    .{ .key = 215, .field = 2, .name = "MeshVertex.u" },
+    .{ .key = 216, .field = 2, .name = "MeshVertex.v" },
+    .{ .key = 218, .field = 0, .name = "ColorChannels.colorAlpha" },
+    .{ .key = 221, .field = 0, .name = "ScrollConstraint.virtualizeBuffer" },
+    .{ .key = 222, .field = 0, .name = "TextInput.alignValue" },
+    .{ .key = 223, .field = 1, .name = "Mesh.triangleIndexBytes" },
+    .{ .key = 224, .field = 0, .name = "StateMachineListener.targetId" },
+    .{ .key = 225, .field = 0, .name = "StateMachineListenerSingle.listenerTypeValue" },
+    .{ .key = 227, .field = 0, .name = "ListenerInputChange.inputId" },
+    .{ .key = 228, .field = 0, .name = "ListenerBoolChange.value" },
+    .{ .key = 229, .field = 2, .name = "ListenerNumberChange.value" },
+    .{ .key = 236, .field = 0, .name = "Artboard.defaultStateMachineId" },
+    .{ .key = 237, .field = 0, .name = "NestedInput.inputId" },
+    .{ .key = 238, .field = 4, .name = "NestedBool.nestedValue" },
+    .{ .key = 239, .field = 2, .name = "NestedNumber.nestedValue" },
+    .{ .key = 240, .field = 0, .name = "ListenerAlignTarget.targetId" },
+    .{ .key = 243, .field = 2, .name = "CustomPropertyNumber.propertyValue" },
+    .{ .key = 245, .field = 4, .name = "CustomPropertyBoolean.propertyValue" },
+    .{ .key = 246, .field = 1, .name = "CustomPropertyString.propertyValue" },
+    .{ .key = 248, .field = 1, .name = "OpenUrlEvent.url" },
+    .{ .key = 249, .field = 0, .name = "OpenUrlEvent.targetValue" },
+    .{ .key = 268, .field = 1, .name = "TextValueRun.text" },
+    .{ .key = 269, .field = 0, .name = "PaintImage.imageSamplerFilter" },
+    .{ .key = 270, .field = 0, .name = "PaintImage.imageSamplerWrapX" },
+    .{ .key = 271, .field = 0, .name = "PaintImage.imageSamplerWrapY" },
+    .{ .key = 272, .field = 0, .name = "TextValueRun.styleId" },
+    .{ .key = 273, .field = 0, .name = "ScriptedTransition.activeComponentId" },
+    .{ .key = 274, .field = 2, .name = "TextStyle.fontSize" },
+    .{ .key = 279, .field = 0, .name = "TextStyle.fontAssetId" },
+    .{ .key = 280, .field = 1, .name = "KeyFrameString.value" },
+    .{ .key = 281, .field = 0, .name = "Text.alignValue" },
+    .{ .key = 284, .field = 0, .name = "Text.sizingValue" },
+    .{ .key = 285, .field = 2, .name = "Text.width" },
+    .{ .key = 286, .field = 2, .name = "Text.height" },
+    .{ .key = 287, .field = 0, .name = "Text.overflowValue" },
+    .{ .key = 288, .field = 2, .name = "TextStyleAxis.axisValue" },
+    .{ .key = 289, .field = 0, .name = "TextStyleAxis.tag" },
+    .{ .key = 292, .field = 2, .name = "AdvanceableState.speed" },
+    .{ .key = 296, .field = 0, .name = "Solo.activeComponentId" },
+    .{ .key = 297, .field = 2, .name = "BlendAnimationDirect.mixValue" },
+    .{ .key = 298, .field = 0, .name = "BlendAnimationDirect.blendSource" },
+    .{ .key = 299, .field = 2, .name = "Joystick.x" },
+    .{ .key = 300, .field = 2, .name = "Joystick.y" },
+    .{ .key = 301, .field = 0, .name = "Joystick.xId" },
+    .{ .key = 302, .field = 0, .name = "Joystick.yId" },
+    .{ .key = 303, .field = 2, .name = "Joystick.posX" },
+    .{ .key = 304, .field = 2, .name = "Joystick.posY" },
+    .{ .key = 305, .field = 2, .name = "Joystick.width" },
+    .{ .key = 306, .field = 2, .name = "Joystick.height" },
+    .{ .key = 307, .field = 2, .name = "Joystick.originX" },
+    .{ .key = 308, .field = 2, .name = "Joystick.originY" },
+    .{ .key = 312, .field = 0, .name = "Joystick.joystickFlags" },
+    .{ .key = 313, .field = 0, .name = "Joystick.handleSourceId" },
+    .{ .key = 315, .field = 4, .name = "Text.fitFontSizeResizesBox" },
+    .{ .key = 316, .field = 0, .name = "TextModifierRange.unitsValue" },
+    .{ .key = 317, .field = 2, .name = "TextModifierRange.falloffFrom" },
+    .{ .key = 318, .field = 2, .name = "TextModifierRange.falloffTo" },
+    .{ .key = 319, .field = 2, .name = "TextModifierRange.offset" },
+    .{ .key = 320, .field = 0, .name = "TextVariationModifier.axisTag" },
+    .{ .key = 321, .field = 2, .name = "TextVariationModifier.axisValue" },
+    .{ .key = 322, .field = 2, .name = "TextModifierGroup.x" },
+    .{ .key = 323, .field = 2, .name = "TextModifierGroup.y" },
+    .{ .key = 324, .field = 2, .name = "TextModifierGroup.opacity" },
+    .{ .key = 325, .field = 0, .name = "TextModifierRange.typeValue" },
+    .{ .key = 326, .field = 0, .name = "TextModifierRange.modeValue" },
+    .{ .key = 327, .field = 2, .name = "TextModifierRange.modifyFrom" },
+    .{ .key = 328, .field = 2, .name = "TextModifierGroup.originX" },
+    .{ .key = 329, .field = 2, .name = "TextModifierGroup.originY" },
+    .{ .key = 330, .field = 2, .name = "TextModifierGroup.scaleX" },
+    .{ .key = 331, .field = 2, .name = "TextModifierGroup.scaleY" },
+    .{ .key = 332, .field = 2, .name = "TextModifierGroup.rotation" },
+    .{ .key = 333, .field = 4, .name = "TextModifierRange.clamp" },
+    .{ .key = 334, .field = 2, .name = "TextModifierRange.strength" },
+    .{ .key = 335, .field = 0, .name = "TextModifierGroup.modifierFlags" },
+    .{ .key = 336, .field = 2, .name = "TextModifierRange.modifyTo" },
+    .{ .key = 337, .field = 2, .name = "CubicInterpolatorComponent.x1" },
+    .{ .key = 338, .field = 2, .name = "CubicInterpolatorComponent.y1" },
+    .{ .key = 339, .field = 2, .name = "CubicInterpolatorComponent.x2" },
+    .{ .key = 340, .field = 2, .name = "CubicInterpolatorComponent.y2" },
+    .{ .key = 349, .field = 0, .name = "StateTransition.interpolationType" },
+    .{ .key = 350, .field = 0, .name = "StateTransition.interpolatorId" },
+    .{ .key = 356, .field = 0, .name = "TextStyleFeature.tag" },
+    .{ .key = 357, .field = 0, .name = "TextStyleFeature.featureValue" },
+    .{ .key = 359, .field = 1, .name = "FileAsset.cdnUuid" },
+    .{ .key = 362, .field = 1, .name = "FileAsset.cdnBaseUrl" },
+    .{ .key = 363, .field = 2, .name = "FollowPathConstraint.distance" },
+    .{ .key = 364, .field = 4, .name = "FollowPathConstraint.orient" },
+    .{ .key = 365, .field = 4, .name = "FollowPathConstraint.offset" },
+    .{ .key = 366, .field = 2, .name = "Text.originX" },
+    .{ .key = 367, .field = 2, .name = "Text.originY" },
+    .{ .key = 368, .field = 2, .name = "PaintImage.imageScaleY" },
+    .{ .key = 369, .field = 2, .name = "PaintImage.imageOffsetX" },
+    .{ .key = 370, .field = 2, .name = "TextStyle.lineHeight" },
+    .{ .key = 371, .field = 2, .name = "Text.paragraphSpacing" },
+    .{ .key = 372, .field = 2, .name = "TransformConstraint.originX" },
+    .{ .key = 373, .field = 2, .name = "TransformConstraint.originY" },
+    .{ .key = 376, .field = 4, .name = "LinearAnimation.quantize" },
+    .{ .key = 377, .field = 0, .name = "Text.originValue" },
+    .{ .key = 378, .field = 0, .name = "TextModifierRange.runId" },
+    .{ .key = 380, .field = 2, .name = "Image.originX" },
+    .{ .key = 381, .field = 2, .name = "Image.originY" },
+    .{ .key = 389, .field = 0, .name = "ListenerFireEvent.eventId" },
+    .{ .key = 390, .field = 2, .name = "TextStyle.letterSpacing" },
+    .{ .key = 392, .field = 0, .name = "StateMachineFireEvent.eventId" },
+    .{ .key = 393, .field = 0, .name = "StateMachineFireAction.occursValue" },
+    .{ .key = 399, .field = 0, .name = "StateMachineListenerSingle.eventId" },
+    .{ .key = 400, .field = 0, .name = "ListenerInputChange.nestedInputId" },
+    .{ .key = 405, .field = 0, .name = "ElasticInterpolator.easingValue" },
+    .{ .key = 406, .field = 2, .name = "ElasticInterpolator.amplitude" },
+    .{ .key = 407, .field = 2, .name = "ElasticInterpolator.period" },
+    .{ .key = 408, .field = 0, .name = "AudioEvent.assetId" },
+    .{ .key = 410, .field = 2, .name = "PaintImage.imageOffsetY" },
+    .{ .key = 411, .field = 2, .name = "PaintImage.imageRotation" },
+    .{ .key = 412, .field = 0, .name = "PaintImage.imageSizeMode" },
+    .{ .key = 414, .field = 0, .name = "ScriptedTransition.listSource" },
+    .{ .key = 415, .field = 0, .name = "PaintImage.imageAssetId" },
+    .{ .key = 416, .field = 2, .name = "PaintImage.imageScaleX" },
+    .{ .key = 417, .field = 2, .name = "BitmapCache.resolution" },
+    .{ .key = 418, .field = 0, .name = "BitmapCache.cacheFlags" },
+    .{ .key = 419, .field = 4, .name = "BitmapCache.cacheEnabled" },
+    .{ .key = 420, .field = 4, .name = "BitmapCache.dither" },
+    .{ .key = 446, .field = 0, .name = "Text.wordBreakValue" },
+    .{ .key = 447, .field = 3, .name = "SelectionStyle.highlightColor" },
+    .{ .key = 448, .field = 2, .name = "SelectionStyle.cornerRadius" },
+    .{ .key = 449, .field = 0, .name = "CustomProperty.nameId" },
+    .{ .key = 450, .field = 0, .name = "Drawable.additiveAmount" },
+    .{ .key = 451, .field = 4, .name = "LayoutSizingStyle.hugUnbounded" },
+    .{ .key = 452, .field = 0, .name = "ShapePaint.additiveAmount" },
+    .{ .key = 453, .field = 0, .name = "ListenerViewModelChange.inputValue" },
+    .{ .key = 454, .field = 0, .name = "ListenerViewModelChange.inputValueIndex" },
+    .{ .key = 455, .field = 0, .name = "LayerMask.maskModeValue" },
+    .{ .key = 456, .field = 4, .name = "LayerMask.isVisible" },
+    .{ .key = 457, .field = 4, .name = "LayerMask.sourceDraws" },
+    .{ .key = 458, .field = 2, .name = "LayerMask.resolution" },
+    .{ .key = 459, .field = 0, .name = "LayerMask.sourceId" },
+    .{ .key = 460, .field = 0, .name = "LayerMask.maskFlags" },
+    .{ .key = 461, .field = 4, .name = "LayerMask.useCustomBounds" },
+    .{ .key = 462, .field = 2, .name = "LayerMask.boundsX" },
+    .{ .key = 463, .field = 2, .name = "LayerMask.boundsY" },
+    .{ .key = 464, .field = 2, .name = "LayerMask.boundsWidth" },
+    .{ .key = 465, .field = 2, .name = "LayerMask.boundsHeight" },
+    .{ .key = 466, .field = 0, .name = "ScrollConstraint.scrollFlags" },
+    .{ .key = 467, .field = 4, .name = "ScrollConstraint.wheelInteractive" },
+    .{ .key = 468, .field = 0, .name = "ListenerInputTypePointerButton.pointerButtonValue" },
+    .{ .key = 470, .field = 0, .name = "Stroke.position" },
+    .{ .key = 481, .field = 1, .name = "StringTemplateArgument.name" },
+    .{ .key = 482, .field = 1, .name = "StringTemplateArgumentString.propertyValue" },
+    .{ .key = 483, .field = 2, .name = "StringTemplateArgumentNumber.propertyValue" },
+    .{ .key = 485, .field = 1, .name = "DataConverterStringTemplate.openDelimiter" },
+    .{ .key = 486, .field = 1, .name = "DataConverterStringTemplate.closeDelimiter" },
+    .{ .key = 487, .field = 0, .name = "PaintImage.artboardId" },
+    .{ .key = 489, .field = 0, .name = "TextInput.maxCharacters" },
+    .{ .key = 490, .field = 0, .name = "TextInput.maxLines" },
+    .{ .key = 493, .field = 0, .name = "TextStyleGlobal.artboardId" },
+    .{ .key = 494, .field = 0, .name = "LayoutComponent.styleId" },
+    .{ .key = 498, .field = 2, .name = "LayoutComponentStyle.gapHorizontal" },
+    .{ .key = 499, .field = 2, .name = "LayoutComponentStyle.gapVertical" },
+    .{ .key = 500, .field = 2, .name = "LayoutSizingStyle.maxWidth" },
+    .{ .key = 501, .field = 2, .name = "LayoutSizingStyle.maxHeight" },
+    .{ .key = 502, .field = 2, .name = "LayoutSizingStyle.minWidth" },
+    .{ .key = 503, .field = 2, .name = "LayoutSizingStyle.minHeight" },
+    .{ .key = 504, .field = 2, .name = "LayoutComponentStyle.borderLeft" },
+    .{ .key = 505, .field = 2, .name = "LayoutComponentStyle.borderRight" },
+    .{ .key = 506, .field = 2, .name = "LayoutComponentStyle.borderTop" },
+    .{ .key = 507, .field = 2, .name = "LayoutComponentStyle.borderBottom" },
+    .{ .key = 508, .field = 2, .name = "LayoutComponentStyle.marginLeft" },
+    .{ .key = 509, .field = 2, .name = "LayoutComponentStyle.marginRight" },
+    .{ .key = 510, .field = 2, .name = "LayoutComponentStyle.marginTop" },
+    .{ .key = 511, .field = 2, .name = "LayoutComponentStyle.marginBottom" },
+    .{ .key = 512, .field = 2, .name = "LayoutComponentStyle.paddingLeft" },
+    .{ .key = 513, .field = 2, .name = "LayoutComponentStyle.paddingRight" },
+    .{ .key = 514, .field = 2, .name = "LayoutComponentStyle.paddingTop" },
+    .{ .key = 515, .field = 2, .name = "LayoutComponentStyle.paddingBottom" },
+    .{ .key = 516, .field = 2, .name = "LayoutComponentStyle.positionLeft" },
+    .{ .key = 517, .field = 2, .name = "LayoutComponentStyle.positionRight" },
+    .{ .key = 518, .field = 2, .name = "LayoutComponentStyle.positionTop" },
+    .{ .key = 519, .field = 2, .name = "LayoutComponentStyle.positionBottom" },
+    .{ .key = 523, .field = 2, .name = "LayoutComponentStyle.flexBasis" },
+    .{ .key = 524, .field = 2, .name = "LayoutComponentStyle.aspectRatio" },
+    .{ .key = 530, .field = 2, .name = "ExportAudio.volume" },
+    .{ .key = 535, .field = 0, .name = "StateMachineListener.phaseValue" },
+    .{ .key = 536, .field = 0, .name = "LayerState.flags" },
+    .{ .key = 537, .field = 0, .name = "StateTransition.randomWeight" },
+    .{ .key = 538, .field = 0, .name = "NestedArtboardLeaf.fit" },
+    .{ .key = 541, .field = 4, .name = "ListenerAlignTarget.preserveOffset" },
+    .{ .key = 546, .field = 0, .name = "LayoutComponentStyle.aspectRatioAxisValue" },
+    .{ .key = 549, .field = 0, .name = "ViewModelInstanceListItem.viewModelId" },
+    .{ .key = 550, .field = 0, .name = "ViewModelInstanceListItem.viewModelInstanceId" },
+    .{ .key = 554, .field = 0, .name = "ViewModelInstanceValue.viewModelPropertyId" },
+    .{ .key = 555, .field = 3, .name = "ViewModelInstanceColor.propertyValue" },
+    .{ .key = 557, .field = 1, .name = "ViewModelComponent.name" },
+    .{ .key = 560, .field = 0, .name = "ViewModelInstanceEnum.propertyValue" },
+    .{ .key = 561, .field = 1, .name = "ViewModelInstanceString.propertyValue" },
+    .{ .key = 565, .field = 0, .name = "ViewModelPropertyViewModel.viewModelReferenceId" },
+    .{ .key = 566, .field = 0, .name = "ViewModelInstance.viewModelId" },
+    .{ .key = 572, .field = 1, .name = "DataEnumCustom.name" },
+    .{ .key = 574, .field = 0, .name = "ViewModelPropertyEnumCustom.enumId" },
+    .{ .key = 575, .field = 2, .name = "ViewModelInstanceNumber.propertyValue" },
+    .{ .key = 577, .field = 0, .name = "ViewModelInstanceViewModel.propertyValue" },
+    .{ .key = 578, .field = 1, .name = "DataEnumValue.key" },
+    .{ .key = 579, .field = 1, .name = "DataEnumValue.value" },
+    .{ .key = 582, .field = 1, .name = "NestedArtboard.dataBindPathIds" },
+    .{ .key = 583, .field = 0, .name = "Artboard.viewModelId" },
+    .{ .key = 586, .field = 0, .name = "DataBind.propertyKey" },
+    .{ .key = 587, .field = 0, .name = "DataBind.flags" },
+    .{ .key = 588, .field = 1, .name = "DataBindContext.sourcePathIds" },
+    .{ .key = 589, .field = 0, .name = "LayoutComponentStyle.animationStyleType" },
+    .{ .key = 590, .field = 0, .name = "LayoutComponentStyle.interpolationType" },
+    .{ .key = 591, .field = 0, .name = "LayoutComponentStyle.interpolatorId" },
+    .{ .key = 592, .field = 2, .name = "LayoutComponentStyle.interpolationTime" },
+    .{ .key = 593, .field = 4, .name = "ViewModelInstanceBoolean.propertyValue" },
+    .{ .key = 596, .field = 0, .name = "LayoutSizingStyle.displayValue" },
+    .{ .key = 597, .field = 0, .name = "LayoutComponentStyle.positionTypeValue" },
+    .{ .key = 598, .field = 0, .name = "LayoutComponentStyle.flexDirectionValue" },
+    .{ .key = 599, .field = 0, .name = "LayoutComponentStyle.directionValue" },
+    .{ .key = 604, .field = 0, .name = "LayoutComponentStyle.flexWrapValue" },
+    .{ .key = 605, .field = 0, .name = "LayoutComponentStyle.overflowValue" },
+    .{ .key = 606, .field = 4, .name = "LayoutComponentStyle.intrinsicallySizedValue" },
+    .{ .key = 607, .field = 0, .name = "LayoutSizingStyle.widthUnitsValue" },
+    .{ .key = 608, .field = 0, .name = "LayoutSizingStyle.heightUnitsValue" },
+    .{ .key = 609, .field = 0, .name = "LayoutComponentStyle.borderLeftUnitsValue" },
+    .{ .key = 610, .field = 0, .name = "LayoutComponentStyle.borderRightUnitsValue" },
+    .{ .key = 611, .field = 0, .name = "LayoutComponentStyle.borderTopUnitsValue" },
+    .{ .key = 612, .field = 0, .name = "LayoutComponentStyle.borderBottomUnitsValue" },
+    .{ .key = 613, .field = 0, .name = "LayoutComponentStyle.marginLeftUnitsValue" },
+    .{ .key = 614, .field = 0, .name = "LayoutComponentStyle.marginRightUnitsValue" },
+    .{ .key = 615, .field = 0, .name = "LayoutComponentStyle.marginTopUnitsValue" },
+    .{ .key = 616, .field = 0, .name = "LayoutComponentStyle.marginBottomUnitsValue" },
+    .{ .key = 617, .field = 0, .name = "LayoutComponentStyle.paddingLeftUnitsValue" },
+    .{ .key = 618, .field = 0, .name = "LayoutComponentStyle.paddingRightUnitsValue" },
+    .{ .key = 619, .field = 0, .name = "LayoutComponentStyle.paddingTopUnitsValue" },
+    .{ .key = 620, .field = 0, .name = "LayoutComponentStyle.paddingBottomUnitsValue" },
+    .{ .key = 621, .field = 0, .name = "LayoutComponentStyle.positionLeftUnitsValue" },
+    .{ .key = 622, .field = 0, .name = "LayoutComponentStyle.positionRightUnitsValue" },
+    .{ .key = 623, .field = 0, .name = "LayoutComponentStyle.positionTopUnitsValue" },
+    .{ .key = 624, .field = 0, .name = "LayoutComponentStyle.positionBottomUnitsValue" },
+    .{ .key = 625, .field = 0, .name = "LayoutComponentStyle.gapHorizontalUnitsValue" },
+    .{ .key = 626, .field = 0, .name = "LayoutComponentStyle.gapVerticalUnitsValue" },
+    .{ .key = 627, .field = 0, .name = "LayoutSizingStyle.minWidthUnitsValue" },
+    .{ .key = 628, .field = 0, .name = "LayoutSizingStyle.minHeightUnitsValue" },
+    .{ .key = 629, .field = 0, .name = "LayoutSizingStyle.maxWidthUnitsValue" },
+    .{ .key = 630, .field = 0, .name = "LayoutSizingStyle.maxHeightUnitsValue" },
+    .{ .key = 631, .field = 0, .name = "KeyFrameUint.value" },
+    .{ .key = 632, .field = 0, .name = "LayoutComponentStyle.layoutAlignmentType" },
+    .{ .key = 634, .field = 4, .name = "BindablePropertyBoolean.propertyValue" },
+    .{ .key = 635, .field = 1, .name = "BindablePropertyString.propertyValue" },
+    .{ .key = 636, .field = 2, .name = "BindablePropertyNumber.propertyValue" },
+    .{ .key = 637, .field = 0, .name = "BindablePropertyEnum.propertyValue" },
+    .{ .key = 638, .field = 3, .name = "BindablePropertyColor.propertyValue" },
+    .{ .key = 639, .field = 4, .name = "LayoutComponentStyle.linkCornerRadius" },
+    .{ .key = 640, .field = 2, .name = "LayoutComponentStyle.cornerRadiusTL" },
+    .{ .key = 641, .field = 2, .name = "LayoutComponentStyle.cornerRadiusTR" },
+    .{ .key = 642, .field = 2, .name = "LayoutComponentStyle.cornerRadiusBL" },
+    .{ .key = 643, .field = 2, .name = "LayoutComponentStyle.cornerRadiusBR" },
+    .{ .key = 644, .field = 2, .name = "NestedArtboardLeaf.alignmentX" },
+    .{ .key = 645, .field = 2, .name = "NestedArtboardLeaf.alignmentY" },
+    .{ .key = 647, .field = 4, .name = "TransitionValueBooleanComparator.value" },
+    .{ .key = 650, .field = 0, .name = "TransitionViewModelCondition.opValue" },
+    .{ .key = 651, .field = 3, .name = "TransitionValueColorComparator.value" },
+    .{ .key = 652, .field = 2, .name = "TransitionValueNumberComparator.value" },
+    .{ .key = 653, .field = 0, .name = "TransitionValueIdComparator.value" },
+    .{ .key = 654, .field = 1, .name = "TransitionValueStringComparator.value" },
+    .{ .key = 655, .field = 0, .name = "LayoutSizingStyle.layoutWidthScaleType" },
+    .{ .key = 656, .field = 0, .name = "LayoutSizingStyle.layoutHeightScaleType" },
+    .{ .key = 660, .field = 0, .name = "DataBind.converterId" },
+    .{ .key = 662, .field = 1, .name = "DataConverter.name" },
+    .{ .key = 663, .field = 2, .name = "NestedArtboardLayout.instanceWidth" },
+    .{ .key = 664, .field = 2, .name = "NestedArtboardLayout.instanceHeight" },
+    .{ .key = 665, .field = 0, .name = "NestedArtboardLayout.instanceWidthUnitsValue" },
+    .{ .key = 666, .field = 0, .name = "NestedArtboardLayout.instanceHeightUnitsValue" },
+    .{ .key = 667, .field = 0, .name = "NestedArtboardLayout.instanceWidthScaleType" },
+    .{ .key = 668, .field = 0, .name = "NestedArtboardLayout.instanceHeightScaleType" },
+    .{ .key = 669, .field = 0, .name = "DataConverterRounder.decimals" },
+    .{ .key = 672, .field = 0, .name = "NSlicerTileMode.patchIndex" },
+    .{ .key = 673, .field = 0, .name = "NSlicerTileMode.style" },
+    .{ .key = 675, .field = 2, .name = "Axis.offset" },
+    .{ .key = 676, .field = 4, .name = "Axis.normalized" },
+    .{ .key = 677, .field = 0, .name = "TransitionPropertyArtboardComparator.propertyType" },
+    .{ .key = 679, .field = 0, .name = "DataConverterGroupItem.converterId" },
+    .{ .key = 681, .field = 2, .name = "DataConverterOperationValue.operationValue" },
+    .{ .key = 682, .field = 0, .name = "DataConverterOperation.operationType" },
+    .{ .key = 683, .field = 0, .name = "Text.wrapValue" },
+    .{ .key = 685, .field = 0, .name = "Text.verticalAlignValue" },
+    .{ .key = 686, .field = 0, .name = "BindablePropertyInteger.propertyValue" },
+    .{ .key = 687, .field = 0, .name = "ViewModelInstanceTrigger.propertyValue" },
+    .{ .key = 689, .field = 0, .name = "TransitionValueTriggerComparator.value" },
+    .{ .key = 690, .field = 2, .name = "DashPath.offset" },
+    .{ .key = 691, .field = 4, .name = "DashPath.offsetIsPercentage" },
+    .{ .key = 692, .field = 2, .name = "Dash.length" },
+    .{ .key = 693, .field = 4, .name = "Dash.lengthIsPercentage" },
+    .{ .key = 697, .field = 2, .name = "NSlicedNode.initialWidth" },
+    .{ .key = 698, .field = 2, .name = "NSlicedNode.initialHeight" },
+    .{ .key = 699, .field = 2, .name = "NSlicedNode.width" },
+    .{ .key = 700, .field = 2, .name = "NSlicedNode.height" },
+    .{ .key = 703, .field = 4, .name = "Text.fitFromBaseline" },
+    .{ .key = 705, .field = 0, .name = "LayoutComponentStyle.flexBasisUnitsValue" },
+    .{ .key = 706, .field = 2, .name = "LayoutComponent.fractionalWidth" },
+    .{ .key = 707, .field = 2, .name = "LayoutComponent.fractionalHeight" },
+    .{ .key = 708, .field = 0, .name = "ViewModelPropertyEnumSystem.enumType" },
+    .{ .key = 709, .field = 0, .name = "DataEnumSystem.enumType" },
+    .{ .key = 711, .field = 1, .name = "DataConverterOperationViewModel.sourcePathIds" },
+    .{ .key = 713, .field = 0, .name = "DataConverterRangeMapper.interpolationType" },
+    .{ .key = 714, .field = 0, .name = "DataConverterRangeMapper.interpolatorId" },
+    .{ .key = 715, .field = 0, .name = "DataConverterRangeMapper.flags" },
+    .{ .key = 716, .field = 2, .name = "DataConverterRangeMapper.minInput" },
+    .{ .key = 717, .field = 2, .name = "DataConverterRangeMapper.maxInput" },
+    .{ .key = 718, .field = 2, .name = "DataConverterRangeMapper.minOutput" },
+    .{ .key = 719, .field = 2, .name = "DataConverterRangeMapper.maxOutput" },
+    .{ .key = 722, .field = 0, .name = "DraggableConstraint.directionValue" },
+    .{ .key = 724, .field = 4, .name = "ScrollConstraint.snap" },
+    .{ .key = 725, .field = 0, .name = "ScrollBarConstraint.scrollConstraintId" },
+    .{ .key = 726, .field = 0, .name = "ScrollConstraint.physicsId" },
+    .{ .key = 727, .field = 0, .name = "ScrollConstraint.physicsTypeValue" },
+    .{ .key = 728, .field = 2, .name = "ElasticScrollPhysics.friction" },
+    .{ .key = 729, .field = 2, .name = "ElasticScrollPhysics.speedMultiplier" },
+    .{ .key = 730, .field = 2, .name = "ElasticScrollPhysics.elasticFactor" },
+    .{ .key = 731, .field = 0, .name = "ScrollPhysics.constraintId" },
+    .{ .key = 734, .field = 4, .name = "ScrollBarConstraint.autoSize" },
+    .{ .key = 743, .field = 0, .name = "DataConverterStringPad.length" },
+    .{ .key = 744, .field = 1, .name = "DataConverterStringPad.text" },
+    .{ .key = 745, .field = 0, .name = "DataConverterStringPad.padType" },
+    .{ .key = 746, .field = 0, .name = "DataConverterStringTrim.trimType" },
+    .{ .key = 747, .field = 0, .name = "ShapePaint.blendModeValue" },
+    .{ .key = 748, .field = 0, .name = "Feather.spaceValue" },
+    .{ .key = 749, .field = 2, .name = "Feather.strength" },
+    .{ .key = 750, .field = 2, .name = "Feather.offsetX" },
+    .{ .key = 751, .field = 2, .name = "Feather.offsetY" },
+    .{ .key = 752, .field = 4, .name = "Feather.inner" },
+    .{ .key = 756, .field = 2, .name = "DataConverterInterpolator.duration" },
+    .{ .key = 757, .field = 0, .name = "DataConverterInterpolator.interpolationType" },
+    .{ .key = 758, .field = 0, .name = "DataConverterInterpolator.interpolatorId" },
+    .{ .key = 759, .field = 2, .name = "ScrollConstraint.scrollOffsetX" },
+    .{ .key = 760, .field = 2, .name = "ScrollConstraint.scrollOffsetY" },
+    .{ .key = 761, .field = 2, .name = "ScrollConstraint.scrollPercentX" },
+    .{ .key = 762, .field = 2, .name = "ScrollConstraint.scrollPercentY" },
+    .{ .key = 763, .field = 2, .name = "ScrollConstraint.scrollIndex" },
+    .{ .key = 764, .field = 0, .name = "DataConverterToString.flags" },
+    .{ .key = 765, .field = 0, .name = "DataConverterToString.decimals" },
+    .{ .key = 766, .field = 1, .name = "DataConverterToString.colorFormat" },
+    .{ .key = 770, .field = 4, .name = "Path.isHole" },
+    .{ .key = 775, .field = 0, .name = "FormulaTokenOperation.operationType" },
+    .{ .key = 776, .field = 0, .name = "FormulaTokenFunction.functionType" },
+    .{ .key = 777, .field = 2, .name = "FormulaTokenValue.operationValue" },
+    .{ .key = 778, .field = 0, .name = "TextTargetModifier.targetId" },
+    .{ .key = 779, .field = 4, .name = "TextFollowPathModifier.radial" },
+    .{ .key = 781, .field = 2, .name = "Shape.length" },
+    .{ .key = 782, .field = 4, .name = "TextFollowPathModifier.orient" },
+    .{ .key = 783, .field = 2, .name = "TextFollowPathModifier.start" },
+    .{ .key = 784, .field = 2, .name = "TextFollowPathModifier.end" },
+    .{ .key = 785, .field = 2, .name = "TextFollowPathModifier.strength" },
+    .{ .key = 786, .field = 2, .name = "TextFollowPathModifier.offset" },
+    .{ .key = 800, .field = 0, .name = "ArtboardComponentList.listSource" },
+    .{ .key = 806, .field = 2, .name = "Node.computedLocalX" },
+    .{ .key = 807, .field = 2, .name = "Node.computedLocalY" },
+    .{ .key = 808, .field = 2, .name = "Node.computedWorldX" },
+    .{ .key = 809, .field = 2, .name = "Node.computedWorldY" },
+    .{ .key = 810, .field = 2, .name = "Node.computedWidth" },
+    .{ .key = 811, .field = 2, .name = "Node.computedHeight" },
+    .{ .key = 814, .field = 0, .name = "ViewModelInstanceSymbolListIndex.propertyValue" },
+    .{ .key = 816, .field = 0, .name = "DataConverterNumberToList.viewModelId" },
+    .{ .key = 817, .field = 1, .name = "TextInput.text" },
+    .{ .key = 818, .field = 2, .name = "TextInput.selectionRadius" },
+    .{ .key = 823, .field = 0, .name = "BindablePropertyId.propertyValue" },
+    .{ .key = 824, .field = 0, .name = "ViewModelInstanceAsset.propertyValue" },
+    .{ .key = 835, .field = 0, .name = "BindablePropertyList.propertyValue" },
+    .{ .key = 836, .field = 3, .name = "CustomPropertyColor.propertyValue" },
+    .{ .key = 846, .field = 0, .name = "ViewModelInstanceArtboard.propertyValue" },
+    .{ .key = 848, .field = 0, .name = "ScriptedDrawable.scriptAssetId" },
+    .{ .key = 850, .field = 4, .name = "ScrollConstraint.virtualize" },
+    .{ .key = 851, .field = 4, .name = "ScrollConstraint.infinite" },
+    .{ .key = 858, .field = 0, .name = "ArtboardComponentListOverride.artboardId" },
+    .{ .key = 859, .field = 2, .name = "ArtboardComponentListOverride.instanceWidth" },
+    .{ .key = 860, .field = 2, .name = "ArtboardComponentListOverride.instanceHeight" },
+    .{ .key = 862, .field = 0, .name = "ArtboardComponentListOverride.instanceWidthScaleType" },
+    .{ .key = 864, .field = 2, .name = "Node.computedRootX" },
+    .{ .key = 865, .field = 2, .name = "Node.computedRootY" },
+    .{ .key = 866, .field = 1, .name = "ScriptInputViewModelProperty.dataBindPathIds" },
+    .{ .key = 868, .field = 1, .name = "StateMachineListenerSingle.viewModelPathIds" },
+    .{ .key = 870, .field = 0, .name = "CustomPropertyTrigger.propertyValue" },
+    .{ .key = 871, .field = 1, .name = "StateMachineFireTrigger.viewModelPathIds" },
+    .{ .key = 872, .field = 0, .name = "CustomPropertyEnum.propertyValue" },
+    .{ .key = 873, .field = 0, .name = "CustomPropertyEnum.enumId" },
+    .{ .key = 874, .field = 0, .name = "ListPath.listSource" },
+    .{ .key = 875, .field = 0, .name = "ViewModelProperty.symbolTypeValue" },
+    .{ .key = 876, .field = 0, .name = "ScriptInputArtboard.artboardId" },
+    .{ .key = 887, .field = 0, .name = "DataConverterFormula.randomModeValue" },
+    .{ .key = 888, .field = 2, .name = "ListFollowPathConstraint.distanceEnd" },
+    .{ .key = 889, .field = 2, .name = "ListFollowPathConstraint.distanceOffset" },
+    .{ .key = 891, .field = 4, .name = "ScrollConstraint.interactive" },
+    .{ .key = 892, .field = 0, .name = "ScriptedDataConverter.scriptAssetId" },
+    .{ .key = 893, .field = 0, .name = "ScriptAsset.generatorFunctionRef" },
+    .{ .key = 894, .field = 2, .name = "ScrollConstraint.threshold" },
+    .{ .key = 895, .field = 4, .name = "NestedArtboard.isPaused" },
+    .{ .key = 907, .field = 2, .name = "NestedArtboard.speed" },
+    .{ .key = 908, .field = 2, .name = "NestedArtboard.quantize" },
+    .{ .key = 911, .field = 1, .name = "FileAssetContents.signature" },
+    .{ .key = 912, .field = 0, .name = "ScriptedPathEffect.scriptAssetId" },
+    .{ .key = 914, .field = 4, .name = "ScriptAsset.isModule" },
+    .{ .key = 920, .field = 1, .name = "DataBindPath.path" },
+    .{ .key = 921, .field = 4, .name = "DataBindPath.isRelative" },
+    .{ .key = 922, .field = 0, .name = "TargetEffect.targetId" },
+    .{ .key = 926, .field = 1, .name = "TextAsset.folderPath" },
+    .{ .key = 930, .field = 0, .name = "ScriptedListenerAction.scriptAssetId" },
+    .{ .key = 931, .field = 0, .name = "ScriptedTransitionCondition.scriptAssetId" },
+    .{ .key = 932, .field = 0, .name = "Text.textRunListSource" },
+    .{ .key = 934, .field = 0, .name = "ArtboardListMapRule.artboardId" },
+    .{ .key = 935, .field = 0, .name = "ArtboardListMapRule.viewModelId" },
+    .{ .key = 952, .field = 0, .name = "FocusActionTarget.targetId" },
+    .{ .key = 953, .field = 4, .name = "FocusData.canFocus" },
+    .{ .key = 954, .field = 4, .name = "FocusData.canTouch" },
+    .{ .key = 955, .field = 4, .name = "FocusData.canTraverse" },
+    .{ .key = 956, .field = 0, .name = "FocusData.edgeBehaviorValue" },
+    .{ .key = 957, .field = 0, .name = "ViewModelProperty.componentProps" },
+    .{ .key = 962, .field = 0, .name = "ListenerInputTypeEvent.eventId" },
+    .{ .key = 963, .field = 1, .name = "ListenerInputTypeViewModel.viewModelPathIds" },
+    .{ .key = 965, .field = 0, .name = "ListenerInputType.listenerTypeValue" },
+    .{ .key = 966, .field = 0, .name = "ViewModelInstanceList.listSource" },
+    .{ .key = 971, .field = 0, .name = "KeyboardInput.keyType" },
+    .{ .key = 972, .field = 0, .name = "KeyboardInput.keyPhase" },
+    .{ .key = 973, .field = 0, .name = "KeyboardInput.modifiers" },
+    .{ .key = 974, .field = 0, .name = "Image.fit" },
+    .{ .key = 975, .field = 2, .name = "Image.alignmentX" },
+    .{ .key = 976, .field = 2, .name = "Image.alignmentY" },
+    .{ .key = 977, .field = 0, .name = "TransitionPropertyComponentComparator.objectId" },
+    .{ .key = 978, .field = 0, .name = "TransitionPropertyComponentComparator.propertyKey" },
+    .{ .key = 979, .field = 4, .name = "TextInput.multiline" },
+    .{ .key = 980, .field = 0, .name = "ListenerAction.flags" },
+    .{ .key = 981, .field = 0, .name = "ViewModel.viewModelType" },
+    .{ .key = 982, .field = 0, .name = "SemanticData.role" },
+    .{ .key = 983, .field = 1, .name = "SemanticData.label" },
+    .{ .key = 984, .field = 1, .name = "SemanticData.value" },
+    .{ .key = 985, .field = 1, .name = "SemanticData.hint" },
+    .{ .key = 986, .field = 0, .name = "SemanticData.headingLevel" },
+    .{ .key = 987, .field = 0, .name = "SemanticData.traitFlags" },
+    .{ .key = 988, .field = 0, .name = "SemanticData.stateFlags" },
+    .{ .key = 989, .field = 4, .name = "SemanticData.isExpandable" },
+    .{ .key = 990, .field = 4, .name = "SemanticData.isSelectable" },
+    .{ .key = 991, .field = 4, .name = "SemanticData.isCheckable" },
+    .{ .key = 992, .field = 4, .name = "SemanticData.isToggleable" },
+    .{ .key = 993, .field = 4, .name = "SemanticData.isRequirable" },
+    .{ .key = 994, .field = 4, .name = "SemanticData.isEnablable" },
+    .{ .key = 995, .field = 4, .name = "SemanticData.isFocusable" },
+    .{ .key = 996, .field = 4, .name = "SemanticData.isExpanded" },
+    .{ .key = 997, .field = 4, .name = "SemanticData.isSelected" },
+    .{ .key = 998, .field = 0, .name = "SemanticData.isChecked" },
+    .{ .key = 1000, .field = 4, .name = "SemanticData.isToggled" },
+    .{ .key = 1001, .field = 4, .name = "SemanticData.isRequired" },
+    .{ .key = 1002, .field = 4, .name = "SemanticData.isDisabled" },
+    .{ .key = 1003, .field = 4, .name = "SemanticData.isFocused" },
+    .{ .key = 1004, .field = 4, .name = "SemanticData.isHidden" },
+    .{ .key = 1005, .field = 4, .name = "SemanticData.isLiveRegion" },
+    .{ .key = 1006, .field = 4, .name = "SemanticData.isReadOnly" },
+    .{ .key = 1007, .field = 4, .name = "SemanticData.isModal" },
+    .{ .key = 1008, .field = 4, .name = "SemanticData.isObscured" },
+    .{ .key = 1009, .field = 4, .name = "SemanticData.isMultiline" },
+    .{ .key = 1010, .field = 0, .name = "SemanticInput.actionType" },
+    .{ .key = 1011, .field = 0, .name = "FocusActionTraversal.traversalKind" },
+    .{ .key = 1014, .field = 4, .name = "NestedArtboard.isStateful" },
+    .{ .key = 1015, .field = 0, .name = "ScriptedInterpolator.scriptAssetId" },
+    .{ .key = 1018, .field = 0, .name = "GamepadInput.mapping" },
+    .{ .key = 1019, .field = 0, .name = "GamepadInput.inputIndex" },
+    .{ .key = 1020, .field = 0, .name = "GamepadInput.buttonPhase" },
+    .{ .key = 1021, .field = 0, .name = "GamepadInput.kind" },
+    .{ .key = 1022, .field = 0, .name = "ScriptAsset.serializedImplementedMethods" },
+    .{ .key = 1023, .field = 2, .name = "ScrollConstraint.velocityX" },
+    .{ .key = 1024, .field = 2, .name = "ScrollConstraint.velocityY" },
+    .{ .key = 1025, .field = 4, .name = "ScrollConstraint.scrollActive" },
+    .{ .key = 1026, .field = 0, .name = "Text.verticalTrimValue" },
+    .{ .key = 1027, .field = 0, .name = "Text.verticalTrimTopValue" },
+    .{ .key = 1028, .field = 0, .name = "Text.verticalTrimBottomValue" },
+    .{ .key = 1029, .field = 2, .name = "ScrollConstraint.dragMultiplier" },
+    .{ .key = 1033, .field = 0, .name = "FocusData.focusFlags" },
+    .{ .key = 1040, .field = 2, .name = "ComponentOrigin.originX" },
+    .{ .key = 1041, .field = 2, .name = "ComponentOrigin.originY" },
+    .{ .key = 1045, .field = 0, .name = "LayoutComponentStyle.justifyItemsValue" },
+    .{ .key = 1046, .field = 0, .name = "LayoutSizingStyle.justifySelfValue" },
+    .{ .key = 1047, .field = 0, .name = "GridItemPlacement.gridColumn" },
+    .{ .key = 1048, .field = 0, .name = "GridItemPlacement.gridRow" },
+    .{ .key = 1049, .field = 0, .name = "GridItemPlacement.gridColumnSpan" },
+    .{ .key = 1050, .field = 0, .name = "GridItemPlacement.gridRowSpan" },
+    .{ .key = 1057, .field = 2, .name = "LayoutNodeStyle.fractionalWidth" },
+    .{ .key = 1058, .field = 2, .name = "LayoutNodeStyle.fractionalHeight" },
+    .{ .key = 1059, .field = 0, .name = "LayoutComponentStyle.layoutTypeValue" },
+    .{ .key = 1061, .field = 0, .name = "GridTrack.collection" },
+    .{ .key = 1062, .field = 0, .name = "GridTrack.trackType" },
+    .{ .key = 1063, .field = 2, .name = "GridTrack.trackValue" },
+    .{ .key = 1064, .field = 0, .name = "GridTrack.trackMaxType" },
+    .{ .key = 1065, .field = 2, .name = "GridTrack.trackMaxValue" },
+    .{ .key = 1066, .field = 2, .name = "LayoutNodeStyle.width" },
+    .{ .key = 1067, .field = 2, .name = "LayoutNodeStyle.height" },
+    .{ .key = 1068, .field = 0, .name = "KeyFrameInt.value" },
+    .{ .key = 1069, .field = 2, .name = "ScrollConstraint.computedContentWidth" },
+    .{ .key = 1070, .field = 2, .name = "ScrollConstraint.computedContentHeight" },
+    .{ .key = 1071, .field = 2, .name = "TextStyleBackground.cornerRadius" },
+    .{ .key = 1073, .field = 0, .name = "ImageAsset.samplerFilter" },
+    .{ .key = 1074, .field = 0, .name = "ImageAsset.samplerWrapX" },
+    .{ .key = 1075, .field = 0, .name = "ImageAsset.samplerWrapY" },
+    .{ .key = 1076, .field = 0, .name = "Image.samplerFilter" },
+    .{ .key = 1077, .field = 0, .name = "Image.samplerWrapX" },
+    .{ .key = 1078, .field = 0, .name = "Image.samplerWrapY" },
+    .{ .key = 1087, .field = 0, .name = "ScriptModuleAsset.language" },
+    .{ .key = 1094, .field = 0, .name = "TextInput.verticalAlignValue" },
+    .{ .key = 1095, .field = 4, .name = "TextInput.obscured" },
+    .{ .key = 1098, .field = 4, .name = "NestedArtboardLeaf.fitToLayoutParent" },
+    .{ .key = 1099, .field = 4, .name = "TextInput.selectAllOnFocus" },
+    .{ .key = 1103, .field = 2, .name = "LinearGradient.transformX" },
+    .{ .key = 1104, .field = 2, .name = "LinearGradient.transformY" },
+    .{ .key = 1105, .field = 2, .name = "LinearGradient.transformRotation" },
+    .{ .key = 1106, .field = 2, .name = "LinearGradient.transformScaleX" },
+    .{ .key = 1107, .field = 2, .name = "LinearGradient.transformScaleY" },
+    .{ .key = 1124, .field = 1, .name = "TextInput.language" },
+    .{ .key = 1125, .field = 0, .name = "TextInput.languageId" },
+    .{ .key = 1126, .field = 1, .name = "Text.language" },
+    .{ .key = 1127, .field = 0, .name = "Text.languageId" },
+    .{ .key = 1128, .field = 1, .name = "TextValueRun.language" },
+    .{ .key = 1129, .field = 0, .name = "TextValueRun.languageId" },
+    .{ .key = 1137, .field = 0, .name = "StateMachineListener.listenerFlags" },
+};
+
+const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,144,147,148,154,158,159,160,161,162,163,164,165,167,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
+
+fn isComponentType(key: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = comp_type_keys.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
+    }
+    return lo < comp_type_keys.len and comp_type_keys[lo] == key;
+}
+
+fn typeName(key: u64) ?[:0]const u8 {
+    const e = zsearch(TypeKeyEntry, key, &type_keys, struct {
+        fn f(t: TypeKeyEntry) u64 { return t.key; }
+    }.f) orelse return null;
+    return e.name;
+}
+
+fn propEntry(key: u16) ?PropEntry {
+    return zsearch(PropEntry, key, &prop_entries, struct {
+        fn f(t: PropEntry) u64 { return t.key; }
+    }.f);
+}
+
+fn readVarU64(b: []const u8, pos: *usize) ?u64 {
+    var v: u64 = 0;
+    var s: u6 = 0;
+    while (pos.* < b.len) {
+        const byte = b[pos.*];
+        pos.* += 1;
+        v |= @as(u64, byte & 0x7f) << s;
+        if (byte & 0x80 == 0) return v;
+        s += 7;
+        if (s >= 64) return null;
+    }
+    return null;
+}
+
+fn readU32(b: []const u8, pos: *usize) ?u32 {
+    if (pos.* + 4 > b.len) return null;
+    const v = le32(b, pos.*);
+    pos.* += 4;
+    return v;
+}
+
+fn le32(b: []const u8, o: usize) u32 {
+    return b[o] | (@as(u32, b[o + 1]) << 8) | (@as(u32, b[o + 2]) << 16) | (@as(u32, b[o + 3]) << 24);
+}
+
+fn skipValue(b: []const u8, pos: *usize, field: i8) bool {
+    switch (field) {
+        0 => _ = readVarU64(b, pos) orelse return false,
+        1 => {
+            const n = readVarU64(b, pos) orelse return false;
+            if (pos.* + n > b.len) return false;
+            pos.* += @intCast(n);
+        },
+        2, 3 => {
+            if (pos.* + 4 > b.len) return false;
+            pos.* += 4;
+        },
+        4 => {
+            if (pos.* + 1 > b.len) return false;
+            pos.* += 1;
+        },
+        else => return false,
+    }
+    return true;
+}
+
+pub const PropValue = union(enum) {
+    uint: u64,
+    dbl: f32,
+    color: u32,
+    boolean: bool,
+    bytes: []const u8,
+};
+
+pub const Prop = struct { key: u16, name: [:0]const u8, field: i8, value: PropValue };
+
+pub const RivObj = struct { type_key: u64, type_name: ?[:0]const u8, parent: i64, parent_obj: i64, style_obj: i64, slot: i64, props: []Prop };
+
+fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
+    switch (field) {
+        0 => return .{ .uint = readVarU64(b, pos) orelse return null },
+        1 => {
+            const n = readVarU64(b, pos) orelse return null;
+            if (pos.* + n > b.len) return null;
+            const s = b[pos.*..pos.* + @as(usize, @intCast(n))];
+            pos.* += @intCast(n);
+            return .{ .bytes = s };
+        },
+        2, 3 => {
+            if (pos.* + 4 > b.len) return null;
+            const v = le32(b, pos.*);
+            pos.* += 4;
+            if (field == 2) return .{ .dbl = @bitCast(v) };
+            return .{ .color = v };
+        },
+        4 => {
+            if (pos.* + 1 > b.len) return null;
+            const v = b[pos.*] == 1;
+            pos.* += 1;
+            return .{ .boolean = v };
+        },
+        else => return null,
+    }
+}
+
+// ---- decode (decodeImpl minus runtime state) ------------------------------
+pub const Decoded = struct {
+    objects: []RivObj,
+    artboards: []usize, // object indices of each Artboard, stream order
+};
+
+pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
+    var pos: usize = 0;
+    if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "RIVE")) return null;
+    pos = 4;
+    _ = readVarU64(bytes, &pos) orelse return null;
+    _ = readVarU64(bytes, &pos) orelse return null;
+    _ = readVarU64(bytes, &pos) orelse return null;
+
+    var toc_keys = std.ArrayList(u16).empty;
+    defer toc_keys.deinit(allocator);
+    while (true) {
+        const k = readVarU64(bytes, &pos) orelse return null;
+        if (k == 0) break;
+        toc_keys.append(allocator, @intCast(k)) catch return null;
+    }
+    var toc_field = std.AutoHashMap(u16, i8).init(allocator);
+    defer toc_field.deinit();
+    {
+        var cur: u32 = 0;
+        var bit: u4 = 8;
+        for (toc_keys.items) |k| {
+            if (bit == 8) {
+                cur = readU32(bytes, &pos) orelse return null;
+                bit = 0;
+            }
+            toc_field.put(k, @intCast((cur >> bit) & 3)) catch return null;
+            bit += 2;
+        }
+    }
+
+    var objects = std.ArrayList(RivObj).empty;
+    var obj_i: usize = 0;
+    var ok = true;
+    decode: while (pos < bytes.len) {
+        const typeKey = readVarU64(bytes, &pos) orelse { ok = false; break; };
+        const tn = typeName(typeKey);
+        var props = std.ArrayList(Prop).empty;
+        var parent: i64 = -1;
+        var style_id: i64 = -1;
+        while (true) {
+            const pk = readVarU64(bytes, &pos) orelse { ok = false; break :decode; };
+            if (pk == 0) break;
+            const pkey: u16 = @intCast(pk);
+            var field: i8 = -1;
+            if (propEntry(pkey)) |pe| { field = pe.field; }
+            else if (toc_field.get(pkey)) |tf| { field = tf; }
+            if (field == -1) { ok = false; break :decode; }
+            const value = readValue(bytes, &pos, field) orelse { ok = false; break :decode; };
+            const nm = if (propEntry(pkey)) |pe| pe.name else "?";
+            if (pk == 5) { if (value == .uint) parent = @intCast(value.uint); }
+            else if (pk == 272) { if (value == .uint) style_id = @intCast(value.uint); }
+            props.append(allocator, .{ .key = pkey, .name = nm, .field = field, .value = value }) catch { ok = false; break :decode; };
+        }
+        const powned = props.toOwnedSlice(allocator) catch props.items;
+        objects.append(allocator, .{ .type_key = typeKey, .type_name = tn, .parent = parent, .parent_obj = -1, .style_obj = style_id, .slot = -1, .props = powned }) catch { ok = false; break; };
+        obj_i += 1;
+    }
+
+    var slot_of = allocator.alloc(i64, objects.items.len) catch return null;
+    defer allocator.free(slot_of);
+    @memset(slot_of, -1);
+    var cur = std.ArrayList(usize).empty;
+    defer cur.deinit(allocator);
+    var artboards = std.ArrayList(usize).empty;
+    defer artboards.deinit(allocator);
+    var slot_maps = std.ArrayList(std.ArrayList(usize)).empty;
+    defer {
+        for (slot_maps.items) |*m| m.deinit(allocator);
+        slot_maps.deinit(allocator);
+    }
+    for (objects.items, 0..) |*o, i| {
+        if (o.type_key == 1) {
+            cur.clearRetainingCapacity();
+            cur.append(allocator, i) catch return null;
+            artboards.append(allocator, i) catch return null;
+            var m = std.ArrayList(usize).empty;
+            m.append(allocator, i) catch return null;
+            slot_maps.append(allocator, m) catch return null;
+            slot_of[i] = 0;
+        } else if (isComponentType(o.type_key)) {
+            const li = artboards.items.len -| 1;
+            if (li < slot_maps.items.len) {
+                slot_maps.items[li].append(allocator, i) catch return null;
+                slot_of[i] = @intCast(slot_maps.items[li].items.len - 1);
+            }
+        }
+    }
+    for (objects.items, 0..) |*o, i| { o.slot = slot_of[i]; }
+    for (objects.items, 0..) |*o, i| {
+        var owner: usize = 0;
+        for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
+        var mi: usize = 0;
+        for (artboards.items, 0..) |ab, j| { if (ab == owner) { mi = j; break; } }
+        const smap = slot_maps.items[mi].items;
+        if (o.parent >= 0 and o.parent < @as(i64, @intCast(smap.len))) {
+            o.parent_obj = @intCast(smap[@intCast(o.parent)]);
+        }
+    }
+    for (objects.items, 0..) |*o, i| {
+        if (o.style_obj < 0) continue;
+        var owner: usize = 0;
+        for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
+        var mi: usize = 0;
+        for (artboards.items, 0..) |ab, j| { if (ab == owner) { mi = j; break; } }
+        const smap = slot_maps.items[mi].items;
+        if (o.style_obj < @as(i64, @intCast(smap.len))) {
+            o.style_obj = @intCast(smap[@intCast(o.style_obj)]);
+        } else o.style_obj = -1;
+    }
+
+    if (!ok or pos != bytes.len) return null;
+    return .{
+        .objects = objects.toOwnedSlice(allocator) catch return null,
+        .artboards = artboards.toOwnedSlice(allocator) catch return null,
+    };
+}
+
+// ---- keyframes as data (Spike 4) -----------------------------------------
+// The .riv keyframe stream (KeyedObject -> KeyedProperty -> KeyFrame*, a flat
+// parentless stream) is extracted ONCE at compile time into self-contained
+// typed tracks. The runtime never sees the object graph; it evaluates
+// evalKf(track, clock). Rive is a frontend for this substrate.
+
+fn propByKeyK(props: []const Prop, key: u16) ?PropValue {
+    for (props) |p| if (p.key == key) return p.value;
+    return null;
+}
+fn propFK(props: []const Prop, key: u16, default: f32) f32 {
+    if (propByKeyK(props, key)) |v| return switch (v) { .dbl => |f| f, else => default };
+    return default;
+}
+fn propUK(props: []const Prop, key: u16, default: u64) u64 {
+    if (propByKeyK(props, key)) |v| return switch (v) { .uint => |u| u, else => default };
+    return default;
+}
+
+pub const Ease = struct { x1: f32, y1: f32, x2: f32, y2: f32 };
+pub const KfKey = struct {
+    frame: f64,   // ticks = frame * 30 / fps
+    value: f64,   // scalar value (KeyFrameDouble)
+    interp: u8,   // 0=hold, 1=linear, 3=cubic (ease)
+    ease: ?Ease,  // resolved cubic ease, baked at extraction
+};
+pub const KfTrack = struct {
+    ab: i64,        // owning animation's artboard (scopes slot/key)
+    obj_slot: u64,
+    prop_key: u16,
+    keys: []KfKey, // sorted by frame
+};
+
+fn cubicBezierAt(t: f32, a1: f32, a2: f32) f32 {
+    return (((1.0 - 3.0 * a2 + 3.0 * a1) * t + (3.0 * a2 - 6.0 * a1)) * t + (3.0 * a1)) * t;
+}
+fn cubicSlopeAt(t: f32, a1: f32, a2: f32) f32 {
+    return 3.0 * (1.0 - 3.0 * a2 + 3.0 * a1) * t * t + 2.0 * (3.0 * a2 - 6.0 * a1) * t + (3.0 * a1);
+}
+fn cubicSolverT(x1: f32, x2: f32, x: f32) f32 {
+    var vals: [11]f32 = undefined;
+    for (0..11) |i| vals[i] = cubicBezierAt(@as(f32, @floatFromInt(i)) * 0.1, x1, x2);
+    var cur: usize = 1;
+    var intervalStart: f32 = 0;
+    while (cur != 10 and vals[cur] <= x) : (cur += 1) intervalStart += 0.1;
+    cur -= 1;
+    const dist = (x - vals[cur]) / (vals[cur + 1] - vals[cur]);
+    var guess = intervalStart + dist * 0.1;
+    if (cubicSlopeAt(guess, x1, x2) >= 0.001) {
+        for (0..4) |_| {
+            const slope = cubicSlopeAt(guess, x1, x2);
+            if (slope == 0) return guess;
+            guess -= (cubicBezierAt(guess, x1, x2) - x) / slope;
+        }
+        return guess;
+    }
+    if (cubicSlopeAt(guess, x1, x2) == 0) return guess;
+    var aB = intervalStart + 0.1;
+    var currentT: f32 = guess;
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        currentT = intervalStart + (aB - intervalStart) / 2.0;
+        const currentX = cubicBezierAt(currentT, x1, x2) - x;
+        if (currentX > 0) aB = currentT else intervalStart = currentT;
+        if (@abs(currentX) <= 0.0000001) break;
+    }
+    return currentT;
+}
+
+fn isKfCluster(tk: u64, tn: ?[:0]const u8) bool {
+    if (tk == 25 or tk == 26 or tk == 446 or tk == 447) return true;
+    if (tn) |n| return std.mem.startsWith(u8, n, "KeyFrame");
+    return false;
+}
+
+// Extract keyframe tracks from the flat stream. Resolves cubic ease
+// (interpolatorId -> CubicValueInterpolator(138)/CubicEase(28), an offset off
+// the owning animation's artboard) at extraction time, so the baked tracks are
+// self-contained data.
+pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrack {
+    const n = dec.objects.len;
+    var artboard = allocator.alloc(i64, n) catch return &.{};
+    var owner = allocator.alloc(i64, n) catch return &.{};
+    var curAb: i64 = -1;
+    var curAnim: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        artboard[i] = curAb;
+        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        owner[i] = curAnim;
+        if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
+    }
+
+    const TrackKey = struct { ab: i64, slot: u64, key: u16 };
+    var map = std.AutoHashMap(TrackKey, std.ArrayList(KfKey)).init(allocator);
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |v| v.deinit(allocator);
+        map.deinit();
+    }
+    var trkAb: i64 = -1;
+    var curSlot: u64 = 0;
+    var curKey: u16 = 0;
+    var curOwner: i64 = -1;
+
+    for (dec.objects, 0..) |*o, i| {
+        if (propByKeyK(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| u, else => 0 };
+            curKey = 0;
+            curOwner = owner[i];
+            trkAb = if (curOwner >= 0) artboard[@intCast(curOwner)] else -1;
+            continue;
+        }
+        if (propByKeyK(o.props, 53)) |v| {
+            curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
+            continue;
+        }
+        if (propByKeyK(o.props, 67) == null and propByKeyK(o.props, 70) == null and propByKeyK(o.props, 88) == null) continue;
+        const frame = propUK(o.props, 67, 0);
+        const interp: u8 = @intCast(propUK(o.props, 68, 0));
+        const has_iid = propByKeyK(o.props, 69) != null;
+        const iid = propUK(o.props, 69, 0);
+        const value: f64 = if (propByKeyK(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
+        const fps: f64 = if (curOwner >= 0 and curOwner < n) blk: {
+            const ao = &dec.objects[@intCast(curOwner)];
+            break :blk if (propByKeyK(ao.props, 56)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
+        } else 60;
+        const ticks: f64 = @as(f64, @floatFromInt(frame)) * 30.0 / fps;
+        var ease: ?Ease = null;
+        if (has_iid and curOwner >= 0) {
+            const abIdx = artboard[@intCast(curOwner)];
+            if (abIdx >= 0) {
+                const ioIdx = abIdx + @as(i64, @intCast(iid));
+                if (ioIdx >= 0 and ioIdx < n) {
+                    const io = &dec.objects[@intCast(ioIdx)];
+                    if (io.type_key == 28 or io.type_key == 138) {
+                        ease = .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0) };
+                    }
+                }
+            }
+        }
+        const gop = map.getOrPut(.{ .ab = trkAb, .slot = curSlot, .key = curKey }) catch continue;
+        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(KfKey).empty;
+        gop.value_ptr.append(allocator, .{ .frame = ticks, .value = value, .interp = interp, .ease = ease }) catch {};
+    }
+
+    var out = std.ArrayList(KfTrack).empty;
+    var kit = map.iterator();
+    while (kit.next()) |entry| {
+        const keys = entry.value_ptr; // in-place: toOwnedSlice resets THIS list
+        if (keys.items.len == 0) continue;
+        // insertion sort by frame (tiny n)
+        for (keys.items, 0..) |*a, ai| {
+            var j = ai;
+            while (j > 0 and keys.items[j - 1].frame > a.frame) : (j -= 1) {
+                const tmp = keys.items[j - 1]; keys.items[j - 1] = keys.items[j]; keys.items[j] = tmp;
+            }
+        }
+        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items }) catch {};
+    }
+    return out.toOwnedSlice(allocator) catch &.{};
+}
+
+// Generic evaluator over a baked track. clock is in ticks (30/sec).
+pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
+    const ks = track.keys;
+    if (ks.len == 0) return 0;
+    if (clock <= ks[0].frame) return ks[0].value;
+    if (clock >= ks[ks.len - 1].frame) return ks[ks.len - 1].value;
+    var lo: usize = 0;
+    var hi: usize = ks.len - 1;
+    while (hi - lo > 1) {
+        const mid = (lo + hi) / 2;
+        if (ks[mid].frame <= clock) lo = mid else hi = mid;
+    }
+    const t0 = ks[lo]; const t1 = ks[hi];
+    const span = t1.frame - t0.frame;
+    if (span <= 0) return t1.value;
+    if (t0.interp == 0) return t0.value; // hold
+    const u = (clock - t0.frame) / span;
+    if (t0.interp == 3 and t0.ease != null) {
+        const e = t0.ease.?;
+        const t = cubicSolverT(e.x1, e.x2, @floatCast(u));
+        const a = t1.value + 3.0 * (e.y1 - e.y2) - t0.value;
+        const b = 3.0 * (e.y2 - 2.0 * e.y1 + t0.value);
+        const c = 3.0 * (e.y1 - t0.value);
+        return ((a * t + b) * t + c) * t + t0.value;
+    }
+    return t0.value + (t1.value - t0.value) * u; // linear
+}

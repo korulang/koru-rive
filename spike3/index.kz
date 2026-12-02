@@ -1,0 +1,562 @@
+// spike3 — end-to-end static scene (Spike 3, v1: ellipse + solid fill).
+//
+// The transform decodes a .riv via rive_core, walks ONE artboard's static
+// shape tree, and emits straight-line render verbs (transform.push, path.move,
+// path.cubic, path.close, draw.fill, transform.pop) to the render vocabulary
+// in index.metal.kz. No keyframes, no state machines, no instance tree — the
+// degenerate static case that proves decode → walk → emit end to end.
+//
+// v1 scope: Shape -> (Ellipse | Rectangle | PointsPath) + Fill -> SolidColor.
+// Extend later to Stroke, gradients, clipping, and the full vertex set.
+
+~[build == metal]part metal
+
+~import std/build
+
+const std = @import("std");
+const core = @import("rive/rive_core.zig");
+
+// ---- static shape-walk helpers (ported from rive/index.kz) ---------------
+const Mat2 = [6]f32; // [a,b,c,d,tx,ty] — Rive/Skia convention
+
+fn propByKey(props: []const core.Prop, key: u16) ?core.PropValue {
+    for (props) |p| if (p.key == key) return p.value;
+    return null;
+}
+fn propF(props: []const core.Prop, key: u16, default: f32) f32 {
+    if (propByKey(props, key)) |v| return switch (v) { .dbl => |f| f, else => default };
+    return default;
+}
+fn propB(props: []const core.Prop, key: u16, default: bool) bool {
+    if (propByKey(props, key)) |v| return switch (v) { .boolean => |b| b, .dbl => |f| f != 0, else => default };
+    return default;
+}
+fn propU(props: []const core.Prop, key: u16, default: u64) u64 {
+    if (propByKey(props, key)) |v| return switch (v) { .uint => |x| x, else => default };
+    return default;
+}
+fn matIdent() Mat2 { return .{ 1, 0, 0, 1, 0, 0 }; }
+fn matMul(a: Mat2, b: Mat2) Mat2 {
+    return .{
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    };
+}
+// Local transform of a Node (x/y/rotation/scale), identity for non-nodes.
+fn localMat(o: *const core.RivObj) Mat2 {
+    const rot = propF(o.props, 15, 0);
+    const sx = propF(o.props, 16, 1);
+    const sy = propF(o.props, 17, 1);
+    const x = propF(o.props, 13, 0);
+    const y = propF(o.props, 14, 0);
+    const c = @cos(rot);
+    const s = @sin(rot);
+    return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
+}
+// World transform: local composed up the parent chain, artboard (typeKey 1)
+// excluded (its x/y is its placement in a parent artboard, not scene-local).
+fn worldMat(dec: *const core.Decoded, idx: usize) Mat2 {
+    var acc = localMat(&dec.objects[idx]);
+    var p = dec.objects[idx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        if (po.type_key != 1) acc = matMul(localMat(po), acc);
+        p = po.parent_obj;
+    }
+    return acc;
+}
+fn childOf(dec: *const core.Decoded, parent: usize, tk: u64) ?usize {
+    for (dec.objects, 0..) |*o, i| {
+        if (o.parent_obj == @as(i64, @intCast(parent)) and o.type_key == tk) return i;
+    }
+    return null;
+}
+// SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
+// SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
+// SolidColor without a color prop uses it, not black.
+fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
+    for (dec.objects) |*o| {
+        if (o.parent_obj == @as(i64, @intCast(paintIdx)) and o.type_key == 18) {
+            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c, else => 0xFF747474 };
+            return 0xFF747474;
+        }
+    }
+    return 0;
+}
+
+const CircleC = 0.552284749831;
+// Format a float as an unambiguous Zig float literal (append ".0" to
+// whole-number reprs; -0.0 -> "-0.0").
+fn ff(alloc: std.mem.Allocator, v: anytype) []const u8 {
+    const s = std.fmt.allocPrint(alloc, "{d}", .{v}) catch unreachable;
+    for (s) |c| if (c == '.' or c == 'e' or c == 'E' or c == 'n' or c == 'i') return s;
+    return std.fmt.allocPrint(alloc, "{s}.0", .{s}) catch unreachable;
+}
+
+const V2 = struct { x: f32, y: f32 };
+const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0 };
+
+// synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
+// vertex ring; buildPath turns it into verbs. (Polygon/Star/Triangle later.)
+fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator) bool {
+    const w = propF(o.props, 20, 0);
+    const h = propF(o.props, 21, 0);
+    // originX/originY default to 0.5 (centered); the offset is the NEGATIVE
+    // origin fraction scaled by the size (rive-cpp ParametricPath::update).
+    const oxx = -propF(o.props, 123, 0.5) * w;
+    const oyy = -propF(o.props, 124, 0.5) * h;
+    switch (o.type_key) {
+        4 => { // Ellipse
+            const rx = w / 2; const ry = h / 2;
+            const ecx = oxx + rx; const ecy = oyy + ry;
+            const cc = CircleC;
+            const pts = [_]struct { p: V2, i: V2, o: V2 }{
+                .{ .p = .{ .x = ecx, .y = ecy - ry }, .i = .{ .x = ecx - rx * cc, .y = ecy - ry }, .o = .{ .x = ecx + rx * cc, .y = ecy - ry } },
+                .{ .p = .{ .x = ecx + rx, .y = ecy }, .i = .{ .x = ecx + rx, .y = ecy - ry * cc }, .o = .{ .x = ecx + rx, .y = ecy + ry * cc } },
+                .{ .p = .{ .x = ecx, .y = ecy + ry }, .i = .{ .x = ecx + rx * cc, .y = ecy + ry }, .o = .{ .x = ecx - rx * cc, .y = ecy + ry } },
+                .{ .p = .{ .x = ecx - rx, .y = ecy }, .i = .{ .x = ecx - rx, .y = ecy + ry * cc }, .o = .{ .x = ecx - rx, .y = ecy - ry * cc } },
+            };
+            for (pts) |v| pvs.append(alloc, .{ .is_cubic = true, .pos = v.p, .in_p = v.i, .out_p = v.o }) catch {};
+            return true;
+        },
+        7 => { // Rectangle — 4 corners, no radius for v1
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            return true;
+        },
+        51, 52 => { // Polygon / Star — vertex ring (corner radius ignored for now)
+            const n: usize = @intCast(if (o.type_key == 52) propU(o.props, 125, 5) * 2 else propU(o.props, 125, 5));
+            if (n == 0) return false;
+            const hw = w / 2; const hh = h / 2;
+            const ir = if (o.type_key == 52) propF(o.props, 127, 0.5) else 1.0;
+            const pcx = oxx + hw; const pcy = oyy + hh;
+            var angle: f32 = -std.math.pi / 2.0;
+            const inc: f32 = 2.0 * std.math.pi / @as(f32, @floatFromInt(n));
+            var vi: usize = 0;
+            while (vi < n) : (vi += 1) {
+                const scale = if (o.type_key == 52 and (vi % 2) == 1) ir else 1.0;
+                pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = pcx + @cos(angle) * hw * scale, .y = pcy + @sin(angle) * hh * scale }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+                angle += inc;
+            }
+            return true;
+        },
+        8 => { // Triangle — 3 corner vertices
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w / 2, .y = oyy }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn isCubicType(key: u64) bool { return key == 6 or key == 34 or key == 35 or key == 36; }
+fn isVertexType(key: u64) bool { return key == 5 or key == 6 or key == 14 or key == 34 or key == 35 or key == 36 or key == 107 or key == 108 or key == 111; }
+fn v2eq(a: V2, b: V2) bool { return a.x == b.x and a.y == b.y; }
+fn vertPos(v: *const core.RivObj) V2 { return .{ .x = propF(v.props, 24, 0), .y = propF(v.props, 25, 0) }; }
+fn vertIn(v: *const core.RivObj) V2 {
+    const p = vertPos(v);
+    return switch (v.type_key) {
+        35 => blk: { const r = propF(v.props, 82, 0); const d = propF(v.props, 83, 0); break :blk .{ .x = p.x - @cos(r) * d, .y = p.y - @sin(r) * d }; },
+        34 => blk: { const r = propF(v.props, 79, 0); const d = propF(v.props, 80, 0); break :blk .{ .x = p.x - @cos(r) * d, .y = p.y - @sin(r) * d }; },
+        6 => blk: { const r = propF(v.props, 84, 0); const d = propF(v.props, 85, 0); break :blk .{ .x = p.x + @cos(r) * d, .y = p.y + @sin(r) * d }; },
+        else => p,
+    };
+}
+fn vertOut(v: *const core.RivObj) V2 {
+    const p = vertPos(v);
+    return switch (v.type_key) {
+        35 => blk: { const r = propF(v.props, 82, 0); const d = propF(v.props, 83, 0); break :blk .{ .x = p.x + @cos(r) * d, .y = p.y + @sin(r) * d }; },
+        34 => blk: { const r = propF(v.props, 79, 0); const d = propF(v.props, 81, 0); break :blk .{ .x = p.x + @cos(r) * d, .y = p.y + @sin(r) * d }; },
+        6 => blk: { const r = propF(v.props, 86, 0); const d = propF(v.props, 87, 0); break :blk .{ .x = p.x + @cos(r) * d, .y = p.y + @sin(r) * d }; },
+        else => p,
+    };
+}
+fn fileVert(v: *const core.RivObj) PV {
+    return .{ .is_cubic = isCubicType(v.type_key), .pos = vertPos(v), .in_p = vertIn(v), .out_p = vertOut(v), .radius = propF(v.props, 26, 0) };
+}
+
+// buildPath (radius=0 subset): cubic vertices -> cubic, straight vertices ->
+// line, with the coincident-vertex and wrap-degenerate dedup from
+// rive/index.kz. Rounded corners (radius != 0) are a later pass.
+fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator) void {
+    const n = verts.len;
+    if (n < 2) return;
+    const first = verts[0];
+    var startIsCubic = false;
+    var prevIsCubic = false;
+    var startIn: V2 = .{ .x = 0, .y = 0 };
+    var start: V2 = .{ .x = 0, .y = 0 };
+    var out: V2 = .{ .x = 0, .y = 0 };
+
+    if (first.is_cubic) {
+        startIsCubic = true;
+        prevIsCubic = true;
+        startIn = first.in_p;
+        out = first.out_p;
+        start = first.pos;
+        verbs.append(alloc, 0) catch {};
+        pts.append(alloc, start) catch {};
+    } else {
+        startIn = first.pos;
+        start = first.pos;
+        out = first.pos;
+        verbs.append(alloc, 0) catch {};
+        pts.append(alloc, out) catch {};
+    }
+    for (verts[1..]) |vertex| {
+        if (vertex.is_cubic) {
+            const inP = vertex.in_p;
+            const trans = vertex.pos;
+            verbs.append(alloc, 4) catch {};
+            pts.append(alloc, out) catch {};
+            pts.append(alloc, inP) catch {};
+            pts.append(alloc, trans) catch {};
+            prevIsCubic = true;
+            out = vertex.out_p;
+        } else {
+            const pos = vertex.pos;
+            if (prevIsCubic) {
+                verbs.append(alloc, 4) catch {};
+                pts.append(alloc, out) catch {};
+                pts.append(alloc, pos) catch {};
+                pts.append(alloc, pos) catch {};
+                prevIsCubic = false;
+                out = pos;
+            } else {
+                if (!v2eq(pos, out)) {
+                    verbs.append(alloc, 1) catch {};
+                    pts.append(alloc, pos) catch {};
+                }
+                out = pos;
+            }
+        }
+    }
+    if (closed) {
+        if (prevIsCubic or startIsCubic) {
+            const wrapDegenerate = v2eq(verts[n - 1].pos, first.pos) and v2eq(out, startIn) and v2eq(startIn, start);
+            if (!wrapDegenerate) {
+                verbs.append(alloc, 4) catch {};
+                pts.append(alloc, out) catch {};
+                pts.append(alloc, startIn) catch {};
+                pts.append(alloc, start) catch {};
+            }
+        } else if (!v2eq(start, out)) {
+            verbs.append(alloc, 1) catch {};
+            pts.append(alloc, start) catch {};
+        }
+        verbs.append(alloc, 5) catch {};
+    }
+}
+
+// ---- the comptime scene loader ------------------------------------------
+~[comptime|transform]pub tor load-scene {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~proc load-scene|zig {
+    const ast = @import("ast");
+
+    const flow = if (item.* == .flow) &item.flow else @panic("spike3 load-scene: expected a flow site");
+    const home = ast.homeModule(program, item) orelse flow.module;
+
+    var path: []const u8 = "";
+    var frame: []const u8 = "0";
+    var clock: []const u8 = "0.0";
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "path")) path = std.mem.trim(u8, arg.value, " \t\"");
+        if (std.mem.eql(u8, arg.name, "f")) frame = arg.value;
+        if (std.mem.eql(u8, arg.name, "clock")) clock = arg.value;
+    }
+    if (path.len == 0) @panic("spike3 load-scene: missing path arg");
+
+    const bytes = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024) catch |e| {
+        std.debug.print("spike3 load-scene: cannot read {s}: {}\n", .{ path, e });
+        @panic("read failed");
+    };
+    const dec = core.decode(allocator, bytes) orelse @panic("spike3 load-scene: decode failed");
+
+    // ---- keyframe-as-data: extract tracks, bake data + eval fn -----------
+    const tracks = core.extractTracks(allocator, &dec);
+    // find the ball's Node.y track (artboard 18, slot 2, key 14)
+    var yTrack: ?*const core.KfTrack = null;
+    for (tracks) |*tr| {
+        if (tr.ab == 18 and tr.obj_slot == 2 and tr.prop_key == 14) { yTrack = tr; break; }
+    }
+    var appended: []ast.Item = &.{};
+    var yExpr: []const u8 = "0.0";
+    if (yTrack) |tr| {
+        // Bake the track as DATA + a thin eval wrapper, emitted into THIS
+        // module (appended inline_code, .module = flow.module) — the
+        // mark-multiples prior art. The renderer calls __eval_y(clock).
+        var code = std.ArrayList(u8).empty;
+        code.appendSlice(allocator, "const __core = @import(\"rive/rive_core.zig\");\nvar __kf_y_keys = [_]__core.KfKey{ ") catch unreachable;
+        for (tr.keys) |k| {
+            const piece = if (k.ease) |e|
+                std.fmt.allocPrint(allocator, ".{{ .frame = {s}, .value = {s}, .interp = {d}, .ease = .{{ .x1 = {s}, .y1 = {s}, .x2 = {s}, .y2 = {s} }} }}, ", .{ ff(allocator, k.frame), ff(allocator, k.value), k.interp, ff(allocator, e.x1), ff(allocator, e.y1), ff(allocator, e.x2), ff(allocator, e.y2) })
+            else
+                std.fmt.allocPrint(allocator, ".{{ .frame = {s}, .value = {s}, .interp = {d}, .ease = null }}, ", .{ ff(allocator, k.frame), ff(allocator, k.value), k.interp });
+            code.appendSlice(allocator, piece catch unreachable) catch unreachable;
+        }
+        code.appendSlice(allocator, "};\nconst __kf_y = __core.KfTrack{ .ab = 18, .obj_slot = 2, .prop_key = 14, .keys = &__kf_y_keys };\nfn __eval_y(clock: f64) f64 { return __core.evalKf(&__kf_y, clock); }\n") catch unreachable;
+        const appItem = allocator.create(ast.Item) catch unreachable;
+        appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+        appended = allocator.alloc(ast.Item, 1) catch unreachable;
+        appended[0] = appItem.*;
+        yExpr = "__eval_y(clock)";
+    }
+
+    // Pick the first artboard that has a Shape (typeKey 3) in its subtree.
+    var abIdx: ?usize = null;
+    for (dec.artboards) |a| {
+        for (dec.objects) |*o| {
+            if (o.type_key == 3 and o.parent_obj >= 0) {
+                // cheap check: the shape's ancestor chain reaches this artboard
+                var p = o.parent_obj;
+                var depth: usize = 0;
+                while (p >= 0 and depth < 32) : (depth += 1) {
+                    if (@as(usize, @intCast(p)) == a) { abIdx = a; break; }
+                    p = dec.objects[@intCast(p)].parent_obj;
+                }
+                if (abIdx != null) break;
+            }
+        }
+        if (abIdx != null) break;
+    }
+    const ab = abIdx orelse @panic("spike3 load-scene: no shape artboard");
+
+    // ---- walk shapes, build render-verb invocations ----------------------
+    var invs = std.ArrayList(ast.Invocation).empty;
+    defer invs.deinit(allocator);
+
+    const mkInv = struct {
+        fn f(alloc: std.mem.Allocator, mq: []const u8, verb: []const u8, args: []const ast.Arg) ast.Invocation {
+            // Dotted verbs (path.move, transform.push, draw.fill) are
+            // multi-segment paths: split on '.'.
+            var nsegs: usize = 1;
+            for (verb) |c| {
+                if (c == '.') nsegs += 1;
+            }
+            const segs = alloc.alloc([]const u8, nsegs) catch unreachable;
+            var start: usize = 0;
+            var si: usize = 0;
+            for (verb, 0..) |c, i| {
+                if (c == '.') {
+                    segs[si] = alloc.dupe(u8, verb[start..i]) catch unreachable;
+                    si += 1;
+                    start = i + 1;
+                }
+            }
+            segs[si] = alloc.dupe(u8, verb[start..]) catch unreachable;
+            return .{ .path = .{ .module_qualifier = alloc.dupe(u8, mq) catch unreachable, .segments = segs }, .args = args };
+        }
+    };
+    const mkArg = struct {
+        fn f(alloc: std.mem.Allocator, n: []const u8, v: []const u8) ast.Arg {
+            return .{ .name = alloc.dupe(u8, n) catch unreachable, .value = alloc.dupe(u8, v) catch unreachable };
+        }
+    };
+
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key != 3) continue;
+        // confirm this shape belongs to `ab`
+        var p = o.parent_obj;
+        var inAb = false;
+        var depth: usize = 0;
+        while (p >= 0 and depth < 32) : (depth += 1) {
+            if (@as(usize, @intCast(p)) == ab) { inAb = true; break; }
+            p = dec.objects[@intCast(p)].parent_obj;
+        }
+        if (!inAb) continue;
+
+        // find path child (Ellipse 4 / Rectangle 7 / PointsPath 16)
+        var pathIdx: ?usize = null;
+        for (dec.objects, 0..) |*c, ci| {
+            if (c.parent_obj == @as(i64, @intCast(i)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 16)) {
+                pathIdx = ci;
+                break;
+            }
+        }
+        const pi = pathIdx orelse continue;
+        const pathObj = &dec.objects[pi];
+
+        // world transform
+        const wm = worldMat(&dec, i);
+
+        // path verbs + points
+        var pvs = std.ArrayList(PV).empty;
+        defer pvs.deinit(allocator);
+        var closed = true;
+        if (pathObj.type_key == 16) {
+            // PointsPath: collect vertex children in stream order
+            closed = propB(pathObj.props, 32, false);
+            for (dec.objects) |*c| {
+                if (c.parent_obj == @as(i64, @intCast(pi)) and isVertexType(c.type_key)) {
+                    pvs.append(allocator, fileVert(c)) catch unreachable;
+                }
+            }
+        } else {
+            if (!synthParametric(pathObj, &pvs, allocator)) continue;
+        }
+        var verbs = std.ArrayList(u8).empty;
+        defer verbs.deinit(allocator);
+        var pts = std.ArrayList(V2).empty;
+        defer pts.deinit(allocator);
+        buildPath(pvs.items, closed, &verbs, &pts, allocator);
+
+        // emit transform.push
+        {
+            const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+            args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+            args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+            args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+            args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+            args[6] = mkArg.f(allocator, "g", if (yTrack != null and o.slot == 2) yExpr else ff(allocator, wm[5]));
+            invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+        }
+        // emit path verbs
+        var pi_pt: usize = 0;
+        for (verbs.items) |v| {
+            switch (v) {
+                0 => { // move
+                    const args = allocator.alloc(ast.Arg, 3) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt].x));
+                    args[2] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt].y));
+                    pi_pt += 1;
+                    invs.append(allocator, mkInv.f(allocator, home, "path.move", args)) catch unreachable;
+                },
+                1 => { // line
+                    const args = allocator.alloc(ast.Arg, 3) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt].x));
+                    args[2] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt].y));
+                    pi_pt += 1;
+                    invs.append(allocator, mkInv.f(allocator, home, "path.line", args)) catch unreachable;
+                },
+                4 => { // cubic
+                    const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "c1x", ff(allocator, pts.items[pi_pt].x));
+                    args[2] = mkArg.f(allocator, "c1y", ff(allocator, pts.items[pi_pt].y));
+                    args[3] = mkArg.f(allocator, "c2x", ff(allocator, pts.items[pi_pt + 1].x));
+                    args[4] = mkArg.f(allocator, "c2y", ff(allocator, pts.items[pi_pt + 1].y));
+                    args[5] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt + 2].x));
+                    args[6] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt + 2].y));
+                    pi_pt += 3;
+                    invs.append(allocator, mkInv.f(allocator, home, "path.cubic", args)) catch unreachable;
+                },
+                5 => { // close
+                    const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    invs.append(allocator, mkInv.f(allocator, home, "path.close", args)) catch unreachable;
+                },
+                else => {},
+            }
+        }
+        // emit fill (one Fill -> SolidColor per shape, v1)
+        if (childOf(&dec, i, 20)) |fillIdx| {
+            const color = paintColor(&dec, fillIdx);
+            if ((color >> 24) & 0xFF != 0) {
+                const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+            }
+        }
+        // emit stroke (Stroke -> SolidColor + thickness/join/cap)
+        if (childOf(&dec, i, 24)) |strokeIdx| {
+            const color = paintColor(&dec, strokeIdx);
+            if ((color >> 24) & 0xFF != 0) {
+                const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                const thick = @as(f64, propF(dec.objects[strokeIdx].props, 47, 0));
+                const join = propU(dec.objects[strokeIdx].props, 49, 0);
+                const cap = propU(dec.objects[strokeIdx].props, 48, 0);
+                const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+            }
+        }
+        // emit transform.pop
+        {
+            const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+        }
+    }
+
+    std.debug.print("spike3 load-scene: {d} objects, artboard {d}, {d} emitted verbs\n", .{ dec.objects.len, ab, invs.items.len });
+
+    // ---- chain the invocations into the replacement flow -----------------
+    const n = invs.items.len;
+    if (n == 0) @panic("spike3: nothing emitted");
+    const owned = invs.toOwnedSlice(allocator) catch unreachable;
+    var body: ast.Continuation = undefined;
+    if (n == 1) {
+        body = ast.rootSite(owned[0], &.{}, flow.location);
+    } else {
+        const conts = allocator.alloc(ast.Continuation, n - 1) catch unreachable;
+        for (0..n - 1) |i| {
+            const tail: []const ast.Continuation = if (i + 1 < n - 1) conts[i + 1 .. i + 2] else &.{};
+            conts[i] = .{
+                .branch = "",
+                .binding = null,
+                .condition = null,
+                .node = .{ .invocation = owned[i + 1] },
+                .indent = 0,
+                .continuations = tail,
+            };
+        }
+        body = ast.rootSite(owned[0], conts[0..1], flow.location);
+    }
+
+    const out = ast.Flow{
+        .body = body,
+        .annotations = flow.annotations,
+        .pre_label = flow.pre_label,
+        .super_shape = flow.super_shape,
+        .inline_body = null,
+        .preamble_code = null,
+        .is_pure = flow.is_pure,
+        .is_transitively_pure = flow.is_transitively_pure,
+        .impl_of = flow.impl_of,
+        .location = flow.location,
+        .module = allocator.dupe(u8, flow.module) catch unreachable,
+    };
+
+    return .{ .replacement = ast.Item{ .flow = out }, .appended = appended };
+}
+
+// The generated-leaf surface. `clock` is the injected per-instance clock (in
+// the animation's tick space, 30/sec).
+~pub tor render-scene { f: i64, clock: f64 }
+~render-scene = load-scene(f, clock, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv")

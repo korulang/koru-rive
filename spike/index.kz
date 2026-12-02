@@ -1,0 +1,122 @@
+// spike — comptime-Rive gate (Spike 1).
+//
+// The make-or-break question: does a `[transform]`-emitted invocation chain
+// resolve through a `[metal]part` and monomorphize to straight-line calls,
+// exactly like a hand-written leaf? `render-scene` is written as a single
+// `load(f)` call; at compile time the transform rewrites its body to
+// `move(f, …) |> fill(f, …)`, and `move`/`fill` live in `index.metal.kz`,
+// joined only under `build == metal`.
+//
+// If this compiles clean and the emitted Zig shows render_scene calling
+// move then fill directly (no dispatch, no interpreter), the whole
+// comptime-Rive architecture is viable. If the emitted path cannot see the
+// merged part, this is where it dies.
+
+~[build == metal]part metal
+
+~import std/build
+
+const std = @import("std");
+
+// The compile-time scene loader. Machine params: `invocation` is the call
+// site, `item` the enclosing flow, `allocator` the compiler arena. This is
+// the `std/field:new` shape — bare `-> SiteResult`, plain proc, return
+// `.replacement` directly.
+~[comptime|transform]pub tor load {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~proc load|zig {
+    const ast = @import("ast");
+
+    const flow = if (item.* == .flow) &item.flow else @panic("spike load: expected a flow site");
+
+    // Cross-module path resolution uses the IMPORT-derived logical name
+    // (`kr/spike`), not the FILE-derived `flow.module` (`index`). homeModule
+    // walks the enclosing module_decl chain for it.
+    const home = ast.homeModule(program, item) orelse flow.module;
+
+    // Thread the caller's frame handle through to both verbs.
+    var frame: []const u8 = "0";
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "f")) frame = arg.value;
+    }
+
+    // Every emitted slice is ARENA-allocated: the replacement outlives this
+    // proc, and a stack slice would dangle into the walker (garbage
+    // `continuations.len` -> the OutOfMemory overflow seen in the first run).
+    const mkArg = struct {
+        fn f(alloc: std.mem.Allocator, n: []const u8, v: []const u8) ast.Arg {
+            return .{
+                .name = alloc.dupe(u8, n) catch unreachable,
+                .value = alloc.dupe(u8, v) catch unreachable,
+            };
+        }
+    };
+
+    // Emitted paths must be MODULE-QUALIFIED: transform output is a grafted
+    // subtree that canonicalize_names does not re-qualify, so a bare `move`
+    // would never resolve to the merged part's `move`.
+    const mkPath = struct {
+        fn f(alloc: std.mem.Allocator, mq: []const u8, seg: []const u8) ast.DottedPath {
+            const segs = alloc.alloc([]const u8, 1) catch unreachable;
+            segs[0] = alloc.dupe(u8, seg) catch unreachable;
+            return .{ .module_qualifier = alloc.dupe(u8, mq) catch unreachable, .segments = segs };
+        }
+    };
+
+    const move_args = allocator.alloc(ast.Arg, 3) catch unreachable;
+    move_args[0] = mkArg.f(allocator, "f", frame);
+    move_args[1] = mkArg.f(allocator, "x", "10.0");
+    move_args[2] = mkArg.f(allocator, "y", "20.0");
+
+    const fill_args = allocator.alloc(ast.Arg, 5) catch unreachable;
+    fill_args[0] = mkArg.f(allocator, "f", frame);
+    fill_args[1] = mkArg.f(allocator, "r", "1.0");
+    fill_args[2] = mkArg.f(allocator, "g", "0.0");
+    fill_args[3] = mkArg.f(allocator, "b", "0.0");
+    fill_args[4] = mkArg.f(allocator, "a", "1.0");
+
+    const move_inv = ast.Invocation{ .path = mkPath.f(allocator, home, "move"), .args = move_args };
+    const fill_inv = ast.Invocation{ .path = mkPath.f(allocator, home, "fill"), .args = fill_args };
+
+    // move(f, …) |> fill(f, …)  — the fill continuation, arena-held.
+    // A VOID event falls through on the EMPTY branch (""), not "_" (which
+    // discards a bare-return value).
+    const fill_cont = allocator.create(ast.Continuation) catch unreachable;
+    fill_cont.* = .{
+        .branch = "",
+        .binding = null,
+        .condition = null,
+        .node = .{ .invocation = fill_inv },
+        .indent = 0,
+        .continuations = &.{},
+    };
+
+    const conts = allocator.alloc(ast.Continuation, 1) catch unreachable;
+    conts[0] = fill_cont.*;
+
+    const out = ast.Flow{
+        .body = ast.rootSite(move_inv, conts, flow.location),
+        .annotations = flow.annotations,
+        .pre_label = flow.pre_label,
+        .super_shape = flow.super_shape,
+        .inline_body = null,
+        .preamble_code = null,
+        .is_pure = flow.is_pure,
+        .is_transitively_pure = flow.is_transitively_pure,
+        .impl_of = flow.impl_of,
+        .location = flow.location,
+        .module = allocator.dupe(u8, flow.module) catch unreachable,
+    };
+
+    return .{ .replacement = ast.Item{ .flow = out } };
+}
+
+// The generated-leaf surface. Its body is a single transform call; the
+// transform replaces it with the straight-line render body.
+~pub tor render-scene { f: i64 }
+~render-scene = load(f)

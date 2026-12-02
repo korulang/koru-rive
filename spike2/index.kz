@@ -1,0 +1,114 @@
+// spike2 — comptime IO + emission (Spike 2), now on the extracted rive_core.
+//
+// The transform reads a .riv AT COMPILE TIME, decodes it via rive/rive_core.zig
+// (the self-contained wire-format decoder pulled out of rive/index.kz), and
+// emits one `fill` per artboard — data-dependent, straight-line, no dispatch.
+// This is the Spike 3 fork resolved as option A: the decoder lives in a plain
+// .zig module the backend can `@import`, with no compiler change.
+
+~[build == metal]part metal
+
+~import std/build
+
+const std = @import("std");
+const core = @import("rive/rive_core.zig");
+
+~[comptime|transform]pub tor load-riv {
+    invocation: *const Invocation,
+    item: *const std/compiler:Item,
+    program: *const std/compiler:Program,
+    allocator: std.mem.Allocator
+} -> SiteResult
+
+~proc load-riv|zig {
+    const ast = @import("ast");
+
+    const flow = if (item.* == .flow) &item.flow else @panic("spike2 load-riv: expected a flow site");
+    const home = ast.homeModule(program, item) orelse flow.module;
+
+    var path: []const u8 = "";
+    var frame: []const u8 = "0";
+    for (invocation.args) |arg| {
+        if (std.mem.eql(u8, arg.name, "path")) path = std.mem.trim(u8, arg.value, " \t\"");
+        if (std.mem.eql(u8, arg.name, "f")) frame = arg.value;
+    }
+    if (path.len == 0) @panic("spike2 load-riv: missing path arg");
+
+    // ---- comptime IO + decode (via the extracted decoder) ----------------
+    const bytes = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024) catch |e| {
+        std.debug.print("spike2 load-riv: cannot read {s}: {}\n", .{ path, e });
+        @panic("read failed");
+    };
+    const dec = core.decode(allocator, bytes) orelse @panic("spike2 load-riv: decode failed");
+
+    std.debug.print("spike2 load-riv: {d} objects, {d} artboards\n", .{ dec.objects.len, dec.artboards.len });
+    for (dec.artboards, 0..) |ab, i| {
+        const obj = &dec.objects[ab];
+        var nm: []const u8 = "?";
+        for (obj.props) |p| {
+            if (p.key == 4) switch (p.value) {
+                .bytes => |b| nm = b,
+                else => {},
+            };
+        }
+        std.debug.print("  artboard {d}: {s}\n", .{ i, nm });
+    }
+
+    // ---- emit one fill per artboard (data-dependent straight-line) ------
+    const n = dec.artboards.len;
+    const invs = allocator.alloc(ast.Invocation, n) catch unreachable;
+    for (0..n) |i| {
+        const r = std.fmt.allocPrint(allocator, "{d}.0", .{i}) catch unreachable;
+        const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+        args[0] = .{ .name = allocator.dupe(u8, "f") catch unreachable, .value = allocator.dupe(u8, frame) catch unreachable };
+        args[1] = .{ .name = allocator.dupe(u8, "r") catch unreachable, .value = allocator.dupe(u8, r) catch unreachable };
+        args[2] = .{ .name = allocator.dupe(u8, "g") catch unreachable, .value = allocator.dupe(u8, "0.0") catch unreachable };
+        args[3] = .{ .name = allocator.dupe(u8, "b") catch unreachable, .value = allocator.dupe(u8, "0.0") catch unreachable };
+        args[4] = .{ .name = allocator.dupe(u8, "a") catch unreachable, .value = allocator.dupe(u8, "1.0") catch unreachable };
+        const segs = allocator.alloc([]const u8, 1) catch unreachable;
+        segs[0] = allocator.dupe(u8, "fill") catch unreachable;
+        invs[i] = .{ .path = .{ .module_qualifier = allocator.dupe(u8, home) catch unreachable, .segments = segs }, .args = args };
+    }
+
+    var body: ast.Continuation = undefined;
+    if (n == 0) {
+        @panic("spike2: no artboards to emit");
+    } else if (n == 1) {
+        body = ast.rootSite(invs[0], &.{}, flow.location);
+    } else {
+        const conts = allocator.alloc(ast.Continuation, n - 1) catch unreachable;
+        for (0..n - 1) |i| {
+            const tail: []const ast.Continuation = if (i + 1 < n - 1) conts[i + 1 .. i + 2] else &.{};
+            conts[i] = .{
+                .branch = "",
+                .binding = null,
+                .condition = null,
+                .node = .{ .invocation = invs[i + 1] },
+                .indent = 0,
+                .continuations = tail,
+            };
+        }
+        body = ast.rootSite(invs[0], conts[0..1], flow.location);
+    }
+
+    const out = ast.Flow{
+        .body = body,
+        .annotations = flow.annotations,
+        .pre_label = flow.pre_label,
+        .super_shape = flow.super_shape,
+        .inline_body = null,
+        .preamble_code = null,
+        .is_pure = flow.is_pure,
+        .is_transitively_pure = flow.is_transitively_pure,
+        .impl_of = flow.impl_of,
+        .location = flow.location,
+        .module = allocator.dupe(u8, flow.module) catch unreachable,
+    };
+
+    return .{ .replacement = ast.Item{ .flow = out } };
+}
+
+// The generated-leaf surface. Its body is a single transform call; the
+// transform replaces it with one fill per artboard in the file.
+~pub tor render-scene { f: i64 }
+~render-scene = load-riv(f, path: "rive-cpp/tests/unit_tests/assets/hunter_x_demo.riv")
