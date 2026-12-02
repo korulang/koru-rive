@@ -176,6 +176,9 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
     }
     const pi = pathIdx orelse return false;
     const pathObj = &dec.objects[pi];
+    // Path.pathFlags(128) bit0 = hidden contour — a clip source must not join
+    // hidden contours into its region (clip_tests "Hidden-Path-Visible-Path").
+    if ((propU(pathObj.props, 128, 0) & 1) != 0) return false;
     var pvs = std.ArrayList(PV).empty;
     defer pvs.deinit(alloc);
     var closed = true;
@@ -586,12 +589,24 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     var clipCount: usize = 0;
     var clipStack = std.ArrayList(usize).empty;
     defer clipStack.deinit(allocator);
+    // Shapes referenced by a ClippingShape sourceId are the clip mask, not a
+    // drawable — rive-cpp excludes them from the drawable list. Resolve each
+    // source once and skip those shapes below.
+    var clipSrcs = std.ArrayList(usize).empty;
+    defer clipSrcs.deinit(allocator);
+    for (dec.objects, 0..) |*cc, ci| {
+        if (cc.type_key != 42) continue;
+        if (clipSourceIdx(&dec, ci)) |srcIdx| clipSrcs.append(allocator, srcIdx) catch unreachable;
+    }
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
         const i = si;
         const o = &dec.objects[i];
         if (o.type_key != 3) continue;
+        var isClipSrc = false;
+        for (clipSrcs.items) |cs| { if (cs == i) { isClipSrc = true; break; } }
+        if (isClipSrc) continue;
         // confirm this shape belongs to `ab`
         var p = o.parent_obj;
         var inAb = false;
@@ -601,6 +616,10 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             p = dec.objects[@intCast(p)].parent_obj;
         }
         if (!inAb) continue;
+
+        // Drawable.drawableFlags(129) bit0 = DrawableFlag::Hidden — rive-cpp's
+        // willDraw() culls these before the drawable list; skip the shape.
+        if ((propU(o.props, 129, 0) & 1) != 0) continue;
 
         // ClippingShape(42) clip stack: a CS clips every drawable that is a
         // descendant-or-self of its parent. Compute this shape's wanted CS set
@@ -667,6 +686,9 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
         const pi = pathIdx orelse continue;
         const pathObj = &dec.objects[pi];
+
+        // Path.pathFlags(128) bit0 = hidden contour — draws nothing.
+        if ((propU(pathObj.props, 128, 0) & 1) != 0) continue;
 
         // world transform
         const wm = worldMat(&dec, i);
@@ -772,6 +794,14 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             const isFill = paint.type_key == 20;
             const isStroke = paint.type_key == 24;
             if (!isFill and !isStroke) continue;
+
+            // ShapePaint.isVisible(41): false/0 paints emit nothing — rive-cpp
+            // culls them before raster.
+            if (propByKey(paint.props, 41)) |v| switch (v) {
+                .boolean => |b| if (!b) continue,
+                .dbl => |x| if (x == 0) continue,
+                else => {},
+            };
 
             if (gradientOf(&dec, paintIdx)) |gi| {
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
