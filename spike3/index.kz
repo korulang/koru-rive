@@ -124,25 +124,33 @@ fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.me
             for (pts) |v| pvs.append(alloc, .{ .is_cubic = true, .pos = v.p, .in_p = v.i, .out_p = v.o }) catch {};
             return true;
         },
-        7 => { // Rectangle — 4 corners, no radius for v1
-            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
-            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
-            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
-            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy + h }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+        7 => { // Rectangle — radius-aware corners (rectangle.cpp update())
+            const rtl = propF(o.props, 31, 0);
+            const link = if (propByKey(o.props, 164)) |v| switch (v) { .boolean => |b| b, else => true } else true;
+            const rtr = if (link) rtl else propF(o.props, 161, 0);
+            const rbr = if (link) rtl else propF(o.props, 163, 0);
+            const rbl = if (link) rtl else propF(o.props, 162, 0);
+            const z: V2 = .{ .x = 0, .y = 0 };
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy }, .in_p = z, .out_p = z, .radius = rtl }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy }, .in_p = z, .out_p = z, .radius = rtr }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx + w, .y = oyy + h }, .in_p = z, .out_p = z, .radius = rbr }) catch {};
+            pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = oxx, .y = oyy + h }, .in_p = z, .out_p = z, .radius = rbl }) catch {};
             return true;
         },
-        51, 52 => { // Polygon / Star — vertex ring (corner radius ignored for now)
+        51, 52 => { // Polygon / Star — radius-aware vertex ring
             const n: usize = @intCast(if (o.type_key == 52) propU(o.props, 125, 5) * 2 else propU(o.props, 125, 5));
             if (n == 0) return false;
             const hw = w / 2; const hh = h / 2;
             const ir = if (o.type_key == 52) propF(o.props, 127, 0.5) else 1.0;
+            const cr = propF(o.props, 126, 0);
             const pcx = oxx + hw; const pcy = oyy + hh;
+            const z: V2 = .{ .x = 0, .y = 0 };
             var angle: f32 = -std.math.pi / 2.0;
             const inc: f32 = 2.0 * std.math.pi / @as(f32, @floatFromInt(n));
             var vi: usize = 0;
             while (vi < n) : (vi += 1) {
                 const scale = if (o.type_key == 52 and (vi % 2) == 1) ir else 1.0;
-                pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = pcx + @cos(angle) * hw * scale, .y = pcy + @sin(angle) * hh * scale }, .in_p = .{ .x = 0, .y = 0 }, .out_p = .{ .x = 0, .y = 0 } }) catch {};
+                pvs.append(alloc, .{ .is_cubic = false, .pos = .{ .x = pcx + @cos(angle) * hw * scale, .y = pcy + @sin(angle) * hh * scale }, .in_p = z, .out_p = z, .radius = cr }) catch {};
                 angle += inc;
             }
             return true;
@@ -160,6 +168,42 @@ fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.me
 fn isCubicType(key: u64) bool { return key == 6 or key == 34 or key == 35 or key == 36; }
 fn isVertexType(key: u64) bool { return key == 5 or key == 6 or key == 14 or key == 34 or key == 35 or key == 36 or key == 107 or key == 108 or key == 111; }
 fn v2eq(a: V2, b: V2) bool { return a.x == b.x and a.y == b.y; }
+fn v2sub(a: V2, b: V2) V2 { return .{ .x = a.x - b.x, .y = a.y - b.y }; }
+fn v2normLen(v: *V2) f32 {
+    const len = @sqrt(v.x * v.x + v.y * v.y);
+    if (len > 0) { v.x /= len; v.y /= len; }
+    return len;
+}
+fn v2cross(a: V2, b: V2) f32 { return a.x * b.y - a.y * b.x; }
+fn v2dot(a: V2, b: V2) f32 { return a.x * b.x + a.y * b.y; }
+fn v2scaleAdd(pos: V2, dir: V2, s: f32) V2 { return .{ .x = pos.x + dir.x * s, .y = pos.y + dir.y * s }; }
+fn idealControlDist(toPrev: V2, toNext: V2, radius: f32) f32 {
+    const angle = @abs(std.math.atan2(v2cross(toPrev, toNext), v2dot(toPrev, toNext)));
+    const t = @tan(angle / 4.0);
+    const factor = if (angle < 3.14159265 / 2.0) 1.0 + @cos(angle) else 2.0 - @sin(angle);
+    return @min(radius, (4.0 / 3.0) * t * radius * factor);
+}
+fn rotatePoints(nextPoint: V2, prevPoint: V2, point: V2, outPoint: *V2, inPoint: *V2) void {
+    const v1 = v2sub(prevPoint, nextPoint);
+    const v2 = v2sub(point, nextPoint);
+    const angle = std.math.atan2(v2cross(v1, v2), v2dot(v1, v2));
+    {
+        const s = @sin(angle * 2);
+        const c = @cos(angle * 2);
+        const dx = outPoint.x - prevPoint.x;
+        const dy = outPoint.y - prevPoint.y;
+        outPoint.x = dx * c - dy * s + prevPoint.x;
+        outPoint.y = dx * s + dy * c + prevPoint.y;
+    }
+    {
+        const s = @sin(-angle * 2);
+        const c = @cos(-angle * 2);
+        const dx = inPoint.x - nextPoint.x;
+        const dy = inPoint.y - nextPoint.y;
+        inPoint.x = dx * c - dy * s + nextPoint.x;
+        inPoint.y = dx * s + dy * c + nextPoint.y;
+    }
+}
 fn vertPos(v: *const core.RivObj) V2 { return .{ .x = propF(v.props, 24, 0), .y = propF(v.props, 25, 0) }; }
 fn vertIn(v: *const core.RivObj) V2 {
     const p = vertPos(v);
@@ -183,9 +227,10 @@ fn fileVert(v: *const core.RivObj) PV {
     return .{ .is_cubic = isCubicType(v.type_key), .pos = vertPos(v), .in_p = vertIn(v), .out_p = vertOut(v), .radius = propF(v.props, 26, 0) };
 }
 
-// buildPath (radius=0 subset): cubic vertices -> cubic, straight vertices ->
-// line, with the coincident-vertex and wrap-degenerate dedup from
-// rive/index.kz. Rounded corners (radius != 0) are a later pass.
+// buildPath — full radius-aware port of rive/index.kz (oracle-checked):
+// cubic vertices -> cubic, straight vertices -> line, rounded straight vertices
+// -> a clamped-radius arc (two cubics), with the coincident-vertex and
+// wrap-degenerate dedup. radius==0 degrades to the v1 subset exactly.
 fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator) void {
     const n = verts.len;
     if (n < 2) return;
@@ -205,13 +250,39 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         verbs.append(alloc, 0) catch {};
         pts.append(alloc, start) catch {};
     } else {
-        startIn = first.pos;
-        start = first.pos;
-        out = first.pos;
-        verbs.append(alloc, 0) catch {};
-        pts.append(alloc, out) catch {};
+        const pos = first.pos;
+        const radius = first.radius;
+        if (radius != 0) {
+            const prev = verts[n - 1];
+            var toPrev = if (prev.is_cubic) v2sub(prev.out_p, pos) else v2sub(prev.pos, pos);
+            const toPrevLen = v2normLen(&toPrev);
+            const next = verts[1];
+            var toNext = if (next.is_cubic) v2sub(next.in_p, pos) else v2sub(next.pos, pos);
+            const toNextLen = v2normLen(&toNext);
+            const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);
+            const ideal = idealControlDist(toPrev, toNext, rr);
+            startIn = v2scaleAdd(pos, toPrev, rr);
+            start = startIn;
+            verbs.append(alloc, 0) catch {};
+            pts.append(alloc, startIn) catch {};
+            var outPoint = v2scaleAdd(pos, toPrev, rr - ideal);
+            var inPoint = v2scaleAdd(pos, toNext, rr - ideal);
+            out = v2scaleAdd(pos, toNext, rr);
+            if (radius < 0) rotatePoints(out, startIn, pos, &outPoint, &inPoint);
+            verbs.append(alloc, 4) catch {};
+            pts.append(alloc, outPoint) catch {};
+            pts.append(alloc, inPoint) catch {};
+            pts.append(alloc, out) catch {};
+            prevIsCubic = false;
+        } else {
+            startIn = pos;
+            start = pos;
+            out = pos;
+            verbs.append(alloc, 0) catch {};
+            pts.append(alloc, out) catch {};
+        }
     }
-    for (verts[1..]) |vertex| {
+    for (verts[1..], 1..) |vertex, vi| {
         if (vertex.is_cubic) {
             const inP = vertex.in_p;
             const trans = vertex.pos;
@@ -223,7 +294,36 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             out = vertex.out_p;
         } else {
             const pos = vertex.pos;
-            if (prevIsCubic) {
+            const radius = vertex.radius;
+            if (radius != 0) {
+                const prev = verts[vi - 1];
+                var toPrev = if (prev.is_cubic) v2sub(prev.out_p, pos) else v2sub(prev.pos, pos);
+                const toPrevLen = v2normLen(&toPrev);
+                const next = verts[(vi + 1) % n];
+                var toNext = if (next.is_cubic) v2sub(next.in_p, pos) else v2sub(next.pos, pos);
+                const toNextLen = v2normLen(&toNext);
+                const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);
+                const ideal = idealControlDist(toPrev, toNext, rr);
+                const translation = v2scaleAdd(pos, toPrev, rr);
+                if (prevIsCubic) {
+                    verbs.append(alloc, 4) catch {};
+                    pts.append(alloc, out) catch {};
+                    pts.append(alloc, translation) catch {};
+                    pts.append(alloc, translation) catch {};
+                } else if (pts.items.len == 0 or !v2eq(pts.items[pts.items.len - 1], translation)) {
+                    verbs.append(alloc, 1) catch {};
+                    pts.append(alloc, translation) catch {};
+                }
+                var outPoint = v2scaleAdd(pos, toPrev, rr - ideal);
+                var inPoint = v2scaleAdd(pos, toNext, rr - ideal);
+                out = v2scaleAdd(pos, toNext, rr);
+                if (radius < 0) rotatePoints(out, translation, pos, &outPoint, &inPoint);
+                verbs.append(alloc, 4) catch {};
+                pts.append(alloc, outPoint) catch {};
+                pts.append(alloc, inPoint) catch {};
+                pts.append(alloc, out) catch {};
+                prevIsCubic = false;
+            } else if (prevIsCubic) {
                 verbs.append(alloc, 4) catch {};
                 pts.append(alloc, out) catch {};
                 pts.append(alloc, pos) catch {};
@@ -273,10 +373,12 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     var path: []const u8 = "";
     var frame: []const u8 = "0";
     var clock: []const u8 = "0.0";
+    var artboard: []const u8 = "0";
     for (invocation.args) |arg| {
         if (std.mem.eql(u8, arg.name, "path")) path = std.mem.trim(u8, arg.value, " \t\"");
         if (std.mem.eql(u8, arg.name, "f")) frame = arg.value;
         if (std.mem.eql(u8, arg.name, "clock")) clock = arg.value;
+        if (std.mem.eql(u8, arg.name, "artboard")) artboard = std.mem.trim(u8, arg.value, " \t\"");
     }
     if (path.len == 0) @panic("spike3 load-scene: missing path arg");
 
@@ -317,24 +419,20 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         yExpr = "__eval_y(clock)";
     }
 
-    // Pick the first artboard that has a Shape (typeKey 3) in its subtree.
+    // Resolve the target artboard: numeric = ordinal index (0-based, in
+    // decode order), otherwise a Component.name (prop 4) match.
     var abIdx: ?usize = null;
-    for (dec.artboards) |a| {
-        for (dec.objects) |*o| {
-            if (o.type_key == 3 and o.parent_obj >= 0) {
-                // cheap check: the shape's ancestor chain reaches this artboard
-                var p = o.parent_obj;
-                var depth: usize = 0;
-                while (p >= 0 and depth < 32) : (depth += 1) {
-                    if (@as(usize, @intCast(p)) == a) { abIdx = a; break; }
-                    p = dec.objects[@intCast(p)].parent_obj;
-                }
-                if (abIdx != null) break;
+    if (std.fmt.parseInt(usize, artboard, 10)) |n| {
+        if (n < dec.artboards.len) abIdx = dec.artboards[n];
+    } else |_| {
+        for (dec.artboards) |a| {
+            if (propByKey(dec.objects[a].props, 4)) |v| {
+                const nm = switch (v) { .bytes => |s| s, else => "" };
+                if (std.mem.eql(u8, nm, artboard)) { abIdx = a; break; }
             }
         }
-        if (abIdx != null) break;
     }
-    const ab = abIdx orelse @panic("spike3 load-scene: no shape artboard");
+    const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
 
     // ---- walk shapes, build render-verb invocations ----------------------
     var invs = std.ArrayList(ast.Invocation).empty;
@@ -368,7 +466,15 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
     };
 
-    for (dec.objects, 0..) |*o, i| {
+    // Walk shapes in REVERSE stream order: rive-cpp builds m_Drawables in
+    // m_Objects order then draws last->first (artboard.cpp drawDrawableRange),
+    // so the first-authored shape paints last (top). Paints within a shape
+    // stay in forward stream order (a Shape's paint list is in author order).
+    var si: usize = dec.objects.len;
+    while (si > 0) {
+        si -= 1;
+        const i = si;
+        const o = &dec.objects[i];
         if (o.type_key != 3) continue;
         // confirm this shape belongs to `ab`
         var p = o.parent_obj;
@@ -380,10 +486,11 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
         if (!inAb) continue;
 
-        // find path child (Ellipse 4 / Rectangle 7 / PointsPath 16)
+        // find path child: Ellipse 4 / Rectangle 7 / Triangle 8 / PointsPath 16
+        // / Polygon 51 / Star 52 — all ParametricPath/PointsPath concrete types
         var pathIdx: ?usize = null;
         for (dec.objects, 0..) |*c, ci| {
-            if (c.parent_obj == @as(i64, @intCast(i)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 16)) {
+            if (c.parent_obj == @as(i64, @intCast(i)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
                 pathIdx = ci;
                 break;
             }
@@ -414,6 +521,25 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         var pts = std.ArrayList(V2).empty;
         defer pts.deinit(allocator);
         buildPath(pvs.items, closed, &verbs, &pts, allocator);
+
+        // Trace dump (SPIKE3_TRACE env): print the path in the oracle's V format
+        // for diffing — shape index/slot, then verbs with their point counts.
+        if (std.posix.getenv("SPIKE3_TRACE") != null) {
+            const aw = propF(pathObj.props, 20, 0);
+            const ah = propF(pathObj.props, 21, 0);
+            std.debug.print("shape {d} slot={d} tk={d} w={d:.3} h={d:.3} wm=({d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}) verbs={d} pts={d}\n", .{ i, o.slot, pathObj.type_key, aw, ah, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5], verbs.items.len, pts.items.len });
+            var vp: usize = 0;
+            for (verbs.items) |v| {
+                const np: usize = switch (v) { 0, 1 => 1, 4 => 3, else => 0 };
+                std.debug.print("  V {d}", .{v});
+                var k: usize = 0;
+                while (k < np) : (k += 1) {
+                    std.debug.print(" {d:.4} {d:.4}", .{ pts.items[vp].x, pts.items[vp].y });
+                    vp += 1;
+                }
+                std.debug.print("\n", .{});
+            }
+        }
 
         // emit transform.push
         {
@@ -562,4 +688,4 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
 // The generated-leaf surface. `clock` is the injected per-instance clock (in
 // the animation's tick space, 30/sec).
 ~pub tor render-scene { f: i64, clock: f64 }
-~render-scene = load-scene(f, clock, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv")
+~render-scene = load-scene(f, clock, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv", artboard: "Nested Artboard 2")
