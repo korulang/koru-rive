@@ -1528,3 +1528,31 @@ fn posModF64(x: f64, m: f64) f64 {
     const r = @mod(x, m);
     return if (r < 0) r + m else r;
 }
+
+// ---- state-machine inputs (the typed setter schema) -----------------------
+// The parentless StateMachine stream: a StateMachine(53) is followed by its
+// StateMachineInput children — StateMachineBool(59) / StateMachineNumber(56) /
+// StateMachineTrigger(58) — each named by Component.name (prop 4). The typed
+// Scene surface (set.<name> for bool/number, fire.<name> for trigger) is
+// derived from these.
+pub const SmInput = struct {
+    sm_idx: i64, // owning StateMachine object index (nearest preceding 53)
+    name: []const u8,
+    kind: u8, // 0 = bool(59), 1 = number(56), 2 = trigger(58)
+};
+
+pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded) []SmInput {
+    var out = std.ArrayList(SmInput).empty;
+    var curSm: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 53) {
+            curSm = @intCast(i);
+            continue;
+        }
+        const kind: u8 = if (o.type_key == 59) 0 else if (o.type_key == 56) 1 else if (o.type_key == 58) 2 else continue;
+        const nm = if (propByKeyK(o.props, 138)) |v| switch (v) { .bytes => |s| s, else => "" } else if (propByKeyK(o.props, 4)) |v| switch (v) { .bytes => |s| s, else => "" } else "";
+        if (nm.len == 0) continue;
+        out.append(allocator, .{ .sm_idx = curSm, .name = nm, .kind = kind }) catch {};
+    }
+    return out.toOwnedSlice(allocator) catch &.{};
+}

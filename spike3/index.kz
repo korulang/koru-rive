@@ -641,6 +641,86 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         yExpr = std.fmt.allocPrint(allocator, "__eval_y({s})", .{clock}) catch unreachable;
     }
 
+    // ---- state-machine inputs: emit the typed setter surface ---------------
+    // The Scene struct gains one typed field per SM input (input_<name>); each
+    // bool/number input emits a `set.<name>` tor, each trigger emits
+    // `fire.<name>`. The struct fields carry defaults so create's
+    // `.{ .clock = 0, .f = 0 }` literal still compiles.
+    const smInputs = core.extractSmInputs(allocator, &dec);
+    const sanitize = struct {
+        fn f(alloc: std.mem.Allocator, name: []const u8) []const u8 {
+            var out = std.ArrayList(u8).empty;
+            for (name) |c| {
+                const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+                out.append(alloc, if (ok) c else '_') catch unreachable;
+            }
+            if (out.items.len == 0) out.append(alloc, '_') catch unreachable;
+            return out.toOwnedSlice(alloc) catch unreachable;
+        }
+    };
+    {
+        var sc = std.ArrayList(u8).empty;
+        sc.appendSlice(allocator, "pub const Scene = struct { clock: f64, f: i64") catch unreachable;
+        for (smInputs) |inp| {
+            const nm = sanitize.f(allocator, inp.name);
+            const ty = if (inp.kind == 1) "f64" else "bool";
+            const dflt = if (inp.kind == 1) "0.0" else "false";
+            sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
+        }
+        sc.appendSlice(allocator, "\n};\n") catch unreachable;
+        const scItem = allocator.create(ast.Item) catch unreachable;
+        scItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = sc.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
+        appended.append(allocator, scItem.*) catch unreachable;
+    }
+    for (smInputs) |inp| {
+        const nm = sanitize.f(allocator, inp.name);
+        const isTrigger = inp.kind == 2;
+        const verb = if (isTrigger) "fire" else "set";
+        const valType = if (inp.kind == 1) "f64" else "bool";
+        const body = if (isTrigger)
+            std.fmt.allocPrint(allocator, "s.input_{s} = true;", .{nm}) catch unreachable
+        else
+            std.fmt.allocPrint(allocator, "s.input_{s} = value;", .{nm}) catch unreachable;
+
+        const nf: usize = if (isTrigger) 1 else 2;
+        const mkPath = struct {
+            fn f(alloc: std.mem.Allocator, mq: []const u8, verb2: []const u8, nm2: []const u8) ast.DottedPath {
+                const segs = alloc.alloc([]const u8, 2) catch unreachable;
+                segs[0] = alloc.dupe(u8, verb2) catch unreachable;
+                segs[1] = alloc.dupe(u8, nm2) catch unreachable;
+                return .{ .module_qualifier = alloc.dupe(u8, mq) catch unreachable, .segments = segs };
+            }
+        };
+        const ed = ast.EventDecl{
+            .path = mkPath.f(allocator, home, verb, nm),
+            .input = ast.Shape{ .fields = blk: {
+                const fs = allocator.alloc(ast.Field, nf) catch unreachable;
+                fs[0] = ast.Field{ .name = allocator.dupe(u8, "s") catch unreachable, .type = allocator.dupe(u8, "*Scene") catch unreachable, .phantom = allocator.dupe(u8, "instance") catch unreachable };
+                if (!isTrigger) fs[1] = ast.Field{ .name = allocator.dupe(u8, "value") catch unreachable, .type = allocator.dupe(u8, valType) catch unreachable };
+                break :blk fs;
+            } },
+            .branches = &.{},
+            .return_type = null,
+            .is_public = true,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+            .location = flow.location,
+        };
+        const edItem = allocator.create(ast.Item) catch unreachable;
+        edItem.* = ast.Item{ .event_decl = ed };
+        appended.append(allocator, edItem.*) catch unreachable;
+
+        const pd = ast.ProcDecl{
+            .path = mkPath.f(allocator, home, verb, nm),
+            .body = ast.Source{ .text = body, .scope = ast.CapturedScope{ .bindings = &.{} }, .location = flow.location },
+            .target = allocator.dupe(u8, "zig") catch unreachable,
+            .module = allocator.dupe(u8, flow.module) catch unreachable,
+            .location = flow.location,
+        };
+        const pdItem = allocator.create(ast.Item) catch unreachable;
+        pdItem.* = ast.Item{ .proc_decl = pd };
+        appended.append(allocator, pdItem.*) catch unreachable;
+    }
+
     // Resolve the target artboard: numeric = ordinal index (0-based, in
     // decode order), otherwise a Component.name (prop 4) match.
     var abIdx: ?usize = null;
@@ -1104,11 +1184,9 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
 }
 
 // The generated-leaf surface: a nominal Scene type carrying a phantom
-// `instance` obligation. `create` mints it (per-instance clock+frame), `render`
-// borrows it and draws straight-line render verbs keyed on s.clock/s.f, `free`
-// consumes the obligation and destroys the instance.
-pub const Scene = struct { clock: f64, f: i64 };
-
+// `instance` obligation. The Scene struct (with per-instance clock/frame and
+// typed SM-input fields) is emitted by the transform; create/render/free are
+// the authored obligation lifecycle.
 ~pub tor create { } -> *Scene<instance!>
 ~proc create|zig {
     const s = std.heap.page_allocator.create($mod.Scene) catch unreachable;
@@ -1117,7 +1195,10 @@ pub const Scene = struct { clock: f64, f: i64 };
 }
 
 ~pub tor render { s: *Scene<instance> }
-~render = load-scene(s, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv", artboard: "Nested Artboard 2")
+~render = load-scene(s, path: "rive-cpp/tests/unit_tests/assets/click_event.riv", artboard: "art-1")
 
 ~pub tor free { s: *Scene<!instance> }
 ~proc free|zig { std.heap.page_allocator.destroy(s); }
+
+
+
