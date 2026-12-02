@@ -205,6 +205,110 @@ fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
     }
 }
 
+fn matInverse(m: Mat2) ?Mat2 {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (@abs(det) < 1e-12) return null;
+    const id = 1 / det;
+    return .{ m[3] * id, -m[1] * id, -m[2] * id, m[0] * id, (m[2] * m[5] - m[3] * m[4]) * id, (m[1] * m[4] - m[0] * m[5]) * id };
+}
+
+// Feather::rebuildInnerPath port (feather.cpp:85-102): an inner feather draws
+// innerPath = addRect(bounds.pad(strength*1.5)) + addPathBackwards(path, offset).
+// The pad rect is clockwise 4-corner; addPathBackwards reverses points (offset
+// applied) and verbs (move/close swapped). points are the SHAPE-LOCAL path.
+fn buildFeatherInnerPath(
+    verbs: []const u8,
+    pts: []const V2,
+    strength: f32,
+    offX: f32,
+    offY: f32,
+    spaceIsWorld: bool,
+    shapeWorldT: Mat2,
+    alloc: std.mem.Allocator,
+    outVerbs: *std.ArrayList(u8),
+    outPts: *std.ArrayList(V2),
+) void {
+    if (pts.len == 0) return;
+    var minX = pts[0].x;
+    var maxX = pts[0].x;
+    var minY = pts[0].y;
+    var maxY = pts[0].y;
+    for (pts[1..]) |p| {
+        minX = @min(minX, p.x);
+        maxX = @max(maxX, p.x);
+        minY = @min(minY, p.y);
+        maxY = @max(maxY, p.y);
+    }
+    const pad = strength * 1.5;
+    const left = minX - pad;
+    const right = maxX + pad;
+    const top = minY - pad;
+    const bottom = maxY + pad;
+    var iox = offX;
+    var ioy = offY;
+    if (spaceIsWorld) {
+        if (matInverse(shapeWorldT)) |inv| {
+            iox = inv[0] * offX + inv[2] * offY;
+            ioy = inv[1] * offX + inv[3] * offY;
+        }
+    }
+    // addRect(bounds) clockwise: move(left,top) line(right,top)
+    // line(right,bottom) line(left,bottom) close.
+    outVerbs.append(alloc, 0) catch {};
+    outPts.append(alloc, .{ .x = left, .y = top }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = right, .y = top }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = right, .y = bottom }) catch {};
+    outVerbs.append(alloc, 1) catch {};
+    outPts.append(alloc, .{ .x = left, .y = bottom }) catch {};
+    outVerbs.append(alloc, 5) catch {};
+    // addPathBackwards: every point reversed then translated by innerOffset.
+    var ri = pts.len;
+    while (ri > 0) {
+        ri -= 1;
+        const p = pts[ri];
+        outPts.append(alloc, .{ .x = p.x + iox, .y = p.y + ioy }) catch {};
+    }
+    // Verbs reversed with move/close swapped to the other side of each contour.
+    outVerbs.append(alloc, 0) catch {};
+    var closed = false;
+    var vi = verbs.len;
+    while (vi > 0) {
+        vi -= 1;
+        const v = verbs[vi];
+        if (v == 5) {
+            closed = true;
+            continue;
+        }
+        if (v == 0 and closed) {
+            outVerbs.append(alloc, 5) catch {};
+            closed = false;
+        }
+        if (vi != 0) outVerbs.append(alloc, v) catch {} else break;
+    }
+}
+
+// Feather(533) child of a Fill/Stroke. Only the INNER feather changes the
+// emitted structure (clip-to-shape + draw inner path); an outer feather is a
+// paint effect the render vocabulary applies without changing geometry.
+const FeatherInfo = struct { inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
+fn featherOf(dec: *const core.Decoded, paintIdx: usize) ?FeatherInfo {
+    for (dec.objects) |*f| {
+        if (f.parent_obj == @as(i64, @intCast(paintIdx)) and f.type_key == 533) {
+            const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
+            return .{
+                .inner = inner,
+                .strength = propF(f.props, 749, 0),
+                .offX = propF(f.props, 750, 0),
+                .offY = propF(f.props, 751, 0),
+                .space_world = propU(f.props, 748, 0) == 0,
+            };
+        }
+    }
+    return null;
+}
+
 const CircleC = 0.552284749831;
 // Format a float as an unambiguous Zig float literal (append ".0" to
 // whole-number reprs; -0.0 -> "-0.0").
@@ -580,6 +684,50 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             return .{ .name = alloc.dupe(u8, n) catch unreachable, .value = alloc.dupe(u8, v) catch unreachable };
         }
     };
+    // Emit a path (verbs + points) as path.move/line/cubic/close invocations.
+    const emitPath = struct {
+        fn f(invList: *std.ArrayList(ast.Invocation), mq: []const u8, fr: []const u8, alloc: std.mem.Allocator, vbs: []const u8, pnts: []const V2) void {
+            var pp: usize = 0;
+            for (vbs) |v| {
+                switch (v) {
+                    0 => { // move
+                        const args = alloc.alloc(ast.Arg, 3) catch unreachable;
+                        args[0] = mkArg.f(alloc, "f", fr);
+                        args[1] = mkArg.f(alloc, "x", ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "y", ff(alloc, pnts[pp].y));
+                        pp += 1;
+                        invList.append(alloc, mkInv.f(alloc, mq, "path.move", args)) catch unreachable;
+                    },
+                    1 => { // line
+                        const args = alloc.alloc(ast.Arg, 3) catch unreachable;
+                        args[0] = mkArg.f(alloc, "f", fr);
+                        args[1] = mkArg.f(alloc, "x", ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "y", ff(alloc, pnts[pp].y));
+                        pp += 1;
+                        invList.append(alloc, mkInv.f(alloc, mq, "path.line", args)) catch unreachable;
+                    },
+                    4 => { // cubic
+                        const args = alloc.alloc(ast.Arg, 7) catch unreachable;
+                        args[0] = mkArg.f(alloc, "f", fr);
+                        args[1] = mkArg.f(alloc, "c1x", ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "c1y", ff(alloc, pnts[pp].y));
+                        args[3] = mkArg.f(alloc, "c2x", ff(alloc, pnts[pp + 1].x));
+                        args[4] = mkArg.f(alloc, "c2y", ff(alloc, pnts[pp + 1].y));
+                        args[5] = mkArg.f(alloc, "x", ff(alloc, pnts[pp + 2].x));
+                        args[6] = mkArg.f(alloc, "y", ff(alloc, pnts[pp + 2].y));
+                        pp += 3;
+                        invList.append(alloc, mkInv.f(alloc, mq, "path.cubic", args)) catch unreachable;
+                    },
+                    5 => { // close
+                        const args = alloc.alloc(ast.Arg, 1) catch unreachable;
+                        args[0] = mkArg.f(alloc, "f", fr);
+                        invList.append(alloc, mkInv.f(alloc, mq, "path.close", args)) catch unreachable;
+                    },
+                    else => {},
+                }
+            }
+        }
+    };
 
     // Walk shapes in REVERSE stream order: rive-cpp builds m_Drawables in
     // m_Objects order then draws last->first (artboard.cpp drawDrawableRange),
@@ -746,45 +894,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
         // emit path verbs
-        var pi_pt: usize = 0;
-        for (verbs.items) |v| {
-            switch (v) {
-                0 => { // move
-                    const args = allocator.alloc(ast.Arg, 3) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    args[1] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt].x));
-                    args[2] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt].y));
-                    pi_pt += 1;
-                    invs.append(allocator, mkInv.f(allocator, home, "path.move", args)) catch unreachable;
-                },
-                1 => { // line
-                    const args = allocator.alloc(ast.Arg, 3) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    args[1] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt].x));
-                    args[2] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt].y));
-                    pi_pt += 1;
-                    invs.append(allocator, mkInv.f(allocator, home, "path.line", args)) catch unreachable;
-                },
-                4 => { // cubic
-                    const args = allocator.alloc(ast.Arg, 7) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    args[1] = mkArg.f(allocator, "c1x", ff(allocator, pts.items[pi_pt].x));
-                    args[2] = mkArg.f(allocator, "c1y", ff(allocator, pts.items[pi_pt].y));
-                    args[3] = mkArg.f(allocator, "c2x", ff(allocator, pts.items[pi_pt + 1].x));
-                    args[4] = mkArg.f(allocator, "c2y", ff(allocator, pts.items[pi_pt + 1].y));
-                    args[5] = mkArg.f(allocator, "x", ff(allocator, pts.items[pi_pt + 2].x));
-                    args[6] = mkArg.f(allocator, "y", ff(allocator, pts.items[pi_pt + 2].y));
-                    pi_pt += 3;
-                    invs.append(allocator, mkInv.f(allocator, home, "path.cubic", args)) catch unreachable;
-                },
-                5 => { // close
-                    const args = allocator.alloc(ast.Arg, 1) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    invs.append(allocator, mkInv.f(allocator, home, "path.close", args)) catch unreachable;
-                },
-                else => {},
-            }
-        }
+        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items);
         // emit all paints (Fill 20 + Stroke 24) in stream order — a shape can
         // carry several fills/strokes. Gradient paints (LinearGradient 22 /
         // RadialGradient 17 / AngularGradient 1089 child) bake their stops as
@@ -802,6 +912,51 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 .dbl => |x| if (x == 0) continue,
                 else => {},
             };
+
+            // Inner Feather(533): clip to the shape's own path, draw the
+            // feathered inner path, restore (feather.cpp:85,
+            // shape_paint.cpp:185-221). Outer feather is a paint effect with
+            // no emit-structure change.
+            const feather = featherOf(&dec, paintIdx);
+            const feathered = feather != null and feather.?.inner and verbs.items.len > 0;
+            if (feathered) {
+                const f = feather.?;
+                // clip.push (shape path in world space)
+                var cV = std.ArrayList(u8).empty;
+                defer cV.deinit(allocator);
+                var cP = std.ArrayList(V2).empty;
+                defer cP.deinit(allocator);
+                cV.appendSlice(allocator, verbs.items) catch unreachable;
+                cP.appendSlice(allocator, pts.items) catch unreachable;
+                xformPts(&cP, wm);
+                var fcode = std.ArrayList(u8).empty;
+                fcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (cV.items) |v| fcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+                fcode.appendSlice(allocator, " };\n") catch unreachable;
+                fcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (cP.items) |pt| fcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+                fcode.appendSlice(allocator, " };\n") catch unreachable;
+                const fItem = allocator.create(ast.Item) catch unreachable;
+                fItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, fItem.*) catch unreachable;
+                const fvref = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{clipCount}) catch unreachable;
+                const fpref = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{clipCount}) catch unreachable;
+                clipCount += 1;
+                {
+                    const args = allocator.alloc(ast.Arg, 3) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "verbs", fvref);
+                    args[2] = mkArg.f(allocator, "pts", fpref);
+                    invs.append(allocator, mkInv.f(allocator, home, "clip.push", args)) catch unreachable;
+                }
+                // inner path verbs (shape-local, under the active transform)
+                var iV = std.ArrayList(u8).empty;
+                defer iV.deinit(allocator);
+                var iP = std.ArrayList(V2).empty;
+                defer iP.deinit(allocator);
+                buildFeatherInnerPath(verbs.items, pts.items, f.strength, f.offX, f.offY, f.space_world, wm, allocator, &iV, &iP);
+                emitPath.f(&invs, home, frame, allocator, iV.items, iP.items);
+            }
 
             if (gradientOf(&dec, paintIdx)) |gi| {
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
@@ -851,37 +1006,48 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     args[10] = mkArg.f(allocator, "stops", stopsRef);
                     invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
                 }
-                continue;
+            } else {
+                const color = paintColor(&dec, paintIdx);
+                if ((color >> 24) & 0xFF != 0) {
+                    const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+                    const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+                    const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                    if (isFill) {
+                        const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        args[0] = mkArg.f(allocator, "f", frame);
+                        args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                        args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                        args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                        args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                    } else {
+                        const thick = @as(f64, propF(paint.props, 47, 0));
+                        const join = propU(paint.props, 49, 0);
+                        const cap = propU(paint.props, 48, 0);
+                        const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        args[0] = mkArg.f(allocator, "f", frame);
+                        args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                        args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                        args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                        args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                        args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                        args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                        args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+                    }
+                }
             }
 
-            const color = paintColor(&dec, paintIdx);
-            if ((color >> 24) & 0xFF == 0) continue;
-            const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
-            const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
-            const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
-            const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
-            if (isFill) {
-                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
-            } else {
-                const thick = @as(f64, propF(paint.props, 47, 0));
-                const join = propU(paint.props, 49, 0);
-                const cap = propU(paint.props, 48, 0);
-                const args = allocator.alloc(ast.Arg, 8) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
-                args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
-                args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+            if (feathered) {
+                // clip.pop, then re-emit the shape path so later paints of the
+                // same shape draw it (not the inner path).
+                {
+                    const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
+                }
+                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items);
             }
         }
         // emit transform.pop
