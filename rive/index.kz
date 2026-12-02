@@ -1756,10 +1756,12 @@ fn weightDeformPoint(bt: []const f32, skinBind: Mat2, px: f32, py: f32, indices:
 fn deformSkinnedVert(r: *const Riv, vertIdx: usize, bt: []const f32, skinBind: Mat2, frame: i64) ?PV {
     const v = &r.objects[vertIdx];
     var weightIdx: ?usize = null;
-    for (r.objects, 0..) |*w, wi| {
-        // Weight(45) is the straight-vertex skin weight; CubicWeight(46)
-        // adds tangent weights. Both carry pos indices/values at 103/102.
-        if ((w.type_key == 45 or w.type_key == 46) and w.parent_obj == @as(i64, @intCast(vertIdx))) { weightIdx = wi; break; }
+    // Weight(45) is the straight-vertex skin weight; CubicWeight(46) adds
+    // tangent weights. Both carry pos indices/values at 103/102. This was a
+    // whole-file scan PER VERTEX; childrenOf is the same set in file order.
+    for (childrenOf(r, @intCast(vertIdx))) |wi32| {
+        const w = &r.objects[@as(usize, wi32)];
+        if (w.type_key == 45 or w.type_key == 46) { weightIdx = @as(usize, wi32); break; }
     }
     const wi = weightIdx orelse return null;
     const cw = &r.objects[wi];
@@ -1785,8 +1787,10 @@ fn deformSkinnedVert(r: *const Riv, vertIdx: usize, bt: []const f32, skinBind: M
 // If PointsPath nodeIdx has a Skin child, return its bind matrix + bone buffer.
 fn pathSkin(r: *const Riv, pathIdx: usize, frame: i64, alloc: std.mem.Allocator) ?struct { bind: Mat2, bt: []f32 } {
     if (!r.has_skin) return null;
-    for (r.objects, 0..) |*s, si| {
-        if (s.type_key == 43 and s.parent_obj == @as(i64, @intCast(pathIdx))) {
+    for (childrenOf(r, @intCast(pathIdx))) |si32| {
+        const si: usize = @as(usize, si32);
+        const s = &r.objects[si];
+        if (s.type_key == 43) {
             const bt = skinBoneTransforms(r, si, frame, alloc) orelse return null;
             return .{ .bind = skinBindMat(s), .bt = bt };
         }
@@ -1925,8 +1929,10 @@ fn collectShapePaths(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64,
         // Deformed verts land in bone/artboard space; pull back to path-local
         // so pathSpaceMat + the drawable transform reproduce ref's local verts.
         const invPathWorld = if (skin != null) matInvert(boneWorldMat(r, nodeIdx, frame)) else matIdent();
-        for (r.objects, 0..) |*gv, gi| {
-            if (gv.parent_obj == @as(i64, @intCast(nodeIdx)) and isVertexType(gv.type_key)) {
+        for (childrenOf(r, @intCast(nodeIdx))) |gi32| {
+            const gi: usize = @as(usize, gi32);
+            const gv = &r.objects[gi];
+            if (isVertexType(gv.type_key)) {
                 const fr = if (frame >= 0) frame else -1;
                 if (skin) |s| {
                     if (deformSkinnedVert(r, gi, s.bt, s.bind, fr)) |pv0| {
@@ -1947,9 +1953,10 @@ fn collectShapePaths(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i64,
     }
     for (pathVs.items[pvStart..]) |*pv| xformPV(cm, pv);
     if (contributed) return;
-    for (r.objects, 0..) |*ch, ci| {
-        if (ch.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
-        collectShapePaths(r, ci, shapeIdx, frame, alloc, pathVs, closed, pathFR, depth + 1);
+    // childrenOf, not a whole-file scan: this ran per node and recursed per
+    // child, so a deep scene paid O(objects) at every level of every shape.
+    for (childrenOf(r, @intCast(nodeIdx))) |ci32| {
+        collectShapePaths(r, @as(usize, ci32), shapeIdx, frame, alloc, pathVs, closed, pathFR, depth + 1);
     }
 }
 
@@ -1983,8 +1990,10 @@ fn collectShapeContours(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i
         const skin = pathSkin(r, nodeIdx, frame, alloc);
         defer if (skin) |s| alloc.free(s.bt);
         const invPathWorld = if (skin != null) matInvert(boneWorldMat(r, nodeIdx, frame)) else matIdent();
-        for (r.objects, 0..) |*gv, gi| {
-            if (gv.parent_obj == @as(i64, @intCast(nodeIdx)) and isVertexType(gv.type_key)) {
+        for (childrenOf(r, @intCast(nodeIdx))) |gi32| {
+            const gi: usize = @as(usize, gi32);
+            const gv = &r.objects[gi];
+            if (isVertexType(gv.type_key)) {
                 if (skin) |s| {
                     if (deformSkinnedVert(r, gi, s.bt, s.bind, frArg)) |pv0| {
                         var pv = pv0;
@@ -2012,8 +2021,9 @@ fn collectShapeContours(r: *const Riv, nodeIdx: usize, shapeIdx: usize, frame: i
     // one contour, emit each contributing child's contours separately.
     var vrun = std.ArrayList(PV).empty;
     defer vrun.deinit(alloc);
-    for (r.objects, 0..) |*ch, ci| {
-        if (ch.parent_obj != @as(i64, @intCast(nodeIdx))) continue;
+    for (childrenOf(r, @intCast(nodeIdx))) |ci32| {
+        const ci: usize = @as(usize, ci32);
+        const ch = &r.objects[ci];
         if (isVertexType(ch.type_key)) {
             vrun.append(alloc, fileVert(r, ch, frArg)) catch {};
             continue;
@@ -3494,12 +3504,11 @@ fn instPathMountedDef(r: *const Riv, pathId: u32) i64 {
     if (pathId == 0 or pathId > r.inst_paths.pairs.items.len) return -1;
     if (instPathParent(r, pathId) == 0) {
         const ord = r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1] - ROOT_KEY_BASE;
-        var seen: i64 = 0;
-        for (r.objects, 0..) |o, i| {
-            if (o.type_key != 1) continue;
-            if (seen == @as(i64, @intCast(ord))) return @intCast(i);
-            seen += 1;
-        }
+        // Artboard ordinal -> object index is a per-file table (the same one
+        // the row-artboard map uses); this used to scan every object, once
+        // per resolved instance path.
+        buildRowArtboardIndex(r);
+        if (ord < g_abOrder.len) return @intCast(g_abOrder[ord]);
         return -1;
     }
     const k = r.inst_paths.keys.items[@as(usize, @intCast(pathId)) - 1];
@@ -3720,7 +3729,11 @@ var g_abIdxKey2: usize = 0;
 
 fn buildRowArtboardIndex(r: *const Riv) void {
     const key = objsKeyFor(r);
-    if (g_abIdxKey2 == key and g_abOrder.len == r.objects.len) return;
+    // Key is ptr^len, so it alone identifies the object array. The old guard
+    // also compared g_abOrder.len (artboard COUNT) to r.objects.len, which is
+    // never equal — so this rebuilt on every call. Harmless when only the row
+    // loop called it; pathological once instance-path resolution did.
+    if (g_abIdxKey2 == key) return;
     if (g_abOrder.len > 0) hotHeap.free(g_abOrder);
     if (g_abByVm.len > 0) hotHeap.free(g_abByVm);
     if (g_mapRule.len > 0) hotHeap.free(g_mapRule);
@@ -5342,7 +5355,13 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
         // Same valueless-KeyFrameDouble rule as keyframedValueT: a positioned
         // keyframe (prop67) with no value(70)/bind still counts — it evaluates
         // to 0.0, not "absent". Only skip entries carrying no frame at all.
-        if (!kfHasAnyValue(ko.props) and boundKfValue(r, @intCast(tr.kf)) == null and propByKey(ko.props, 67) == null) continue;
+        // A keyframe with no frame(67) sits at frame 0 (rive-cpp m_Frame
+        // defaults to 0), and no value(70) means 0.0 — it is a real keyframe,
+        // not "absent". Only a carrier with no frame AND no value AND no
+        // interpolation marker(68) is truly empty. (hunter_x Tittle text
+        // opacity: first keyframe carries only interpolationType=1, so it is
+        // frame0/value0; dropping it made opacity pin at 1.0 instead of 1/120.)
+        if (!kfHasAnyValue(ko.props) and boundKfValue(r, @intCast(tr.kf)) == null and propByKey(ko.props, 67) == null and propByKey(ko.props, 68) == null) continue;
         return true;
     }
     return false;
@@ -5552,7 +5571,7 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             // bind evaluates to 0.0 — dropping it shifts the pre-first-keyframe
             // base (FUI_nested obj4760's frame19 opacity=0 keyframe). Only
             // drop entries that carry no frame at all.
-            if (!kfHasAnyValue(o.props) and bv181 == null and bval == null and propByKey(o.props, 67) == null) continue;
+            if (!kfHasAnyValue(o.props) and bv181 == null and bval == null and propByKey(o.props, 67) == null and propByKey(o.props, 68) == null) continue;
             var val = if (propByKey(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
             // KeyFrameBool carries its constant in prop 181 (boolean/uint)
             // — mounted SM 'state' flips keyframe through it.
@@ -5693,16 +5712,44 @@ fn cubicSolverT(x1: f32, x2: f32, x: f32) f32 {
 fn kfCubicValueAt(r: *const Riv, interpIdx: i64, from: f32, to: f32, factor: f32) ?f32 {
     if (interpIdx < 0 or interpIdx >= @as(i64, @intCast(r.objects.len))) return null;
     const io = &r.objects[@intCast(interpIdx)];
-    if (io.type_key != 138) return null;
+    // 28=CubicEaseInterpolator, 138=CubicValueInterpolator. Both solve
+    // x(t)=factor with the same x1/x2 bezier and share props 63..66, but
+    // they map y differently: CubicEase transforms 0->1 then scales by
+    // (to-from); CubicValue runs the cubic through the actual value
+    // endpoints [from,to]. (hunter_x FUI_nested stroke width 47 uses a
+    // CubicEase, which the 138-only gate was dropping -> linear 7.6 vs 7.98.)
+    const isEase = io.type_key == 28;
+    if (io.type_key != 138 and !isEase) return null;
     const x1 = propF(io.props, 63, 0.42);
     const x2 = propF(io.props, 65, 0.58);
     const p64 = propF(io.props, 64, 0.0);
     const p66 = propF(io.props, 66, 1.0);
     const t = cubicSolverT(x1, x2, factor);
+    if (isEase) {
+        const bez = cubicBezierAt(t, p64, p66);
+        return from + (to - from) * bez;
+    }
     const a = to + 3.0 * (p64 - p66) - from;
     const b = 3.0 * (p66 - 2.0 * p64 + from);
     const c = 3.0 * (p64 - from);
     return ((a * t + b) * t + c) * t + from;
+}
+
+// 0->1 easing factor for a cubic interpolator (28 CubicEase / 138
+// CubicValue): solve x(t)=factor then y(t) on the (0,0)->(1,1) bezier.
+// Shared by scalar CubicEase and the per-channel color lerp (rive's
+// keyframe_color.cpp applies keyframeInterpolator->transform(f) to the
+// lerp factor).
+fn kfEaseFactor(r: *const Riv, interpIdx: i64, factor: f32) ?f32 {
+    if (interpIdx < 0 or interpIdx >= @as(i64, @intCast(r.objects.len))) return null;
+    const io = &r.objects[@intCast(interpIdx)];
+    if (io.type_key != 28 and io.type_key != 138) return null;
+    const x1 = propF(io.props, 63, 0.42);
+    const x2 = propF(io.props, 65, 0.58);
+    const p64 = propF(io.props, 64, 0.0);
+    const p66 = propF(io.props, 66, 1.0);
+    const t = cubicSolverT(x1, x2, factor);
+    return cubicBezierAt(t, p64, p66);
 }
 
 // Ancestor-propagation qualifier: a (slot,key) group only counts as
@@ -5854,7 +5901,7 @@ fn kfColorTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfCtr))
 
 // Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
 fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
-    var kf = std.ArrayList(struct { f: f32, v: u32, own: i64 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: u32, own: i64, itp: i64, iid: i64 }).empty;
     defer kf.deinit(hotHeap);
     if (kfColorTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
         for (cand.items) |tr| {
@@ -5865,7 +5912,7 @@ fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) 
                     const kfOwner = if (tr.hdr >= 0) animOwnerOf(r, @intCast(tr.hdr)) else -1;
                     const kfFps = animFps(r, kfOwner);
                     const fTicks = @as(f32, @floatFromInt(propU(ko.props, 67, 0))) * 30.0 / kfFps;
-                    kf.append(hotHeap, .{ .f = fTicks, .v = c, .own = kfOwner }) catch {};
+                    kf.append(hotHeap, .{ .f = fTicks, .v = c, .own = kfOwner, .itp = propU(ko.props, 68, 0), .iid = propU(ko.props, 69, -1) }) catch {};
                 },
                 else => {},
             };
@@ -5912,7 +5959,18 @@ fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) 
         while (hi - lo > 1) { const mid = (lo + hi) / 2; if (kf.items[mid].f <= teff) lo = mid else hi = mid; }
         const t0 = kf.items[lo]; const t1 = kf.items[hi];
         const span = t1.f - t0.f;
-        const u = if (span <= 0) 0 else (teff - t0.f) / span;
+        var u = if (span <= 0) 0 else (teff - t0.f) / span;
+        // interpolationType==0 = HOLD (no lerp). A cubic interpolator maps
+        // the linear factor through the (0,0)->(1,1) bezier before the
+        // per-channel lerp (rive keyframe_color.cpp: transform(f)).
+        if (t0.itp == 0) {
+            u = 0;
+        } else if (t0.iid >= 0) {
+            const abObj = animArtboard(r, @as(usize, @intCast(t0.own)));
+            if (abObj >= 0) {
+                if (kfEaseFactor(r, abObj + t0.iid, u)) |ef| u = ef;
+            }
+        }
         // lerp each channel
         var outc: u32 = 0;
         var sh: usize = 0;
@@ -11963,10 +12021,32 @@ fn buildDrawOrder(r: *const Riv, abIdx: usize, frame: i64, alloc: std.mem.Alloca
 // abIdx — mirrors the shape pass's wantCs so text and shapes share clip
 // stack semantics (artboard.cpp: clips are stack-scoped across consecutive
 // drawables, not per-drawable).
+// ClippingShape(42) objects are file-static; locating them by scanning every
+// object, once per drawable, was O(objects) per shape per frame.
+var g_csObjs: []u32 = &.{};
+var g_csKey: usize = 0;
+fn csObjects(r: *const Riv) []const u32 {
+    const key = objsKeyFor(r);
+    if (g_csKey != key) {
+        if (g_csObjs.len > 0) hotHeap.free(g_csObjs);
+        var n: usize = 0;
+        for (r.objects) |o| { if (o.type_key == 42) n += 1; }
+        const list = hotHeap.alloc(u32, n) catch return &.{};
+        var i: usize = 0;
+        for (r.objects, 0..) |o, j| {
+            if (o.type_key == 42) { list[i] = @intCast(j); i += 1; }
+        }
+        g_csObjs = list;
+        g_csKey = key;
+    }
+    return g_csObjs;
+}
+
 fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) std.ArrayList(usize) {
     var want = std.ArrayList(usize).empty;
-    for (r.objects, 0..) |*cc, ci| {
-        if (cc.type_key != 42) continue;
+    for (csObjects(r)) |ci32| {
+        const ci: usize = @as(usize, ci32);
+        const cc = &r.objects[ci];
         var anc: i64 = @intCast(objIdx);
         var isClipped = false;
         var ad: usize = 0;
@@ -11978,11 +12058,9 @@ fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) 
         if (!isClipped) continue;
         const srcId = propU(cc.props, 92, -1);
         if (srcId < 0) continue;
-        var found = false;
-        for (r.objects, 0..) |*so2, sj| {
-            if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { found = true; break; }
-        }
-        if (!found) continue;
+        // (def, slot) -> object is already a per-file map; this was a second
+        // full scan per match.
+        if (defSlotObjFor(r).get(.{ .def = @intCast(abIdx), .slot = srcId }) == null) continue;
         want.append(alloc, ci) catch {};
     }
     for (g_clipHostStack.items) |hci| {
@@ -12267,13 +12345,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         const aid = propU(no.props, 197, -1);
         if (envOn("RIVE_TRACE_NEST")) std.debug.print("nest owned ni={d} aid={d}\n", .{ ni, aid });
         if (aid < 0) return;
-        var seen: i64 = 0;
-        var target: i64 = -1;
-        for (r.objects, 0..) |abo, abi| {
-            if (abo.type_key != 1) continue;
-            if (seen == aid) { target = @intCast(abi); break; }
-            seen += 1;
-        }
+        const target: i64 = if (artboardTargetByAid(r, aid)) |t| @intCast(t) else -1;
         if (envOn("RIVE_TRACE_NEST")) std.debug.print("nest target ni={d} aid={d} -> {d}\n", .{ ni, aid, target });
         if (target < 0) return;
         if (target == @as(i64, @intCast(abIdx))) return; // self-reference guard
@@ -12370,8 +12442,9 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         syncActiveAnims();
             var nKind: u64 = 0;
             var nIdx: i64 = -1;
-            for (r.objects, 0..) |ch, ci| {
-                if (ch.parent_obj != @as(i64, @intCast(ni))) continue;
+            for (childrenOf(r, @intCast(ni))) |ci32| {
+                const ci: usize = @as(usize, ci32);
+                const ch = &r.objects[ci];
                 if (ch.type_key == 95 or ch.type_key == 96 or ch.type_key == 97 or ch.type_key == 98) {
                     nKind = ch.type_key;
                     nIdx = @intCast(ci);
@@ -12384,8 +12457,8 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
                     const smi = artboardSmAt(r, @intCast(target), animId);
                     g_nestInOvr.clearRetainingCapacity();
                     g_nestTrig.clearRetainingCapacity();
-                    for (r.objects) |ch| {
-                        if (ch.parent_obj != nIdx) continue;
+                    for (childrenOf(r, nIdx)) |ch32| {
+                        const ch = r.objects[@as(usize, ch32)];
                         if (ch.type_key == 122) {
                             const iidx = propU(ch.props, 237, -1);
                             if (iidx >= 0) g_nestTrig.append(hotHeap, iidx) catch {};
@@ -13510,13 +13583,19 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // Alpha-0 paint: invisible pixels — BUT a gradient paint records
             // colour 0 while still painting its gradient (rive's shouldDraw()
             // keeps those: the gradient is visible). Skipping them halved our
-            // draw counts against the reference (ColorGuide 19 vs 38).
-            var hasGradChild = false;
+            // draw counts against the reference (ColorGuide 19 vs 38). A
+            // gradient whose own opacity (prop 46) is keyframed to 0 paints
+            // nothing, though: shouldDraw() -> mutator->isVisible() sees no
+            // stop alpha > 0 after opacity*renderOpacity modulation, so rive
+            // drops it (hunter_x "Animation" shadow fills).
+            var gradVisible = false;
             for (childrenOf(r, @as(i64, @intCast(pi)))) |gi32| {
                 const gg = &r.objects[@intCast(gi32)];
-                if (gg.type_key == 17 or gg.type_key == 22) hasGradChild = true;
+                if (gg.type_key != 17 and gg.type_key != 22) continue;
+                const gop = propFAnim(r, gg, 46, 1, frame);
+                if (gop > 0) gradVisible = true;
             }
-            if (((color >> 24) & 0xFF) == 0 and !hasGradChild) continue;
+            if (((color >> 24) & 0xFF) == 0 and !gradVisible) continue;
             if (tracing()) std.debug.print("  paint si={d} obj={d} type={d} color={x} frame={d}\n", .{ si, pi, c.type_key, color, frame });
             const isStroke = c.type_key == 24;
             const style: i64 = if (isStroke) 0 else 1;
@@ -16278,12 +16357,11 @@ fn validateSpans(r: *Riv) void {
 // (same resolution emitNestedMountOps uses).
 fn artboardTargetByAid(r: *const Riv, aid: i64) ?usize {
     if (aid < 0) return null;
-    var seen: i64 = 0;
-    for (r.objects, 0..) |o, i| {
-        if (o.type_key != 1) continue;
-        if (seen == aid) return i;
-        seen += 1;
-    }
+    // artboardId(197) is an index into the file's artboard order — a per-file
+    // table. This scanned every object, and nested-mount path resolution hits
+    // it per resolved instance path.
+    buildRowArtboardIndex(r);
+    if (@as(usize, @intCast(aid)) < g_abOrder.len) return @intCast(g_abOrder[@intCast(aid)]);
     return null;
 }
 
@@ -16945,7 +17023,9 @@ fn slabRenderOpacity(r: *Riv, abIdx: usize, objIdx: usize) f32 {
     if (findInstanceState(r, currentInstancePath(r, abIdx), abIdx)) |st| {
         if (objIdx >= st.slab_base and objIdx < st.slab_base + st.slab.len) {
             const cell = st.slab[objIdx - st.slab_base];
-            if (cell.flags != 0) return cell.render_opacity;
+            if (cell.flags != 0) {
+                return cell.render_opacity;
+            }
         }
         if (envOn("RIVE_TRACE_AOPMISS")) {
             std.debug.print("AOPMISS ab={d} obj={d} base={} len={}\n", .{ abIdx, objIdx, st.slab_base, st.slab.len });
