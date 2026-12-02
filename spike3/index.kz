@@ -611,6 +611,21 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     };
     const dec = core.decode(allocator, bytes) orelse @panic("spike3 load-scene: decode failed");
 
+    // Resolve the target artboard: numeric = ordinal index (0-based, in
+    // decode order), otherwise a Component.name (prop 4) match.
+    var abIdx: ?usize = null;
+    if (std.fmt.parseInt(usize, artboard, 10)) |n| {
+        if (n < dec.artboards.len) abIdx = dec.artboards[n];
+    } else |_| {
+        for (dec.artboards) |a| {
+            if (propByKey(dec.objects[a].props, 4)) |v| {
+                const nm = switch (v) { .bytes => |s| s, else => "" };
+                if (std.mem.eql(u8, nm, artboard)) { abIdx = a; break; }
+            }
+        }
+    }
+    const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
+
     // ---- keyframe-as-data: extract tracks, bake data + eval fn -----------
     const tracks = core.extractTracks(allocator, &dec);
     // find the ball's Node.y track (artboard 18, slot 2, key 14)
@@ -646,7 +661,8 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     // bool/number input emits a `set.<name>` tor, each trigger emits
     // `fire.<name>`. The struct fields carry defaults so create's
     // `.{ .clock = 0, .f = 0 }` literal still compiles.
-    const smInputs = core.extractSmInputs(allocator, &dec);
+    const smIdx = core.smForArtboard(&dec, ab);
+    const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
     const sanitize = struct {
         fn f(alloc: std.mem.Allocator, name: []const u8) []const u8 {
             var out = std.ArrayList(u8).empty;
@@ -660,7 +676,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     };
     {
         var sc = std.ArrayList(u8).empty;
-        sc.appendSlice(allocator, "pub const Scene = struct { clock: f64, f: i64") catch unreachable;
+        sc.appendSlice(allocator, "pub const Scene = struct { clock: f64, f: i64, sm_state: i64 = -1, sm_anim: i64 = -1") catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
@@ -721,20 +737,51 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         appended.append(allocator, pdItem.*) catch unreachable;
     }
 
-    // Resolve the target artboard: numeric = ordinal index (0-based, in
-    // decode order), otherwise a Component.name (prop 4) match.
-    var abIdx: ?usize = null;
-    if (std.fmt.parseInt(usize, artboard, 10)) |n| {
-        if (n < dec.artboards.len) abIdx = dec.artboards[n];
-    } else |_| {
-        for (dec.artboards) |a| {
-            if (propByKey(dec.objects[a].props, 4)) |v| {
-                const nm = switch (v) { .bytes => |s| s, else => "" };
-                if (std.mem.eql(u8, nm, artboard)) { abIdx = a; break; }
+    // ---- SM graph + evaluator (input-driven transitions -> clock) ---------
+    // Bake the graph as flat data and emit a generic __advanceSm: from the
+    // current state, the first transition whose source is the current state or
+    // the AnyState and whose condition passes fires; the active animation id is
+    // recorded and the clock advances (30/sec ticks).
+    {
+        var scode = std.ArrayList(u8).empty;
+        if (smIdx) |si| {
+            if (core.extractSm(allocator, &dec, si)) |g| {
+                scode.appendSlice(allocator, "var __sm_anims = [_]i64{") catch unreachable;
+                for (g.anims) |a| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{a}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nconst __sm_entry: i64 = ") catch unreachable;
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "{d};\n", .{g.entry}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, "var __sm_t_from = [_]i64{") catch unreachable;
+                for (g.t_from) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_to = [_]i64{") catch unreachable;
+                for (g.t_to) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_input = [_]i64{") catch unreachable;
+                for (g.t_input) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_op = [_]u8{") catch unreachable;
+                for (g.t_op) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nfn __sm_input_get(s: *Scene, idx: i64) f64 {\n") catch unreachable;
+                if (smInputs.len == 0) {
+                    scode.appendSlice(allocator, "    _ = s; _ = idx;\n    return 0.0;\n") catch unreachable;
+                } else {
+                    scode.appendSlice(allocator, "    return switch (idx) {\n") catch unreachable;
+                    for (smInputs, 0..) |inp, ii| {
+                        const nm = sanitize.f(allocator, inp.name);
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {d} => if (s.input_{s}) 1.0 else 0.0,\n", .{ii, nm}) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, "        else => 0.0,\n    };\n") catch unreachable;
+                }
+                scode.appendSlice(allocator, "}\n") catch unreachable;
+                scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { return s.sm_state >= 0 and __sm_anims.len > 0; }\n") catch unreachable;
             }
         }
+        scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
+        if (smIdx != null) {
+            scode.appendSlice(allocator, "    if (s.sm_state < 0) s.sm_state = __sm_entry;\n    var i: usize = 0;\n    while (i < __sm_t_from.len) : (i += 1) {\n        if (__sm_t_from[i] == -1 or __sm_t_from[i] == s.sm_state) {\n            const ii = __sm_t_input[i];\n            const ok = if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0;\n            if (ok) { s.sm_state = __sm_t_to[i]; break; }\n        }\n    }\n    if (s.sm_state >= 0 and s.sm_state < __sm_anims.len) s.sm_anim = __sm_anims[@intCast(s.sm_state)];\n") catch unreachable;
+        }
+        scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
+        const sItem = allocator.create(ast.Item) catch unreachable;
+        sItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = scode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
+        appended.append(allocator, sItem.*) catch unreachable;
     }
-    const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
 
     // ---- walk shapes, build render-verb invocations ----------------------
     var invs = std.ArrayList(ast.Invocation).empty;
@@ -1195,10 +1242,15 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
 }
 
 ~pub tor render { s: *Scene<instance> }
-~render = load-scene(s, path: "rive-cpp/tests/unit_tests/assets/click_event.riv", artboard: "art-1")
+~render = load-scene(s, path: "rive-cpp/tests/unit_tests/assets/click_event.riv", artboard: "art-2")
+
+~pub tor advance { s: *Scene<instance>, dt: f64 }
+~proc advance|zig { __advanceSm(s, dt); }
 
 ~pub tor free { s: *Scene<!instance> }
 ~proc free|zig { std.heap.page_allocator.destroy(s); }
+
+
 
 
 

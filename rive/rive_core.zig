@@ -1532,27 +1532,128 @@ fn posModF64(x: f64, m: f64) f64 {
 // ---- state-machine inputs (the typed setter schema) -----------------------
 // The parentless StateMachine stream: a StateMachine(53) is followed by its
 // StateMachineInput children — StateMachineBool(59) / StateMachineNumber(56) /
-// StateMachineTrigger(58) — each named by Component.name (prop 4). The typed
-// Scene surface (set.<name> for bool/number, fire.<name> for trigger) is
-// derived from these.
+// StateMachineTrigger(58) — each named by StateMachineComponent.name (prop 138).
+// The typed Scene surface (set.<name> for bool/number, fire.<name> for trigger)
+// is derived from these.
 pub const SmInput = struct {
-    sm_idx: i64, // owning StateMachine object index (nearest preceding 53)
+    sm_idx: i64, // owning StateMachine object index
     name: []const u8,
     kind: u8, // 0 = bool(59), 1 = number(56), 2 = trigger(58)
 };
 
-pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded) []SmInput {
-    var out = std.ArrayList(SmInput).empty;
-    var curSm: i64 = -1;
+// The first StateMachine belonging to an artboard: each parentless SM comes
+// after its artboard's content, so its owner is the nearest preceding type-1.
+pub fn smForArtboard(dec: *const Decoded, ab_idx: usize) ?usize {
+    var curAb: i64 = -1;
     for (dec.objects, 0..) |*o, i| {
-        if (o.type_key == 53) {
-            curSm = @intCast(i);
-            continue;
-        }
+        if (o.type_key == 1) curAb = @intCast(i);
+        if (o.type_key == 53 and curAb == @as(i64, @intCast(ab_idx))) return i;
+    }
+    return null;
+}
+
+pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) []SmInput {
+    var out = std.ArrayList(SmInput).empty;
+    for (dec.objects[sm_idx + 1 ..]) |*o| {
+        if (o.type_key == 53) break; // next SM — done
         const kind: u8 = if (o.type_key == 59) 0 else if (o.type_key == 56) 1 else if (o.type_key == 58) 2 else continue;
         const nm = if (propByKeyK(o.props, 138)) |v| switch (v) { .bytes => |s| s, else => "" } else if (propByKeyK(o.props, 4)) |v| switch (v) { .bytes => |s| s, else => "" } else "";
         if (nm.len == 0) continue;
-        out.append(allocator, .{ .sm_idx = curSm, .name = nm, .kind = kind }) catch {};
+        out.append(allocator, .{ .sm_idx = @intCast(sm_idx), .name = nm, .kind = kind }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
+}
+
+// ---- state-machine graph (the input-driven scene evaluator) --------------
+// Minimal single-layer SM graph: states (anim_id per slot, -1 = non-animation),
+// the entry slot, and transitions each carrying a single condition. The Scene's
+// advanceSm evaluates: from the current state, the first transition whose
+// source is the current state or the AnyState and whose condition passes fires,
+// and the active animation advances the clock.
+pub const SmGraph = struct {
+    anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
+    entry: i64, // entry state slot
+    t_from: []i64, // transition source slot (-1 = any-state)
+    t_to: []i64, // transition target slot
+    t_input: []i64, // condition input index (-1 = unconditional)
+    t_op: []u8, // condition op (0 = equal/true, 1 = notEqual/false)
+};
+
+pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) ?SmGraph {
+    const sm = sm_idx;
+
+    var anims = std.ArrayList(i64).empty;
+    var t_from = std.ArrayList(i64).empty;
+    var t_to = std.ArrayList(i64).empty;
+    var t_input = std.ArrayList(i64).empty;
+    var t_op = std.ArrayList(u8).empty;
+    var entry: i64 = -1;
+    var slot: i64 = -1;
+    var curIsAny = false;
+    var curStateSlot: i64 = -1;
+    var lastTo: i64 = -1;
+    var inLayer = false;
+
+    for (dec.objects[sm + 1 ..]) |*o| {
+        const tk = o.type_key;
+        if (tk == 53) break; // next SM — done
+        switch (tk) {
+            57 => { inLayer = true; continue; }, // StateMachineLayer
+            62 => { // AnyState
+                if (!inLayer) continue;
+                slot += 1;
+                curStateSlot = slot;
+                curIsAny = true;
+                anims.append(allocator, -1) catch {};
+            },
+            63 => { // EntryState
+                if (!inLayer) continue;
+                slot += 1;
+                curStateSlot = slot;
+                curIsAny = false;
+                entry = slot;
+                anims.append(allocator, -1) catch {};
+            },
+            64 => { // ExitState
+                if (!inLayer) continue;
+                slot += 1;
+                curStateSlot = slot;
+                curIsAny = false;
+                anims.append(allocator, -1) catch {};
+            },
+            61 => { // AnimationState
+                if (!inLayer) continue;
+                slot += 1;
+                curStateSlot = slot;
+                curIsAny = false;
+                anims.append(allocator, @intCast(propUK(o.props, 149, 0))) catch {};
+            },
+            65 => { // StateTransition
+                if (!inLayer) continue;
+                lastTo = @intCast(propUK(o.props, 151, 0));
+                t_from.append(allocator, if (curIsAny) -1 else curStateSlot) catch {};
+                t_to.append(allocator, lastTo) catch {};
+                t_input.append(allocator, -1) catch {};
+                t_op.append(allocator, 0) catch {};
+            },
+            71, 70, 68 => { // conditions (bool/number/trigger)
+                if (!inLayer or t_input.items.len == 0) continue;
+                const ci = t_input.items.len - 1;
+                t_input.items[ci] = @intCast(propUK(o.props, 155, 0));
+                // op 156: 0 = equal, 1 = notEqual (bool); value 157 for number
+                t_op.items[ci] = @intCast(propUK(o.props, 156, 0));
+            },
+            else => {},
+        }
+    }
+
+    if (entry < 0 or anims.items.len == 0) return null;
+    return .{
+        .anims = anims.toOwnedSlice(allocator) catch return null,
+        .entry = entry,
+        .t_from = t_from.toOwnedSlice(allocator) catch return null,
+        .t_to = t_to.toOwnedSlice(allocator) catch return null,
+        .t_input = t_input.toOwnedSlice(allocator) catch return null,
+        .t_op = t_op.toOwnedSlice(allocator) catch return null,
+    };
 }
