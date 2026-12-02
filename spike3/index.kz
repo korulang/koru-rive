@@ -467,44 +467,46 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 else => {},
             }
         }
-        // emit fill (one Fill -> SolidColor per shape, v1)
-        if (childOf(&dec, i, 20)) |fillIdx| {
-            const color = paintColor(&dec, fillIdx);
-            if ((color >> 24) & 0xFF != 0) {
-                const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
-                const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
-                const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
-                const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
-                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
-            }
-        }
-        // emit stroke (Stroke -> SolidColor + thickness/join/cap)
-        if (childOf(&dec, i, 24)) |strokeIdx| {
-            const color = paintColor(&dec, strokeIdx);
-            if ((color >> 24) & 0xFF != 0) {
-                const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
-                const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
-                const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
-                const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
-                const thick = @as(f64, propF(dec.objects[strokeIdx].props, 47, 0));
-                const join = propU(dec.objects[strokeIdx].props, 49, 0);
-                const cap = propU(dec.objects[strokeIdx].props, 48, 0);
-                const args = allocator.alloc(ast.Arg, 8) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
-                args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
-                args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+        // emit all paints (Fill 20 + Stroke 24) in stream order — a shape can
+        // carry several fills/strokes.
+        for (dec.objects, 0..) |*paint, paintIdx| {
+            if (paint.parent_obj != @as(i64, @intCast(i))) continue;
+            if (paint.type_key == 20) {
+                const color = paintColor(&dec, paintIdx);
+                if ((color >> 24) & 0xFF != 0) {
+                    const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+                    const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+                    const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                    const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                    args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                    args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                    args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                }
+            } else if (paint.type_key == 24) {
+                const color = paintColor(&dec, paintIdx);
+                if ((color >> 24) & 0xFF != 0) {
+                    const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+                    const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+                    const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                    const thick = @as(f64, propF(paint.props, 47, 0));
+                    const join = propU(paint.props, 49, 0);
+                    const cap = propU(paint.props, 48, 0);
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                    args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                    args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                    args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                    args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                    args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                    args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+                }
             }
         }
         // emit transform.pop
