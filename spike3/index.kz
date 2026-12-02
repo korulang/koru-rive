@@ -130,6 +130,78 @@ fn gradientStops(dec: *const core.Decoded, gradIdx: usize, alloc: std.mem.Alloca
     return stops.toOwnedSlice(alloc) catch stops.items;
 }
 
+// Owning artboard object index of `idx` (climb until typeKey 1).
+fn owningArtboard(dec: *const core.Decoded, idx: usize) ?usize {
+    var p: i64 = @intCast(idx);
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        if (p < 0) return null;
+        const o = &dec.objects[@intCast(p)];
+        if (o.type_key == 1) return @intCast(p);
+        p = o.parent_obj;
+    }
+    return null;
+}
+// ClippingShape(42) source: sourceId(92) is a component slot within the same
+// artboard. Resolve to an object index.
+fn clipSourceIdx(dec: *const core.Decoded, csIdx: usize) ?usize {
+    const srcVal = propByKey(dec.objects[csIdx].props, 92) orelse return null;
+    const srcId: u64 = switch (srcVal) { .uint => |u| u, else => return null };
+    const csAb = owningArtboard(dec, csIdx) orelse return null;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.slot == @as(i64, @intCast(srcId)) and owningArtboard(dec, i) == csAb) return i;
+    }
+    return null;
+}
+// Is `anc` an ancestor-or-self of `idx` in the parent chain?
+fn isAncestorOrSelf(dec: *const core.Decoded, idx: usize, anc: usize) bool {
+    var p: i64 = @intCast(idx);
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        if (p < 0) return false;
+        if (@as(usize, @intCast(p)) == anc) return true;
+        p = dec.objects[@intCast(p)].parent_obj;
+    }
+    return false;
+}
+// Build a shape's closed path into verbs+pts (LOCAL space). Reused by the
+// draw walk and clip-source building. Returns false if no path.
+fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
+    var pathIdx: ?usize = null;
+    for (dec.objects, 0..) |*c, ci| {
+        if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
+            pathIdx = ci;
+            break;
+        }
+    }
+    const pi = pathIdx orelse return false;
+    const pathObj = &dec.objects[pi];
+    var pvs = std.ArrayList(PV).empty;
+    defer pvs.deinit(alloc);
+    var closed = true;
+    if (pathObj.type_key == 16) {
+        closed = propB(pathObj.props, 32, false);
+        for (dec.objects) |*c| {
+            if (c.parent_obj == @as(i64, @intCast(pi)) and isVertexType(c.type_key)) {
+                pvs.append(alloc, fileVert(c)) catch unreachable;
+            }
+        }
+    } else {
+        if (!synthParametric(pathObj, &pvs, alloc)) return false;
+    }
+    buildPath(pvs.items, closed, verbs, pts, alloc);
+    return true;
+}
+// Transform all points by Mat2 [a,b,c,d,tx,ty].
+fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
+    for (pts.items) |*p| {
+        const x = m[0] * p.x + m[2] * p.y + m[4];
+        const y = m[1] * p.x + m[3] * p.y + m[5];
+        p.x = x;
+        p.y = y;
+    }
+}
+
 const CircleC = 0.552284749831;
 // Format a float as an unambiguous Zig float literal (append ".0" to
 // whole-number reprs; -0.0 -> "-0.0").
@@ -511,6 +583,9 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     // so the first-authored shape paints last (top). Paints within a shape
     // stay in forward stream order (a Shape's paint list is in author order).
     var gradCount: usize = 0;
+    var clipCount: usize = 0;
+    var clipStack = std.ArrayList(usize).empty;
+    defer clipStack.deinit(allocator);
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -526,6 +601,60 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             p = dec.objects[@intCast(p)].parent_obj;
         }
         if (!inAb) continue;
+
+        // ClippingShape(42) clip stack: a CS clips every drawable that is a
+        // descendant-or-self of its parent. Compute this shape's wanted CS set
+        // (stream order == sorted by object index), diff against the held
+        // stack, and emit clip.pop/clip.push transitions. Each pushed clip's
+        // source path (sourceId shape) is built in WORLD space and baked.
+        var wantCs = std.ArrayList(usize).empty;
+        defer wantCs.deinit(allocator);
+        for (dec.objects, 0..) |*cc, ci| {
+            if (cc.type_key != 42) continue;
+            if (cc.parent_obj < 0) continue;
+            if (clipSourceIdx(&dec, ci) == null) continue;
+            if (isAncestorOrSelf(&dec, i, @intCast(cc.parent_obj))) {
+                wantCs.append(allocator, ci) catch unreachable;
+            }
+        }
+        var csCommon: usize = 0;
+        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
+        var popI = clipStack.items.len;
+        while (popI > csCommon) {
+            popI -= 1;
+            const popArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+            popArgs[0] = mkArg.f(allocator, "f", frame);
+            invs.append(allocator, mkInv.f(allocator, home, "clip.pop", popArgs)) catch unreachable;
+        }
+        clipStack.items.len = csCommon;
+        for (wantCs.items[csCommon..]) |wci| {
+            const srcIdx = clipSourceIdx(&dec, wci).?;
+            var cVerbs = std.ArrayList(u8).empty;
+            defer cVerbs.deinit(allocator);
+            var cPts = std.ArrayList(V2).empty;
+            defer cPts.deinit(allocator);
+            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
+            xformPts(&cPts, worldMat(&dec, srcIdx));
+            var ccode = std.ArrayList(u8).empty;
+            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+            for (cVerbs.items) |v| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+            ccode.appendSlice(allocator, " };\n") catch unreachable;
+            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+            for (cPts.items) |pt| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+            ccode.appendSlice(allocator, " };\n") catch unreachable;
+            const cItem = allocator.create(ast.Item) catch unreachable;
+            cItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ccode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+            appended.append(allocator, cItem.*) catch unreachable;
+            const vref = std.fmt.allocPrint(allocator, "&__clip_{d}_verbs", .{clipCount}) catch unreachable;
+            const pref = std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{clipCount}) catch unreachable;
+            clipCount += 1;
+            const clipArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
+            clipArgs[0] = mkArg.f(allocator, "f", frame);
+            clipArgs[1] = mkArg.f(allocator, "verbs", vref);
+            clipArgs[2] = mkArg.f(allocator, "pts", pref);
+            invs.append(allocator, mkInv.f(allocator, home, "clip.push", clipArgs)) catch unreachable;
+            clipStack.append(allocator, wci) catch unreachable;
+        }
 
         // find path child: Ellipse 4 / Rectangle 7 / Triangle 8 / PointsPath 16
         // / Polygon 51 / Star 52 — all ParametricPath/PointsPath concrete types
