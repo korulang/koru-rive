@@ -318,6 +318,14 @@ fn ff(alloc: std.mem.Allocator, v: anytype) []const u8 {
     return std.fmt.allocPrint(alloc, "{s}.0", .{s}) catch unreachable;
 }
 
+// Look up the baked keyframe eval for (slot, prop) and format it as an
+// `__eval_<n>(clock)` call, or null when that property isn't keyframed.
+fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, slot: i64, prop: u16, clock: []const u8) ?[]const u8 {
+    const key: u64 = (@as(u64, @intCast(slot)) << 16) | @as(u64, prop);
+    if (evals.get(key)) |e| return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
+    return null;
+}
+
 const V2 = struct { x: f32, y: f32 };
 const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0 };
 
@@ -626,21 +634,21 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     }
     const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
 
-    // ---- keyframe-as-data: extract tracks, bake data + eval fn -----------
+    // ---- keyframe-as-data: bake every track of the selected artboard ------
     const tracks = core.extractTracks(allocator, &dec);
-    // find the ball's Node.y track (artboard 18, slot 2, key 14)
-    var yTrack: ?*const core.KfTrack = null;
-    for (tracks) |*tr| {
-        if (tr.ab == 18 and tr.obj_slot == 2 and tr.prop_key == 14) { yTrack = tr; break; }
-    }
     var appended = std.ArrayList(ast.Item).empty;
-    var yExpr: []const u8 = "0.0";
-    if (yTrack) |tr| {
-        // Bake the track as DATA + a thin eval wrapper, emitted into THIS
-        // module (appended inline_code, .module = flow.module) — the
-        // mark-multiples prior art. The renderer calls __eval_y(clock).
+    var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer trackEvals.deinit();
+    var trackCount: usize = 0;
+    for (tracks) |*tr| {
+        if (tr.ab != @as(i64, @intCast(ab))) continue; // only this artboard's animations
+        // Bake the track as DATA + a thin eval wrapper (__eval_<n>), emitted
+        // into THIS module — the mark-multiples prior art.
         var code = std.ArrayList(u8).empty;
-        code.appendSlice(allocator, "const __core = @import(\"rive/rive_core.zig\");\nvar __kf_y_keys = [_]__core.KfKey{ ") catch unreachable;
+        if (trackCount == 0) code.appendSlice(allocator, "const __core = @import(\"rive/rive_core.zig\");\n") catch unreachable;
+        code.appendSlice(allocator, "var __kf_") catch unreachable;
+        code.appendSlice(allocator, std.fmt.allocPrint(allocator, "{d}", .{trackCount}) catch unreachable) catch unreachable;
+        code.appendSlice(allocator, "_keys = [_]__core.KfKey{ ") catch unreachable;
         for (tr.keys) |k| {
             const piece = if (k.ease) |e|
                 std.fmt.allocPrint(allocator, ".{{ .frame = {s}, .value = {s}, .interp = {d}, .ease = .{{ .x1 = {s}, .y1 = {s}, .x2 = {s}, .y2 = {s} }} }}, ", .{ ff(allocator, k.frame), ff(allocator, k.value), k.interp, ff(allocator, e.x1), ff(allocator, e.y1), ff(allocator, e.x2), ff(allocator, e.y2) })
@@ -648,12 +656,16 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 std.fmt.allocPrint(allocator, ".{{ .frame = {s}, .value = {s}, .interp = {d}, .ease = null }}, ", .{ ff(allocator, k.frame), ff(allocator, k.value), k.interp });
             code.appendSlice(allocator, piece catch unreachable) catch unreachable;
         }
-        const tail = std.fmt.allocPrint(allocator, "}};\nconst __kf_y = __core.KfTrack{{ .ab = 18, .obj_slot = 2, .prop_key = 14, .keys = &__kf_y_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\nfn __eval_y(clock: f64) f64 {{ return __core.evalKf(&__kf_y, clock); }}\n", .{ ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration) });
+        const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
+        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\nfn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), trackCount, tname });
         code.appendSlice(allocator, tail catch unreachable) catch unreachable;
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
-        yExpr = std.fmt.allocPrint(allocator, "__eval_y({s})", .{clock}) catch unreachable;
+        const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{trackCount}) catch unreachable;
+        const key: u64 = (tr.obj_slot << 16) | @as(u64, tr.prop_key);
+        trackEvals.put(key, evalName) catch unreachable;
+        trackCount += 1;
     }
 
     // ---- state-machine inputs: emit the typed setter surface ---------------
@@ -1019,8 +1031,8 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
             args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
             args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-            args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
-            args[6] = mkArg.f(allocator, "g", if (yTrack != null and o.slot == 2) yExpr else ff(allocator, wm[5]));
+            args[5] = mkArg.f(allocator, "e", if (o.slot >= 0) kfExpr(&trackEvals, allocator, o.slot, 13, clock) orelse ff(allocator, wm[4]) else ff(allocator, wm[4]));
+            args[6] = mkArg.f(allocator, "g", if (o.slot >= 0) kfExpr(&trackEvals, allocator, o.slot, 14, clock) orelse ff(allocator, wm[5]) else ff(allocator, wm[5]));
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
         // emit path verbs
@@ -1249,6 +1261,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
 
 ~pub tor free { s: *Scene<!instance> }
 ~proc free|zig { std.heap.page_allocator.destroy(s); }
+
 
 
 
