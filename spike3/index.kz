@@ -591,16 +591,19 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     const home = ast.homeModule(program, item) orelse flow.module;
 
     var path: []const u8 = "";
-    var frame: []const u8 = "0";
-    var clock: []const u8 = "0.0";
+    var scene: []const u8 = "s";
     var artboard: []const u8 = "0";
     for (invocation.args) |arg| {
         if (std.mem.eql(u8, arg.name, "path")) path = std.mem.trim(u8, arg.value, " \t\"");
-        if (std.mem.eql(u8, arg.name, "f")) frame = arg.value;
-        if (std.mem.eql(u8, arg.name, "clock")) clock = arg.value;
+        if (std.mem.eql(u8, arg.name, "s")) scene = std.mem.trim(u8, arg.value, " \t\"");
         if (std.mem.eql(u8, arg.name, "artboard")) artboard = std.mem.trim(u8, arg.value, " \t\"");
     }
     if (path.len == 0) @panic("spike3 load-scene: missing path arg");
+    // Per-instance fields live on the Scene struct: the frame handle (`f`) and
+    // the animation clock (`clock`), read by the renderer as `<scene>.f` /
+    // `<scene>.clock`.
+    const frame = std.fmt.allocPrint(allocator, "{s}.f", .{scene}) catch unreachable;
+    const clock = std.fmt.allocPrint(allocator, "{s}.clock", .{scene}) catch unreachable;
 
     const bytes = std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024) catch |e| {
         std.debug.print("spike3 load-scene: cannot read {s}: {}\n", .{ path, e });
@@ -635,7 +638,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
-        yExpr = "__eval_y(clock)";
+        yExpr = std.fmt.allocPrint(allocator, "__eval_y({s})", .{clock}) catch unreachable;
     }
 
     // Resolve the target artboard: numeric = ordinal index (0-based, in
@@ -1100,7 +1103,21 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     return .{ .replacement = ast.Item{ .flow = out }, .appended = appended.toOwnedSlice(allocator) catch &.{} };
 }
 
-// The generated-leaf surface. `clock` is the injected per-instance clock (in
-// the animation's tick space, 30/sec).
-~pub tor render-scene { f: i64, clock: f64 }
-~render-scene = load-scene(f, clock, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv", artboard: "Nested Artboard 2")
+// The generated-leaf surface: a nominal Scene type carrying a phantom
+// `instance` obligation. `create` mints it (per-instance clock+frame), `render`
+// borrows it and draws straight-line render verbs keyed on s.clock/s.f, `free`
+// consumes the obligation and destroys the instance.
+pub const Scene = struct { clock: f64, f: i64 };
+
+~pub tor create { } -> *Scene<instance!>
+~proc create|zig {
+    const s = std.heap.page_allocator.create($mod.Scene) catch unreachable;
+    s.* = .{ .clock = 0.0, .f = 0 };
+    return s;
+}
+
+~pub tor render { s: *Scene<instance> }
+~render = load-scene(s, path: "rive-cpp/tests/unit_tests/assets/ball_test.riv", artboard: "Nested Artboard 2")
+
+~pub tor free { s: *Scene<!instance> }
+~proc free|zig { std.heap.page_allocator.destroy(s); }
