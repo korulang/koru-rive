@@ -137,7 +137,8 @@ const MTL_SHADER =
     \\        float r = length(gp->grad.zw - gp->grad.xy);
     \\        t = r > 1e-9 ? length(l - gp->grad.xy) / r : 0.0;
     \\    } else {
-    \\        t = 0.0;
+    \\        t = atan2(l.y, l.x) / 6.28318530718;
+    \\        t -= floor(t);
     \\    }
     \\    t = clamp(t, 0.0, 1.0);
     \\    int n = int(gp->inv1.w + 0.5);
@@ -612,10 +613,21 @@ fn readbackAndWrite() void {
     writeBmp(OUT_BMP, buf, @intCast(FB_W), @intCast(FB_H));
 }
 
-const GradDraw = struct { kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64 };
+const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0 };
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
-    const inv = metalMatInverse(currentCtm()) orelse .{ 1, 0, 0, 1, 0, 0 };
+    var inv: [6]f64 = undefined;
+    if (gd.kind == 2) {
+        const c = @cos(gd.rot);
+        const s = @sin(gd.rot);
+        const tmat = [6]f64{ 1, 0, 0, 1, gd.tx, gd.ty };
+        const rmat = [6]f64{ c, s, -s, c, 0, 0 };
+        const smat = [6]f64{ gd.scx, 0, 0, gd.scy, 0, 0 };
+        const trs = metalMatMul(tmat, metalMatMul(rmat, smat));
+        inv = metalMatInverse(trs) orelse .{ 1, 0, 0, 1, 0, 0 };
+    } else {
+        inv = metalMatInverse(currentCtm()) orelse .{ 1, 0, 0, 1, 0, 0 };
+    }
     const k: f32 = if (gd.kind == 1) 1.0 else if (gd.kind == 2) 2.0 else 0.0;
     return .{
         @floatCast(inv[0]), @floatCast(inv[1]), @floatCast(inv[2]), @floatCast(inv[3]),
@@ -999,6 +1011,30 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
 
 ~pub tor draw.strokeGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
 ~proc draw.strokeGradient|zig { _ = f; _ = join; _ = cap; drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness); }
+
+~pub tor draw.fillAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64 }
+~proc draw.fillAngularGradient|zig {
+    _ = f;
+    if (scx == 0 or scy == 0) {
+        flattenCurrentPath();
+        path_painted = true;
+        resetPath();
+        return;
+    }
+    drawGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops });
+}
+
+~pub tor draw.strokeAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
+~proc draw.strokeAngularGradient|zig {
+    _ = f; _ = join; _ = cap;
+    if (scx == 0 or scy == 0) {
+        flattenCurrentPath();
+        path_painted = true;
+        resetPath();
+        return;
+    }
+    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops }, thickness);
+}
 
 // ---- draw.image: data-URI decode -> CGImage -> RGBA8 texture, cached ------
 const DecodedImg = struct { tex: MTLId, w: u32, h: u32 };
