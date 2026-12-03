@@ -45,15 +45,31 @@ fn cfStr(comptime s: [:0]const u8) MTLId {
     return CFStringCreateWithCString(null, s.ptr, 0x08000100);
 }
 
-const FB_W: u64 = 500;
-const FB_H: u64 = 500;
+var FB_W: u64 = 500;
+var FB_H: u64 = 500;
 const OUT_BMP = "/tmp/spike3-metal.bmp";
+const MSAA_SAMPLES: u64 = 4;
+const PIX_FMT_BGRA: u64 = 80;
+const PIX_FMT_STENCIL: u64 = 261;
 
 var mtl_dev: MTLId = null;
 var mtl_queue: MTLId = null;
 var mtl_pipe: MTLId = null;
+var mtl_pipe_nocolor: MTLId = null;
+var mtl_ds_write: MTLId = null;
+var mtl_ds_test: MTLId = null;
+var mtl_ds_always: MTLId = null;
+var mtl_fnV: MTLId = null;
+var mtl_fnF: MTLId = null;
 var mtl_ready = false;
 var fb_tex: MTLId = null;
+var msaa_tex: MTLId = null;
+var stencil_tex: MTLId = null;
+
+fn envU64(comptime name: [:0]const u8, default: u64) u64 {
+    const v = std.posix.getenv(name) orelse return default;
+    return std.fmt.parseInt(u64, v, 10) catch default;
+}
 
 const MTL_SHADER =
     \\#include <metal_stdlib>
@@ -67,26 +83,13 @@ const MTL_SHADER =
     \\fragment float4 mtlFrag(VOut in [[stage_in]]) { return in.col; }
 ;
 
-fn mtlEnsure() bool {
-    if (mtl_ready) return true;
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    mtl_dev = MTLCreateSystemDefaultDevice();
-    if (mtl_dev == null) return false;
-    mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
-    if (mtl_queue == null) return false;
-    var err: MTLId = null;
-    const lib = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), cfStr(MTL_SHADER), null, &err);
-    if (lib == null) return false;
-    const fnV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlVert"));
-    const fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
-    if (fnV == null or fnF == null) return false;
+fn makePipe(writeMask: u64) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
-    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV);
-    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnV);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), mtl_fnF);
     const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
-    mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), @as(u64, 80));
+    mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
     mtlSend1(void, bool, att0, mtlSel("setBlendingEnabled:"), true);
     mtlSend1(void, u64, att0, mtlSel("setRgbBlendOperation:"), @as(u64, 0));
     mtlSend1(void, u64, att0, mtlSel("setAlphaBlendOperation:"), @as(u64, 0));
@@ -94,6 +97,7 @@ fn mtlEnsure() bool {
     mtlSend1(void, u64, att0, mtlSel("setDestinationRGBBlendFactor:"), @as(u64, 5));
     mtlSend1(void, u64, att0, mtlSel("setSourceAlphaBlendFactor:"), @as(u64, 1));
     mtlSend1(void, u64, att0, mtlSel("setDestinationAlphaBlendFactor:"), @as(u64, 5));
+    mtlSend1(void, u64, att0, mtlSel("setWriteMask:"), writeMask);
     const vdesc = mtlSend(MTLId, mtlCls("MTLVertexDescriptor"), mtlSel("new"));
     const vattrs = mtlSend(MTLId, vdesc, mtlSel("attributes"));
     const a0 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
@@ -110,9 +114,59 @@ fn mtlEnsure() bool {
     mtlSend1(void, u64, l0, mtlSel("setStepFunction:"), @as(u64, 1));
     mtlSend1(void, u64, l0, mtlSel("setStepRate:"), @as(u64, 1));
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexDescriptor:"), vdesc);
-    mtl_pipe = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
-    mtl_ready = mtl_pipe != null;
-    return mtl_ready;
+    mtlSend1(void, u64, pdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
+    var err: MTLId = null;
+    return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
+}
+
+fn stencilDesc(compare: u64, passOp: u64, readMask: u64, writeMask: u64) MTLId {
+    const sd = mtlSend(MTLId, mtlCls("MTLStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, u64, sd, mtlSel("setStencilCompareFunction:"), compare);
+    mtlSend1(void, u64, sd, mtlSel("setStencilFailureOperation:"), @as(u64, 0));
+    mtlSend1(void, u64, sd, mtlSel("setDepthFailureOperation:"), @as(u64, 0));
+    mtlSend1(void, u64, sd, mtlSel("setDepthStencilPassOperation:"), passOp);
+    mtlSend1(void, u64, sd, mtlSel("setReadMask:"), readMask);
+    mtlSend1(void, u64, sd, mtlSel("setWriteMask:"), writeMask);
+    return sd;
+}
+
+fn makeDS(frontPass: u64, backPass: u64, compare: u64, readMask: u64, writeMask: u64) MTLId {
+    const dd = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
+    mtlSend1(void, u64, dd, mtlSel("setDepthCompareFunction:"), @as(u64, 7));
+    mtlSend1(void, bool, dd, mtlSel("setDepthWriteEnabled:"), false);
+    mtlSend1(void, MTLId, dd, mtlSel("setFrontFaceStencil:"), stencilDesc(compare, frontPass, readMask, writeMask));
+    mtlSend1(void, MTLId, dd, mtlSel("setBackFaceStencil:"), stencilDesc(compare, backPass, readMask, writeMask));
+    return mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dd);
+}
+
+fn mtlEnsure() bool {
+    if (mtl_ready) return true;
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    mtl_dev = MTLCreateSystemDefaultDevice();
+    if (mtl_dev == null) return false;
+    mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
+    if (mtl_queue == null) return false;
+    var err: MTLId = null;
+    const lib = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), cfStr(MTL_SHADER), null, &err);
+    if (lib == null) return false;
+    mtl_fnV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlVert"));
+    mtl_fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
+    if (mtl_fnV == null or mtl_fnF == null) return false;
+    mtl_pipe = makePipe(0xf);
+    mtl_pipe_nocolor = makePipe(0);
+    if (mtl_pipe == null or mtl_pipe_nocolor == null) return false;
+    // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
+    // fill quad then keeps only samples whose accumulated winding != 0, which
+    // is exactly SVG's default fill-rule — glyph counters stay holes.
+    mtl_ds_write = makeDS(6, 7, 7, 0xFF, 0xFF);
+    // Stencil test: pass where winding != reference (0); never write.
+    mtl_ds_test = makeDS(0, 0, 5, 0xFF, 0);
+    // Neutral state for strokes: always pass, never write.
+    mtl_ds_always = makeDS(0, 0, 7, 0xFF, 0);
+    if (mtl_ds_write == null or mtl_ds_test == null or mtl_ds_always == null) return false;
+    mtl_ready = true;
+    return true;
 }
 
 const Region = extern struct {
@@ -121,19 +175,25 @@ const Region = extern struct {
 };
 const ClearColor = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
 
-fn renderPass(tex: MTLId, load_action: u64) MTLId {
+fn renderPass(load_action: u64) MTLId {
     const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
-    mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), tex);
+    mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), msaa_tex);
+    mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), fb_tex);
     mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), load_action);
-    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 1));
+    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 3));
+    const satt = mtlSend(MTLId, rpd, mtlSel("stencilAttachment"));
+    mtlSend1(void, MTLId, satt, mtlSel("setTexture:"), stencil_tex);
+    mtlSend1(void, u64, satt, mtlSel("setLoadAction:"), @as(u64, 2));
+    mtlSend1(void, u64, satt, mtlSel("setStoreAction:"), @as(u64, 0));
+    mtlSend1(void, u64, satt, mtlSel("setClearStencil:"), @as(u64, 0));
     return rpd;
 }
 
 fn clearFrame() void {
-    const rpd = renderPass(fb_tex, 2);
+    const rpd = renderPass(2);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend(void, enc, mtlSel("endEncoding"));
@@ -144,12 +204,28 @@ fn clearFrame() void {
 fn ensureFrame() void {
     if (!mtlEnsure()) @panic("spike3 metal: no Metal device/pipeline");
     if (fb_tex != null) return;
+    FB_W = envU64("SPIKE3_FB_W", FB_W);
+    FB_H = envU64("SPIKE3_FB_H", FB_H);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), @as(u64, 80), FB_W, FB_H, false);
-    mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 5));
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
+    mtlSend1(void, u64, tdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, tdesc, mtlSel("setStorageMode:"), @as(u64, 0));
-    fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    mtlSend1(void, u64, tdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
+    msaa_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    if (msaa_tex == null) @panic("spike3 metal: MSAA texture allocation failed");
+    const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_STENCIL, FB_W, FB_H, false);
+    mtlSend1(void, u64, sdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
+    mtlSend1(void, u64, sdesc, mtlSel("setStorageMode:"), @as(u64, 0));
+    mtlSend1(void, u64, sdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
+    stencil_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), sdesc);
+    if (stencil_tex == null) @panic("spike3 metal: stencil texture allocation failed");
+    const rdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
+    mtlSend1(void, u64, rdesc, mtlSel("setUsage:"), @as(u64, 5));
+    mtlSend1(void, u64, rdesc, mtlSel("setStorageMode:"), @as(u64, 0));
+    fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
     clearFrame();
 }
@@ -372,7 +448,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const nv = tris.items.len;
-    const vbuf = std.heap.page_allocator.alloc(MVtx, nv) catch @panic("spike3 metal: OOM vertices");
+    const vbuf = std.heap.page_allocator.alloc(MVtx, nv + 3) catch @panic("spike3 metal: OOM vertices");
     defer std.heap.page_allocator.free(vbuf);
     for (tris.items, 0..) |pi, vi| {
         const px = flat_pts.items[@as(usize, @intCast(pi)) * 2];
@@ -383,14 +459,27 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
             .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a),
         };
     }
-    const rpd = renderPass(fb_tex, 1);
+    // Fullscreen triangle appended after the path tris: the fill quad. Its
+    // stencil-gated coverage reproduces the nonzero winding of every contour
+    // (holes stay holes) and MSAA resolves its edges.
+    vbuf[nv] = .{ .x = -1, .y = -1, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
+    vbuf[nv + 1] = .{ .x = 3, .y = -1, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
+    vbuf[nv + 2] = .{ .x = -1, .y = 3, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
+    const rpd = renderPass(1);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
-    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
-    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
-    const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
+    const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx), @as(u64, 0));
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
+    // Pass A: accumulate winding into stencil, write no color.
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_nocolor);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_write);
+    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    // Pass B: paint the quad where accumulated winding != 0.
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_test);
+    mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
@@ -442,10 +531,11 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64) void {
             .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a),
         };
     }
-    const rpd = renderPass(fb_tex, 1);
+    const rpd = renderPass(1);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_always);
     mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
     const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
