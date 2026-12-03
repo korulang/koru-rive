@@ -170,7 +170,42 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
     return null;
 }
 // A drawable to emit: a Shape(3) plus its precomputed world matrix.
-const DrawCmd = struct { idx: usize, wm: Mat2 };
+const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false };
+// Image(100) -> embedded bytes + display size. The Image's assetId (prop 206)
+// is the INDEX into the FileAsset list (backboard_importer uses assetId() as
+// an array index), not FileAsset.assetId's content hash.
+fn fileAssetAt(dec: *const core.Decoded, index: usize) ?usize {
+    var cnt: usize = 0;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 103 or o.type_key == 104 or o.type_key == 105 or o.type_key == 141 or o.type_key == 406 or o.type_key == 649) {
+            if (cnt == index) return i;
+            cnt += 1;
+        }
+    }
+    return null;
+}
+fn resolveImageBytes(dec: *const core.Decoded, imgIdx: usize) ?struct { bytes: []const u8, w: f32, h: f32 } {
+    const aidVal = propByKey(dec.objects[imgIdx].props, 206) orelse return null;
+    const aid: u64 = switch (aidVal) { .uint => |u| u, else => return null };
+    const ai = fileAssetAt(dec, @intCast(aid)) orelse return null;
+    // FileAssetContents(106) is parentless and immediately follows its
+    // FileAsset in the stream (the decode leaves its parent unresolved because
+    // the FileAsset itself is parentless).
+    var data: ?[]const u8 = null;
+    var j = ai + 1;
+    while (j < dec.objects.len) : (j += 1) {
+        const c = &dec.objects[j];
+        if (c.type_key == 106) {
+            if (propByKey(c.props, 212)) |v| switch (v) { .bytes => |b| { data = b; break; }, else => {} };
+            break;
+        }
+        if (c.type_key == 103 or c.type_key == 104 or c.type_key == 105) break;
+    }
+    const bytes = data orelse return null;
+    const w = propF(dec.objects[imgIdx].props, 207, 0);
+    const h = propF(dec.objects[imgIdx].props, 208, 0);
+    return .{ .bytes = bytes, .w = w, .h = h };
+}
 // Recursively collect shapes in DRAW ORDER (bottom->top = reverse stream per
 // artboard, nested content inline at the NestedArtboard's position). Each
 // shape's world matrix is baseMat x its own, where baseMat accumulates the
@@ -189,6 +224,10 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if (isClipSrc) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)) }) catch unreachable;
+        } else if (o.type_key == 100) {
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            if (resolveImageBytes(dec, i) == null) continue;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_image = true }) catch unreachable;
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
                 // Child artboard frame-origin translate (Artboard::drawContent
@@ -786,6 +825,12 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const t = arg(inv.args, "thickness") orelse "1.0";
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"url(#g{d})\" opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, gradSeq, opc, t }) catch unreachable) catch unreachable;
                     gradSeq += 1;
+                } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "image")) {
+                    const raw = arg(inv.args, "bytes") orelse "";
+                    const href = if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') raw[1 .. raw.len - 1] else raw;
+                    const iw = arg(inv.args, "w") orelse "0.0";
+                    const ih = arg(inv.args, "h") orelse "0.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image href=\"{s}\" width=\"{s}\" height=\"{s}\"/>\n", .{ href, iw, ih }) catch unreachable) catch unreachable;
                 }
                 // clip.* verbs carry baked arrays and are handled by the clip
                 // rung; they are serialized as no-ops here.
@@ -1177,6 +1222,46 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     for (draws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
+
+        // Image(100) drawable: transform.push + draw.image + transform.pop.
+        if (dc.is_image) {
+            const ib = resolveImageBytes(&dec, i).?;
+            const wm = dc.wm;
+            {
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+                args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+                args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+            }
+            {
+                const b64len = std.base64.standard.Encoder.calcSize(ib.bytes.len);
+                const b64 = allocator.alloc(u8, b64len) catch unreachable;
+                _ = std.base64.standard.Encoder.encode(b64, ib.bytes);
+                const isPng = ib.bytes.len >= 4 and ib.bytes[0] == 0x89 and ib.bytes[1] == 0x50 and ib.bytes[2] == 0x4E and ib.bytes[3] == 0x47;
+                const dataUri = std.fmt.allocPrint(allocator, "data:image/{s};base64,{s}", .{ if (isPng) "png" else "jpeg", b64 }) catch unreachable;
+                // Emit as a QUOTED Zig string literal (the codegen emits arg
+                // values verbatim; numbers are valid expressions but strings
+                // need quotes).
+                const quoted = std.fmt.allocPrint(allocator, "\"{s}\"", .{dataUri}) catch unreachable;
+                const args = allocator.alloc(ast.Arg, 4) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "bytes", quoted);
+                args[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
+                args[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
+                invs.append(allocator, mkInv.f(allocator, home, "draw.image", args)) catch unreachable;
+            }
+            {
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
 
         // Drawable.drawableFlags(129) bit0 = DrawableFlag::Hidden — rive-cpp's
         // willDraw() culls these before the drawable list; skip the shape.
