@@ -47,6 +47,8 @@ fn cfStr(comptime s: [:0]const u8) MTLId {
 
 var FB_W: u64 = 500;
 var FB_H: u64 = 500;
+var frame_w_req: f64 = 0;
+var frame_h_req: f64 = 0;
 const OUT_BMP = "/tmp/spike3-metal.bmp";
 const MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
@@ -235,14 +237,34 @@ fn clearFrame() void {
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
 }
 
+fn roundClampDim(v: f64) u64 {
+    return @intFromFloat(@min(@max(@round(v), 1.0), 8192.0));
+}
+
+const FrameSize = struct { w: u64, h: u64 };
+
+fn desiredSize() FrameSize {
+    const ew = std.posix.getenv("SPIKE3_FB_W");
+    const eh = std.posix.getenv("SPIKE3_FB_H");
+    if (ew != null and eh != null) {
+        const w = envU64("SPIKE3_FB_W", 500);
+        const h = envU64("SPIKE3_FB_H", 500);
+        return .{ .w = @min(@max(w, @as(u64, 1)), @as(u64, 8192)), .h = @min(@max(h, @as(u64, 1)), @as(u64, 8192)) };
+    }
+    const w = frame_w_req;
+    const h = frame_h_req;
+    if (w > 0 and h > 0 and std.math.isFinite(w) and std.math.isFinite(h)) {
+        return .{ .w = roundClampDim(w), .h = roundClampDim(h) };
+    }
+    return .{ .w = 500, .h = 500 };
+}
+
 fn ensureFrame() void {
     if (!mtlEnsure()) @panic("spike3 metal: no Metal device/pipeline");
-    if (fb_tex != null) return;
-    // __scene_w/__scene_h are emitted into the generated program module
-    // (output_emitted.zig), not this backend module — unreachable here.
-    // SPIKE3_FB_W/H remains the only sizing channel in this file.
-    FB_W = envU64("SPIKE3_FB_W", FB_W);
-    FB_H = envU64("SPIKE3_FB_H", FB_H);
+    const sz = desiredSize();
+    if (fb_tex != null and sz.w == FB_W and sz.h == FB_H) return;
+    FB_W = sz.w;
+    FB_H = sz.h;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
@@ -781,3 +803,10 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
 
 ~pub tor clip.pop { f: i64 }
 ~proc clip.pop|zig { _ = f; }
+
+~pub tor frame.begin { f: i64, width: f64, height: f64 }
+~proc frame.begin|zig {
+    _ = f;
+    frame_w_req = width;
+    frame_h_req = height;
+}
