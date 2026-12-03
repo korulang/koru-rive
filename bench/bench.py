@@ -48,11 +48,23 @@ def compile_fixture(riv, ab):
                 verbs=int(m.group(3)) if m else -1)
 
 
-def ref_render(riv, ab):
+def svg_size():
+    svg = open(os.path.join(ROOT, "spike3.svg")).read()
+    m = re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', svg)
+    if m:
+        return int(float(m.group(1))), int(float(m.group(2)))
+    return 500, 500
+
+
+def ref_render(riv, ab, size):
     env = dict(os.environ, RIVE_FIXTURE=os.path.join(ROOT, riv))
-    r = run(["node", "render_browser.mjs", "rive_canvas", TICK,
-             "/tmp/bench_ref_t0.png", "500", ab], cwd=os.path.join(ROOT, "oracle"), env=env)
-    return r.returncode == 0
+    for attempt in range(3):
+        r = run(["node", "render_browser.mjs", "rive_canvas", TICK,
+                 "/tmp/bench_ref_t0.png", size, ab], cwd=os.path.join(ROOT, "oracle"), env=env)
+        if r.returncode == 0 and os.path.exists("/tmp/bench_ref_t0.png"):
+            return True
+        time.sleep(1)
+    return False
 
 
 def backdrop_of(png):
@@ -79,9 +91,10 @@ def main():
         name = os.path.basename(riv).replace(".riv", "")
         verdict, fails = ("SKIP", [])
         if c["ok"] and c["verbs"] > 0:
-            subprocess.run([RSVG, "-w", "500", "-h", "500", "-o", "/tmp/bench_ours_t0.png",
+            w, h = svg_size()
+            subprocess.run([RSVG, "-w", str(w), "-h", str(h), "-o", "/tmp/bench_ours_t0.png",
                             os.path.join(ROOT, "spike3.svg")], check=True)
-            if ref_render(riv, ab):
+            if ref_render(riv, ab, f"{w}x{h}"):
                 bg = backdrop_of("/tmp/bench_ref_t0.png")
                 verdict, fails = oracle("/tmp/bench_ref_t0.png", "/tmp/bench_ours_t0.png", bg)
             else:
