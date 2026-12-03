@@ -313,22 +313,35 @@ fn resolveImageBytes(dec: *const core.Decoded, imgIdx: usize) ?struct { bytes: [
 // emitter can map each track back to its animation — the substrate sm_anim
 // gating needs. Keyed by the same (trkAb, slot, key) triple KfTrack carries.
 const AnimOwnerKey = struct { ab: i64, slot: u64, key: u16 };
+const AnimLink = struct {
+    owners: std.AutoHashMap(AnimOwnerKey, i64), // track triple -> LinearAnimation objidx
+    ids: std.AutoHashMap(i64, i64), // LinearAnimation objidx -> per-artboard ordinal (AnimationState.animationId)
+};
 fn isKfClusterLocal(tk: u64, tn: ?[:0]const u8) bool {
     if (tk == 25 or tk == 26 or tk == 446 or tk == 447) return true;
     if (tn) |n| return std.mem.startsWith(u8, n, "KeyFrame");
     return false;
 }
-fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) std.AutoHashMap(AnimOwnerKey, i64) {
-    var map = std.AutoHashMap(AnimOwnerKey, i64).init(alloc);
+fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) AnimLink {
+    var owners = std.AutoHashMap(AnimOwnerKey, i64).init(alloc);
+    var ids = std.AutoHashMap(i64, i64).init(alloc);
+    var ordinals = std.AutoHashMap(i64, i64).init(alloc); // artboard objidx -> next animation ordinal
     const n = dec.objects.len;
-    var artboard = alloc.alloc(i64, n) catch return map;
-    var owner = alloc.alloc(i64, n) catch return map;
+    var artboard = alloc.alloc(i64, n) catch return .{ .owners = owners, .ids = ids };
+    var owner = alloc.alloc(i64, n) catch return .{ .owners = owners, .ids = ids };
     var curAb: i64 = -1;
     var curAnim: i64 = -1;
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key == 1) curAb = @intCast(i);
         artboard[i] = curAb;
-        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        if (o.type_key == 31) {
+            curAnim = @intCast(i);
+            owner[i] = -1;
+            const ord = ordinals.get(curAb) orelse 0;
+            ordinals.put(curAb, ord + 1) catch {};
+            ids.put(@intCast(i), ord) catch {};
+            continue;
+        }
         owner[i] = curAnim;
         if (!isKfClusterLocal(o.type_key, o.type_name)) curAnim = -1;
     }
@@ -349,9 +362,9 @@ fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) std.AutoH
             continue;
         }
         if (propByKey(o.props, 67) == null and propByKey(o.props, 70) == null and propByKey(o.props, 88) == null) continue;
-        map.put(.{ .ab = trkAb, .slot = curSlot, .key = curKey }, curOwner) catch {};
+        owners.put(.{ .ab = trkAb, .slot = curSlot, .key = curKey }, curOwner) catch {};
     }
-    return map;
+    return .{ .owners = owners, .ids = ids };
 }
 // Recursively collect shapes in DRAW ORDER (bottom->top = reverse stream per
 // artboard, nested content inline at the NestedArtboard's position). Each
@@ -583,9 +596,12 @@ fn slotToIdx(dec: *const core.Decoded, abIdx: i64, slot: u64) ?usize {
 }
 // Look up the baked keyframe eval for (object index, prop) and format it as an
 // `__eval_<n>(clock)` call, or null when that property isn't keyframed.
-fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, prop: u16, clock: []const u8) ?[]const u8 {
+fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, prop: u16, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
     const key: u64 = (@as(u64, idx) << 16) | @as(u64, prop);
-    if (evals.get(key)) |e| return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
+    if (evals.get(key)) |e| {
+        if (anim) |a| return std.fmt.allocPrint(alloc, "{s}({s}, {s})", .{ e, clock, a }) catch null;
+        return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
+    }
     return null;
 }
 
@@ -1133,10 +1149,17 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
 
+    // SM graph for the selected artboard — needed before the track loop so
+    // __eval_N fns can be emitted with the sm_anim gate arity up front.
+    const smIdx = core.smForArtboard(&dec, ab);
+    const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
+    const smAnimArg: ?[]const u8 = if (smIdx != null) std.fmt.allocPrint(allocator, "{s}.sm_anim", .{scene}) catch null else null;
+
     // ---- keyframe-as-data: bake every track of the selected artboard ------
     const tracks = core.extractTracks(allocator, &dec);
-    var animOwners = trackAnimOwners(allocator, &dec);
-    defer animOwners.deinit();
+    var animLink = trackAnimOwners(allocator, &dec);
+    defer animLink.owners.deinit();
+    defer animLink.ids.deinit();
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
@@ -1164,21 +1187,33 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 std.fmt.allocPrint(allocator, ".{{ .frame = {s}, .value = {s}, .interp = {d}, .ease = null }}, ", .{ ff(allocator, k.frame), ff(allocator, k.value), k.interp });
             code.appendSlice(allocator, piece catch unreachable) catch unreachable;
         }
+        // sm_anim gate: with an SM on the selected artboard every __eval_N is
+        // (clock, anim); a track owned by animation `gateId` returns its bind
+        // pose unless s.sm_anim matches. Other-artboard tracks stay ungated
+        // (their own SMs are unmodeled) but keep the 2-arg arity.
+        const animObj = animLink.owners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = tr.prop_key }) orelse -1;
+        const gateId = if (smIdx != null and tr.ab == @as(i64, @intCast(ab))) blk: {
+            if (animObj < 0) break :blk -1;
+            break :blk animLink.ids.get(animObj) orelse -1;
+        } else -1;
+        const bindLit = ff(allocator, core.evalKf(tr, 0.0));
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
-        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\nfn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), trackCount, tname });
-        code.appendSlice(allocator, tail catch unreachable) catch unreachable;
+        const evalFn = blk: {
+            if (smIdx == null) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
+            if (gateId >= 0) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: i64) f64 {{ if (anim != {d}) return {s}; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, gateId, bindLit, tname }) catch unreachable;
+            break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: i64) f64 {{ _ = anim; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
+        };
+        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), evalFn }) catch unreachable;
+        code.appendSlice(allocator, tail) catch unreachable;
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
         const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{trackCount}) catch unreachable;
         const key: u64 = (@as(u64, objIdx) << 16) | @as(u64, tr.prop_key);
         trackEvals.put(key, evalName) catch unreachable;
-        bindVals.put(evalName, ff(allocator, core.evalKf(tr, 0.0))) catch unreachable;
-        // Linkage probe: which LinearAnimation owns this track (anim->track
-        // substrate for sm_anim gating; -1 = keyframes outside any animation).
-        const animObj = animOwners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = tr.prop_key }) orelse -1;
+        bindVals.put(evalName, bindLit) catch unreachable;
         if (std.posix.getenv("SPIKE3_TRACE") != null) {
-            std.debug.print("  kf track obj={d} prop={d} eval={s} animObj={d}\n", .{ objIdx, tr.prop_key, evalName, animObj });
+            std.debug.print("  kf track obj={d} prop={d} eval={s} animObj={d} gateId={d}\n", .{ objIdx, tr.prop_key, evalName, animObj, gateId });
         }
         trackCount += 1;
     }
@@ -1188,8 +1223,6 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     // bool/number input emits a `set.<name>` tor, each trigger emits
     // `fire.<name>`. The struct fields carry defaults so create's
     // `.{ .clock = 0, .f = 0 }` literal still compiles.
-    const smIdx = core.smForArtboard(&dec, ab);
-    const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
     const sanitize = struct {
         fn f(alloc: std.mem.Allocator, name: []const u8) []const u8 {
             var out = std.ArrayList(u8).empty;
@@ -1772,11 +1805,11 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
-            const kx = kfExpr(&trackEvals, allocator, i, 13, clock);
-            const ky = kfExpr(&trackEvals, allocator, i, 14, clock);
-            const kr = kfExpr(&trackEvals, allocator, i, 15, clock);
-            const ksx = kfExpr(&trackEvals, allocator, i, 16, clock);
-            const ksy = kfExpr(&trackEvals, allocator, i, 17, clock);
+            const kx = kfExpr(&trackEvals, allocator, i, 13, clock, smAnimArg);
+            const ky = kfExpr(&trackEvals, allocator, i, 14, clock, smAnimArg);
+            const kr = kfExpr(&trackEvals, allocator, i, 15, clock, smAnimArg);
+            const ksx = kfExpr(&trackEvals, allocator, i, 16, clock, smAnimArg);
+            const ksy = kfExpr(&trackEvals, allocator, i, 17, clock, smAnimArg);
             const linKeys = kr != null or ksx != null or ksy != null;
             const locInv = if (linKeys) matInverse(localMat(o)) else null;
             if (linKeys and locInv != null) {
