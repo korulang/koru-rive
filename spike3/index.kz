@@ -116,11 +116,48 @@ fn chainOpacityExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.All
     }
     return out.toOwnedSlice(alloc) catch null;
 }
+// Full opacity product over a parent chain (exprs for keyframed objects,
+// literals for static prop-18 != 1.0) — unlike chainOpacityExpr this ALWAYS
+// materializes statics, for chains worldOpacity cannot see (NestedArtboard
+// instance side). Null when the whole chain is opacity-1.
+fn opacityProduct(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, dec: *const core.Decoded, idx: usize, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
+    var factors = std.ArrayList([]const u8).empty;
+    var p: i64 = @intCast(idx);
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const o = &dec.objects[@intCast(p)];
+        if (o.type_key == 1) break;
+        if (kfExpr(evals, alloc, @intCast(p), 18, clock, anim)) |e| {
+            factors.append(alloc, e) catch {};
+        } else {
+            const v = propF(o.props, 18, 1.0);
+            if (v != 1.0) factors.append(alloc, ff(alloc, v)) catch {};
+        }
+        p = o.parent_obj;
+    }
+    if (factors.items.len == 0) return null;
+    var out = std.ArrayList(u8).empty;
+    for (factors.items, 0..) |f, fi| {
+        if (fi > 0) out.appendSlice(alloc, " * ") catch {};
+        out.appendSlice(alloc, f) catch {};
+    }
+    return out.toOwnedSlice(alloc) catch null;
+}
 // Gradient opacity arg: base (static gradient opacity) times the runtime
 // ancestor-opacity product when any chain object is keyframed.
-fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, base: f32, clock: []const u8, anim: ?[]const u8) []const u8 {
-    if (chainOpacityExpr(evals, alloc, dec, idx, clock, anim)) |c| {
-        return std.fmt.allocPrint(alloc, "{s} * ({s})", .{ ff(alloc, @as(f64, base)), c }) catch ff(alloc, @as(f64, base) * @as(f64, worldOpacity(dec, idx)));
+fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
+    const chain = chainOpacityExpr(evals, alloc, dec, idx, clock, anim);
+    if (chain != null or pre != null) {
+        var parts = std.ArrayList([]const u8).empty;
+        parts.append(alloc, ff(alloc, @as(f64, base))) catch {};
+        if (pre) |p| parts.append(alloc, p) catch {};
+        if (chain) |c| parts.append(alloc, c) catch {} else parts.append(alloc, ff(alloc, @as(f64, worldOpacity(dec, idx)))) catch {};
+        var out = std.ArrayList(u8).empty;
+        for (parts.items, 0..) |f, fi| {
+            if (fi > 0) out.appendSlice(alloc, " * ") catch {};
+            out.appendSlice(alloc, f) catch {};
+        }
+        return out.toOwnedSlice(alloc) catch ff(alloc, @as(f64, base) * @as(f64, worldOpacity(dec, idx)));
     }
     return ff(alloc, @as(f64, base) * @as(f64, worldOpacity(dec, idx)));
 }
@@ -404,7 +441,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
         acc = segEnd;
     }
 }
-const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false, is_text: bool = false };
+const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null };
 // Image(100) -> embedded bytes + display size. The Image's assetId (prop 206)
 // is the INDEX into the FileAsset list (backboard_importer uses assetId() as
 // an array index), not FileAsset.assetId's content hash.
@@ -510,7 +547,7 @@ fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) AnimLink 
 // artboard, nested content inline at the NestedArtboard's position). Each
 // shape's world matrix is baseMat x its own, where baseMat accumulates the
 // nested-artboard transforms.
-fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize) void {
+fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -523,14 +560,14 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
             if (isClipSrc) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)) }) catch unreachable;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .opq = opPrefix }) catch unreachable;
         } else if (o.type_key == 100) {
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             if (resolveImageBytes(dec, i) == null) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_image = true }) catch unreachable;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_image = true, .opq = opPrefix }) catch unreachable;
         } else if (o.type_key == 134) {
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_text = true }) catch unreachable;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_text = true, .opq = opPrefix }) catch unreachable;
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
                 // Child artboard frame-origin translate (Artboard::drawContent
@@ -540,7 +577,16 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                 const ox = propF(dec.objects[child].props, 11, 0);
                 const oy = propF(dec.objects[child].props, 12, 0);
                 const origin = [_]f32{ 1, 0, 0, 1, cw * ox, ch * oy };
-                collectArtboard(dec, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs);
+                // Instance-side opacity: the NestedArtboard node's own prop-18
+                // (keyframed or static) plus its ancestors in THIS artboard —
+                // resolved per-instance here, so duplicate instantiations of
+                // the same child artboard each get their own expr.
+                const instOp = opacityProduct(evals, alloc, dec, i, clock, anim);
+                const childPrefix = if (opPrefix) |pre| blk: {
+                    if (instOp) |io| break :blk std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ pre, io }) catch pre;
+                    break :blk pre;
+                } else instOp;
+                collectArtboard(dec, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs, evals, clock, anim, childPrefix);
             }
         }
     }
@@ -1694,7 +1740,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
-    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items);
+    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null);
     for (draws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
@@ -2167,7 +2213,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     if (isFill) {
                         const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
@@ -2181,7 +2227,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                         const cap = propU(paint.props, 48, 0);
                         const args = allocator.alloc(ast.Arg, 11) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
@@ -2197,7 +2243,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
                     args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
                     args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
@@ -2211,7 +2257,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     const args = allocator.alloc(ast.Arg, 11) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
                     args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
                     args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
@@ -2240,8 +2286,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     const aArg: []const u8 = blk: {
                         const colA = aX orelse ff(allocator, @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0);
                         const pop = popX orelse "1.0";
-                        const wop = chainOp orelse ff(allocator, worldOpacity(&dec, i));
-                        if (aX != null or popX != null or chainOp != null) break :blk std.fmt.allocPrint(allocator, "({s}) * ({s}) * ({s})", .{ colA, pop, wop }) catch unreachable;
+                        const intra = chainOp orelse ff(allocator, worldOpacity(&dec, i));
+                        const wop = if (dc.opq) |pre| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, intra }) catch intra else intra;
+                        if (aX != null or popX != null or chainOp != null or dc.opq != null) break :blk std.fmt.allocPrint(allocator, "({s}) * ({s}) * ({s})", .{ colA, pop, wop }) catch unreachable;
                         break :blk ff(allocator, @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i));
                     };
                     const rA: []const u8 = rX orelse ff(allocator, r);
