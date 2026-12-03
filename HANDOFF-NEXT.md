@@ -103,13 +103,39 @@ bench-gate.kz               generic entry: create |> render |> free (env-selecte
 spike3-gate.kz              click_event-specific entry (set.toGreen |> advance)
 bench/bench.py              8-fixture correctness + speed board
 bench/visual.py             3-panel ours|reference|diff gallery
+oracle/setup-fixtures.sh    clone rive-cpp fixtures (NOT tracked — run this first)
+oracle/setup.sh             restore pixel-oracle node deps (rive_canvas, playwright)
 oracle/chase.sh             pixel-oracle loop for click_event/art-2
 oracle/render_browser.mjs   reference render via real @rive-app/canvas in Chrome
 oracle/pixel_oracle.py      structural comparison (needs bundled python w/ numpy+PIL)
 bench/renders/              the 3 verified PNGs + index.html (open in a browser)
 ```
 
-## 7. Build / verify (exact commands)
+## 7. Getting set up, then build / verify
+
+### First: the fixtures are NOT in this repo
+
+`rive-cpp/` (a separate upstream repo, `rive-app/rive-cpp`) holds the `.riv`
+fixtures the bench compiles and is **not tracked**. A fresh clone therefore
+compiles nothing. Fetch it once:
+
+```bash
+cd /Users/larsde/src/koru-rive
+./oracle/setup-fixtures.sh          # clones rive-cpp, pinned to d078677
+```
+
+Only `rive-cpp/tests/unit_tests/assets/*.riv` (433 files) is actually needed.
+`fixtures/gradients/gradients.riv` and the `fixtures/emptybind/*` sets *are*
+tracked.
+
+The bench's *reference* side also needs node deps (rive_canvas + playwright),
+installed once per machine into `/tmp/rive_oracle`:
+
+```bash
+./oracle/setup.sh
+```
+
+### Then: build / verify
 
 ```bash
 cd /Users/larsde/src/koru-rive
@@ -144,8 +170,15 @@ override the baked fixture at compile time.
 - **Eval budget:** handler bodies need `@setEvalBranchQuota(100_000_000)` as the
   first statement (hit ~1000 inline calls).
 - **koru stack overflow** was fixed (iterative `walkNode`, 512 MB worker thread)
-  — committed in `~/src/koru` (`f09c78d73`); `repro-segv/` is the regression
-  test.
+  — committed in `~/src/koru` (`f09c78d73`). The local `repro-segv/` dir is
+  443 MB of untracked scratch from that fix; it is **not** committed and not
+  needed — don't treat it as a test.
+- **Untracked leftovers:** several `*.k` probes and a generated `spike3.svg` /
+  `spike3.png` sit in the working tree uncommitted. They are regenerable; ignore
+  or delete them. The 22 top-level `*.md` files include legacy pre-pivot parity
+  docs (`PARITY*.md`, `L1_CENSUS.md`, …) that are *not* about this compiler —
+  the live docs are `HANDOFF-NEXT.md` (this file), `HANDOFF-rive-compiler.md`,
+  `ROADMAP-compiler.md`, `DESIGN-comptime-rive.md`.
 - **`.riv` quirks:** some files store `SolidColor` children *stream-adjacent*
   rather than parent-child (`paintColor` handles both); `FileAssetContents` is
   parentless and follows its asset; draw order is **reverse** stream order.
