@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const core = @import("rive/rive_core.zig");
+const ttf = @import("rive/ttf.zig");
 
 // ---- static shape-walk helpers (ported from rive/index.kz) ---------------
 const Mat2 = [6]f32; // [a,b,c,d,tx,ty] — Rive/Skia convention
@@ -244,7 +245,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
         acc = segEnd;
     }
 }
-const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false };
+const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false, is_text: bool = false };
 // Image(100) -> embedded bytes + display size. The Image's assetId (prop 206)
 // is the INDEX into the FileAsset list (backboard_importer uses assetId() as
 // an array index), not FileAsset.assetId's content hash.
@@ -302,6 +303,9 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             if (resolveImageBytes(dec, i) == null) continue;
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_image = true }) catch unreachable;
+        } else if (o.type_key == 134) {
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .is_text = true }) catch unreachable;
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
                 // Child artboard frame-origin translate (Artboard::drawContent
@@ -769,6 +773,64 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
         verbs.append(alloc, 5) catch {};
     }
+}
+
+// ---- text: TTF glyph outlines -> path verbs ------------------------------
+fn tp(p: ttf.Pt, ox: f32, oy: f32, s: f32) V2 {
+    return .{ .x = ox + p.x * s, .y = oy - p.y * s };
+}
+// Convert a TrueType quadratic contour to cubic path verbs (scaled, y-flipped).
+fn appendGlyphContour(gv: *std.ArrayList(u8), gp: *std.ArrayList(V2), pts: []const ttf.Pt, ox: f32, oy: f32, s: f32, alloc: std.mem.Allocator) void {
+    const n = pts.len;
+    if (n < 2) return;
+    var startIdx: usize = 0;
+    var haveStart = false;
+    for (pts, 0..) |p, i| {
+        if (p.on) { startIdx = i; haveStart = true; break; }
+    }
+    const startPt = if (haveStart) pts[startIdx] else ttf.Pt{ .x = (pts[0].x + pts[1].x) / 2, .y = (pts[0].y + pts[1].y) / 2, .on = true };
+    gv.append(alloc, 0) catch {};
+    gp.append(alloc, tp(startPt, ox, oy, s)) catch {};
+    var idx: usize = if (haveStart) (startIdx + 1) % n else 0;
+    var guard: usize = 0;
+    while (guard < n + 1) : (guard += 1) {
+        const cur = pts[idx];
+        const nextIdx = (idx + 1) % n;
+        const next = pts[nextIdx];
+        if (!cur.on) { idx = nextIdx; continue; }
+        if (next.on) {
+            gv.append(alloc, 1) catch {};
+            gp.append(alloc, tp(next, ox, oy, s)) catch {};
+            idx = nextIdx;
+        } else {
+            const nnIdx = (nextIdx + 1) % n;
+            const nn = pts[nnIdx];
+            const c1 = ttf.Pt{ .x = cur.x + 2.0 / 3.0 * (next.x - cur.x), .y = cur.y + 2.0 / 3.0 * (next.y - cur.y), .on = false };
+            const c2 = ttf.Pt{ .x = nn.x + 2.0 / 3.0 * (next.x - nn.x), .y = nn.y + 2.0 / 3.0 * (next.y - nn.y), .on = false };
+            gv.append(alloc, 4) catch {};
+            gp.append(alloc, tp(c1, ox, oy, s)) catch {};
+            gp.append(alloc, tp(c2, ox, oy, s)) catch {};
+            gp.append(alloc, tp(nn, ox, oy, s)) catch {};
+            idx = nnIdx;
+        }
+    }
+    gv.append(alloc, 5) catch {};
+}
+fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
+    for (dec.objects, 0..) |*c, ci| {
+        if (c.parent_obj == @as(i64, @intCast(textIdx)) and c.type_key == 137) {
+            for (dec.objects, 0..) |*fl, fi| {
+                if (fl.parent_obj == @as(i64, @intCast(ci)) and fl.type_key == 20) {
+                    for (dec.objects) |*sc| {
+                        if (sc.parent_obj == @as(i64, @intCast(fi)) and sc.type_key == 18) {
+                            if (propByKey(sc.props, 37)) |v| switch (v) { .color => |col| return col, else => {} };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }
 
 // ---- the comptime scene loader ------------------------------------------
@@ -1333,6 +1395,108 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
+
+        // Text(134) drawable: lay out a TextValueRun's glyphs from the
+        // embedded font and emit their outlines as one filled path.
+        if (dc.is_text) {
+            const wm = dc.wm;
+            // text string (TextValueRun 135 -> prop 268 bytes)
+            var str: []const u8 = &.{};
+            var fontSize: f32 = 0;
+            var fontAssetId: u64 = 0;
+            var textColor: u32 = 0xFF000000;
+            for (dec.objects) |*c| {
+                if (c.parent_obj != @as(i64, @intCast(i))) continue;
+                if (c.type_key == 135) {
+                    if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
+                } else if (c.type_key == 137) {
+                    fontSize = propF(c.props, 274, 0);
+                    fontAssetId = propU(c.props, 279, 0);
+                }
+            }
+            // font: FontAsset at index fontAssetId -> stream-adjacent FileAssetContents
+            var fontBytes: []const u8 = &.{};
+            {
+                var cnt: usize = 0;
+                var fa: ?usize = null;
+                for (dec.objects, 0..) |*fo, foi| {
+                    if (fo.type_key == 103 or fo.type_key == 104 or fo.type_key == 105 or fo.type_key == 141 or fo.type_key == 406 or fo.type_key == 649) {
+                        if (cnt == fontAssetId) { fa = foi; break; }
+                        cnt += 1;
+                    }
+                }
+                if (fa) |fidx| {
+                    var j = fidx + 1;
+                    while (j < dec.objects.len) : (j += 1) {
+                        const cc = &dec.objects[j];
+                        if (cc.type_key == 106) {
+                            if (propByKey(cc.props, 212)) |v| switch (v) { .bytes => |b| fontBytes = b, else => {} };
+                            break;
+                        }
+                        if (cc.type_key == 103 or cc.type_key == 104 or cc.type_key == 105 or cc.type_key == 141) break;
+                    }
+                }
+            }
+            if (str.len > 0 and fontBytes.len > 0 and fontSize > 0) {
+                if (ttf.parse(fontBytes)) |font| {
+                    // text color: find a SolidColor descendant of this Text's TextStylePaint
+                    textColor = findTextColor(&dec, i) orelse 0xFF000000;
+                    const scale = fontSize / @as(f32, @floatFromInt(font.units_per_em));
+                    var gv = std.ArrayList(u8).empty;
+                    defer gv.deinit(allocator);
+                    var gp = std.ArrayList(V2).empty;
+                    defer gp.deinit(allocator);
+                    const baselineY = @as(f32, @floatFromInt(font.ascent)) * scale;
+                    var cursor: f32 = 0;
+                    for (str) |byte| {
+                        const cp: u21 = if (byte < 0x80) byte else 0x20;
+                        const gid = ttf.glyphIndex(&font, cp) orelse {
+                            cursor += 10.0 * scale;
+                            continue;
+                        };
+                        if (ttf.glyphOutline(&font, gid, allocator)) |ol| {
+                            for (ol.contours) |ct| {
+                                appendGlyphContour(&gv, &gp, ct.pts, cursor, baselineY, scale, allocator);
+                            }
+                        }
+                        cursor += ttf.advance(&font, gid) * scale;
+                    }
+                    if (gv.items.len > 0) {
+                        {
+                            const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                            args[0] = mkArg.f(allocator, "f", frame);
+                            args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+                            args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                            args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                            args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+                            args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                            args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                            invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+                        }
+                        emitPath.f(&invs, home, frame, allocator, gv.items, gp.items);
+                        {
+                            const r = @as(f64, @floatFromInt((textColor >> 16) & 0xFF)) / 255.0;
+                            const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
+                            const b = @as(f64, @floatFromInt(textColor & 0xFF)) / 255.0;
+                            const a = @as(f64, @floatFromInt((textColor >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
+                            const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                            args[0] = mkArg.f(allocator, "f", frame);
+                            args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                            args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                            args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                            args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                            invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                        }
+                        {
+                            const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                            args[0] = mkArg.f(allocator, "f", frame);
+                            invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+                        }
+                    }
+                }
             }
             continue;
         }
