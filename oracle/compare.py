@@ -49,7 +49,8 @@ def main():
     tick = sys.argv[5] if len(sys.argv) > 5 else "0"
 
     os.makedirs(CACHE, exist_ok=True)
-    key = hashlib.sha1(f"{riv}|{artboard}|{w}x{h}".encode()).hexdigest()[:12]
+    rev = subprocess.run(["git","rev-parse","--short","HEAD"],capture_output=True,text=True,cwd=os.path.dirname(os.path.abspath(__file__))+"/..").stdout.strip() or "unknown"
+    key = hashlib.sha1(f"{riv}|{artboard}|{w}x{h}|{rev}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/gate_{key}"
     ours_png = f"{CACHE}/{tag}_ours.png"
     ref_png = f"{CACHE}/{tag}_ref.png"
