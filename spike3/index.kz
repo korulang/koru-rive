@@ -1237,50 +1237,52 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         }
 
         // find path child: Ellipse 4 / Rectangle 7 / Triangle 8 / PointsPath 16
-        // / Polygon 51 / Star 52 — all ParametricPath/PointsPath concrete types
-        var pathIdx: ?usize = null;
-        for (dec.objects, 0..) |*c, ci| {
-            if (c.parent_obj == @as(i64, @intCast(i)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
-                pathIdx = ci;
-                break;
-            }
-        }
-        const pi = pathIdx orelse continue;
-        const pathObj = &dec.objects[pi];
-
-        // Path.pathFlags(128) bit0 = hidden contour — draws nothing.
-        if ((propU(pathObj.props, 128, 0) & 1) != 0) continue;
-
         // world transform (precomputed by collectArtboard, incl. nested)
         const wm = dc.wm;
 
-        // path verbs + points
-        var pvs = std.ArrayList(PV).empty;
-        defer pvs.deinit(allocator);
-        var closed = true;
-        if (pathObj.type_key == 16) {
-            // PointsPath: collect vertex children in stream order
-            closed = propB(pathObj.props, 32, false);
-            for (dec.objects) |*c| {
-                if (c.parent_obj == @as(i64, @intCast(pi)) and isVertexType(c.type_key)) {
-                    pvs.append(allocator, fileVert(c)) catch unreachable;
-                }
-            }
-        } else {
-            if (!synthParametric(pathObj, &pvs, allocator)) continue;
-        }
+        // Build the shape's path from ALL path children — a Shape may carry
+        // several PointsPath/ParametricPath children (multi-contour, e.g.
+        // trim-path sources). Each child's contour is built separately and
+        // concatenated (buildPath emits a leading move per contour).
         var verbs = std.ArrayList(u8).empty;
         defer verbs.deinit(allocator);
         var pts = std.ArrayList(V2).empty;
         defer pts.deinit(allocator);
-        buildPath(pvs.items, closed, &verbs, &pts, allocator);
+        var anyPath = false;
+        for (dec.objects, 0..) |*pc, pci| {
+            if (pc.parent_obj != @as(i64, @intCast(i))) continue;
+            if (!(pc.type_key == 4 or pc.type_key == 7 or pc.type_key == 8 or pc.type_key == 16 or pc.type_key == 51 or pc.type_key == 52)) continue;
+            if ((propU(pc.props, 128, 0) & 1) != 0) continue;
+            var cpvs = std.ArrayList(PV).empty;
+            defer cpvs.deinit(allocator);
+            var cclosed = true;
+            if (pc.type_key == 16) {
+                cclosed = propB(pc.props, 32, false);
+                for (dec.objects) |*v| {
+                    if (v.parent_obj == @as(i64, @intCast(pci)) and isVertexType(v.type_key)) {
+                        cpvs.append(allocator, fileVert(v)) catch unreachable;
+                    }
+                }
+            } else {
+                if (!synthParametric(pc, &cpvs, allocator)) continue;
+            }
+            var cverbs = std.ArrayList(u8).empty;
+            defer cverbs.deinit(allocator);
+            var cpts = std.ArrayList(V2).empty;
+            defer cpts.deinit(allocator);
+            buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
+            if (cverbs.items.len > 0) {
+                verbs.appendSlice(allocator, cverbs.items) catch unreachable;
+                pts.appendSlice(allocator, cpts.items) catch unreachable;
+                anyPath = true;
+            }
+        }
+        if (!anyPath) continue;
 
         // Trace dump (SPIKE3_TRACE env): print the path in the oracle's V format
         // for diffing — shape index/slot, then verbs with their point counts.
         if (std.posix.getenv("SPIKE3_TRACE") != null) {
-            const aw = propF(pathObj.props, 20, 0);
-            const ah = propF(pathObj.props, 21, 0);
-            std.debug.print("shape {d} slot={d} tk={d} w={d:.3} h={d:.3} wm=({d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}) verbs={d} pts={d}\n", .{ i, o.slot, pathObj.type_key, aw, ah, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5], verbs.items.len, pts.items.len });
+            std.debug.print("shape {d} slot={d} wm=({d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}) verbs={d} pts={d}\n", .{ i, o.slot, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5], verbs.items.len, pts.items.len });
             var vp: usize = 0;
             for (verbs.items) |v| {
                 const np: usize = switch (v) { 0, 1 => 1, 4 => 3, else => 0 };
