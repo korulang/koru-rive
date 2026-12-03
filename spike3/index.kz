@@ -170,6 +170,80 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
     return null;
 }
 // A drawable to emit: a Shape(3) plus its precomputed world matrix.
+// TrimPath(47) modifier: start/end/offset re-parameterize a paint's path by
+// arc length. Resolve the trim attached to a specific Fill/Stroke (the trim is
+// a descendant of the paint in the parent chain).
+const TrimInfo = struct { start: f32, end: f32, offset: f32 };
+fn trimForPaint(dec: *const core.Decoded, paintIdx: usize) ?TrimInfo {
+    for (dec.objects) |*o| {
+        if (o.type_key != 47) continue;
+        var p = o.parent_obj;
+        var d: usize = 0;
+        while (p >= 0 and d < 32) : (d += 1) {
+            if (p == @as(i64, @intCast(paintIdx))) {
+                return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0) };
+            }
+            p = dec.objects[@intCast(p)].parent_obj;
+        }
+    }
+    return null;
+}
+// Re-parameterize a straight-line path to the [start,end] arc-length span.
+// Works on the flat line-segment list (move/line/close); cubics are passed
+// through untouched (a later refinement).
+fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
+    const Seg = struct { a: V2, b: V2 };
+    var segs = std.ArrayList(Seg).empty;
+    defer segs.deinit(alloc);
+    var cur: V2 = .{ .x = 0, .y = 0 };
+    var subStart: V2 = .{ .x = 0, .y = 0 };
+    var haveCur = false;
+    var pp: usize = 0;
+    for (vbs) |v| {
+        switch (v) {
+            0 => { cur = pnts[pp]; subStart = cur; haveCur = true; pp += 1; },
+            1 => { if (haveCur) segs.append(alloc, .{ .a = cur, .b = pnts[pp] }) catch {}; cur = pnts[pp]; pp += 1; },
+            5 => { if (haveCur) segs.append(alloc, .{ .a = cur, .b = subStart }) catch {}; },
+            else => {},
+        }
+    }
+    var total: f32 = 0;
+    for (segs.items) |s| {
+        const dx = s.b.x - s.a.x;
+        const dy = s.b.y - s.a.y;
+        total += @sqrt(dx * dx + dy * dy);
+    }
+    if (total <= 0 or segs.items.len == 0) return;
+    const s0 = @max(@min(total * start, total * end), 0.0);
+    const e0 = @min(@max(total * start, total * end), total);
+    if (e0 <= s0) return;
+    var acc: f32 = 0;
+    var started = false;
+    for (segs.items) |s| {
+        const dx = s.b.x - s.a.x;
+        const dy = s.b.y - s.a.y;
+        const len = @sqrt(dx * dx + dy * dy);
+        const segEnd = acc + len;
+        if (len <= 0) { acc = segEnd; continue; }
+        if (!started and s0 < segEnd and s0 >= acc) {
+            const u = (s0 - acc) / len;
+            outV.append(alloc, 0) catch {};
+            outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
+            started = true;
+        }
+        if (started and e0 <= segEnd) {
+            const u = (e0 - acc) / len;
+            outV.append(alloc, 1) catch {};
+            outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
+            return;
+        }
+        if (started and segEnd < e0) {
+            outV.append(alloc, 1) catch {};
+            outP.append(alloc, s.b) catch {};
+        }
+        acc = segEnd;
+    }
+}
 const DrawCmd = struct { idx: usize, wm: Mat2, is_image: bool = false };
 // Image(100) -> embedded bytes + display size. The Image's assetId (prop 206)
 // is the INDEX into the FileAsset list (backboard_importer uses assetId() as
@@ -1559,6 +1633,15 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                         args[4] = mkArg.f(allocator, "a", ff(allocator, a));
                         invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
                     } else {
+                        // TrimPath: re-emit the trimmed path before the stroke.
+                        if (trimForPaint(&dec, paintIdx)) |tr| {
+                            var tV = std.ArrayList(u8).empty;
+                            defer tV.deinit(allocator);
+                            var tP = std.ArrayList(V2).empty;
+                            defer tP.deinit(allocator);
+                            trimStraightPath(verbs.items, pts.items, tr.start + tr.offset, tr.end + tr.offset, allocator, &tV, &tP);
+                            if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items);
+                        }
                         const thick = @as(f64, propF(paint.props, 47, 0));
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
