@@ -18,7 +18,12 @@ import { PNG } from 'pngjs';
 
 const [mod, tickArg, out, sizeArg, abArg, smArg] = process.argv.slice(2);
 const tick = parseInt(tickArg, 10);
-const size = parseInt(sizeArg || '500', 10);
+// sizeArg is WxH (e.g. "420x300") or a single int (square). Rendering the
+// canvas at the artboard's natural size removes the letterbox/scale artifact
+// that otherwise confounds non-square artboards.
+const [wArg, hArg] = (sizeArg || '500').split('x');
+const W = parseInt(wArg, 10);
+const H = parseInt(hArg || wArg, 10);
 const ROOT = '/tmp/rive_oracle';
 const EXPECTED = process.env.RIVE_EXPECT || '2.37.0';
 const versions = {};
@@ -72,9 +77,10 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
 (async () => {
   const params = new URLSearchParams(location.search);
   const tick = parseInt(params.get('tick')||'1');
-  const size = parseInt(params.get('size')||'500');
+  const w = parseInt(params.get('w') || params.get('size') || '500');
+  const h = parseInt(params.get('h') || params.get('size') || '500');
   const canvas = document.createElement('canvas');
-  canvas.width = size; canvas.height = size; canvas.style.display='block';
+  canvas.width = w; canvas.height = h; canvas.style.display='block';
   document.body.appendChild(canvas);
   const { Rive, Layout, Fit, Alignment } = window.rive;
   const buf = await (await fetch('/fixture.riv')).arrayBuffer();
@@ -187,12 +193,12 @@ const browser = await chromium.launch({
   headless: true,
   args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox'],
 });
-const page = await browser.newPage({ viewport: { width: size, height: size } });
+const page = await browser.newPage({ viewport: { width: W, height: H } });
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error' || process.env.RIVE_DEBUG) errors.push(m.type()+': '+m.text()); });
 
-await page.goto(`http://127.0.0.1:${port}/?tick=${tick}&size=${size}&bind=${process.env.BIND_VM === '1' ? 1 : 0}`, { waitUntil: 'load' });
+await page.goto(`http://127.0.0.1:${port}/?tick=${tick}&w=${W}&h=${H}&bind=${process.env.BIND_VM === '1' ? 1 : 0}`, { waitUntil: 'load' });
 let ready;
 try {
   ready = await page.evaluate(() => window.__ready, { timeout: 60000 });
@@ -234,14 +240,14 @@ try {
   process.exit(5);
 }
 if (stats.maxA === 0 || stats.nonEmpty === 0) {
-  console.error(`BLANK RENDER: ${mod} tick=${tick} size=${size} ab=${AB} sm=${SM} alphaMax=${stats.maxA}`);
+  console.error(`BLANK RENDER: ${mod} tick=${tick} size=${W}x${H} ab=${AB} sm=${SM} alphaMax=${stats.maxA}`);
   await browser.close(); server.close();
   process.exit(3);
 }
 fs.writeFileSync(out, buf);
 const bound = await page.evaluate(() => window.__bound || false);
 const smLog = await page.evaluate(() => window.__smLog || []).catch(() => []);
-console.log(JSON.stringify({ mod, version: versions[mod], tick, size, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, errors: errors.slice(0, 2) }));
+console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, errors: errors.slice(0, 2) }));
 await browser.close();
 server.close();
 process.exit(0);
