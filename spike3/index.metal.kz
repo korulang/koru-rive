@@ -5,6 +5,8 @@
     exe.linkLibC();
     exe.linkFramework("Metal");
     exe.linkFramework("CoreFoundation");
+    exe.linkFramework("CoreGraphics");
+    exe.linkFramework("ImageIO");
     exe.linkSystemLibrary("objc");
 }
 
@@ -45,9 +47,23 @@ fn cfStr(comptime s: [:0]const u8) MTLId {
     return CFStringCreateWithCString(null, s.ptr, 0x08000100);
 }
 
+// Image decode — CGImageSource (ImageIO) + CGBitmapContext (CoreGraphics),
+// same path as oshun canvas image.decode.data (index.koru-native.kz:2553).
+extern fn CFDataCreate(alloc: ?*anyopaque, bytes: ?[*]const u8, len: usize) callconv(.c) MTLId;
+extern fn CFRelease(obj: MTLId) callconv(.c) void;
+extern fn CGImageSourceCreateWithData(data: MTLId, opts: ?*anyopaque) callconv(.c) MTLId;
+extern fn CGImageSourceCreateImageAtIndex(src: MTLId, idx: usize, opts: ?*anyopaque) callconv(.c) MTLId;
+extern fn CGImageGetWidth(img: MTLId) callconv(.c) usize;
+extern fn CGImageGetHeight(img: MTLId) callconv(.c) usize;
+extern fn CGColorSpaceCreateDeviceRGB() callconv(.c) MTLId;
+extern fn CGBitmapContextCreate(data: ?*anyopaque, w: usize, h: usize, bpc: usize, bpr: usize, space: MTLId, info: u32) callconv(.c) MTLId;
+extern fn CGBitmapContextGetData(ctx: MTLId) callconv(.c) ?*anyopaque;
+extern fn CGContextDrawImage(ctx: MTLId, rect: ImgRect, img: MTLId) callconv(.c) void;
+const ImgRect = extern struct { x: f64, y: f64, w: f64, h: f64 };
+
 var FB_W: u64 = 500;
 var FB_H: u64 = 500;
-const OUT_BMP = "/tmp/spike3-metal.bmp";
+var OUT_BMP: [:0]const u8 = "/tmp/spike3-metal.bmp";
 const MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 261;
@@ -61,6 +77,8 @@ var mtl_ds_test: MTLId = null;
 var mtl_ds_always: MTLId = null;
 var mtl_fnV: MTLId = null;
 var mtl_fnF: MTLId = null;
+var mtl_pipe_tex: MTLId = null;
+var mtl_samp: MTLId = null;
 var mtl_ready = false;
 var fb_tex: MTLId = null;
 var msaa_tex: MTLId = null;
@@ -81,6 +99,23 @@ const MTL_SHADER =
     \\    VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o;
     \\}
     \\fragment float4 mtlFrag(VOut in [[stage_in]]) { return in.col; }
+;
+
+const MTL_SHADER_TEX =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct VTx { float2 pos; float2 uv; };
+    \\struct VOut { float4 pos [[position]]; float2 uv; };
+    \\vertex VOut mtlVertT(uint vid [[vertex_id]], constant VTx* v [[buffer(0)]]) {
+    \\    VTx t = v[vid];
+    \\    VOut o; o.pos = float4(t.pos, 0.0, 1.0); o.uv = t.uv; return o;
+    \\}
+    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], sampler smp [[sampler(0)]]) {
+    \\    float4 t = tx.sample(smp, in.uv);
+    \\    float a = t.a;
+    \\    float3 rgb = a > 0.0001 ? t.rgb / a : float3(0.0);
+    \\    return float4(rgb, a);
+    \\}
 ;
 
 fn makePipe(writeMask: u64) MTLId {
@@ -165,6 +200,39 @@ fn mtlEnsure() bool {
     // Neutral state for strokes: always pass, never write.
     mtl_ds_always = makeDS(0, 0, 7, 0xFF, 0);
     if (mtl_ds_write == null or mtl_ds_test == null or mtl_ds_always == null) return false;
+    // Textured pipeline for draw.image — same pixel format/blend/stencil
+    // contract as makePipe, buffer-fetch verts, texture(0)+sampler(0).
+    {
+        const lib2 = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), cfStr(MTL_SHADER_TEX), null, &err);
+        if (lib2 == null) return false;
+        const fnV2 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlVertT"));
+        const fnF2 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlFragT"));
+        if (fnV2 == null or fnF2 == null) return false;
+        const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+        mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV2);
+        mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF2);
+        const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
+        const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+        mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
+        mtlSend1(void, bool, att0, mtlSel("setBlendingEnabled:"), true);
+        mtlSend1(void, u64, att0, mtlSel("setRgbBlendOperation:"), @as(u64, 0));
+        mtlSend1(void, u64, att0, mtlSel("setAlphaBlendOperation:"), @as(u64, 0));
+        mtlSend1(void, u64, att0, mtlSel("setSourceRGBBlendFactor:"), @as(u64, 4));
+        mtlSend1(void, u64, att0, mtlSel("setDestinationRGBBlendFactor:"), @as(u64, 5));
+        mtlSend1(void, u64, att0, mtlSel("setSourceAlphaBlendFactor:"), @as(u64, 1));
+        mtlSend1(void, u64, att0, mtlSel("setDestinationAlphaBlendFactor:"), @as(u64, 5));
+        mtlSend1(void, u64, pdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
+        var terr: MTLId = null;
+        mtl_pipe_tex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &terr);
+        if (mtl_pipe_tex == null) return false;
+        const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
+        mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), @as(u64, 2));
+        mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), @as(u64, 2));
+        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), @as(u64, 2));
+        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), @as(u64, 2));
+        mtl_samp = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd);
+        if (mtl_samp == null) return false;
+    }
     mtl_ready = true;
     return true;
 }
@@ -206,6 +274,7 @@ fn ensureFrame() void {
     if (fb_tex != null) return;
     FB_W = envU64("SPIKE3_FB_W", FB_W);
     FB_H = envU64("SPIKE3_FB_H", FB_H);
+    if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
@@ -638,8 +707,112 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
 ~pub tor draw.strokeGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
 ~proc draw.strokeGradient|zig { _ = f; _ = kind; _ = opacity; _ = sx; _ = sy; _ = ex; _ = ey; _ = thickness; _ = join; _ = cap; _ = stops; resetPath(); }
 
+// ---- draw.image: data-URI decode -> CGImage -> RGBA8 texture, cached ------
+const DecodedImg = struct { tex: MTLId, w: u32, h: u32 };
+var img_cache = std.AutoHashMap(u64, DecodedImg).init(std.heap.page_allocator);
+
+fn imgHash(bytes: []const u8) u64 {
+    var h: u64 = 1469598103934665603;
+    for (bytes) |b| { h ^= b; h *%= 1099511628211; }
+    return h;
+}
+
+fn decodeImage(bytes: []const u8) ?DecodedImg {
+    var s = bytes;
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') s = s[1 .. s.len - 1];
+    const key = imgHash(s);
+    if (img_cache.get(key)) |e| return e;
+    const marker = std.mem.indexOf(u8, s, ";base64,") orelse return null;
+    const payload = std.mem.trimRight(u8, s[marker + 8 ..], "\" \t\r\n");
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const rawLen = std.base64.standard.Decoder.calcSizeForSlice(payload) catch return null;
+    const raw = std.heap.page_allocator.alloc(u8, rawLen) catch return null;
+    defer std.heap.page_allocator.free(raw);
+    _ = std.base64.standard.Decoder.decode(raw, payload) catch return null;
+    const cfdata = CFDataCreate(null, raw.ptr, raw.len);
+    if (cfdata == null) return null;
+    defer CFRelease(cfdata);
+    const src = CGImageSourceCreateWithData(cfdata, null);
+    if (src == null) return null;
+    defer CFRelease(src);
+    const cgimg = CGImageSourceCreateImageAtIndex(src, 0, null);
+    if (cgimg == null) return null;
+    defer CFRelease(cgimg);
+    const iw = CGImageGetWidth(cgimg);
+    const ih = CGImageGetHeight(cgimg);
+    if (iw == 0 or ih == 0 or iw > 8192 or ih > 8192) return null;
+    const n = iw * ih * 4;
+    const buf = std.heap.page_allocator.alloc(u8, n) catch return null;
+    const space = CGColorSpaceCreateDeviceRGB();
+    if (space == null) { std.heap.page_allocator.free(buf); return null; }
+    defer CFRelease(space);
+    // alphaInfo 2 = premultipliedFirst, byteOrder 2<<12 = 32Little -> BGRA
+    // premultiplied bytes, matching both oshun canvas arms.
+    const ctx = CGBitmapContextCreate(null, iw, ih, 8, iw * 4, space, 2 | (2 << 12));
+    if (ctx == null) { std.heap.page_allocator.free(buf); return null; }
+    defer CFRelease(ctx);
+    const dataPtr = CGBitmapContextGetData(ctx);
+    if (dataPtr == null) { std.heap.page_allocator.free(buf); return null; }
+    CGContextDrawImage(ctx, ImgRect{ .x = 0, .y = 0, .w = @floatFromInt(iw), .h = @floatFromInt(ih) }, cgimg);
+    @memcpy(buf[0..n], @as([*]const u8, @ptrCast(dataPtr))[0..n]);
+    ensureFrame();
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, @as(u64, iw), @as(u64, ih), false);
+    mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 5));
+    mtlSend1(void, u64, tdesc, mtlSel("setStorageMode:"), @as(u64, 0));
+    const itex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
+    if (itex == null) { std.heap.page_allocator.free(buf); return null; }
+    const ireg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = iw, .height = ih, .depth = 1 } };
+    mtlSend4(void, Region, u64, [*]const u8, u64, itex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), ireg, @as(u64, 0), buf.ptr, @as(u64, iw * 4));
+    std.heap.page_allocator.free(buf);
+    const img = DecodedImg{ .tex = itex, .w = @intCast(iw), .h = @intCast(ih) };
+    img_cache.put(key, img) catch {};
+    return img;
+}
+
+const TVtx = extern struct { x: f32, y: f32, u: f32, v: f32 };
+
+fn drawImageQuad(img: DecodedImg, w: f64, h: f64) void {
+    ensureFrame();
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const m = currentCtm();
+    var verts = [_]TVtx{
+        .{ .x = 0, .y = 0, .u = 0, .v = 0 }, .{ .x = @floatCast(w), .y = 0, .u = 1, .v = 0 }, .{ .x = @floatCast(w), .y = @floatCast(h), .u = 1, .v = 1 },
+        .{ .x = 0, .y = 0, .u = 0, .v = 0 }, .{ .x = @floatCast(w), .y = @floatCast(h), .u = 1, .v = 1 }, .{ .x = 0, .y = @floatCast(h), .u = 0, .v = 1 },
+    };
+    for (&verts) |*vx| {
+        const px = m[0] * @as(f64, vx.x) + m[2] * @as(f64, vx.y) + m[4];
+        const py = m[1] * @as(f64, vx.x) + m[3] * @as(f64, vx.y) + m[5];
+        vx.x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0);
+        vx.y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0);
+    }
+    const rpd = renderPass(1);
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_tex);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_always);
+    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+    const vbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&verts), 6 * @sizeOf(TVtx), @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    readbackAndWrite();
+}
+
 ~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64 }
-~proc draw.image|zig { _ = f; _ = bytes; _ = w; _ = h; resetPath(); }
+~proc draw.image|zig {
+    _ = f;
+    const img = decodeImage(bytes) orelse { resetPath(); return; };
+    resetPath();
+    const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
+    const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
+    drawImageQuad(img, dw, dh);
+}
 
 ~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
 ~proc clip.push|zig { _ = f; _ = verbs; _ = pts; }
