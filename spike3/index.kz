@@ -791,30 +791,42 @@ fn appendGlyphContour(gv: *std.ArrayList(u8), gp: *std.ArrayList(V2), pts: []con
     const startPt = if (haveStart) pts[startIdx] else ttf.Pt{ .x = (pts[0].x + pts[1].x) / 2, .y = (pts[0].y + pts[1].y) / 2, .on = true };
     gv.append(alloc, 0) catch {};
     gp.append(alloc, tp(startPt, ox, oy, s)) catch {};
+    var cur = startPt;
+    var pending: ?ttf.Pt = null;
     var idx: usize = if (haveStart) (startIdx + 1) % n else 0;
-    var guard: usize = 0;
-    while (guard < n + 1) : (guard += 1) {
-        const cur = pts[idx];
-        const nextIdx = (idx + 1) % n;
-        const next = pts[nextIdx];
-        if (!cur.on) { idx = nextIdx; continue; }
-        if (next.on) {
-            gv.append(alloc, 1) catch {};
-            gp.append(alloc, tp(next, ox, oy, s)) catch {};
-            idx = nextIdx;
+    var count: usize = 0;
+    while (count < n) : (count += 1) {
+        const p = pts[idx];
+        if (p.on) {
+            if (pending) |c| {
+                emitQuadCubic(gv, gp, cur, c, p, ox, oy, s, alloc);
+                pending = null;
+            } else {
+                gv.append(alloc, 1) catch {};
+                gp.append(alloc, tp(p, ox, oy, s)) catch {};
+            }
+            cur = p;
         } else {
-            const nnIdx = (nextIdx + 1) % n;
-            const nn = pts[nnIdx];
-            const c1 = ttf.Pt{ .x = cur.x + 2.0 / 3.0 * (next.x - cur.x), .y = cur.y + 2.0 / 3.0 * (next.y - cur.y), .on = false };
-            const c2 = ttf.Pt{ .x = nn.x + 2.0 / 3.0 * (next.x - nn.x), .y = nn.y + 2.0 / 3.0 * (next.y - nn.y), .on = false };
-            gv.append(alloc, 4) catch {};
-            gp.append(alloc, tp(c1, ox, oy, s)) catch {};
-            gp.append(alloc, tp(c2, ox, oy, s)) catch {};
-            gp.append(alloc, tp(nn, ox, oy, s)) catch {};
-            idx = nnIdx;
+            if (pending) |c| {
+                const mid = ttf.Pt{ .x = (c.x + p.x) / 2, .y = (c.y + p.y) / 2, .on = true };
+                emitQuadCubic(gv, gp, cur, c, mid, ox, oy, s, alloc);
+                cur = mid;
+            }
+            pending = p;
         }
+        idx = (idx + 1) % n;
     }
+    // final segment back to the contour start
+    if (pending) |c| emitQuadCubic(gv, gp, cur, c, startPt, ox, oy, s, alloc);
     gv.append(alloc, 5) catch {};
+}
+fn emitQuadCubic(gv: *std.ArrayList(u8), gp: *std.ArrayList(V2), p0: ttf.Pt, c: ttf.Pt, p1: ttf.Pt, ox: f32, oy: f32, s: f32, alloc: std.mem.Allocator) void {
+    const c1 = ttf.Pt{ .x = p0.x + 2.0 / 3.0 * (c.x - p0.x), .y = p0.y + 2.0 / 3.0 * (c.y - p0.y), .on = false };
+    const c2 = ttf.Pt{ .x = p1.x + 2.0 / 3.0 * (c.x - p1.x), .y = p1.y + 2.0 / 3.0 * (c.y - p1.y), .on = false };
+    gv.append(alloc, 4) catch {};
+    gp.append(alloc, tp(c1, ox, oy, s)) catch {};
+    gp.append(alloc, tp(c2, ox, oy, s)) catch {};
+    gp.append(alloc, tp(p1, ox, oy, s)) catch {};
 }
 fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     for (dec.objects, 0..) |*c, ci| {
