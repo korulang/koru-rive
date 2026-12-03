@@ -1229,7 +1229,15 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     scode.appendSlice(allocator, "    return switch (idx) {\n") catch unreachable;
                     for (smInputs, 0..) |inp, ii| {
                         const nm = sanitize.f(allocator, inp.name);
-                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {d} => if (s.input_{s}) 1.0 else 0.0,\n", .{ii, nm}) catch unreachable) catch unreachable;
+                        // kind-correct reads: number inputs return the raw f64
+                        // (the old bool-if form failed to compile on f64 fields
+                        // and would discard the value anyway); bools and
+                        // one-shot triggers keep the 1.0/0.0 form.
+                        const arm = if (inp.kind == 1)
+                            std.fmt.allocPrint(allocator, "        {d} => s.input_{s},\n", .{ ii, nm }) catch unreachable
+                        else
+                            std.fmt.allocPrint(allocator, "        {d} => if (s.input_{s}) 1.0 else 0.0,\n", .{ ii, nm }) catch unreachable;
+                        scode.appendSlice(allocator, arm) catch unreachable;
                     }
                     scode.appendSlice(allocator, "        else => 0.0,\n    };\n") catch unreachable;
                 }
@@ -1240,6 +1248,14 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
         if (smIdx != null) {
             scode.appendSlice(allocator, "    if (s.sm_state < 0) s.sm_state = __sm_entry;\n    var i: usize = 0;\n    while (i < __sm_t_from.len) : (i += 1) {\n        if (__sm_t_from[i] == -1 or __sm_t_from[i] == s.sm_state) {\n            const ii = __sm_t_input[i];\n            const ok = if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0;\n            if (ok) { s.sm_state = __sm_t_to[i]; break; }\n        }\n    }\n    if (s.sm_state >= 0 and s.sm_state < __sm_anims.len) s.sm_anim = __sm_anims[@intCast(s.sm_state)];\n") catch unreachable;
+            // Triggers are one-shot: fire.<name> latches the field true, the
+            // transition eval above consumes it this advance, then reset so
+            // it cannot fire again until re-fired (Rive semantics).
+            for (smInputs) |inp| {
+                if (inp.kind != 2) continue;
+                const nm = sanitize.f(allocator, inp.name);
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{nm}) catch unreachable) catch unreachable;
+            }
         }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
