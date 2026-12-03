@@ -379,10 +379,23 @@ fn ff(alloc: std.mem.Allocator, v: anytype) []const u8 {
     return std.fmt.allocPrint(alloc, "{s}.0", .{s}) catch unreachable;
 }
 
-// Look up the baked keyframe eval for (slot, prop) and format it as an
+// Resolve a keyframe track's objectId (prop 51 = the target's slot) to the
+// object index within that track's artboard. Slots are only unique per
+// artboard, so the (ab, slot) pair disambiguates nested-artboard collisions.
+fn slotToIdx(dec: *const core.Decoded, abIdx: i64, slot: u64) ?usize {
+    for (dec.objects, 0..) |*o, i| {
+        if (o.slot == @as(i64, @intCast(slot))) {
+            if (owningArtboard(dec, i)) |oab| {
+                if (@as(i64, @intCast(oab)) == abIdx) return i;
+            }
+        }
+    }
+    return null;
+}
+// Look up the baked keyframe eval for (object index, prop) and format it as an
 // `__eval_<n>(clock)` call, or null when that property isn't keyframed.
-fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, slot: i64, prop: u16, clock: []const u8) ?[]const u8 {
-    const key: u64 = (@as(u64, @intCast(slot)) << 16) | @as(u64, prop);
+fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, prop: u16, clock: []const u8) ?[]const u8 {
+    const key: u64 = (@as(u64, idx) << 16) | @as(u64, prop);
     if (evals.get(key)) |e| return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
     return null;
 }
@@ -672,7 +685,32 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             const b: u8 = @intFromFloat(@round(v * 255.0));
             return std.fmt.allocPrint(alloc, "{d}", .{b}) catch unreachable;
         }
-        fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8) []const u8 {
+        fn kf(alloc: std.mem.Allocator, bindVals: *std.StringHashMap([]const u8), s: []const u8) []const u8 {
+            // Resolve runtime keyframe expressions to bind-pose literals.
+            // Two forms: "A + __eval_N(clock)" (parent offset + local) and
+            // "__eval_N(clock)" (bare).
+            if (std.mem.indexOf(u8, s, " + ")) |plus| {
+                const lhs = s[0..plus];
+                const rhs = s[plus + 3 ..];
+                if (std.mem.startsWith(u8, rhs, "__eval_")) {
+                    if (std.mem.indexOfScalar(u8, rhs, '(')) |end| {
+                        if (bindVals.get(rhs[0..end])) |bv| {
+                            const a = std.fmt.parseFloat(f64, lhs) catch return s;
+                            const b = std.fmt.parseFloat(f64, bv) catch return s;
+                            return std.fmt.allocPrint(alloc, "{d}", .{a + b}) catch return s;
+                        }
+                    }
+                }
+                return s;
+            }
+            if (std.mem.startsWith(u8, s, "__eval_")) {
+                if (std.mem.indexOfScalar(u8, s, '(')) |end| {
+                    if (bindVals.get(s[0..end])) |v| return v;
+                }
+            }
+            return s;
+        }
+        fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
             const w = std.fmt.allocPrint(alloc, "{d}", .{abW}) catch unreachable;
             const h = std.fmt.allocPrint(alloc, "{d}", .{abH}) catch unreachable;
@@ -701,8 +739,8 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const b = arg(inv.args, "b") orelse "0.0";
                     const c = arg(inv.args, "c") orelse "0.0";
                     const dd = arg(inv.args, "d") orelse "1.0";
-                    const e = arg(inv.args, "e") orelse "0.0";
-                    const g = arg(inv.args, "g") orelse "0.0";
+                    const e = kf(alloc, bindVals, arg(inv.args, "e") orelse "0.0");
+                    const g = kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
                     d.clearRetainingCapacity();
                 } else if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "pop")) {
@@ -806,9 +844,16 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
+    // Bind-pose value per eval fn (evalKf at clock 0) for the SVG serializer,
+    // which must emit literals rather than the runtime __eval_N(s.clock) expr.
+    var bindVals = std.StringHashMap([]const u8).init(allocator);
+    defer bindVals.deinit();
     var trackCount: usize = 0;
     for (tracks) |*tr| {
-        if (tr.ab != @as(i64, @intCast(ab))) continue; // only this artboard's animations
+        // Resolve the keyed object to an index and include tracks from ALL
+        // artboards (nested artboards animate their own content; the bind pose
+        // is each animation's frame-0 value at the shared clock).
+        const objIdx = slotToIdx(&dec, tr.ab, tr.obj_slot) orelse continue;
         // Bake the track as DATA + a thin eval wrapper (__eval_<n>), emitted
         // into THIS module — the mark-multiples prior art.
         var code = std.ArrayList(u8).empty;
@@ -830,8 +875,9 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
         const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{trackCount}) catch unreachable;
-        const key: u64 = (tr.obj_slot << 16) | @as(u64, tr.prop_key);
+        const key: u64 = (@as(u64, objIdx) << 16) | @as(u64, tr.prop_key);
         trackEvals.put(key, evalName) catch unreachable;
+        bindVals.put(evalName, ff(allocator, core.evalKf(tr, 0.0))) catch unreachable;
         trackCount += 1;
     }
 
@@ -1256,8 +1302,19 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
             args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
             args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-            args[5] = mkArg.f(allocator, "e", if (o.slot >= 0) kfExpr(&trackEvals, allocator, o.slot, 13, clock) orelse ff(allocator, wm[4]) else ff(allocator, wm[4]));
-            args[6] = mkArg.f(allocator, "g", if (o.slot >= 0) kfExpr(&trackEvals, allocator, o.slot, 14, clock) orelse ff(allocator, wm[5]) else ff(allocator, wm[5]));
+            // Keyframed x/y are LOCAL (Node.x/y, props 13/14); the world
+            // translation is parentOffset + local. Emit that as a runtime
+            // expression (translation-only composition — the common case).
+            {
+                const lx = propF(o.props, 13, 0);
+                const ly = propF(o.props, 14, 0);
+                const kx = kfExpr(&trackEvals, allocator, i, 13, clock);
+                const ky = kfExpr(&trackEvals, allocator, i, 14, clock);
+                const ex = if (kx) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[4] - lx), v }) catch unreachable else ff(allocator, wm[4]);
+                const gy = if (ky) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[5] - ly), v }) catch unreachable else ff(allocator, wm[5]);
+                args[5] = mkArg.f(allocator, "e", ex);
+                args[6] = mkArg.f(allocator, "g", gy);
+            }
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
         // emit path verbs
@@ -1459,7 +1516,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     {
         const abW = propF(dec.objects[ab].props, 7, 0);
         const abH = propF(dec.objects[ab].props, 8, 0);
-        const svgDoc = svg.of(allocator, invs.items, abW, abH, gradDefs.items);
+        const svgDoc = svg.of(allocator, invs.items, abW, abH, gradDefs.items, &bindVals);
         std.fs.cwd().writeFile(.{ .sub_path = "spike3.svg", .data = svgDoc }) catch |e|
             std.debug.print("spike3: svg write failed: {}\n", .{e});
         std.debug.print("spike3 load-scene: wrote spike3.svg ({d} bytes, artboard {d}x{d})\n", .{ svgDoc.len, abW, abH });
