@@ -158,6 +158,51 @@ fn owningArtboard(dec: *const core.Decoded, idx: usize) ?usize {
     }
     return null;
 }
+// NestedArtboard(92) -> referenced child Artboard object index, via
+// artboardId(197) matching the child's slot (same id->slot convention as
+// ClippingShape sourceId).
+fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
+    const idVal = propByKey(dec.objects[naIdx].props, 197) orelse return null;
+    const aid: u64 = switch (idVal) { .uint => |u| u, else => return null };
+    // artboardId is the child Artboard's ORDINAL in the artboards list (its
+    // Component.id assigned by the loader == decode order), not its slot.
+    if (aid < dec.artboards.len) return dec.artboards[@intCast(aid)];
+    return null;
+}
+// A drawable to emit: a Shape(3) plus its precomputed world matrix.
+const DrawCmd = struct { idx: usize, wm: Mat2 };
+// Recursively collect shapes in DRAW ORDER (bottom->top = reverse stream per
+// artboard, nested content inline at the NestedArtboard's position). Each
+// shape's world matrix is baseMat x its own, where baseMat accumulates the
+// nested-artboard transforms.
+fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize) void {
+    var si: usize = dec.objects.len;
+    while (si > 0) {
+        si -= 1;
+        const i = si;
+        const o = &dec.objects[i];
+        const owner = owningArtboard(dec, i) orelse continue;
+        if (owner != abIdx) continue;
+        if (o.type_key == 3) {
+            var isClipSrc = false;
+            for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
+            if (isClipSrc) continue;
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)) }) catch unreachable;
+        } else if (o.type_key == 92) {
+            if (resolveNestedArtboard(dec, i)) |child| {
+                // Child artboard frame-origin translate (Artboard::drawContent
+                // m_FrameOrigin): layoutWidth*originX, layoutHeight*originY.
+                const cw = propF(dec.objects[child].props, 7, 0);
+                const ch = propF(dec.objects[child].props, 8, 0);
+                const ox = propF(dec.objects[child].props, 11, 0);
+                const oy = propF(dec.objects[child].props, 12, 0);
+                const origin = [_]f32{ 1, 0, 0, 1, cw * ox, ch * oy };
+                collectArtboard(dec, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs);
+            }
+        }
+    }
+}
 // ClippingShape(42) source: sourceId(92) is a component slot within the same
 // artboard. Resolve to an object index.
 fn clipSourceIdx(dec: *const core.Decoded, csIdx: usize) ?usize {
@@ -1080,24 +1125,12 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
         }
     }
-    var si: usize = dec.objects.len;
-    while (si > 0) {
-        si -= 1;
-        const i = si;
+    var draws = std.ArrayList(DrawCmd).empty;
+    defer draws.deinit(allocator);
+    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items);
+    for (draws.items) |dc| {
+        const i = dc.idx;
         const o = &dec.objects[i];
-        if (o.type_key != 3) continue;
-        var isClipSrc = false;
-        for (clipSrcs.items) |cs| { if (cs == i) { isClipSrc = true; break; } }
-        if (isClipSrc) continue;
-        // confirm this shape belongs to `ab`
-        var p = o.parent_obj;
-        var inAb = false;
-        var depth: usize = 0;
-        while (p >= 0 and depth < 32) : (depth += 1) {
-            if (@as(usize, @intCast(p)) == ab) { inAb = true; break; }
-            p = dec.objects[@intCast(p)].parent_obj;
-        }
-        if (!inAb) continue;
 
         // Drawable.drawableFlags(129) bit0 = DrawableFlag::Hidden — rive-cpp's
         // willDraw() culls these before the drawable list; skip the shape.
@@ -1172,8 +1205,8 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         // Path.pathFlags(128) bit0 = hidden contour — draws nothing.
         if ((propU(pathObj.props, 128, 0) & 1) != 0) continue;
 
-        // world transform
-        const wm = worldMat(&dec, i);
+        // world transform (precomputed by collectArtboard, incl. nested)
+        const wm = dc.wm;
 
         // path verbs + points
         var pvs = std.ArrayList(PV).empty;
