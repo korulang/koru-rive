@@ -529,6 +529,33 @@ fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, id
     return null;
 }
 
+// ---- runtime transform exprs (keyframed rotation/scale) --------------------
+// transform.push args are Zig expr strings; each composite expr's clock=0
+// value is registered in bindVals so the SVG serializer can emit a literal.
+// `pre` is the baked world-minus-own-local matrix (wm x localStatic^-1).
+fn xfBindVal(e: ?[]const u8, staticV: f64, bindVals: *std.StringHashMap([]const u8)) f64 {
+    const s = e orelse return staticV;
+    const lp = std.mem.indexOfScalar(u8, s, '(') orelse return staticV;
+    const lit = bindVals.get(s[0..lp]) orelse return staticV;
+    return std.fmt.parseFloat(f64, lit) catch staticV;
+}
+fn xfScalar(alloc: std.mem.Allocator, e: ?[]const u8, v: f32) []const u8 {
+    return e orelse ff(alloc, v);
+}
+fn xfMul(alloc: std.mem.Allocator, tE: ?[]const u8, tLit: f64, oE: ?[]const u8, oLit: f64, neg: bool) []const u8 {
+    if (tE == null and oE == null) return ff(alloc, tLit * oLit * (if (neg) @as(f64, -1.0) else @as(f64, 1.0)));
+    const ts = if (tE) |e2| e2 else ff(alloc, tLit);
+    const os = if (oE) |e2| e2 else ff(alloc, oLit);
+    const prod = std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ ts, os }) catch unreachable;
+    return if (neg) std.fmt.allocPrint(alloc, "-({s})", .{prod}) catch unreachable else prod;
+}
+fn xfLin(alloc: std.mem.Allocator, p0: f32, p2: f32, l0: []const u8, l1: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "({s}) * ({s}) + ({s}) * ({s})", .{ ff(alloc, p0), l0, ff(alloc, p2), l1 }) catch unreachable;
+}
+fn xfTra(alloc: std.mem.Allocator, p0: f32, p2: f32, p4: f32, tx: []const u8, ty: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "({s}) * ({s}) + ({s}) * ({s}) + ({s})", .{ ff(alloc, p0), tx, ff(alloc, p2), ty, ff(alloc, p4) }) catch unreachable;
+}
+
 const V2 = struct { x: f32, y: f32 };
 const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0 };
 
@@ -886,8 +913,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         }
         fn kf(alloc: std.mem.Allocator, bindVals: *std.StringHashMap([]const u8), s: []const u8) []const u8 {
             // Resolve runtime keyframe expressions to bind-pose literals.
-            // Two forms: "A + __eval_N(clock)" (parent offset + local) and
-            // "__eval_N(clock)" (bare).
+            // Whole-expr composites (rotation/scale transform.push args) are
+            // registered verbatim; the older forms are "A + __eval_N(clock)"
+            // (parent offset + local) and "__eval_N(clock)" (bare).
+            if (bindVals.get(s)) |v| return v;
             if (std.mem.indexOf(u8, s, " + ")) |plus| {
                 const lhs = s[0..plus];
                 const rhs = s[plus + 3 ..];
@@ -934,10 +963,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
                 const op = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
                 if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "push")) {
-                    const a = arg(inv.args, "a") orelse "1.0";
-                    const b = arg(inv.args, "b") orelse "0.0";
-                    const c = arg(inv.args, "c") orelse "0.0";
-                    const dd = arg(inv.args, "d") orelse "1.0";
+                    const a = kf(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
+                    const b = kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0");
+                    const c = kf(alloc, bindVals, arg(inv.args, "c") orelse "0.0");
+                    const dd = kf(alloc, bindVals, arg(inv.args, "d") orelse "1.0");
                     const e = kf(alloc, bindVals, arg(inv.args, "e") orelse "0.0");
                     const g = kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
@@ -1647,18 +1676,73 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
-            args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
-            args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
-            args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
-            args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-            // Keyframed x/y are LOCAL (Node.x/y, props 13/14); the world
-            // translation is parentOffset + local. Emit that as a runtime
-            // expression (translation-only composition — the common case).
-            {
+            const kx = kfExpr(&trackEvals, allocator, i, 13, clock);
+            const ky = kfExpr(&trackEvals, allocator, i, 14, clock);
+            const kr = kfExpr(&trackEvals, allocator, i, 15, clock);
+            const ksx = kfExpr(&trackEvals, allocator, i, 16, clock);
+            const ksy = kfExpr(&trackEvals, allocator, i, 17, clock);
+            const linKeys = kr != null or ksx != null or ksy != null;
+            const locInv = if (linKeys) matInverse(localMat(o)) else null;
+            if (linKeys and locInv != null) {
+                // rotation/scale keyframes: push = pre x localRuntime, where
+                // pre = wm x localStatic^-1 bakes base+ancestors and
+                // localRuntime rebuilds [c*sx, s*sx, -s*sy, c*sy, x, y] with
+                // per-prop __eval_N(s.clock) overrides (exact for any ancestor
+                // transform, unlike the translation-only e/g path below).
+                const pre = matMul(wm, locInv.?);
+                const rot = propF(o.props, 15, 0);
+                const sx = propF(o.props, 16, 1);
+                const sy = propF(o.props, 17, 1);
                 const lx = propF(o.props, 13, 0);
                 const ly = propF(o.props, 14, 0);
-                const kx = kfExpr(&trackEvals, allocator, i, 13, clock);
-                const ky = kfExpr(&trackEvals, allocator, i, 14, clock);
+                const cosE: ?[]const u8 = if (kr) |e| std.fmt.allocPrint(allocator, "@import(\"std\").math.cos({s})", .{e}) catch unreachable else null;
+                const sinE: ?[]const u8 = if (kr) |e| std.fmt.allocPrint(allocator, "@import(\"std\").math.sin({s})", .{e}) catch unreachable else null;
+                const l0 = xfMul(allocator, cosE, @floatCast(@cos(rot)), ksx, @floatCast(sx), false);
+                const l1 = xfMul(allocator, sinE, @floatCast(@sin(rot)), ksx, @floatCast(sx), false);
+                const l2 = xfMul(allocator, sinE, @floatCast(@sin(rot)), ksy, @floatCast(sy), true);
+                const l3 = xfMul(allocator, cosE, @floatCast(@cos(rot)), ksy, @floatCast(sy), false);
+                const tx = xfScalar(allocator, kx, lx);
+                const ty = xfScalar(allocator, ky, ly);
+                const aE = xfLin(allocator, pre[0], pre[2], l0, l1);
+                const bE = xfLin(allocator, pre[1], pre[3], l0, l1);
+                const cE = xfLin(allocator, pre[0], pre[2], l2, l3);
+                const dE = xfLin(allocator, pre[1], pre[3], l2, l3);
+                const eE = xfTra(allocator, pre[0], pre[2], pre[4], tx, ty);
+                const gE = xfTra(allocator, pre[1], pre[3], pre[5], tx, ty);
+                const angB = xfBindVal(kr, @floatCast(rot), &bindVals);
+                const sxB = xfBindVal(ksx, @floatCast(sx), &bindVals);
+                const syB = xfBindVal(ksy, @floatCast(sy), &bindVals);
+                const lxB = xfBindVal(kx, @floatCast(lx), &bindVals);
+                const lyB = xfBindVal(ky, @floatCast(ly), &bindVals);
+                const cb = @cos(angB);
+                const sb = @sin(angB);
+                const pb = [6]f64{ @floatCast(pre[0]), @floatCast(pre[1]), @floatCast(pre[2]), @floatCast(pre[3]), @floatCast(pre[4]), @floatCast(pre[5]) };
+                const l0b = cb * sxB;
+                const l1b = sb * sxB;
+                const l2b = -sb * syB;
+                const l3b = cb * syB;
+                bindVals.put(aE, ff(allocator, pb[0] * l0b + pb[2] * l1b)) catch unreachable;
+                bindVals.put(bE, ff(allocator, pb[1] * l0b + pb[3] * l1b)) catch unreachable;
+                bindVals.put(cE, ff(allocator, pb[0] * l2b + pb[2] * l3b)) catch unreachable;
+                bindVals.put(dE, ff(allocator, pb[1] * l2b + pb[3] * l3b)) catch unreachable;
+                bindVals.put(eE, ff(allocator, pb[0] * lxB + pb[2] * lyB + pb[4])) catch unreachable;
+                bindVals.put(gE, ff(allocator, pb[1] * lxB + pb[3] * lyB + pb[5])) catch unreachable;
+                args[1] = mkArg.f(allocator, "a", aE);
+                args[2] = mkArg.f(allocator, "b", bE);
+                args[3] = mkArg.f(allocator, "c", cE);
+                args[4] = mkArg.f(allocator, "d", dE);
+                args[5] = mkArg.f(allocator, "e", eE);
+                args[6] = mkArg.f(allocator, "g", gE);
+            } else {
+                args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+                args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+                // Keyframed x/y are LOCAL (Node.x/y, props 13/14); the world
+                // translation is parentOffset + local. Emit that as a runtime
+                // expression (translation-only composition — the common case).
+                const lx = propF(o.props, 13, 0);
+                const ly = propF(o.props, 14, 0);
                 const ex = if (kx) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[4] - lx), v }) catch unreachable else ff(allocator, wm[4]);
                 const gy = if (ky) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[5] - ly), v }) catch unreachable else ff(allocator, wm[5]);
                 args[5] = mkArg.f(allocator, "e", ex);
