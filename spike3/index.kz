@@ -70,6 +70,22 @@ fn worldMat(dec: *const core.Decoded, idx: usize) Mat2 {
     }
     return acc;
 }
+// Node opacity (prop 18) composed up the parent chain, artboard excluded
+// (the artboard's own childOpacity is a separate top-level term). rive-cpp
+// multiplies ShapePaint alpha by this before drawing, which is why the
+// reference fill reads 0xCC (0.8) against our full-alpha 0xFF.
+fn worldOpacity(dec: *const core.Decoded, idx: usize) f32 {
+    var op: f32 = 1.0;
+    var p: i64 = @intCast(idx);
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const o = &dec.objects[@intCast(p)];
+        if (o.type_key == 1) break;
+        op *= propF(o.props, 18, 1.0);
+        p = o.parent_obj;
+    }
+    return op;
+}
 fn childOf(dec: *const core.Decoded, parent: usize, tk: u64) ?usize {
     for (dec.objects, 0..) |*o, i| {
         if (o.parent_obj == @as(i64, @intCast(parent)) and o.type_key == tk) return i;
@@ -623,7 +639,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             out.appendSlice(alloc, w) catch unreachable;
             out.appendSlice(alloc, " ") catch unreachable;
             out.appendSlice(alloc, h) catch unreachable;
-            out.appendSlice(alloc, "\">\n<rect width=\"100%\" height=\"100%\" fill=\"#1b1b1f\"/>\n") catch unreachable;
+            out.appendSlice(alloc, "\">\n") catch unreachable;
 
             var d = std.ArrayList(u8).empty;
             for (invs) |inv| {
@@ -979,6 +995,72 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
         if (cc.type_key != 42) continue;
         if (clipSourceIdx(&dec, ci)) |srcIdx| clipSrcs.append(allocator, srcIdx) catch unreachable;
     }
+    // Emit the artboard's own background paints FIRST (drawn bottom-most).
+    // rive-cpp Artboard::drawContent draws m_ShapePaints — Fill(20)/Stroke(24)
+    // objects that are DIRECT children of the Artboard — with the artboard
+    // bounds path (mutableRenderPaths().local), before the drawable list. That
+    // is the scene backdrop (e.g. 0xFF313131 for click_event).
+    const bgW = propF(dec.objects[ab].props, 7, 0);
+    const bgH = propF(dec.objects[ab].props, 8, 0);
+    const bgV = [_]u8{ 0, 1, 1, 1, 5 }; // move, line, line, line, close
+    for (dec.objects, 0..) |*sp, spi| {
+        if (sp.parent_obj != @as(i64, @intCast(ab))) continue;
+        const isFill = sp.type_key == 20;
+        const isStroke = sp.type_key == 24;
+        if (!isFill and !isStroke) continue;
+        if (propByKey(sp.props, 41)) |v| switch (v) {
+            .boolean => |b| if (!b) continue,
+            .dbl => |x| if (x == 0) continue,
+            else => {},
+        };
+        const color = paintColor(&dec, spi);
+        if ((color >> 24) & 0xFF == 0) continue;
+        const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
+        {
+            const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            args[1] = mkArg.f(allocator, "a", "1.0");
+            args[2] = mkArg.f(allocator, "b", "0.0");
+            args[3] = mkArg.f(allocator, "c", "-0.0");
+            args[4] = mkArg.f(allocator, "d", "1.0");
+            args[5] = mkArg.f(allocator, "e", "0.0");
+            args[6] = mkArg.f(allocator, "g", "0.0");
+            invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+        }
+        emitPath.f(&invs, home, frame, allocator, &bgV, &bgP);
+        const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
+        const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
+        const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
+        const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+        if (isFill) {
+            const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+            args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+            args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+            args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+            invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+        } else {
+            const thick = @as(f64, propF(sp.props, 47, 0));
+            const join = propU(sp.props, 49, 0);
+            const cap = propU(sp.props, 48, 0);
+            const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+            args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+            args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+            args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+            args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+            args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+            args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+            invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+        }
+        {
+            const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+            args[0] = mkArg.f(allocator, "f", frame);
+            invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+        }
+    }
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -1214,7 +1296,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", ff(allocator, gi.opacity));
+                    args[2] = mkArg.f(allocator, "opacity", ff(allocator, gi.opacity * worldOpacity(&dec, i)));
                     args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
                     args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
                     args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
@@ -1228,7 +1310,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const args = allocator.alloc(ast.Arg, 11) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", ff(allocator, gi.opacity));
+                    args[2] = mkArg.f(allocator, "opacity", ff(allocator, gi.opacity * worldOpacity(&dec, i)));
                     args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
                     args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
                     args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
@@ -1245,7 +1327,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
                     const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
                     const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
-                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0;
+                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
                     if (isFill) {
                         const args = allocator.alloc(ast.Arg, 5) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
