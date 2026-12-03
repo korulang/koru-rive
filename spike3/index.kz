@@ -627,7 +627,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             const b: u8 = @intFromFloat(@round(v * 255.0));
             return std.fmt.allocPrint(alloc, "{d}", .{b}) catch unreachable;
         }
-        fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32) []const u8 {
+        fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8) []const u8 {
             var out = std.ArrayList(u8).empty;
             const w = std.fmt.allocPrint(alloc, "{d}", .{abW}) catch unreachable;
             const h = std.fmt.allocPrint(alloc, "{d}", .{abH}) catch unreachable;
@@ -640,8 +640,14 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
             out.appendSlice(alloc, " ") catch unreachable;
             out.appendSlice(alloc, h) catch unreachable;
             out.appendSlice(alloc, "\">\n") catch unreachable;
+            if (gradDefs.len > 0) {
+                out.appendSlice(alloc, "<defs>") catch unreachable;
+                out.appendSlice(alloc, gradDefs) catch unreachable;
+                out.appendSlice(alloc, "</defs>\n") catch unreachable;
+            }
 
             var d = std.ArrayList(u8).empty;
+            var gradSeq: usize = 0;
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
                 const op = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
@@ -688,9 +694,18 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     const al = arg(inv.args, "a") orelse "1.0";
                     const t = arg(inv.args, "thickness") orelse "1.0";
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"rgb({s},{s},{s})\" stroke-opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al, t }) catch unreachable) catch unreachable;
+                } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "fillGradient")) {
+                    const opc = arg(inv.args, "opacity") orelse "1.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ d.items, gradSeq, opc }) catch unreachable) catch unreachable;
+                    gradSeq += 1;
+                } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "strokeGradient")) {
+                    const opc = arg(inv.args, "opacity") orelse "1.0";
+                    const t = arg(inv.args, "thickness") orelse "1.0";
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"url(#g{d})\" opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, gradSeq, opc, t }) catch unreachable) catch unreachable;
+                    gradSeq += 1;
                 }
-                // fillGradient / strokeGradient / clip.*: on the gradient/clip
-                // rung; art-2 is solid fills + strokes only.
+                // clip.* verbs carry baked arrays and are handled by the clip
+                // rung; they are serialized as no-ops here.
             }
             out.appendSlice(alloc, "</svg>\n") catch unreachable;
             return out.toOwnedSlice(alloc) catch unreachable;
@@ -905,6 +920,10 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     // ---- walk shapes, build render-verb invocations ----------------------
     var invs = std.ArrayList(ast.Invocation).empty;
     defer invs.deinit(allocator);
+    // SVG gradient defs, built in gradCount order alongside the gradient verbs
+    // (the Nth gradient verb references def gN).
+    var gradDefs = std.ArrayList(u8).empty;
+    defer gradDefs.deinit(allocator);
 
     const mkInv = struct {
         fn f(alloc: std.mem.Allocator, mq: []const u8, verb: []const u8, args: []const ast.Arg) ast.Invocation {
@@ -1289,6 +1308,32 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                 gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
                 appended.append(allocator, gItem.*) catch unreachable;
                 const stopsRef = std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
+
+                // SVG gradient def for this gradient (local-space coords,
+                // gradientUnits=userSpaceOnUse so it tracks the shape's <g
+                // transform>). id g{N} — the Nth gradient verb references gN.
+                if (gi.kind == 22) {
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
+                } else if (gi.kind == 17) {
+                    const gdx = gi.ex - gi.sx;
+                    const gdy = gi.ey - gi.sy;
+                    const gradR = @sqrt(gdx * gdx + gdy * gdy);
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
+                } else {
+                    // angular (1089): no SVG 1.1 equivalent; emit a degenerate
+                    // def so url(#gN) does not dangle (rare).
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\"/>", .{gradCount}) catch unreachable) catch unreachable;
+                }
+                for (stops) |s| {
+                    const sr = (s.color >> 16) & 0xFF;
+                    const sg = (s.color >> 8) & 0xFF;
+                    const sb = s.color & 0xFF;
+                    const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
+                }
+                if (gi.kind == 22 or gi.kind == 17) {
+                    gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
+                }
                 gradCount += 1;
 
                 const kind: i64 = if (gi.kind == 17) 1 else if (gi.kind == 1089) 2 else 0;
@@ -1381,7 +1426,7 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
     {
         const abW = propF(dec.objects[ab].props, 7, 0);
         const abH = propF(dec.objects[ab].props, 8, 0);
-        const svgDoc = svg.of(allocator, invs.items, abW, abH);
+        const svgDoc = svg.of(allocator, invs.items, abW, abH, gradDefs.items);
         std.fs.cwd().writeFile(.{ .sub_path = "spike3.svg", .data = svgDoc }) catch |e|
             std.debug.print("spike3: svg write failed: {}\n", .{e});
         std.debug.print("spike3 load-scene: wrote spike3.svg ({d} bytes, artboard {d}x{d})\n", .{ svgDoc.len, abW, abH });
