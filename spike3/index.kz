@@ -93,6 +93,109 @@ fn childOf(dec: *const core.Decoded, parent: usize, tk: u64) ?usize {
     }
     return null;
 }
+// ---- color keyframes -------------------------------------------------------
+// KeyFrameColor.value is prop 88 (.color); the target prop is SolidColor.color
+// (37). extractTracks only bakes f64 values, so color tracks are synthesized
+// here as FOUR per-channel KfTracks (r,g,b,a in 0..1) under synthetic prop keys
+// 0x8000|(ch<<8)|37 — they flow through the same bake/gate/bindVals machinery.
+// The real prop (37) is recovered via prop_key & 0xFF for animLink lookups.
+const COL_R: u16 = 0x8000 | (0 << 8) | 37;
+const COL_G: u16 = 0x8000 | (1 << 8) | 37;
+const COL_B: u16 = 0x8000 | (2 << 8) | 37;
+const COL_A: u16 = 0x8000 | (3 << 8) | 37;
+fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core.KfTrack {
+    const n = dec.objects.len;
+    var artboard = alloc.alloc(i64, n) catch return &.{};
+    var owner = alloc.alloc(i64, n) catch return &.{};
+    var curAb: i64 = -1;
+    var curAnim: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        artboard[i] = curAb;
+        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        owner[i] = curAnim;
+        if (!isKfClusterLocal(o.type_key, o.type_name)) curAnim = -1;
+    }
+    const GrpKey = struct { ab: i64, slot: u64, owner: i64 };
+    const KfCol = struct { fr: f64, col: u32, interp: u8 };
+    var groups = std.AutoHashMap(GrpKey, std.ArrayList(KfCol)).init(alloc);
+    defer {
+        var it = groups.valueIterator();
+        while (it.next()) |v| v.deinit(alloc);
+        groups.deinit();
+    }
+    var curSlot: u64 = 0;
+    var curKey: u16 = 0;
+    var curOwner: i64 = -1;
+    var trkAb: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (propByKey(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| u, else => 0 };
+            curKey = 0;
+            curOwner = owner[i];
+            trkAb = if (curOwner >= 0 and curOwner < n) artboard[@intCast(curOwner)] else -1;
+            continue;
+        }
+        if (propByKey(o.props, 53)) |v| {
+            curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
+            continue;
+        }
+        if (curKey != 37) continue;
+        const col = if (propByKey(o.props, 88)) |v| switch (v) { .color => |c| c, else => continue } else continue;
+        const frame = propU(o.props, 67, 0);
+        const interp: u8 = @intCast(propU(o.props, 68, 0));
+        const fps: f64 = if (curOwner >= 0 and curOwner < n) propF(dec.objects[@intCast(curOwner)].props, 56, 60) else 60;
+        const ticks: f64 = @as(f64, @floatFromInt(frame)) * 30.0 / fps;
+        const g = groups.getOrPut(.{ .ab = trkAb, .slot = curSlot, .owner = curOwner }) catch continue;
+        if (!g.found_existing) g.value_ptr.* = std.ArrayList(KfCol).empty;
+        g.value_ptr.append(alloc, .{ .fr = ticks, .col = col, .interp = interp }) catch {};
+    }
+    var out = std.ArrayList(core.KfTrack).empty;
+    const chanProps = [_]u16{ COL_R, COL_G, COL_B, COL_A };
+    var git = groups.iterator();
+    while (git.next()) |e| {
+        const ks = e.value_ptr.items;
+        if (ks.len == 0) continue;
+        for (ks, 0..) |*a, ai| {
+            var j = ai;
+            while (j > 0 and ks[j - 1].fr > a.fr) : (j -= 1) {
+                const tmp = ks[j - 1]; ks[j - 1] = ks[j]; ks[j] = tmp;
+            }
+        }
+        var speed: f64 = 1.0;
+        var loop: u8 = 1;
+        if (e.key_ptr.owner >= 0 and e.key_ptr.owner < n) {
+            const ao = &dec.objects[@intCast(e.key_ptr.owner)];
+            speed = propF(ao.props, 58, 1.0);
+            loop = @intCast(propU(ao.props, 59, 1));
+        }
+        for (chanProps, 0..) |cp, ch| {
+            const keys = alloc.alloc(core.KfKey, ks.len) catch continue;
+            for (ks, 0..) |k, ki| {
+                const shift: u6 = @intCast(16 + ch * 8);
+                const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
+                keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
+            }
+            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr }) catch {};
+        }
+    }
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+// Index of the SolidColor (type 18) serving a Fill/Stroke — same two-path
+// search as paintColor, returning the object index for kfExpr lookup.
+fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
+    for (dec.objects, 0..) |*o, oi| {
+        if (o.parent_obj == @as(i64, @intCast(paintIdx)) and o.type_key == 18) return oi;
+    }
+    var j = paintIdx + 1;
+    while (j < dec.objects.len) : (j += 1) {
+        const c = &dec.objects[j];
+        if (c.type_key == 18) return j;
+        if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
+    }
+    return null;
+}
+
 // SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
 // SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
 // SolidColor without a color prop uses it, not black.
@@ -1156,7 +1259,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     const smAnimArg: ?[]const u8 = if (smIdx != null) std.fmt.allocPrint(allocator, "{s}.sm_anim", .{scene}) catch null else null;
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
-    const tracks = core.extractTracks(allocator, &dec);
+    var trackList = std.ArrayList(core.KfTrack).empty;
+    trackList.appendSlice(allocator, core.extractTracks(allocator, &dec)) catch {};
+    trackList.appendSlice(allocator, extractColorTracks(allocator, &dec)) catch {};
+    const tracks = trackList.items;
     var animLink = trackAnimOwners(allocator, &dec);
     defer animLink.owners.deinit();
     defer animLink.ids.deinit();
@@ -1191,7 +1297,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         // (clock, anim); a track owned by animation `gateId` returns its bind
         // pose unless s.sm_anim matches. Other-artboard tracks stay ungated
         // (their own SMs are unmodeled) but keep the 2-arg arity.
-        const animObj = animLink.owners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = tr.prop_key }) orelse -1;
+        // Synthetic color-channel keys (0x8000|ch<<8|37) link on the real
+        // prop 37 so they gate by the same animation as the SolidColor.
+        const linkKey: u16 = if (tr.prop_key & 0x8000 != 0) @as(u16, tr.prop_key & 0xFF) else tr.prop_key;
+        const animObj = animLink.owners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = linkKey }) orelse -1;
         const gateId = if (smIdx != null and tr.ab == @as(i64, @intCast(ab))) blk: {
             if (animObj < 0) break :blk -1;
             break :blk animLink.ids.get(animObj) orelse -1;
@@ -2070,14 +2179,31 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
                     const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
                     const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
-                    const a = @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
+                    // Color-keyframed channels ride __eval_N like transforms;
+                    // paint opacity (prop 46) composes into alpha when keyed.
+                    const solidIdx = solidColorIdx(&dec, paintIdx);
+                    const rX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_R, clock, smAnimArg) else null;
+                    const gX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_G, clock, smAnimArg) else null;
+                    const bX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_B, clock, smAnimArg) else null;
+                    const aX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_A, clock, smAnimArg) else null;
+                    const popX = kfExpr(&trackEvals, allocator, paintIdx, 46, clock, smAnimArg);
+                    const aArg: []const u8 = blk: {
+                        const colA = aX orelse ff(allocator, @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0);
+                        const pop = popX orelse "1.0";
+                        const wop = ff(allocator, worldOpacity(&dec, i));
+                        if (aX != null or popX != null) break :blk std.fmt.allocPrint(allocator, "({s}) * ({s}) * {s}", .{ colA, pop, wop }) catch unreachable;
+                        break :blk ff(allocator, @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i));
+                    };
+                    const rA: []const u8 = rX orelse ff(allocator, r);
+                    const gA: []const u8 = gX orelse ff(allocator, g);
+                    const bA: []const u8 = bX orelse ff(allocator, b);
                     if (isFill) {
                         const args = allocator.alloc(ast.Arg, 5) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                        args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                        args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                        args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                        args[1] = mkArg.f(allocator, "r", rA);
+                        args[2] = mkArg.f(allocator, "g", gA);
+                        args[3] = mkArg.f(allocator, "b", bA);
+                        args[4] = mkArg.f(allocator, "a", aArg);
                         invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
                     } else {
                         // TrimPath: re-emit the trimmed path before the stroke.
@@ -2094,10 +2220,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                         const cap = propU(paint.props, 48, 0);
                         const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                        args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                        args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                        args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                        args[1] = mkArg.f(allocator, "r", rA);
+                        args[2] = mkArg.f(allocator, "g", gA);
+                        args[3] = mkArg.f(allocator, "b", bA);
+                        args[4] = mkArg.f(allocator, "a", aArg);
                         args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
                         args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                         args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
