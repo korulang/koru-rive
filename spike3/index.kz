@@ -305,6 +305,54 @@ fn resolveImageBytes(dec: *const core.Decoded, imgIdx: usize) ?struct { bytes: [
     const h = propF(dec.objects[ai].props, 207, 0);
     return .{ .bytes = bytes, .w = w, .h = h };
 }
+
+// ---- anim->track linkage substrate ---------------------------------------
+// extractTracks bakes (ab, obj_slot, prop_key) but drops the owning
+// LinearAnimation(31) object index it resolves internally. This replicates
+// that owner scan (rive_core.zig:1395-1401) plus its track grouping so the
+// emitter can map each track back to its animation — the substrate sm_anim
+// gating needs. Keyed by the same (trkAb, slot, key) triple KfTrack carries.
+const AnimOwnerKey = struct { ab: i64, slot: u64, key: u16 };
+fn isKfClusterLocal(tk: u64, tn: ?[:0]const u8) bool {
+    if (tk == 25 or tk == 26 or tk == 446 or tk == 447) return true;
+    if (tn) |n| return std.mem.startsWith(u8, n, "KeyFrame");
+    return false;
+}
+fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) std.AutoHashMap(AnimOwnerKey, i64) {
+    var map = std.AutoHashMap(AnimOwnerKey, i64).init(alloc);
+    const n = dec.objects.len;
+    var artboard = alloc.alloc(i64, n) catch return map;
+    var owner = alloc.alloc(i64, n) catch return map;
+    var curAb: i64 = -1;
+    var curAnim: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        artboard[i] = curAb;
+        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        owner[i] = curAnim;
+        if (!isKfClusterLocal(o.type_key, o.type_name)) curAnim = -1;
+    }
+    var curSlot: u64 = 0;
+    var curKey: u16 = 0;
+    var curOwner: i64 = -1;
+    var trkAb: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (propByKey(o.props, 51)) |v| {
+            curSlot = switch (v) { .uint => |u| u, else => 0 };
+            curKey = 0;
+            curOwner = owner[i];
+            trkAb = if (curOwner >= 0 and curOwner < n) artboard[@intCast(curOwner)] else -1;
+            continue;
+        }
+        if (propByKey(o.props, 53)) |v| {
+            curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
+            continue;
+        }
+        if (propByKey(o.props, 67) == null and propByKey(o.props, 70) == null and propByKey(o.props, 88) == null) continue;
+        map.put(.{ .ab = trkAb, .slot = curSlot, .key = curKey }, curOwner) catch {};
+    }
+    return map;
+}
 // Recursively collect shapes in DRAW ORDER (bottom->top = reverse stream per
 // artboard, nested content inline at the NestedArtboard's position). Each
 // shape's world matrix is baseMat x its own, where baseMat accumulates the
@@ -1087,6 +1135,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
     const tracks = core.extractTracks(allocator, &dec);
+    var animOwners = trackAnimOwners(allocator, &dec);
+    defer animOwners.deinit();
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
@@ -1124,6 +1174,12 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         const key: u64 = (@as(u64, objIdx) << 16) | @as(u64, tr.prop_key);
         trackEvals.put(key, evalName) catch unreachable;
         bindVals.put(evalName, ff(allocator, core.evalKf(tr, 0.0))) catch unreachable;
+        // Linkage probe: which LinearAnimation owns this track (anim->track
+        // substrate for sm_anim gating; -1 = keyframes outside any animation).
+        const animObj = animOwners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = tr.prop_key }) orelse -1;
+        if (std.posix.getenv("SPIKE3_TRACE") != null) {
+            std.debug.print("  kf track obj={d} prop={d} eval={s} animObj={d}\n", .{ objIdx, tr.prop_key, evalName, animObj });
+        }
         trackCount += 1;
     }
 
