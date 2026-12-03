@@ -56,6 +56,8 @@ var mtl_dev: MTLId = null;
 var mtl_queue: MTLId = null;
 var mtl_pipe: MTLId = null;
 var mtl_pipe_nocolor: MTLId = null;
+var mtl_pipe_grad: MTLId = null;
+var mtl_fnG: MTLId = null;
 var mtl_ds_write: MTLId = null;
 var mtl_ds_test: MTLId = null;
 var mtl_ds_always: MTLId = null;
@@ -81,12 +83,42 @@ const MTL_SHADER =
     \\    VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o;
     \\}
     \\fragment float4 mtlFrag(VOut in [[stage_in]]) { return in.col; }
+    \\struct GradParams { float4 inv0; float4 inv1; float4 grad; float4 misc; };
+    \\fragment float4 mtlGradFrag(VOut in [[stage_in]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+    \\    float2 f = in.pos.xy;
+    \\    float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
+    \\                      gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
+    \\    float t;
+    \\    if (gp->inv1.z < 0.5) {
+    \\        float2 d = gp->grad.zw - gp->grad.xy;
+    \\        float l2 = dot(d, d);
+    \\        t = l2 > 1e-12 ? dot(l - gp->grad.xy, d) / l2 : 0.0;
+    \\    } else if (gp->inv1.z < 1.5) {
+    \\        float r = length(gp->grad.zw - gp->grad.xy);
+    \\        t = r > 1e-9 ? length(l - gp->grad.xy) / r : 0.0;
+    \\    } else {
+    \\        t = 0.0;
+    \\    }
+    \\    t = clamp(t, 0.0, 1.0);
+    \\    int n = int(gp->inv1.w + 0.5);
+    \\    if (n <= 0) return float4(0.0);
+    \\    int i = 0;
+    \\    while (i + 1 < n && stops[(i + 1) * 5 + 4] < t) i += 1;
+    \\    float4 c0 = float4(stops[i * 5 + 0], stops[i * 5 + 1], stops[i * 5 + 2], stops[i * 5 + 3]);
+    \\    if (i + 1 >= n) return float4(c0.rgb, c0.a * gp->misc.x);
+    \\    float4 c1 = float4(stops[(i + 1) * 5 + 0], stops[(i + 1) * 5 + 1], stops[(i + 1) * 5 + 2], stops[(i + 1) * 5 + 3]);
+    \\    float pi = stops[i * 5 + 4];
+    \\    float pj = stops[(i + 1) * 5 + 4];
+    \\    float u = pj > pi ? clamp((t - pi) / (pj - pi), 0.0, 1.0) : 0.0;
+    \\    float4 c = mix(c0, c1, u);
+    \\    return float4(c.rgb, c.a * gp->misc.x);
+    \\}
 ;
 
-fn makePipe(writeMask: u64) MTLId {
+fn makePipe(writeMask: u64, frag: MTLId) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnV);
-    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), mtl_fnF);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), frag);
     const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
     mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
@@ -152,10 +184,12 @@ fn mtlEnsure() bool {
     if (lib == null) return false;
     mtl_fnV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlVert"));
     mtl_fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
-    if (mtl_fnV == null or mtl_fnF == null) return false;
-    mtl_pipe = makePipe(0xf);
-    mtl_pipe_nocolor = makePipe(0);
-    if (mtl_pipe == null or mtl_pipe_nocolor == null) return false;
+    mtl_fnG = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlGradFrag"));
+    if (mtl_fnV == null or mtl_fnF == null or mtl_fnG == null) return false;
+    mtl_pipe = makePipe(0xf, mtl_fnF);
+    mtl_pipe_nocolor = makePipe(0, mtl_fnF);
+    mtl_pipe_grad = makePipe(0xf, mtl_fnG);
+    if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null) return false;
     // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
     // fill quad then keeps only samples whose accumulated winding != 0, which
     // is exactly SVG's default fill-rule — glyph counters stay holes.
@@ -204,6 +238,9 @@ fn clearFrame() void {
 fn ensureFrame() void {
     if (!mtlEnsure()) @panic("spike3 metal: no Metal device/pipeline");
     if (fb_tex != null) return;
+    // __scene_w/__scene_h are emitted into the generated program module
+    // (output_emitted.zig), not this backend module — unreachable here.
+    // SPIKE3_FB_W/H remains the only sizing channel in this file.
     FB_W = envU64("SPIKE3_FB_W", FB_W);
     FB_H = envU64("SPIKE3_FB_H", FB_H);
     const pool = objc_autoreleasePoolPush();
@@ -246,6 +283,14 @@ fn metalMatMul(p: [6]f64, l: [6]f64) [6]f64 {
 fn currentCtm() [6]f64 {
     if (ctm_depth == 0) return .{ 1, 0, 0, 1, 0, 0 };
     return ctm_stack[ctm_depth - 1];
+}
+fn metalMatInverse(m: [6]f64) ?[6]f64 {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0) return null;
+    return .{
+        m[3] / det, -m[1] / det, -m[2] / det, m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det,
+    };
 }
 
 const PathSeg = struct { verb: u8, pts: [6]f64 };
@@ -432,39 +477,76 @@ fn readbackAndWrite() void {
     writeBmp(OUT_BMP, buf, @intCast(FB_W), @intCast(FB_H));
 }
 
-fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
-    flattenCurrentPath();
-    path_painted = true;
-    if (flat_pts.items.len < 6) return;
+const GradDraw = struct { kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64 };
+
+fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
+    const inv = metalMatInverse(currentCtm()) orelse .{ 1, 0, 0, 1, 0, 0 };
+    const k: f32 = if (gd.kind == 1) 1.0 else if (gd.kind == 2) 2.0 else 0.0;
+    return .{
+        @floatCast(inv[0]), @floatCast(inv[1]), @floatCast(inv[2]), @floatCast(inv[3]),
+        @floatCast(inv[4]), @floatCast(inv[5]), k, @floatFromInt(@min(nstops, 255)),
+        @floatCast(gd.sx), @floatCast(gd.sy), @floatCast(gd.ex), @floatCast(gd.ey),
+        @floatCast(gd.opacity), 0, 0, 0,
+    };
+}
+
+fn bindGradient(enc: MTLId, gd: GradDraw) void {
+    const A = std.heap.page_allocator;
+    const nst = gd.stops.len / 5;
+    const params = gradParams(gd, nst);
+    const stopsF = A.alloc(f32, nst * 5) catch @panic("spike3 metal: OOM grad stops");
+    defer A.free(stopsF);
+    for (0..nst) |i| {
+        for (0..5) |j| stopsF[i * 5 + j] = @floatCast(gd.stops[i * 5 + j]);
+    }
+    const pbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&params), @sizeOf(@TypeOf(params)), @as(u64, 0));
+    const sbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(stopsF.ptr), nst * 5 * @sizeOf(f32), @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), pbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), sbuf, @as(u64, 0), @as(u64, 1));
+}
+
+fn collectTris() []u32 {
     var tris = std.ArrayList(u32).empty;
-    defer tris.deinit(std.heap.page_allocator);
     var base: usize = 0;
     for (flat_counts.items) |nc| {
         if (nc >= 3) earClip(flat_pts.items[base * 2 .. base * 2 + nc * 2], nc, @intCast(base), &tris);
         base += nc;
     }
-    if (tris.items.len == 0) return;
-    ensureFrame();
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    const nv = tris.items.len;
-    const vbuf = std.heap.page_allocator.alloc(MVtx, nv + 3) catch @panic("spike3 metal: OOM vertices");
-    defer std.heap.page_allocator.free(vbuf);
-    for (tris.items, 0..) |pi, vi| {
+    return tris.toOwnedSlice(std.heap.page_allocator) catch std.heap.page_allocator.alloc(u32, 0) catch unreachable;
+}
+
+fn fillVerts(tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
+    const A = std.heap.page_allocator;
+    const nv = tris.len;
+    const vbuf = A.alloc(MVtx, nv + 3) catch @panic("spike3 metal: OOM vertices");
+    for (tris, 0..) |pi, vi| {
         const px = flat_pts.items[@as(usize, @intCast(pi)) * 2];
         const py = flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
         vbuf[vi] = .{
             .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
             .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
-            .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a),
+            .r = r, .g = g, .b = b, .a = a,
         };
     }
-    // Fullscreen triangle appended after the path tris: the fill quad. Its
-    // stencil-gated coverage reproduces the nonzero winding of every contour
-    // (holes stay holes) and MSAA resolves its edges.
-    vbuf[nv] = .{ .x = -1, .y = -1, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
-    vbuf[nv + 1] = .{ .x = 3, .y = -1, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
-    vbuf[nv + 2] = .{ .x = -1, .y = 3, .r = @floatCast(r), .g = @floatCast(g), .b = @floatCast(b), .a = @floatCast(a) };
+    vbuf[nv] = .{ .x = -1, .y = -1, .r = r, .g = g, .b = b, .a = a };
+    vbuf[nv + 1] = .{ .x = 3, .y = -1, .r = r, .g = g, .b = b, .a = a };
+    vbuf[nv + 2] = .{ .x = -1, .y = 3, .r = r, .g = g, .b = b, .a = a };
+    return vbuf;
+}
+
+fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
+    flattenCurrentPath();
+    path_painted = true;
+    if (flat_pts.items.len < 6) return;
+    const tris = collectTris();
+    defer std.heap.page_allocator.free(tris);
+    if (tris.len == 0) return;
+    ensureFrame();
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const nv = tris.len;
+    const vbuf = fillVerts(tris, @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a));
+    defer std.heap.page_allocator.free(vbuf);
     const rpd = renderPass(1);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
@@ -479,6 +561,39 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
     mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_test);
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    readbackAndWrite();
+}
+
+fn drawGradientPath(gd: GradDraw) void {
+    flattenCurrentPath();
+    path_painted = true;
+    if (flat_pts.items.len < 6 or gd.stops.len < 5) { resetPath(); return; }
+    const tris = collectTris();
+    defer std.heap.page_allocator.free(tris);
+    if (tris.len == 0) { resetPath(); return; }
+    ensureFrame();
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const nv = tris.len;
+    const vbuf = fillVerts(tris, 1, 1, 1, 1);
+    defer std.heap.page_allocator.free(vbuf);
+    const rpd = renderPass(1);
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx), @as(u64, 0));
+    mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_nocolor);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_write);
+    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_grad);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_test);
+    mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
+    bindGradient(enc, gd);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
@@ -513,7 +628,7 @@ fn strokeDisc(cx: f64, cy: f64, radius: f64) void {
         strokeTri(cx, cy, cx + @cos(t0) * radius, cy + @sin(t0) * radius, cx + @cos(t1) * radius, cy + @sin(t1) * radius);
     }
 }
-fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64) void {
+fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
     if (stroke_xy.items.len < 6) return;
     ensureFrame();
     const pool = objc_autoreleasePoolPush();
@@ -534,21 +649,27 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64) void {
     const rpd = renderPass(1);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
-    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
-    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_always);
-    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
     const mbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx), @as(u64, 0));
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mbuf, @as(u64, 0), @as(u64, 0));
+    if (grad) |gd| {
+        mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_grad);
+        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_always);
+        bindGradient(enc, gd);
+    } else {
+        mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe);
+        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_always);
+    }
+    mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
     readbackAndWrite();
 }
-fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
+fn buildStrokeGeometry(thickness: f64) bool {
     flattenCurrentPath();
     path_painted = true;
-    if (thickness <= 0 or flat_pts.items.len < 4) return;
+    if (thickness <= 0 or flat_pts.items.len < 4) return false;
     stroke_xy.clearRetainingCapacity();
     const half = thickness / 2.0;
     var base: usize = 0;
@@ -572,7 +693,21 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
         }
         base += nc;
     }
-    renderStrokeVertices(r, g, b, a);
+    return true;
+}
+fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
+    if (!buildStrokeGeometry(thickness)) return;
+    renderStrokeVertices(r, g, b, a, null);
+}
+fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
+    if (gd.stops.len < 5) {
+        flattenCurrentPath();
+        path_painted = true;
+        resetPath();
+        return;
+    }
+    if (!buildStrokeGeometry(thickness)) return;
+    renderStrokeVertices(0, 0, 0, 0, gd);
 }
 
 ~pub tor transform.push { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
@@ -633,10 +768,10 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
 ~proc draw.stroke|zig { _ = f; _ = join; _ = cap; drawStrokePath(r, g, b, a, thickness); }
 
 ~pub tor draw.fillGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64 }
-~proc draw.fillGradient|zig { _ = f; _ = kind; _ = opacity; _ = sx; _ = sy; _ = ex; _ = ey; _ = stops; resetPath(); }
+~proc draw.fillGradient|zig { _ = f; drawGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }); }
 
 ~pub tor draw.strokeGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
-~proc draw.strokeGradient|zig { _ = f; _ = kind; _ = opacity; _ = sx; _ = sy; _ = ex; _ = ey; _ = thickness; _ = join; _ = cap; _ = stops; resetPath(); }
+~proc draw.strokeGradient|zig { _ = f; _ = join; _ = cap; drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness); }
 
 ~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64 }
 ~proc draw.image|zig { _ = f; _ = bytes; _ = w; _ = h; resetPath(); }
