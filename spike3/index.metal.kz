@@ -164,10 +164,15 @@ const MTL_SHADER_TEX =
     \\    VTx t = v[vid];
     \\    VOut o; o.pos = float4(t.pos, 0.0, 1.0); o.uv = t.uv; return o;
     \\}
-    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], sampler smp [[sampler(0)]]) {
+    \\static inline float clipCoverage(texture2d<float> t, float2 p) {
+    \\    int2 sz = int2(t.get_width(0), t.get_height(0));
+    \\    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    \\    return t.read(uint2(uv)).a;
+    \\}
+    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]]) {
     \\    float4 t = tx.sample(smp, in.uv);
-    \\    float a = t.a;
-    \\    float3 rgb = a > 0.0001 ? t.rgb / a : float3(0.0);
+    \\    float a = t.a * clipCoverage(clipTex, in.pos.xy);
+    \\    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     \\    return float4(rgb, a);
     \\}
 ;
@@ -1084,6 +1089,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64) void {
     const vbuf = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(&verts), 6 * @sizeOf(TVtx), @as(u64, 0));
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vbuf, @as(u64, 0), @as(u64, 0));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
     mtlSend(void, enc, mtlSel("endEncoding"));
