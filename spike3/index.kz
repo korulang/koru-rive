@@ -1342,7 +1342,19 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             if (animObj < 0) break :blk -1;
             break :blk animLink.ids.get(animObj) orelse -1;
         } else -1;
-        const bindLit = ff(allocator, core.evalKf(tr, 0.0));
+        // Inactive-animation fallback must be the object's BIND value (its
+        // static prop), not the track's frame-0 — Rive reverts unplayed
+        // tracks to bind. evalKf(tr,0) diverges whenever frame-0 != bind
+        // (echo: 9 opacity tracks mismatch, e.g. obj432 bind=0 kf0=0.37).
+        const bindLit = blk: {
+            if (tr.prop_key & 0x8000 != 0) break :blk ff(allocator, core.evalKf(tr, 0.0));
+            const dflt: f32 = switch (tr.prop_key) {
+                13, 14, 15 => 0.0,
+                16, 17, 18, 46 => 1.0,
+                else => break :blk ff(allocator, core.evalKf(tr, 0.0)),
+            };
+            break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
+        };
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
         const evalFn = blk: {
             if (smIdx == null) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
