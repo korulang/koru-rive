@@ -1341,6 +1341,18 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         if (cc.type_key != 42) continue;
         if (clipSourceIdx(&dec, ci)) |srcIdx| clipSrcs.append(allocator, srcIdx) catch unreachable;
     }
+    // frame.begin — genuinely first consumed verb: the renderer resizes its
+    // target here, so NOTHING may draw before it (the artboard backdrop
+    // below would otherwise paint into the default framebuffer and be
+    // discarded). No frame.end; the consumer owns the lifecycle.
+    {
+        const fbArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
+        fbArgs[0] = mkArg.f(allocator, "f", frame);
+        fbArgs[1] = mkArg.f(allocator, "width", ff(allocator, propF(dec.objects[ab].props, 7, 0)));
+        fbArgs[2] = mkArg.f(allocator, "height", ff(allocator, propF(dec.objects[ab].props, 8, 0)));
+        invs.append(allocator, mkInv.f(allocator, home, "frame.begin", fbArgs)) catch unreachable;
+    }
+
     // Emit the artboard's own background paints FIRST (drawn bottom-most).
     // rive-cpp Artboard::drawContent draws m_ShapePaints — Fill(20)/Stroke(24)
     // objects that are DIRECT children of the Artboard — with the artboard
@@ -1410,17 +1422,6 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
     collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items);
-    // frame.begin — first verb of every scene: carries the selected
-    // artboard's pixel size so the renderer can size its target. No
-    // frame.end; the consumer owns the framebuffer lifecycle.
-    {
-        const fbArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
-        fbArgs[0] = mkArg.f(allocator, "f", frame);
-        fbArgs[1] = mkArg.f(allocator, "width", ff(allocator, propF(dec.objects[ab].props, 7, 0)));
-        fbArgs[2] = mkArg.f(allocator, "height", ff(allocator, propF(dec.objects[ab].props, 8, 0)));
-        invs.append(allocator, mkInv.f(allocator, home, "frame.begin", fbArgs)) catch unreachable;
-    }
-
     for (draws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
