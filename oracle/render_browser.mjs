@@ -117,15 +117,21 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
           try {
             // Bind by artboard name if possible, else the first ViewModel.
             // Hardcoding a VM name is how the dsm probe first read blank.
-            let vm = null;
             const vmNames = ${JSON.stringify(VMNAME)} ? [${JSON.stringify(VMNAME)}, ${JSON.stringify(AB)}, 'Main', 'Default'] : [${JSON.stringify(AB)}, 'Main', 'Default'];
-            for (const n of vmNames) {
-              if (vm) break;
-              try { vm = r.viewModelByName ? r.viewModelByName(n) : null; } catch (e) {}
-            }
-            for (let i = 0; !vm && i < 64; i++) {
-              try { vm = r.viewModelByIndex ? r.viewModelByIndex(i) : null; } catch (e) { break; }
-            }
+            // Candidates: name matches first (existing priority), then every VM
+            // by index. Prefer the first whose instance exposes a list-typed
+            // property — that is the ViewModel a component list actually binds.
+            // A blind first-index pick starves clv (index0=ItemVM has no list;
+            // the items live in Doc@idx1), which read as an empty list.
+            const cands = []; const seen = new Set();
+            const pushVm = (v) => { if (v && !seen.has(v)) { seen.add(v); cands.push(v); } };
+            for (const n of vmNames) { try { pushVm(r.viewModelByName ? r.viewModelByName(n) : null); } catch (e) {} }
+            for (let i = 0; i < 64; i++) { try { pushVm(r.viewModelByIndex ? r.viewModelByIndex(i) : null); } catch (e) { break; } }
+            const instOf = (v) => { try { return (v.instanceByName && v.instanceByName('Default')) || (v.defaultInstance && v.defaultInstance()) || (v.instance && v.instance()) || (v.instanceByIndex && v.instanceByIndex(0)) || null; } catch (e) { return null; } };
+            const hasListProp = (v) => { try { const ins = instOf(v); const ps = ins && ins.properties; return Array.isArray(ps) && ps.some(p => p && p.type === 'list'); } catch (e) { return false; } };
+            let vm = null;
+            for (const c of cands) { if (hasListProp(c)) { vm = c; break; } }
+            if (!vm && cands.length) vm = cands[0];
             let inst = null;
             const instIdx = parseInt(${JSON.stringify(VMINST)} || '-1', 10);
             if (vm && instIdx >= 0) {
