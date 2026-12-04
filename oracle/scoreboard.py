@@ -350,6 +350,47 @@ def motion_term(spec, tag, ours_png):
                    "ref_motion_runs": [round(x, 3) for x in rms], **perf}
 
 
+GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are green
+
+
+def normalize_row(row, spec):
+    """Vacuity refusal: holes are never scored-green. status enum:
+    scored / measurement-hole / compile-fail / oracle-fail / refused."""
+    if spec.get("refused"):
+        row["status"] = "refused"
+        row["reason"] = spec.get("refuse_reason", "manifest refused")
+        return row
+    st = row.get("status")
+    if st == "fail":
+        err = row.get("error", "")
+        row["status"] = "compile-fail" if err.startswith(("build:", "run:")) else "oracle-fail"
+        return row
+    if row.get("vacuous"):
+        row["status"] = "measurement-hole"
+        row["reason"] = spec.get("vacuous_probe", "both sides inkless at scored tick")
+        row["needs"] = spec.get("needs", "unprobed — determine what invocation makes ref render content")
+        row["vacuous"] = True  # keep flag for back-compat readers
+    else:
+        row["status"] = "scored"
+        row["vacuous"] = False
+    return row
+
+
+def summarize(rows):
+    c = {"scored_green": 0, "scored_red": 0, "measurement_holes": 0,
+         "refused": 0, "compile_fail": 0, "oracle_fail": 0}
+    for g in rows:
+        st = g.get("status")
+        if st == "scored":
+            c["scored_green" if g.get("dist", 1) < GREEN_DIST else "scored_red"] += 1
+        elif st == "measurement-hole":
+            c["measurement_holes"] += 1
+        elif st in c:
+            c[st] += 1
+    c["parity_credit"] = f"{c['scored_green']}/{len(rows)}"
+    return c
+
+
 def main():
     only = None
     if "--only" in sys.argv:
@@ -418,12 +459,13 @@ def main():
         if tag in prev and prev[tag] is not None and row.get("dist") is not None:
             row["delta"] = round(row["dist"] - prev[tag], 5)
         row["secs"] = round(time.time() - t0, 1)
+        normalize_row(row, spec)
         rows.append(row)
         perf = ""
         if row.get("ms_per_frame") is not None:
             perf = f"  compile={row.get('compile_seconds')}s ms/f={row['ms_per_frame']}"
         print(f"{tag:16s} dist={row['dist']:.4f} {row['status']:4s} {row['secs']:6.1f}s{perf}"
-              + (f"  ({row.get('error','')[:80]})" if row["status"] == "fail" else ""),
+              + (f"  ({row.get('error','')[:80]})" if row["status"] not in ("scored","measurement-hole") else ""),
               flush=True)
 
     out = {
@@ -435,12 +477,14 @@ def main():
                     "bbox_err": 1.0, "motion_ratio_err": 1.0},
         "motion_term": "v1: 0.0 — no frame series (bench-frames.kz not built)",
         "gates": rows,
+        "summary": summarize(rows),
     }
     if not only:
         json.dump(out, open(sb_path, "w"), indent=1)
         print(f"\nwrote {sb_path}  rev={rev[:8]} koruc={koruc_sha}")
         d = [g["dist"] for g in rows]
         print(f"scored {len(rows)}  mean={np.mean(d):.4f}  min={min(d):.4f}  max={max(d):.4f}")
+        print("summary:", json.dumps(summarize(rows)))
     else:
         # --only: merge the row into the existing scoreboard.json in place.
         if rows and os.path.exists(sb_path):
@@ -452,6 +496,7 @@ def main():
             sb["git_rev"] = rev
             sb["koruc_sha"] = koruc_sha
             sb["gates"] = [by_gate[g["gate"]] for g in sb["gates"]]
+            sb["summary"] = summarize(sb["gates"])
             json.dump(sb, open(sb_path, "w"), indent=1)
             print(f"updated {sb_path} row(s): {[r['gate'] for r in rows]}")
         print(json.dumps(rows[0] if rows else {}, indent=1))
