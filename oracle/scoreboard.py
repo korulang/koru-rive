@@ -176,6 +176,12 @@ def render_ref(spec, tag):
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
     ref_png = f"{CACHE}/{tag}_ref.png"
     env = dict(os.environ, RIVE_FIXTURE=riv)
+    if spec.get("bind_vm"):
+        env["BIND_VM"] = "1"
+    if spec.get("vm_name"):
+        env["RIVE_VM"] = spec["vm_name"]
+    if spec.get("vm_inst") is not None:
+        env["RIVE_VM_INST"] = str(spec["vm_inst"])
     last = ""
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
@@ -279,6 +285,12 @@ def ref_series(spec, tag, have_tick1, rep=0):
         p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
         riv = resolve_riv(spec["riv"])
         env = dict(os.environ, RIVE_FIXTURE=riv)
+        if spec.get("bind_vm"):
+            env["BIND_VM"] = "1"
+        if spec.get("vm_name"):
+            env["RIVE_VM"] = spec["vm_name"]
+        if spec.get("vm_inst") is not None:
+            env["RIVE_VM_INST"] = str(spec["vm_inst"])
         ok = False
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
