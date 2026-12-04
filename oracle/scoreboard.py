@@ -399,7 +399,7 @@ AMBIGUOUS_GT16 = 0.01  # backend disagreement above this => raster-dist is ambig
 
 
 def consensus_for(spec):
-    c = CONSENSUS.get(spec["riv"])
+    c = CONSENSUS.get(f"{spec['riv']}|{spec['ab']}") or CONSENSUS.get(spec["riv"])
     if not c:
         return {"backend_consensus": "unmeasured", "oracle_ambiguous": None}
     frac = c.get("frac_gt16")
