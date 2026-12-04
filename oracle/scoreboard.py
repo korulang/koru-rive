@@ -230,14 +230,17 @@ def build_frames(spec, tag):
     return paths, None
 
 
-def ref_series(spec, tag, have_tick1):
-    """-> list of ref PNGs at ticks [1,3,5,7,9] (tick1 reuses static render)."""
+REF_REPS = 5  # browser tick path is nondeterministic; median of K series
+
+
+def ref_series(spec, tag, have_tick1, rep=0):
+    """-> list of ref PNGs at ticks [1,3,5,7,9] (tick1 reuses static render on rep0)."""
     out = []
     for t in (1, 3, 5, 7, 9):
-        if t == 1 and have_tick1:
+        if t == 1 and have_tick1 and rep == 0:
             out.append(f"{CACHE}/{tag}_ref.png")
             continue
-        p = f"{CACHE}/{tag}_reft{t}.png"
+        p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
         riv = resolve_riv(spec["riv"])
         env = dict(os.environ, RIVE_FIXTURE=riv)
         ok = False
@@ -267,21 +270,29 @@ def motion_mag(png_paths):
 
 
 def motion_term(spec, tag, ours_png):
-    """-> (err, detail) — GAUNTLET w5: |1 - ours_motion/ref_motion|."""
-    ours_frames, err = build_frames(spec, tag)
-    if err:
-        return None, {"error": err}
-    refs, err = ref_series(spec, tag, have_tick1=os.path.exists(ours_png.replace("_ours", "_ref")))
-    if err:
-        return None, {"error": err}
+    """-> (err, detail) — GAUNTLET w5 + perf telemetry."""
+    ours_frames, perf = build_frames(spec, tag)
+    if ours_frames is None:
+        return None, perf
+    have1 = os.path.exists(ours_png.replace("_ours", "_ref"))
     om = motion_mag(ours_frames)
-    rm = motion_mag(refs)
     eps = 0.5  # mean abs diff in 0-255 units; below = static
+    rms = []
+    for rep in range(REF_REPS):
+        refs, err = ref_series(spec, tag, have1, rep=rep)
+        if err:
+            return None, {"error": err, **perf}
+        rms.append(motion_mag(refs))
+        # early exit: both sides static on rep0 — no need for more reps
+        if rep == 0 and rms[0] < eps and om < eps:
+            break
+    rm = float(np.median(rms))
     if rm < eps:
         m_err = 0.0 if om < eps else 1.0
     else:
         m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
-    return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3)}
+    return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3),
+                   "ref_motion_runs": [round(x, 3) for x in rms], **perf}
 
 
 def main():
