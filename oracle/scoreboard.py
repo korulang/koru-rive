@@ -390,6 +390,24 @@ def normalize_row(row, spec):
     return row
 
 
+CONSENSUS = {}
+try:
+    CONSENSUS = json.load(open(os.path.join(ORACLE, "backend_consensus.json")))
+except Exception:
+    pass
+AMBIGUOUS_GT16 = 0.01  # backend disagreement above this => raster-dist is ambiguous-oracle
+
+
+def consensus_for(spec):
+    c = CONSENSUS.get(spec["riv"])
+    if not c:
+        return {"backend_consensus": "unmeasured", "oracle_ambiguous": None}
+    frac = c.get("frac_gt16")
+    return {"backend_consensus": c.get("verdict", "?"),
+            "backend_frac_gt16": frac,
+            "oracle_ambiguous": bool(frac is not None and frac > AMBIGUOUS_GT16)}
+
+
 def summarize(rows):
     c = {"scored_green": 0, "scored_red": 0, "measurement_holes": 0,
          "refused": 0, "compile_fail": 0, "oracle_fail": 0}
@@ -402,6 +420,7 @@ def summarize(rows):
         elif st in c or st.replace("-", "_") in c:
             c[st.replace("-", "_")] += 1
     c["parity_credit"] = f"{c['scored_green']}/{len(rows)}"
+    c["ambiguous_oracle"] = sum(1 for g in rows if g.get("oracle_ambiguous"))
     return c
 
 
@@ -474,6 +493,7 @@ def main():
             row["delta"] = round(row["dist"] - prev[tag], 5)
         row["secs"] = round(time.time() - t0, 1)
         normalize_row(row, spec)
+        row.update(consensus_for(spec))
         rows.append(row)
         perf = ""
         if row.get("ms_per_frame") is not None:
