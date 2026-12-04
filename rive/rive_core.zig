@@ -1864,7 +1864,15 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 curStateSlot = slot;
                 curIsAny = false;
                 state_layer.append(allocator, curLayer) catch {};
-                anims.append(allocator, @intCast(propUK(o.props, 149, 0))) catch {};
+                // .riv omits default-valued props: an AnimationState with no
+                // prop149 has NO animation — absent must map to -1, not the
+                // propUK default 0 (which would alias animation ordinal 0,
+                // e.g. echo L10 spuriously playing MoonClearSky-Kids).
+                const aid: i64 = if (propByKeyK(o.props, 149)) |pv| switch (pv) {
+                    .uint => |u| @intCast(u),
+                    else => -1,
+                } else -1;
+                anims.append(allocator, aid) catch {};
             },
             65 => { // StateTransition
                 if (curLayer < 0) continue;
