@@ -70,6 +70,19 @@ var OUT_BMP: [:0]const u8 = "/tmp/spike3-metal.bmp";
 // single frame.flush verb (one readback per rendered frame). Default "draw"
 // keeps the historical per-draw-op behavior byte-identical.
 var READBACK_FRAME: bool = false;
+// SPIKE3_WAIT=frame defers every per-op waitUntilCompleted to a single wait
+// on the last committed command buffer at frame.flush — same-queue FIFO
+// ordering drains all prior work. WAIT=frame implies deferred readback:
+// per-op getBytes without sync would read partially-rendered frames.
+var WAIT_FRAME: bool = false;
+var last_cb: MTLId = null;
+// Bounded defer: at most CB_RING command buffers may be outstanding. When
+// the ring fills, the oldest is awaited — ~32 syncs/frame instead of ~680,
+// with bounded GPU-memory retention (unbounded defer livelocks the driver).
+const CB_RING: usize = 32;
+var cb_ring: [CB_RING]MTLId = undefined;
+var cb_head: usize = 0;
+var cb_count: usize = 0;
 const MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 261;
@@ -334,7 +347,7 @@ fn clearFrame() void {
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
 }
 
 fn roundClampDim(v: f64) u64 {
@@ -367,6 +380,8 @@ fn ensureFrame() void {
     FB_H = sz.h;
     if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
     READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
+    WAIT_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
+    if (WAIT_FRAME) READBACK_FRAME = true;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
@@ -622,6 +637,25 @@ fn maybeReadback() void {
     if (!READBACK_FRAME) readbackAndWrite();
 }
 
+fn submit(cb: MTLId) void {
+    if (!WAIT_FRAME) {
+        mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+        return;
+    }
+    // cb is autoreleased when its pool scope pops — retain for deferred use.
+    const r = mtlSend(MTLId, cb, mtlSel("retain"));
+    last_cb = r;
+    if (cb_count == CB_RING) {
+        const old = cb_ring[cb_head];
+        mtlSend(void, old, mtlSel("waitUntilCompleted"));
+        mtlSend(void, old, mtlSel("release"));
+        cb_head = (cb_head + 1) % CB_RING;
+        cb_count -= 1;
+    }
+    cb_ring[(cb_head + cb_count) % CB_RING] = r;
+    cb_count += 1;
+}
+
 const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0 };
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
@@ -765,7 +799,7 @@ fn clipPush(verbs: []f64, pts: []f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
 }
@@ -810,7 +844,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -844,7 +878,7 @@ fn drawGradientPath(gd: GradDraw) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -911,7 +945,7 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 fn buildStrokeGeometry(thickness: f64) bool {
@@ -1143,7 +1177,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -1173,5 +1207,18 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
 ~pub tor frame.flush { f: i64 }
 ~proc frame.flush|zig {
     _ = f;
+    // Drain the queue: command buffers on one queue complete in order, so
+    // waiting on the last commit waits for every earlier draw/clip op.
+    if (cb_count > 0) {
+        const newest = cb_ring[(cb_head + cb_count - 1) % CB_RING];
+        mtlSend(void, newest, mtlSel("waitUntilCompleted"));
+        var k: usize = 0;
+        while (k < cb_count) : (k += 1) {
+            mtlSend(void, cb_ring[(cb_head + k) % CB_RING], mtlSel("release"));
+        }
+        cb_head = 0;
+        cb_count = 0;
+        last_cb = null;
+    }
     readbackAndWrite();
 }
