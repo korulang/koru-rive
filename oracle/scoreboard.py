@@ -264,7 +264,12 @@ def build_frames(spec, tag):
         if not os.path.exists(bmp):
             return None, {"error": f"frames run: missing {bmp}"}
         png = f"{CACHE}/{tag}_f{i}.png"
-        Image.open(bmp).convert("RGB").save(png)
+        try:
+            Image.open(bmp).convert("RGB").save(png)
+        except Exception as e:
+            return None, {"error": f"frames bmp decode: {e}"}
+        if not _png_ok(png):
+            return None, {"error": f"frames png corrupt: {png}"}
         paths.append(png)
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
                    "frames_run_seconds": round(run_s, 2)}
@@ -325,7 +330,16 @@ def motion_mag(png_paths):
 
 
 def motion_term(spec, tag, ours_png):
-    """-> (err, detail) — GAUNTLET w5 + perf telemetry."""
+    """-> (err, detail) — GAUNTLET w5 + perf telemetry. Never raises:
+    any internal failure returns (None, {"error": ...}) so the row keeps
+    its static dist instead of a false 1.0."""
+    try:
+        return _motion_term_inner(spec, tag, ours_png)
+    except Exception as e:
+        return None, {"error": f"motion: {e}"}
+
+
+def _motion_term_inner(spec, tag, ours_png):
     ours_frames, perf = build_frames(spec, tag)
     if ours_frames is None:
         return None, perf
@@ -336,7 +350,7 @@ def motion_term(spec, tag, ours_png):
     for rep in range(REF_REPS):
         refs, err = ref_series(spec, tag, have1, rep=rep)
         if err:
-            return None, {"error": err, **perf}
+            return None, {"error": err, **(perf or {})}
         rms.append(motion_mag(refs))
         # early exit: both sides static on rep0 — no need for more reps
         if rep == 0 and rms[0] < eps and om < eps:
@@ -347,7 +361,7 @@ def motion_term(spec, tag, ours_png):
     else:
         m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
     return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3),
-                   "ref_motion_runs": [round(x, 3) for x in rms], **perf}
+                   "ref_motion_runs": [round(x, 3) for x in rms], **(perf or {})}
 
 
 GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are green
