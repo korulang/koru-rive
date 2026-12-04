@@ -306,12 +306,16 @@ fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
 
 // SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
 // SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
-// SolidColor without a color prop uses it, not black.
+// SolidColor without a color prop uses it, not black. The oracle renders
+// solid fills opaque: the colorValue alpha byte is NOT applied as coverage
+// (clipping_and_draw_order's 0x80EB3500 ellipse composites to (235,54,0),
+// not 50% over black), so the alpha is masked to 0xFF here. Node/paint
+// opacity (prop 18/46) still multiplies on top downstream.
 fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
     // 1. SolidColor child of the paint (the common parent-child form).
     for (dec.objects) |*o| {
         if (o.parent_obj == @as(i64, @intCast(paintIdx)) and o.type_key == 18) {
-            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c, else => 0xFF747474 };
+            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c | 0xFF000000, else => 0xFF747474 };
             return 0xFF747474;
         }
     }
@@ -321,7 +325,7 @@ fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
     while (j < dec.objects.len) : (j += 1) {
         const c = &dec.objects[j];
         if (c.type_key == 18) {
-            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col, else => 0xFF747474 };
+            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
             return 0xFF747474;
         }
         if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
