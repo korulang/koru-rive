@@ -780,13 +780,35 @@ fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, row
 // Viewport clip AABB for a list: the parent LayoutComponent's bounds in
 // world space (layout origin + declared w/h). Rows fully outside are culled.
 fn listViewportSpike(dec: *const core.Decoded, listIdx: usize) ?struct { x: f32, y: f32, w: f32, h: f32 } {
-    const lo = &dec.objects[listIdx];
-    const p = lo.parent_obj;
-    if (p < 0) return null;
-    const po = &dec.objects[@intCast(p)];
-    if (po.type_key != 409) return null;
-    const org = layoutOriginSpike(dec, @intCast(p));
-    return .{ .x = org[0], .y = org[1], .w = propF(po.props, 7, 0), .h = propF(po.props, 8, 0) };
+    // Effective clip = intersection of every ancestor LayoutComponent's
+    // content box up to the artboard. cl1_main's list sits in obj27 (500x500
+    // pass-through) nested in obj26 (460x300 real container); the direct-parent
+    // alone misses the clip. Origins are resolved per-node (artboard space for
+    // these fixtures — nested offsets are a named residual).
+    var x0: f32 = -1e9;
+    var y0: f32 = -1e9;
+    var x1: f32 = 1e9;
+    var y1: f32 = 1e9;
+    var found = false;
+    var p = dec.objects[listIdx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 8) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        if (po.type_key == 1) break;
+        if (po.type_key == 409) {
+            const org = layoutOriginSpike(dec, @intCast(p));
+            const w = propF(po.props, 7, 0);
+            const h = propF(po.props, 8, 0);
+            if (org[0] > x0) x0 = org[0];
+            if (org[1] > y0) y0 = org[1];
+            if (org[0] + w < x1) x1 = org[0] + w;
+            if (org[1] + h < y1) y1 = org[1] + h;
+            found = true;
+        }
+        p = po.parent_obj;
+    }
+    if (!found or x1 <= x0 or y1 <= y0) return null;
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
 }
 // Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
 fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
@@ -845,16 +867,14 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             // these fixtures' lists EMPTY at static tick-1 — the ViewModel is not
             // bound — so emitting rows adds ink the reference lacks and regresses
             // cl1_main/cl2 (already dist 0.0) and clv. SPIKE3_LIST_ROWS=1 re-enables
-            // for a future fixture whose oracle actually populates the list.
+            // for a bound fixture whose oracle actually populates the list.
             if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, i);
-            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("list obj={} rows={} vp={?}\n", .{ i, rows.len, vp });
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
-                if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("  row{} vmId={} instOrd={} itemAb={}\n", .{ rowIdx, row.vmId, row.instOrd, itemAb });
                 const slot = listRowSlotSpike(dec, i, itemAb, rowIdx);
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
@@ -883,9 +903,39 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             for (dec.objects) |st| {
                 if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i)) and propU(st.props, 597, 0) == 2) { absolute = true; break; }
             }
-            if (!absolute) continue;
-            if (itemBgRect(dec, i)) |bg| {
-                const org = layoutOriginSpike(dec, i);
+            if (absolute) {
+                if (itemBgRect(dec, i)) |bg| {
+                    const org = layoutOriginSpike(dec, i);
+                    const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+                    draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+                }
+                continue;
+            }
+            // Flex-positioned fill: a component whose scale types are fill(1)
+            // covers its parent's content box (cl1_item's green card — obj45
+            // fills the Item artboard). Resolve the parent content rect in
+            // artboard space; nested-LC parents remain a named residual.
+            const po = dec.objects[i].parent_obj;
+            if (po < 0) continue;
+            const pob = @as(usize, @intCast(po));
+            if (dec.objects[pob].type_key != 1) continue; // artboard parent only
+            var fillW = false;
+            var fillH = false;
+            for (dec.objects) |st| {
+                if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i))) {
+                    fillW = propU(st.props, 655, 0) == 1;
+                    fillH = propU(st.props, 656, 0) == 1;
+                    break;
+                }
+            }
+            if (!fillW and !fillH) continue;
+            if (itemBgRect(dec, i)) |bg0| {
+                const pw = propF(dec.objects[pob].props, 7, 0);
+                const ph = propF(dec.objects[pob].props, 8, 0);
+                const rw = if (fillW) pw else bg0.w;
+                const rh = if (fillH) ph else bg0.h;
+                const org = layoutOriginSpike(dec, pob);
+                const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
             }
@@ -3493,9 +3543,4 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
 
 ~pub tor free { s: *Scene<!instance> }
 ~proc free|zig { std.heap.page_allocator.destroy(s); }
-
-
-
-
-
 
