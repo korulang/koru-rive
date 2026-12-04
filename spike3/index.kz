@@ -2353,6 +2353,28 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         if (cc.type_key != 42) continue;
         if (clipSourceIdx(&dec, ci)) |srcIdx| clipSrcs.append(allocator, srcIdx) catch unreachable;
     }
+    // Contain-fit the artboard into the target framebuffer. The oracle
+    // (render_browser) fits the rendered artboard into the w×h viewport
+    // preserving aspect, centered — e.g. cl1_item's Item artboard is 200×50
+    // native but the gate canvas is 500×500, so it lands as a 500×125 card
+    // vertically centered. spike3 emitted the artboard at native size and let
+    // the scoreboard NEAREST-stretch the BMP, which cannot reproduce the
+    // uniform-scale letterbox. fbW/fbH come from SPIKE3_FB_W/H (set at build
+    // time by the scoreboard); unset -> artboard dims -> fit is identity.
+    const cfAbW = propF(dec.objects[ab].props, 7, 0);
+    const cfAbH = propF(dec.objects[ab].props, 8, 0);
+    var cfFbW = cfAbW;
+    var cfFbH = cfAbH;
+    if (std.process.getEnvVarOwned(allocator, "SPIKE3_FB_W")) |ws| {
+        if (std.process.getEnvVarOwned(allocator, "SPIKE3_FB_H")) |hs| {
+            if (std.fmt.parseFloat(f32, ws)) |v| cfFbW = v else |_| {}
+            if (std.fmt.parseFloat(f32, hs)) |v| cfFbH = v else |_| {}
+        } else |_| {}
+    } else |_| {}
+    const cfScale: f32 = if (cfAbW > 0 and cfAbH > 0 and cfFbW > 0 and cfFbH > 0) @min(cfFbW / cfAbW, cfFbH / cfAbH) else 1.0;
+    const cfTx = (cfFbW - cfAbW * cfScale) * 0.5;
+    const cfTy = (cfFbH - cfAbH * cfScale) * 0.5;
+    const cfRoot: Mat2 = .{ cfScale, 0, 0, cfScale, cfTx, cfTy };
     // frame.begin — genuinely first consumed verb: the renderer resizes its
     // target here, so NOTHING may draw before it (the artboard backdrop
     // below would otherwise paint into the default framebuffer and be
@@ -2360,8 +2382,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     {
         const fbArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
         fbArgs[0] = mkArg.f(allocator, "f", frame);
-        fbArgs[1] = mkArg.f(allocator, "width", ff(allocator, propF(dec.objects[ab].props, 7, 0)));
-        fbArgs[2] = mkArg.f(allocator, "height", ff(allocator, propF(dec.objects[ab].props, 8, 0)));
+        fbArgs[1] = mkArg.f(allocator, "width", ff(allocator, cfFbW));
+        fbArgs[2] = mkArg.f(allocator, "height", ff(allocator, cfFbH));
         invs.append(allocator, mkInv.f(allocator, home, "frame.begin", fbArgs)) catch unreachable;
     }
 
@@ -2389,12 +2411,12 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
-            args[1] = mkArg.f(allocator, "a", "1.0");
-            args[2] = mkArg.f(allocator, "b", "0.0");
-            args[3] = mkArg.f(allocator, "c", "-0.0");
-            args[4] = mkArg.f(allocator, "d", "1.0");
-            args[5] = mkArg.f(allocator, "e", "0.0");
-            args[6] = mkArg.f(allocator, "g", "0.0");
+            args[1] = mkArg.f(allocator, "a", ff(allocator, cfRoot[0]));
+            args[2] = mkArg.f(allocator, "b", ff(allocator, cfRoot[1]));
+            args[3] = mkArg.f(allocator, "c", ff(allocator, cfRoot[2]));
+            args[4] = mkArg.f(allocator, "d", ff(allocator, cfRoot[3]));
+            args[5] = mkArg.f(allocator, "e", ff(allocator, cfRoot[4]));
+            args[6] = mkArg.f(allocator, "g", ff(allocator, cfRoot[5]));
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
         emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
@@ -2433,7 +2455,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
-    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
+    collectArtboard(&dec, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
     var dmatSpecs = std.ArrayList(DmatSpec).empty;
     var nmatIdxs = std.ArrayList(usize).empty;
     var vpathSpecs = std.ArrayList(VpathSpec).empty;
