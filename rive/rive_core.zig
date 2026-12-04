@@ -1071,7 +1071,7 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1137, .field = 0, .name = "StateMachineListener.listenerFlags" },
 };
 
-const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,144,147,148,154,158,159,160,161,162,163,164,165,167,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
+const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,28,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,138,139,144,147,148,154,158,159,160,161,162,163,164,165,167,174,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,972,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
 
 fn isComponentType(key: u64) bool {
     var lo: usize = 0;
@@ -1081,6 +1081,22 @@ fn isComponentType(key: u64) bool {
         if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
     }
     return lo < comp_type_keys.len and comp_type_keys[lo] == key;
+}
+
+// BindableProperty(9) takes an artboard slot iff its owner is a Component —
+// the exporter numbers it as an artboard child only then (same rule as
+// ScriptInput::takesArtboardSlot). parentId indexes the owner's slot in the
+// final map; parents precede children in stream order, so the partial map
+// built so far resolves it.
+fn bindableClaimsSlot(objects: []const RivObj, slot_maps: []std.ArrayList(usize), artboards: []const usize, o: *const RivObj) bool {
+    if (o.type_key != 9 or o.parent < 0 or artboards.len == 0) return false;
+    const li = artboards.len - 1;
+    if (li >= slot_maps.len) return false;
+    const smap = slot_maps[li].items;
+    if (o.parent >= @as(i64, @intCast(smap.len))) return false;
+    const pidx = smap[@intCast(o.parent)];
+    if (pidx >= objects.len) return false;
+    return isComponentType(objects[pidx].type_key);
 }
 
 fn typeName(key: u64) ?[:0]const u8 {
@@ -1266,7 +1282,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
             m.append(allocator, i) catch return null;
             slot_maps.append(allocator, m) catch return null;
             slot_of[i] = 0;
-        } else if (isComponentType(o.type_key)) {
+        } else if (isComponentType(o.type_key) or bindableClaimsSlot(objects.items, slot_maps.items, artboards.items, o)) {
             const li = artboards.items.len -| 1;
             if (li < slot_maps.items.len) {
                 slot_maps.items[li].append(allocator, i) catch return null;
