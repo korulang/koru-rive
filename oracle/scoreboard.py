@@ -21,6 +21,7 @@ per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
 import hashlib, json, os, subprocess, sys, time
 
+REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = "/Users/larsde/src/koru-rive-feature-scout"
 KORU = "/Users/larsde/src/koru-rive"
 ASSETS = os.path.join(KORU, "rive-cpp/tests/unit_tests/assets")
@@ -119,7 +120,7 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|{REV}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -178,7 +179,7 @@ def build_frames(spec, tag):
     """-> list of ours frame PNG paths (sampled indices), or (None, err)."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|{REV}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
