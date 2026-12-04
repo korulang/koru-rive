@@ -180,7 +180,7 @@ def render_ref(spec, tag):
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
                  f"{w}x{h}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
-        if r.returncode == 0 and os.path.exists(ref_png) and os.path.getsize(ref_png) > 1000:
+        if r.returncode == 0 and os.path.exists(ref_png) and _png_ok(ref_png):
             return ref_png, None
         last = (r.stderr or r.stdout)[-300:]
         time.sleep(2)
@@ -230,6 +230,15 @@ def build_frames(spec, tag):
     return paths, None
 
 
+def _png_ok(p):
+    """Full-decode check — size thresholds reject legit tiny renders (64x64 dcpo=300B)
+    while missing truncation that PIL catches."""
+    try:
+        Image.open(p).convert("RGB")
+        return True
+    except Exception:
+        return False
+
 REF_REPS = 1  # oracle is deterministic (document.timeline faked); reps only if it regresses
 
 
@@ -247,7 +256,7 @@ def ref_series(spec, tag, have_tick1, rep=0):
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
                      f"{spec['w']}x{spec['h']}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
-            if r.returncode == 0 and os.path.exists(p) and os.path.getsize(p) > 1000:
+            if r.returncode == 0 and os.path.exists(p) and _png_ok(p):
                 ok = True
                 break
             time.sleep(2)
