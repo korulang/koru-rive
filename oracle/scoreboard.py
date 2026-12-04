@@ -203,14 +203,29 @@ FRAMES_KZ = """// scoreboard frames gate — bench-frames driver, env-timed.
 MOTION_PAIRS = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)]
 
 
+COMPILE_TIMES = f"{CACHE}/compile_times.json"
+
+
+def _compile_time(key, secs):
+    try:
+        ct = json.load(open(COMPILE_TIMES)) if os.path.exists(COMPILE_TIMES) else {}
+    except Exception:
+        ct = {}
+    ct[key] = {"seconds": round(secs, 2), "rev": run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT).stdout.strip()}
+    os.makedirs(CACHE, exist_ok=True)
+    json.dump(ct, open(COMPILE_TIMES, "w"), indent=1)
+    return ct[key]["seconds"]
+
+
 def build_frames(spec, tag):
-    """-> list of ours frame PNG paths (sampled indices), or (None, err)."""
+    """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
     key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
+    compile_s = None
     if not os.path.exists(exe):
         kz = os.path.join(ROOT, "bench-frames.kz")
         if not os.path.exists(kz):
@@ -219,21 +234,33 @@ def build_frames(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
+        t0 = time.time()
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:
-            return None, "frames build: " + (r.stderr or r.stdout)[-300:]
-    env = dict(os.environ, SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
+            return None, {"error": "frames build: " + (r.stderr or r.stdout)[-300:]}
+        compile_s = _compile_time(f"frames_{key}", time.time() - t0)
+    else:
+        try:
+            compile_s = json.load(open(COMPILE_TIMES)).get(f"frames_{key}", {}).get("seconds")
+        except Exception:
+            pass
+    env = dict(os.environ, SPIKE3_READBACK="frame",
+               SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                SPIKE3_FRAME_DIR=fdir)
+    t0 = time.time()
     r = run([exe], env=env, timeout=300)
+    run_s = time.time() - t0
+    ms_per_frame = round(run_s * 1000.0 / 10.0, 2)
     paths = []
     for i, _ in MOTION_PAIRS:
         bmp = f"{fdir}/spike3-frame-{i}.bmp"
         if not os.path.exists(bmp):
-            return None, f"frames run: missing {bmp}"
+            return None, {"error": f"frames run: missing {bmp}"}
         png = f"{CACHE}/{tag}_f{i}.png"
         Image.open(bmp).convert("RGB").save(png)
         paths.append(png)
-    return paths, None
+    return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
+                   "frames_run_seconds": round(run_s, 2)}
 
 
 def _png_ok(p):
@@ -369,9 +396,13 @@ def main():
                         dist = d_static  # keep 4-term mean honest on motion failure
                     else:
                         terms["motion_ratio_err"] = round(m_err, 5)
-                        terms.update(m_det)
+                        terms.update({k: v for k, v in m_det.items()
+                                      if k not in ("compile_seconds", "ms_per_frame", "frames_run_seconds")})
                         # d_static = mean(4 static terms, motion=0) = sum4/5
                         dist = round(d_static + m_err / 5.0, 5)
+                        for pk in ("compile_seconds", "ms_per_frame", "frames_run_seconds"):
+                            if m_det.get(pk) is not None:
+                                row[pk] = m_det[pk]
                     row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
                                ours_png=ours_png, ref_png=ref_png)
@@ -381,7 +412,10 @@ def main():
             row["delta"] = round(row["dist"] - prev[tag], 5)
         row["secs"] = round(time.time() - t0, 1)
         rows.append(row)
-        print(f"{tag:16s} dist={row['dist']:.4f} {row['status']:4s} {row['secs']:6.1f}s"
+        perf = ""
+        if row.get("ms_per_frame") is not None:
+            perf = f"  compile={row.get('compile_seconds')}s ms/f={row['ms_per_frame']}"
+        print(f"{tag:16s} dist={row['dist']:.4f} {row['status']:4s} {row['secs']:6.1f}s{perf}"
               + (f"  ({row.get('error','')[:80]})" if row["status"] == "fail" else ""),
               flush=True)
 
