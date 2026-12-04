@@ -2520,7 +2520,23 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             tpar = tpo.parent_obj;
         }
     }
+    // Paint order: a component/item background must sit UNDER its own
+    // content. collectArtboard walks objects in reverse index order, so an
+    // LC's bg DrawCmd lands after its descendants' draws and covers them —
+    // clfp_item's green card hid the Text glyphs (solid card, 0 text px).
+    // Reorder so every bg rect emits first, parents before nested children
+    // (walk draws.items backwards — it is built child-first), then content.
+    var orderedDraws = std.ArrayList(DrawCmd).empty;
+    defer orderedDraws.deinit(allocator);
+    var obi = draws.items.len;
+    while (obi > 0) {
+        obi -= 1;
+        if (draws.items[obi].bg != null) orderedDraws.append(allocator, draws.items[obi]) catch unreachable;
+    }
     for (draws.items) |dc| {
+        if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
+    }
+    for (orderedDraws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
 
