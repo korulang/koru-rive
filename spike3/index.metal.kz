@@ -75,6 +75,12 @@ var READBACK_FRAME: bool = false;
 // ordering drains all prior work. WAIT=frame implies deferred readback:
 // per-op getBytes without sync would read partially-rendered frames.
 var WAIT_FRAME: bool = false;
+// SPIKE3_TESSCACHE=1 caches earClip triangulations keyed by the path's
+// LOCAL segment list. Tris are pure index triples into flat_pts — vertex
+// order/count is CTM-invariant, so a hit stays correct under transform
+// animation while local-geometry changes (path morph) miss naturally.
+var TESS_CACHE: bool = false;
+var tri_cache = std.AutoHashMap(u64, []u32).init(std.heap.page_allocator);
 var last_cb: MTLId = null;
 // Bounded defer: at most CB_RING command buffers may be outstanding. When
 // the ring fills, the oldest is awaited — ~32 syncs/frame instead of ~680,
@@ -382,6 +388,7 @@ fn ensureFrame() void {
     READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
     WAIT_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
     if (WAIT_FRAME) READBACK_FRAME = true;
+    TESS_CACHE = std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "0", "1");
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
@@ -695,7 +702,41 @@ fn bindGradient(enc: MTLId, gd: GradDraw) void {
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), sbuf, @as(u64, 0), @as(u64, 1));
 }
 
+fn pathSegsHash() u64 {
+    var h: u64 = 14695981039346656037;
+    const P: u64 = 1099511628211;
+    for (cur_path.segs.items) |s| {
+        h ^= s.verb;
+        h *%= P;
+        for (s.pts) |v| {
+            for (std.mem.asBytes(&v)) |b| {
+                h ^= b;
+                h *%= P;
+            }
+        }
+    }
+    return h;
+}
+
+fn trisDup(t: []const u32) []u32 {
+    const cp = std.heap.page_allocator.alloc(u32, t.len) catch @panic("spike3 metal: OOM tris");
+    @memcpy(cp, t);
+    return cp;
+}
+
 fn collectTris() []u32 {
+    if (TESS_CACHE) {
+        const key = pathSegsHash();
+        if (tri_cache.get(key)) |cached| return trisDup(cached);
+        const t = collectTrisImpl();
+        const cp = trisDup(t);
+        tri_cache.put(key, t) catch {};
+        return cp;
+    }
+    return collectTrisImpl();
+}
+
+fn collectTrisImpl() []u32 {
     var tris = std.ArrayList(u32).empty;
     var base: usize = 0;
     for (flat_counts.items) |nc| {
