@@ -200,6 +200,18 @@ int main(int argc, char** argv)
         inst->advance(dt);
       }
       printf("FRAME %d\n", f);
+      // SM state per layer — additive rive-cpp accessors (ab31250).
+      // Visibility is opacity: renderOpacity/childOpacity on NODE lines
+      // are the visibility signal; there is no separate runtime flag.
+      if (sm != nullptr)
+      {
+        for (size_t li = 0; li < sm->layerCount(); li++)
+        {
+          printf("SMSTATE f=%d layer=%zu state=%s anim=%s\n", f, li,
+                 sm->currentStateName(li).c_str(),
+                 sm->currentLayerAnimationName(li).c_str());
+        }
+      }
       ctx.fails = 0;
       walk(static_cast<Component*>(inst.get()), "", ctx);
       if (check) printf("CHECK frame=%d fails=%d\n", f, ctx.fails);
