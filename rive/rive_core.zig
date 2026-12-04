@@ -1642,8 +1642,8 @@ fn vmInstanceValues(dec: *const Decoded, allocator: std.mem.Allocator) ?std.Auto
         if (pid == std.math.maxInt(u64)) continue;
         const key = (curVmId << 32) | pid;
         if (o.type_key == 449) {
-            const b = propByKeyK(o.props, 593) orelse continue;
-            const bv = switch (b) { .boolean => |x| x, else => false };
+            // .riv omits default-valued props: absent prop593 = false.
+            const bv = if (propByKeyK(o.props, 593)) |b| switch (b) { .boolean => |x| x, else => false } else false;
             map.put(key, .{ .kind = 0, .ival = if (bv) 1 else 0, .fval = 0 }) catch return null;
         } else if (o.type_key == 442) {
             const v = propFK(o.props, 575, 0.0);
