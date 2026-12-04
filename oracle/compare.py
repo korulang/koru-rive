@@ -15,7 +15,7 @@ Requires the dsh python (PIL+numpy) and /tmp/rive_oracle node_modules.
 """
 import hashlib, os, subprocess, sys
 
-ROOT = "/Users/larsde/src/koru-rive-feature-scout"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
 ORACLE = os.path.join(ROOT, "oracle")
 CACHE = "/tmp/koru-compare"

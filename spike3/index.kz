@@ -803,6 +803,21 @@ fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
     return null;
 }
 
+fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
+    for (dec.objects) |*p| {
+        if (p.parent_obj == @as(i64, @intCast(shapeIdx)) and (p.type_key == 20 or p.type_key == 24)) {
+            if (propByKey(p.props, 41)) |v| switch (v) {
+                .boolean => |b| if (!b) continue,
+                .dbl => |x| if (x == 0) continue,
+                .uint => |u| if (u == 0) continue,
+                else => {},
+            };
+            return true;
+        }
+    }
+    return false;
+}
+
 fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
@@ -814,7 +829,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
         if (o.type_key == 3) {
             var isClipSrc = false;
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
-            if (isClipSrc) continue;
+            if (isClipSrc and !hasShapePaints(dec, i)) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
         } else if (o.type_key == 100) {
@@ -874,7 +889,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
             }
-        } else if (o.type_key == 92) {
+        } else if (o.type_key == 92 or o.type_key == 451 or o.type_key == 452) {
             if (resolveNestedArtboard(dec, i)) |child| {
                 // Child artboard frame-origin translate (Artboard::drawContent
                 // m_FrameOrigin): layoutWidth*originX, layoutHeight*originY.
@@ -1689,7 +1704,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     {
         var edges = std.ArrayList(struct { from: usize, to: usize }).empty;
         for (dec.objects, 0..) |*o, i| {
-            if (o.type_key != 92) continue;
+            if (o.type_key != 92 and o.type_key != 451 and o.type_key != 452) continue;
             const owner = owningArtboard(&dec, i) orelse continue;
             const child = resolveNestedArtboard(&dec, i) orelse continue;
             edges.append(allocator, .{ .from = owner, .to = child }) catch {};
@@ -1711,11 +1726,11 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         }
         for (queue.items) |cand| {
             if (cand == ab) continue;
-            const csi = core.smForArtboard(&dec, cand) orelse continue;
+            const smObj = core.smForArtboard(&dec, cand) orelse continue;
             const already = for (childSms.items) |cs| { if (cs.abObj == cand) break true; } else false;
             if (already) continue;
-            if (core.extractSm(allocator, &dec, csi)) |g| {
-                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, csi) }) catch {};
+            if (core.extractSm(allocator, &dec, smObj)) |g| {
+                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, smObj) }) catch {};
             }
         }
     }
@@ -1741,6 +1756,19 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     // which must emit literals rather than the runtime __eval_N(s.clock) expr.
     var bindVals = std.StringHashMap([]const u8).init(allocator);
     defer bindVals.deinit();
+
+    const TrkEntry = struct {
+        trackIdx: usize,
+        gateId: i64,
+        bindLit: []const u8,
+    };
+    var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
+    defer {
+        var pit = propTracks.valueIterator();
+        while (pit.next()) |list| list.deinit(allocator);
+        propTracks.deinit();
+    }
+
     var trackCount: usize = 0;
     for (tracks) |*tr| {
         // Resolve the keyed object to an index and include tracks from ALL
@@ -1794,24 +1822,64 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
         };
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
-        const evalFn = blk: {
-            if (!anySm) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
-            if (gateId >= 0) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: u64) f64 {{ if ((anim & (@as(u64, 1) << @intCast({d}))) == 0) return {s}; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, gateId, bindLit, tname }) catch unreachable;
-            break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: u64) f64 {{ _ = anim; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
-        };
-        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), evalFn }) catch unreachable;
+        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\n", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration) }) catch unreachable;
         code.appendSlice(allocator, tail) catch unreachable;
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
-        const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{trackCount}) catch unreachable;
+
         const key: u64 = (@as(u64, objIdx) << 16) | @as(u64, tr.prop_key);
-        trackEvals.put(key, evalName) catch unreachable;
-        bindVals.put(evalName, bindLit) catch unreachable;
-        if (std.posix.getenv("SPIKE3_TRACE") != null) {
-            std.debug.print("  kf track obj={d} prop={d} eval={s} animObj={d} gateId={d}\n", .{ objIdx, tr.prop_key, evalName, animObj, gateId });
+        var g = propTracks.getPtr(key);
+        if (g == null) {
+            propTracks.put(key, std.ArrayList(TrkEntry).empty) catch unreachable;
+            g = propTracks.getPtr(key);
         }
+        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit }) catch unreachable;
         trackCount += 1;
+    }
+
+    var grpIt = propTracks.iterator();
+    var grpIdx: usize = 0;
+    while (grpIt.next()) |entry| : (grpIdx += 1) {
+        const key = entry.key_ptr.*;
+        const list = entry.value_ptr.items;
+        const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{grpIdx}) catch unreachable;
+        const fallback = list[0].bindLit;
+        var code = std.ArrayList(u8).empty;
+        if (!anySm) {
+            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(clock: f64) f64 {{ return __core.evalKf(&__kf_{d}, clock); }}\n", .{ evalName, list[list.len - 1].trackIdx }) catch unreachable) catch unreachable;
+        } else {
+            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(clock: f64, anim: u64) f64 {{\n", .{evalName}) catch unreachable) catch unreachable;
+            var body = std.ArrayList(u8).empty;
+            var li = list.len;
+            var hasUngated = false;
+            var usedAnim = false;
+            while (li > 0) {
+                li -= 1;
+                const te = list[li];
+                if (te.gateId >= 0) {
+                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, clock);\n", .{ te.gateId, te.trackIdx }) catch unreachable) catch unreachable;
+                    usedAnim = true;
+                } else {
+                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return __core.evalKf(&__kf_{d}, clock);\n", .{te.trackIdx}) catch unreachable) catch unreachable;
+                    hasUngated = true;
+                    break;
+                }
+            }
+            if (!hasUngated) {
+                body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return {s};\n", .{fallback}) catch unreachable) catch unreachable;
+            }
+            if (!usedAnim) {
+                code.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            }
+            code.appendSlice(allocator, body.toOwnedSlice(allocator) catch unreachable) catch unreachable;
+            code.appendSlice(allocator, "}\n") catch unreachable;
+        }
+        const appItem = allocator.create(ast.Item) catch unreachable;
+        appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+        appended.append(allocator, appItem.*) catch unreachable;
+        trackEvals.put(key, evalName) catch unreachable;
+        bindVals.put(evalName, fallback) catch unreachable;
     }
 
     // ---- state-machine inputs: emit the typed setter surface ---------------
@@ -2793,6 +2861,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             if (propByKey(paint.props, 41)) |v| switch (v) {
                 .boolean => |b| if (!b) continue,
                 .dbl => |x| if (x == 0) continue,
+                .uint => |u| if (u == 0) continue,
                 else => {},
             };
 
@@ -3357,16 +3426,26 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     // Must match the renderer's OUT_BMP — hardcoding /tmp/spike3-metal.bmp
     // races with concurrent sessions' bench-gate runs (torn/oversized BMPs).
     const bmp_path = std.posix.getenv("SPIKE3_OUT_BMP") orelse "/tmp/spike3-metal.bmp";
+    const is_bench = std.posix.getenv("SPIKE3_BENCH") != null;
     var i: usize = 0;
     while (i < n) : (i += 1) {
+        const t0 = if (is_bench) std.time.nanoTimestamp() else 0;
         _ = advance_event.handler(.{ .s = s, .dt = dt });
+        const t1 = if (is_bench) std.time.nanoTimestamp() else 0;
         if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("frame {d} states={any} anims={any} mask={X} clock={d:.1}\n", .{ i, s.sm_state, s.sm_anim, s.sm_anim_mask, s.clock });
         _ = render_event.handler(.{ .s = s });
-        var buf: [512]u8 = undefined;
-        const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.bmp", .{ out_dir, i }) catch unreachable;
-        const data = std.fs.cwd().readFileAlloc(alloc, bmp_path, 64 * 1024 * 1024) catch unreachable;
-        defer alloc.free(data);
-        std.fs.cwd().writeFile(.{ .sub_path = name, .data = data }) catch {};
+        const t2 = if (is_bench) std.time.nanoTimestamp() else 0;
+        if (is_bench) {
+            const adv_us = @as(f64, @floatFromInt(t1 - t0)) / 1000.0;
+            const ren_us = @as(f64, @floatFromInt(t2 - t1)) / 1000.0;
+            std.debug.print("fr{d} advance_us={d:.2} render_us={d:.2} total_us={d:.2}\n", .{ i, adv_us, ren_us, adv_us + ren_us });
+        } else {
+            var buf: [512]u8 = undefined;
+            const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.bmp", .{ out_dir, i }) catch unreachable;
+            const data = std.fs.cwd().readFileAlloc(alloc, bmp_path, 64 * 1024 * 1024) catch unreachable;
+            defer alloc.free(data);
+            std.fs.cwd().writeFile(.{ .sub_path = name, .data = data }) catch {};
+        }
     }
 }
 
