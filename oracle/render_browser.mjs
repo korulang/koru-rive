@@ -76,6 +76,14 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
   };
   window.requestAnimationFrame = cb => { window.__rafQueue.push(cb); return 1; };
   window.cancelAnimationFrame = () => {};
+  // drawFrame reads document.timeline.currentTime (real wall clock) as its
+  // frame time — fake it or every advance dt is nondeterministic.
+  try {
+    Object.defineProperty(Document.prototype, 'timeline', {
+      configurable: true,
+      get: () => ({ currentTime: window.__fakeNow }),
+    });
+  } catch (e) {}
   window.__pump = n => { for (let i=0;i<n;i++){ window.__fakeNow += window.__DT;
     const q=window.__rafQueue; window.__rafQueue=[];
     (window.__cbCounts=window.__cbCounts||[]).push(q.length);
