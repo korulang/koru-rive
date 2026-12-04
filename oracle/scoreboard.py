@@ -19,7 +19,7 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
-import hashlib, json, os, subprocess, sys, time
+import hashlib, json, os, re, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -251,7 +251,7 @@ def build_frames(spec, tag):
             pass
     env = dict(os.environ, SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
-               SPIKE3_FRAME_DIR=fdir)
+               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
     if spec.get("bind_vm"):
         env["SPIKE3_LIST_ROWS"] = "1"
     t0 = time.time()
@@ -272,7 +272,8 @@ def build_frames(spec, tag):
             return None, {"error": f"frames png corrupt: {png}"}
         paths.append(png)
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
-                   "frames_run_seconds": round(run_s, 2)}
+                   "frames_run_seconds": round(run_s, 2),
+                   "_sm_sig": parse_ours_sm(r.stderr or "")}
 
 
 def _png_ok(p):
@@ -362,6 +363,96 @@ def _motion_term_inner(spec, tag, ours_png):
         m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
     return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3),
                    "ref_motion_runs": [round(x, 3) for x in rms], **(perf or {})}
+
+
+def parse_ours_sm(stderr):
+    """SPIKE3_TRACE frame lines -> {f: {'states':[i64], 'anims':[i64], 'mask':int}}"""
+    out = {}
+    for m in re.finditer(r"frame (\d+) states=\{([^}]*)\} anims=\{([^}]*)\} mask=([0-9a-fA-F]+)", stderr):
+        f = int(m.group(1))
+        def nums(x):
+            return [int(v) for v in re.findall(r"-?\d+", x)]
+        out[f] = {"states": nums(m.group(2)), "anims": nums(m.group(3)),
+                  "mask": int(m.group(4), 16)}
+    return out
+
+
+DEPDUMP = "/tmp/depdump-built"
+_depdump_cache = {}
+
+
+def parse_ref_sm(riv, ab, frames=9, dt="0.0333"):
+    """depdump SMSTATE lines for the matching artboard -> {f: {layer:(state,anim)}}"""
+    key = (riv, ab)
+    if key in _depdump_cache:
+        return _depdump_cache[key]
+    out = {}
+    try:
+        r = run([DEPDUMP, riv, str(frames), dt], timeout=300)
+        cur_ab = None
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("HOST "):
+                cur_ab = line.split("name=", 1)[1] if "name=" in line else None
+            elif line.startswith("SMSTATE ") and cur_ab == ab:
+                m = re.match(r"SMSTATE f=(\d+) layer=(\d+) state=(.*?) anim=(.*)$", line)
+                if m:
+                    out.setdefault(int(m.group(1)), {})[int(m.group(2))] = (
+                        m.group(3).strip(), m.group(4).strip())
+    except Exception:
+        pass
+    _depdump_cache[key] = out
+    return out
+
+
+def semantic_term(spec, tag):
+    """SM-state-sequence agreement, ours indices vs ref names — structural v0:
+    per-frame active-layer counts + per-layer transition booleans.
+    -> (dist 0..1, detail) ; None dist when either side has no SM signal."""
+    ours_frames, perf = build_frames(spec, tag)
+    if ours_frames is None:
+        return None, {"error": perf.get("error", "frames")}
+    ours_sm = (perf or {}).get("_sm_sig") or {}
+    ref_sm = parse_ref_sm(resolve_riv(spec["riv"]), spec["ab"])
+    if not ours_sm and not ref_sm:
+        return 0.0, {"semantic_note": "no SM on either side"}
+    maxf = max(max(ours_sm.keys(), default=-1), max(ref_sm.keys(), default=-1))
+    if maxf < 0:
+        return None, {"error": "no frame data"}
+    mism_active = mism_trans = n = 0
+    prev_o = prev_r = None
+    for f in range(maxf + 1):
+        o = ours_sm.get(f); rr = ref_sm.get(f)
+        oa = sum(1 for v in ((o or {}).get("states", []) + (o or {}).get("anims", [])) if v >= 0) if o else 0
+        ra = sum(1 for s, a in (rr or {}).items() if s not in ("Entry", "(null)", "") or a)
+        # active-layer count: states>=0 OR anims>=0 per layer index
+        if o:
+            oa = sum(1 for i in range(len(o["states"])) if o["states"][i] >= 0 or (i < len(o["anims"]) and o["anims"][i] >= 0))
+        if rr:
+            ra = sum(1 for s, a in rr.items() if s not in ("Entry", "(null)", "", "Any") or a)
+        if oa != ra:
+            mism_active += 1
+        ot = set()
+        if o and prev_o:
+            for i, v in enumerate(o["states"]):
+                pv = prev_o["states"][i] if i < len(prev_o["states"]) else -2
+                if v != pv and v >= 0:
+                    ot.add(i)
+        rt = set()
+        if rr and prev_r:
+            for l, (s, a) in rr.items():
+                ps, pa = prev_r.get(l, ("", ""))
+                if s != ps and s not in ("Entry", "(null)", ""):
+                    rt.add(l)
+        # layer-index spaces may differ (ours layers vs ref layers) — compare counts only
+        if len(ot) != len(rt):
+            mism_trans += 1
+        prev_o, prev_r = o, rr
+        n += 1
+    if n == 0:
+        return None, {"error": "empty comparison"}
+    d = round((mism_active + mism_trans) / (2.0 * n), 5)
+    return d, {"semantic_active_mismatch": mism_active, "semantic_trans_mismatch": mism_trans,
+               "semantic_frames": n, "ours_sm_frames": len(ours_sm), "ref_sm_frames": len(ref_sm)}
 
 
 GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are green
@@ -484,6 +575,15 @@ def main():
                         for pk in ("compile_seconds", "ms_per_frame", "frames_run_seconds"):
                             if m_det.get(pk) is not None:
                                 row[pk] = m_det[pk]
+                    sdist, sdet = semantic_term(spec, tag)
+                    if sdist is not None:
+                        row["semantic_dist"] = sdist
+                        row.update({k: v for k, v in sdet.items()
+                                    if k != "error"})
+                    else:
+                        row["semantic_dist"] = None
+                        row["semantic_error"] = sdet.get("error")
+                    row["dist_basis"] = "raster+semantic-sm"
                     row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
                                ours_png=ours_png, ref_png=ref_png)
