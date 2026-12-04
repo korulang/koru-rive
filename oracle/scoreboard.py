@@ -382,26 +382,31 @@ _depdump_cache = {}
 
 
 def parse_ref_sm(riv, ab, frames=9, dt="0.0333"):
-    """depdump SMSTATE lines for the matching artboard -> {f: {layer:(state,anim)}}"""
+    """depdump SMSTATE+ANIM for the matching artboard.
+    -> (sm {f:{layer:(state,anim)}}, anim_names {idx:name})"""
     key = (riv, ab)
     if key in _depdump_cache:
         return _depdump_cache[key]
-    out = {}
+    sm, anim_names = {}, {}
     try:
         r = run([DEPDUMP, riv, str(frames), dt], timeout=300)
         cur_ab = None
         for line in (r.stdout or "").splitlines():
             if line.startswith("HOST "):
                 cur_ab = line.split("name=", 1)[1] if "name=" in line else None
+            elif line.startswith("ANIM ") and cur_ab == ab:
+                p = line.split(" ", 3)
+                if len(p) == 4:
+                    anim_names[int(p[2])] = p[3].strip()
             elif line.startswith("SMSTATE ") and cur_ab == ab:
                 m = re.match(r"SMSTATE f=(\d+) layer=(\d+) state=(.*?) anim=(.*)$", line)
                 if m:
-                    out.setdefault(int(m.group(1)), {})[int(m.group(2))] = (
+                    sm.setdefault(int(m.group(1)), {})[int(m.group(2))] = (
                         m.group(3).strip(), m.group(4).strip())
     except Exception:
         pass
-    _depdump_cache[key] = out
-    return out
+    _depdump_cache[key] = (sm, anim_names)
+    return sm, anim_names
 
 
 def semantic_term(spec, tag):
@@ -412,47 +417,42 @@ def semantic_term(spec, tag):
     if ours_frames is None:
         return None, {"error": perf.get("error", "frames")}
     ours_sm = (perf or {}).get("_sm_sig") or {}
-    ref_sm = parse_ref_sm(resolve_riv(spec["riv"]), spec["ab"])
+    ref_sm, anim_names = parse_ref_sm(resolve_riv(spec["riv"]), spec["ab"])
     if not ours_sm and not ref_sm:
         return 0.0, {"semantic_note": "no SM on either side"}
     maxf = max(max(ours_sm.keys(), default=-1), max(ref_sm.keys(), default=-1))
     if maxf < 0:
         return None, {"error": "no frame data"}
-    mism_active = mism_trans = n = 0
-    prev_o = prev_r = None
+    # v1: per-layer per-frame ANIMATION-NAME agreement.
+    # ours sm_anim[i] = animation-list index (prop149 verified: 15->"Moon ",
+    # 12->"AI_Loop" match ref names); -1 -> no animation. ref SMSTATE anim=
+    # gives the name directly. Layer indices verified aligned on echo.
+    mism = agree = compared = 0
+    name_misses = {}
     for f in range(maxf + 1):
         o = ours_sm.get(f); rr = ref_sm.get(f)
-        oa = sum(1 for v in ((o or {}).get("states", []) + (o or {}).get("anims", [])) if v >= 0) if o else 0
-        ra = sum(1 for s, a in (rr or {}).items() if s not in ("Entry", "(null)", "") or a)
-        # active-layer count: states>=0 OR anims>=0 per layer index
-        if o:
-            oa = sum(1 for i in range(len(o["states"])) if o["states"][i] >= 0 or (i < len(o["anims"]) and o["anims"][i] >= 0))
-        if rr:
-            ra = sum(1 for s, a in rr.items() if s not in ("Entry", "(null)", "", "Any") or a)
-        if oa != ra:
-            mism_active += 1
-        ot = set()
-        if o and prev_o:
-            for i, v in enumerate(o["states"]):
-                pv = prev_o["states"][i] if i < len(prev_o["states"]) else -2
-                if v != pv and v >= 0:
-                    ot.add(i)
-        rt = set()
-        if rr and prev_r:
-            for l, (s, a) in rr.items():
-                ps, pa = prev_r.get(l, ("", ""))
-                if s != ps and s not in ("Entry", "(null)", ""):
-                    rt.add(l)
-        # layer-index spaces may differ (ours layers vs ref layers) — compare counts only
-        if len(ot) != len(rt):
-            mism_trans += 1
-        prev_o, prev_r = o, rr
-        n += 1
-    if n == 0:
-        return None, {"error": "empty comparison"}
-    d = round((mism_active + mism_trans) / (2.0 * n), 5)
-    return d, {"semantic_active_mismatch": mism_active, "semantic_trans_mismatch": mism_trans,
-               "semantic_frames": n, "ours_sm_frames": len(ours_sm), "ref_sm_frames": len(ref_sm)}
+        if not o or not rr:
+            continue
+        nl = min(len(o.get("anims", [])), max(rr.keys(), default=-1) + 1)
+        for li in range(nl):
+            ai = o["anims"][li] if li < len(o.get("anims", [])) else -1
+            oname = anim_names.get(ai, "") if ai >= 0 else ""
+            rname = rr.get(li, ("", ""))[1] if rr else ""
+            compared += 1
+            if oname == rname:
+                agree += 1
+            else:
+                mism += 1
+                key = (li, oname, rname)
+                name_misses[key] = name_misses.get(key, 0) + 1
+    if compared == 0:
+        return None, {"error": "no comparable SM frames"}
+    d = round(mism / compared, 5)
+    top = sorted(name_misses.items(), key=lambda kv: -kv[1])[:5]
+    return d, {"semantic_anim_mismatch": mism, "semantic_anim_agree": agree,
+               "semantic_compared": compared,
+               "semantic_top_misses": [{"layer": k[0], "ours": k[1], "ref": k[2], "n": v} for k, v in top],
+               "ours_sm_frames": len(ours_sm), "ref_sm_frames": len(ref_sm)}
 
 
 GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are green
