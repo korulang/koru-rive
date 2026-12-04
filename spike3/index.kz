@@ -223,7 +223,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
         owner[i] = curAnim;
         if (!isKfClusterLocal(o.type_key, o.type_name)) curAnim = -1;
     }
-    const GrpKey = struct { ab: i64, slot: u64, owner: i64 };
+    const GrpKey = struct { ab: i64, slot: u64, owner: i64, prop: u16 };
     const KfCol = struct { fr: f64, col: u32, interp: u8 };
     var groups = std.AutoHashMap(GrpKey, std.ArrayList(KfCol)).init(alloc);
     defer {
@@ -247,18 +247,17 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
             curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
             continue;
         }
-        if (curKey != 37) continue;
+        if (curKey != 37 and curKey != 38) continue;
         const col = if (propByKey(o.props, 88)) |v| switch (v) { .color => |c| c, else => continue } else continue;
         const frame = propU(o.props, 67, 0);
         const interp: u8 = @intCast(propU(o.props, 68, 0));
         const fps: f64 = if (curOwner >= 0 and curOwner < n) propF(dec.objects[@intCast(curOwner)].props, 56, 60) else 60;
         const ticks: f64 = @as(f64, @floatFromInt(frame)) * 30.0 / fps;
-        const g = groups.getOrPut(.{ .ab = trkAb, .slot = curSlot, .owner = curOwner }) catch continue;
+        const g = groups.getOrPut(.{ .ab = trkAb, .slot = curSlot, .owner = curOwner, .prop = curKey }) catch continue;
         if (!g.found_existing) g.value_ptr.* = std.ArrayList(KfCol).empty;
         g.value_ptr.append(alloc, .{ .fr = ticks, .col = col, .interp = interp }) catch {};
     }
     var out = std.ArrayList(core.KfTrack).empty;
-    const chanProps = [_]u16{ COL_R, COL_G, COL_B, COL_A };
     var git = groups.iterator();
     while (git.next()) |e| {
         const ks = e.value_ptr.items;
@@ -276,7 +275,9 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
             speed = propF(ao.props, 58, 1.0);
             loop = @intCast(propU(ao.props, 59, 1));
         }
-        for (chanProps, 0..) |cp, ch| {
+        const cb: u16 = e.key_ptr.prop;
+        for (0..4) |ch| {
+            const cp: u16 = 0x8000 | (@as(u16, @intCast(ch)) << 8) | cb;
             const keys = alloc.alloc(core.KfKey, ks.len) catch continue;
             for (ks, 0..) |k, ki| {
                 const shift: u6 = @intCast(16 + ch * 8);
@@ -354,16 +355,16 @@ fn gradientOf(dec: *const core.Decoded, paintIdx: usize) ?GradInfo {
     }
     return null;
 }
-const GradStop = struct { color: u32, pos: f32 };
+const GradStop = struct { color: u32, pos: f32, vobj: usize };
 // GradientStop(19) children of a gradient, sorted by position (rive-cpp sorts
 // m_stops by position before applying; the stream is author order).
 fn gradientStops(dec: *const core.Decoded, gradIdx: usize, alloc: std.mem.Allocator) []GradStop {
     var stops = std.ArrayList(GradStop).empty;
-    for (dec.objects) |*g| {
+    for (dec.objects, 0..) |*g, gi2| {
         if (g.parent_obj == @as(i64, @intCast(gradIdx)) and g.type_key == 19) {
             const color = if (propByKey(g.props, 38)) |v| switch (v) { .color => |c| c, else => 0xFF000000 } else 0xFF000000;
             const pos = propF(g.props, 39, 0);
-            stops.append(alloc, .{ .color = color, .pos = pos }) catch unreachable;
+            stops.append(alloc, .{ .color = color, .pos = pos, .vobj = gi2 }) catch unreachable;
         }
     }
     const items = stops.items;
@@ -2545,6 +2546,13 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
 
             if (gradientOf(&dec, paintIdx)) |gi| {
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
+                // Gradient transform props (42 sx / 33 sy / 34 ex / 35 ey) eval
+                // per frame where keyed — same scalar kfExpr path as shape TRS.
+                const gAnimE = dc.anim orelse smAnimArg;
+                const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, clock, gAnimE) orelse ff(allocator, gi.sx);
+                const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, clock, gAnimE) orelse ff(allocator, gi.sy);
+                const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, clock, gAnimE) orelse ff(allocator, gi.ex);
+                const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, clock, gAnimE) orelse ff(allocator, gi.ey);
                 var gcode = std.ArrayList(u8).empty;
                 gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
                 for (stops) |s| {
@@ -2555,10 +2563,45 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, r), ff(allocator, g), ff(allocator, b), ff(allocator, a), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
                 }
                 gcode.appendSlice(allocator, " };\n") catch unreachable;
+                // Animated stops: prop-38 color channels (0x8000|(ch<<8)|38)
+                // and prop-39 pos eval per frame — __gstop_<id> refills the
+                // stops var and returns its slice (pure expr arg, no ordering).
+                const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
+                var gAnimAny = false;
+                var gexprs = std.ArrayList([]const u8).empty;
+                for (stops) |s| {
+                    const r = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                    const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                    const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                    const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                    const lr = ff(allocator, r); const lg = ff(allocator, g);
+                    const lb = ff(allocator, b); const la = ff(allocator, a);
+                    const lp = ff(allocator, s.pos);
+                    const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "clock", gstopAnimStr);
+                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "clock", gstopAnimStr);
+                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "clock", gstopAnimStr);
+                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "clock", gstopAnimStr);
+                    const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "clock", gstopAnimStr);
+                    if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
+                    gexprs.appendSlice(allocator, &.{ erO orelse lr, egO orelse lg, ebO orelse lb, eaO orelse la, epO orelse lp }) catch unreachable;
+                }
+                if (gAnimAny) {
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __gstop_{d}(clock: f64, anim: u64) []f64 {{\n", .{gradCount}) catch unreachable) catch unreachable;
+                    if (gstopAnimStr == null) gcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+                    for (gexprs.items, 0..) |e, ei| {
+                        if (ei > 0) gcode.appendSlice(allocator, ", ") catch unreachable;
+                        gcode.appendSlice(allocator, e) catch unreachable;
+                    }
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\n    return &__grad_{d}_stops;\n}}\n", .{gradCount}) catch unreachable) catch unreachable;
+                }
                 const gItem = allocator.create(ast.Item) catch unreachable;
                 gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
                 appended.append(allocator, gItem.*) catch unreachable;
-                const stopsRef = std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
+                const stopsRef = if (gAnimAny)
+                    std.fmt.allocPrint(allocator, "__gstop_{d}(s.clock, {s})", .{ gradCount, gAnimE orelse "0" }) catch unreachable
+                else
+                    std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
 
                 // SVG gradient def for this gradient (local-space coords,
                 // gradientUnits=userSpaceOnUse so it tracks the shape's <g
@@ -2629,10 +2672,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
                     args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
-                    args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
-                    args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
-                    args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
-                    args[6] = mkArg.f(allocator, "ey", ff(allocator, gi.ey));
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
                     args[7] = mkArg.f(allocator, "stops", stopsRef);
                     invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
                 } else {
@@ -2643,10 +2686,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
                     args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
-                    args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
-                    args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
-                    args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
-                    args[6] = mkArg.f(allocator, "ey", ff(allocator, gi.ey));
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
                     args[7] = mkArg.f(allocator, "thickness", ff(allocator, thick));
                     args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                     args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
