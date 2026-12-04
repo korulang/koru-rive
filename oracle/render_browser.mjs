@@ -67,10 +67,19 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
 <script>
   window.__rafQueue=[]; window.__fakeNow=0; window.__DT=1000/30;
   performance.now = () => window.__fakeNow;
+  // rive.js also reads Date.now()/new Date() on its clock path — fake them too
+  // or wall-clock leaks into advance dt and motion measurements drift run to run.
+  const __RealDate = Date;
+  window.Date = class extends __RealDate {
+    constructor(...a){ super(...(a.length ? a : [window.__fakeNow])); }
+    static now(){ return window.__fakeNow; }
+  };
   window.requestAnimationFrame = cb => { window.__rafQueue.push(cb); return 1; };
   window.cancelAnimationFrame = () => {};
   window.__pump = n => { for (let i=0;i<n;i++){ window.__fakeNow += window.__DT;
-    const q=window.__rafQueue; window.__rafQueue=[]; for (const cb of q) cb(window.__fakeNow); } };
+    const q=window.__rafQueue; window.__rafQueue=[];
+    (window.__cbCounts=window.__cbCounts||[]).push(q.length);
+    for (const cb of q) cb(window.__fakeNow); } };
 </script>
 <script src="/node_modules/${m}/rive.js"></script>
 <script>
@@ -247,7 +256,8 @@ if (stats.maxA === 0 || stats.nonEmpty === 0) {
 fs.writeFileSync(out, buf);
 const bound = await page.evaluate(() => window.__bound || false);
 const smLog = await page.evaluate(() => window.__smLog || []).catch(() => []);
-console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, errors: errors.slice(0, 2) }));
+const cbCounts = await page.evaluate(() => window.__cbCounts || []).catch(() => []);
+console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, cbCounts, errors: errors.slice(0, 2) }));
 await browser.close();
 server.close();
 process.exit(0);
