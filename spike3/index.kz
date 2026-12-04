@@ -936,6 +936,16 @@ fn lcOuterSize(dec: *const core.Decoded, lc: usize) [2]f32 {
     return .{ cs[0] + pad[0] + pad[1], cs[1] + pad[2] + pad[3] };
 }
 
+// Does a Shape (type 3) carry Fill(20)/Stroke(24) paint children? A clip
+// source with no paints is mask-only — it clips others but has no ink of
+// its own, so collectArtboard skips emitting it as a draw.
+fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
+    for (dec.objects) |c| {
+        if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 20 or c.type_key == 24)) return true;
+    }
+    return false;
+}
+
 fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
@@ -1139,6 +1149,16 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
     } else {
         if (!synthParametric(pathObj, &pvs, alloc)) return false;
     }
+    // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
+    // and fileVert emit vertices in the path object's own space, but the
+    // Shape's worldMat alone drops this offset — clip_tests' Ellipse sits at
+    // x=150.1 inside its Shape and rendered ~150px left of the oracle.
+    const pm = localMat(pathObj);
+    for (pvs.items) |*pv| {
+        pv.pos = xformV(pv.pos, pm);
+        pv.in_p = xformV(pv.in_p, pm);
+        pv.out_p = xformV(pv.out_p, pm);
+    }
     buildPath(pvs.items, closed, verbs, pts, alloc);
     return true;
 }
@@ -1150,6 +1170,9 @@ fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
         p.x = x;
         p.y = y;
     }
+}
+fn xformV(v: V2, m: Mat2) V2 {
+    return .{ .x = m[0] * v.x + m[2] * v.y + m[4], .y = m[1] * v.x + m[3] * v.y + m[5] };
 }
 
 fn matInverse(m: Mat2) ?Mat2 {
