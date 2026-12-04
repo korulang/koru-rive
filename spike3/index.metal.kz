@@ -70,7 +70,28 @@ var OUT_BMP: [:0]const u8 = "/tmp/spike3-metal.bmp";
 // single frame.flush verb (one readback per rendered frame). Default "draw"
 // keeps the historical per-draw-op behavior byte-identical.
 var READBACK_FRAME: bool = false;
-const MSAA_SAMPLES: u64 = 4;
+// SPIKE3_WAIT=frame defers every per-op waitUntilCompleted to a single wait
+// on the last committed command buffer at frame.flush — same-queue FIFO
+// ordering drains all prior work. WAIT=frame implies deferred readback:
+// per-op getBytes without sync would read partially-rendered frames.
+var WAIT_FRAME: bool = false;
+// SPIKE3_TESSCACHE=1 caches earClip triangulations keyed by the path's
+// LOCAL segment list. Tris are pure index triples into flat_pts — vertex
+// order/count is CTM-invariant, so a hit stays correct under transform
+// animation while local-geometry changes (path morph) miss naturally.
+var TESS_CACHE: bool = false;
+var tri_cache = std.AutoHashMap(u64, []u32).init(std.heap.page_allocator);
+var last_cb: MTLId = null;
+// Bounded defer: at most CB_RING command buffers may be outstanding. When
+// the ring fills, the oldest is awaited — ~32 syncs/frame instead of ~680,
+// with bounded GPU-memory retention (unbounded defer livelocks the driver).
+const CB_RING: usize = 32;
+var cb_ring: [CB_RING]MTLId = undefined;
+var cb_head: usize = 0;
+var cb_count: usize = 0;
+// SPIKE3_MSAA=1 disables MSAA (sampleCount=1; resolve becomes passthrough).
+// Diagnostic lever for the run-to-run pixel noise floor.
+var MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 261;
 
@@ -316,7 +337,7 @@ fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
     mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), color_tex);
-    mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
+    if (MSAA_SAMPLES > 1) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
     mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), load_action);
     mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 3));
@@ -334,7 +355,7 @@ fn clearFrame() void {
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
 }
 
 fn roundClampDim(v: f64) u64 {
@@ -367,17 +388,21 @@ fn ensureFrame() void {
     FB_H = sz.h;
     if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
     READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
+    WAIT_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
+    if (WAIT_FRAME) READBACK_FRAME = true;
+    TESS_CACHE = std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "0", "1");
+    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
-    mtlSend1(void, u64, tdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, tdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, tdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, tdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
     msaa_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
     if (msaa_tex == null) @panic("spike3 metal: MSAA texture allocation failed");
     const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_STENCIL, FB_W, FB_H, false);
-    mtlSend1(void, u64, sdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, sdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, sdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, sdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
@@ -389,7 +414,7 @@ fn ensureFrame() void {
     fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
     const cdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
-    mtlSend1(void, u64, cdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, cdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, cdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, cdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, cdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
@@ -622,6 +647,25 @@ fn maybeReadback() void {
     if (!READBACK_FRAME) readbackAndWrite();
 }
 
+fn submit(cb: MTLId) void {
+    if (!WAIT_FRAME) {
+        mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+        return;
+    }
+    // cb is autoreleased when its pool scope pops — retain for deferred use.
+    const r = mtlSend(MTLId, cb, mtlSel("retain"));
+    last_cb = r;
+    if (cb_count == CB_RING) {
+        const old = cb_ring[cb_head];
+        mtlSend(void, old, mtlSel("waitUntilCompleted"));
+        mtlSend(void, old, mtlSel("release"));
+        cb_head = (cb_head + 1) % CB_RING;
+        cb_count -= 1;
+    }
+    cb_ring[(cb_head + cb_count) % CB_RING] = r;
+    cb_count += 1;
+}
+
 const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0 };
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
@@ -661,7 +705,41 @@ fn bindGradient(enc: MTLId, gd: GradDraw) void {
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), sbuf, @as(u64, 0), @as(u64, 1));
 }
 
+fn pathSegsHash() u64 {
+    var h: u64 = 14695981039346656037;
+    const P: u64 = 1099511628211;
+    for (cur_path.segs.items) |s| {
+        h ^= s.verb;
+        h *%= P;
+        for (s.pts) |v| {
+            for (std.mem.asBytes(&v)) |b| {
+                h ^= b;
+                h *%= P;
+            }
+        }
+    }
+    return h;
+}
+
+fn trisDup(t: []const u32) []u32 {
+    const cp = std.heap.page_allocator.alloc(u32, t.len) catch @panic("spike3 metal: OOM tris");
+    @memcpy(cp, t);
+    return cp;
+}
+
 fn collectTris() []u32 {
+    if (TESS_CACHE) {
+        const key = pathSegsHash();
+        if (tri_cache.get(key)) |cached| return trisDup(cached);
+        const t = collectTrisImpl();
+        const cp = trisDup(t);
+        tri_cache.put(key, t) catch {};
+        return cp;
+    }
+    return collectTrisImpl();
+}
+
+fn collectTrisImpl() []u32 {
     var tris = std.ArrayList(u32).empty;
     var base: usize = 0;
     for (flat_counts.items) |nc| {
@@ -765,7 +843,7 @@ fn clipPush(verbs: []f64, pts: []f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
 }
@@ -810,7 +888,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -844,7 +922,7 @@ fn drawGradientPath(gd: GradDraw) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -911,7 +989,7 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 fn buildStrokeGeometry(thickness: f64) bool {
@@ -1143,7 +1221,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
-    mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    submit(cb);
     maybeReadback();
 }
 
@@ -1173,5 +1251,18 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
 ~pub tor frame.flush { f: i64 }
 ~proc frame.flush|zig {
     _ = f;
+    // Drain the queue: command buffers on one queue complete in order, so
+    // waiting on the last commit waits for every earlier draw/clip op.
+    if (cb_count > 0) {
+        const newest = cb_ring[(cb_head + cb_count - 1) % CB_RING];
+        mtlSend(void, newest, mtlSel("waitUntilCompleted"));
+        var k: usize = 0;
+        while (k < cb_count) : (k += 1) {
+            mtlSend(void, cb_ring[(cb_head + k) % CB_RING], mtlSel("release"));
+        }
+        cb_head = 0;
+        cb_count = 0;
+        last_cb = null;
+    }
     readbackAndWrite();
 }

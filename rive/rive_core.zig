@@ -1071,7 +1071,7 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1137, .field = 0, .name = "StateMachineListener.listenerFlags" },
 };
 
-const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,144,147,148,154,158,159,160,161,162,163,164,165,167,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
+const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,28,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,138,139,144,147,148,154,158,159,160,161,162,163,164,165,167,174,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,972,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
 
 fn isComponentType(key: u64) bool {
     var lo: usize = 0;
@@ -1081,6 +1081,22 @@ fn isComponentType(key: u64) bool {
         if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
     }
     return lo < comp_type_keys.len and comp_type_keys[lo] == key;
+}
+
+// BindableProperty(9) takes an artboard slot iff its owner is a Component —
+// the exporter numbers it as an artboard child only then (same rule as
+// ScriptInput::takesArtboardSlot). parentId indexes the owner's slot in the
+// final map; parents precede children in stream order, so the partial map
+// built so far resolves it.
+fn bindableClaimsSlot(objects: []const RivObj, slot_maps: []std.ArrayList(usize), artboards: []const usize, o: *const RivObj) bool {
+    if (o.type_key != 9 or o.parent < 0 or artboards.len == 0) return false;
+    const li = artboards.len - 1;
+    if (li >= slot_maps.len) return false;
+    const smap = slot_maps[li].items;
+    if (o.parent >= @as(i64, @intCast(smap.len))) return false;
+    const pidx = smap[@intCast(o.parent)];
+    if (pidx >= objects.len) return false;
+    return isComponentType(objects[pidx].type_key);
 }
 
 fn typeName(key: u64) ?[:0]const u8 {
@@ -1266,7 +1282,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
             m.append(allocator, i) catch return null;
             slot_maps.append(allocator, m) catch return null;
             slot_of[i] = 0;
-        } else if (isComponentType(o.type_key)) {
+        } else if (isComponentType(o.type_key) or bindableClaimsSlot(objects.items, slot_maps.items, artboards.items, o)) {
             const li = artboards.items.len -| 1;
             if (li < slot_maps.items.len) {
                 slot_maps.items[li].append(allocator, i) catch return null;
@@ -1578,6 +1594,12 @@ pub const SmGraph = struct {
     t_op: []u8, // condition op (0 = equal/true, 1 = notEqual/false)
     t_flags: []u8, // StateTransition.flags (bit2 EnableExitTime, bit3 ExitTimeIsPercentage)
     t_exit: []f64, // StateTransition.exitTime (prop 160; % of anim dur or ms)
+    // Per-transition ViewModel-condition verdict (482 clusters): 1 = the
+    // condition evaluates true against the file's static VM defaults, 0 =
+    // false OR unevaluable (fail-closed — an unevaluated condition must
+    // never fire, matching rive-cpp's missing-comparator->false), -1 = the
+    // transition carries no VM condition. AND-ed with t_input in the tick.
+    t_vmc: []i64,
     // Layered SMs (echo: 12 StateMachineLayers run concurrently — rive-cpp
     // keeps per-layer current state). state_layer/t_layer tag each slot;
     // entry_layers/entry_slots give each layer's entry state slot.
@@ -1587,6 +1609,108 @@ pub const SmGraph = struct {
     entry_layers: []i64,
     entry_slots: []i64,
 };
+
+
+// ---- ViewModel-condition resolution (type-482 clusters) ------------------
+// A 482 TransitionViewModelCondition is followed in the object stream by its
+// component cluster: a bindable property (472 bool / 473 number / 474 enum),
+// a DataBindContext (447: prop588 sourcePathIds varints, prop586 propertyKey,
+// prop660 converterId), a property comparator (479) and a value comparator
+// (481 bool prop647 / 484 number prop652 / 485 enum prop653). The condition
+// compares the VM property at sourcePathIds [instanceIdx, propId] against the
+// literal. VM instance values are static file defaults (ViewModelInstanceValue
+// objects: 432 enum prop560, 442 number prop575, 444 viewmodel prop577,
+// 449 bool prop593; prop554 = viewModelPropertyId), grouped under their
+// ViewModelInstance (437) in stream order.
+const VmInstVal = struct { kind: u8, ival: i64, fval: f64 }; // kind: 0 bool,1 num,2 enum
+
+fn vmInstanceValues(dec: *const Decoded, allocator: std.mem.Allocator) ?std.AutoHashMap(u64, VmInstVal) {
+    var map = std.AutoHashMap(u64, VmInstVal).init(allocator);
+    // path[0] is the ViewModelInstance's viewModelId (prop566), NOT a stream
+    // index — rive-cpp tryGetViewModelProperty matches instance->viewModelId()
+    // == path[0] across all instances (data_context.cpp:297).
+    var curVmId: u64 = std.math.maxInt(u64);
+    for (dec.objects) |*o| {
+        const tk = o.type_key;
+        if (tk == 53) break; // next SM — VM defs live before SMs anyway
+        if (tk == 437) { curVmId = propUK(o.props, 566, std.math.maxInt(u64)); continue; }
+        if (tk == 435) continue;
+        if (curVmId == std.math.maxInt(u64)) continue;
+        // value objects carry prop554 (viewModelPropertyId); stop a run at
+        // the next 437 (handled above) — other types are ignored.
+        const pid = propUK(o.props, 554, std.math.maxInt(u64));
+        if (pid == std.math.maxInt(u64)) continue;
+        const key = (curVmId << 32) | pid;
+        if (o.type_key == 449) {
+            const b = propByKeyK(o.props, 593) orelse continue;
+            const bv = switch (b) { .boolean => |x| x, else => false };
+            map.put(key, .{ .kind = 0, .ival = if (bv) 1 else 0, .fval = 0 }) catch return null;
+        } else if (o.type_key == 442) {
+            const v = propFK(o.props, 575, 0.0);
+            map.put(key, .{ .kind = 1, .ival = 0, .fval = v }) catch return null;
+        } else if (o.type_key == 432) {
+            const v = propUK(o.props, 560, 0);
+            map.put(key, .{ .kind = 2, .ival = @intCast(v), .fval = 0 }) catch return null;
+        } else if (o.type_key == 444) {
+            map.put(key, .{ .kind = 3, .ival = 0, .fval = 0 }) catch return null;
+        }
+    }
+    return map;
+}
+
+// Resolve one 482 cluster to a constant verdict. bindT is the bindable type
+// (472/473/474), pathV the decoded sourcePathIds, cmpT the value-comparator
+// type (481/484/485), and opV the 482 opValue (default 0 = equal).
+fn evalVmCondition(vm: *const std.AutoHashMap(u64, VmInstVal), bindT: i64, pathV: []const u32, cmpT: i64, cmpI: i64, cmpF: f64, opV: u64) i64 {
+    if (pathV.len != 2) return 0; // only flat [instance, property] paths resolve
+    const wantKind: u8 = switch (bindT) { 472 => 0, 473 => 1, 474 => 2, else => return 0 };
+    const key = (@as(u64, pathV[0]) << 32) | pathV[1];
+    const vv = vm.get(key) orelse return 0;
+    if (vv.kind != wantKind) return 0;
+    const op: u8 = @intCast(@min(opV, 5));
+    var res = false;
+    switch (wantKind) {
+        0 => { // bool
+            const lv: i64 = vv.ival;
+            const rv: i64 = switch (cmpT) { 481 => cmpI, else => return 0 };
+            res = switch (op) {
+                0 => lv == rv,
+                1 => lv != rv,
+                2 => lv <= rv,
+                3 => lv >= rv,
+                4 => lv < rv,
+                5 => lv > rv,
+                else => false,
+            };
+        },
+        1 => { // number
+            const rv: f64 = switch (cmpT) { 484 => cmpF, else => return 0 };
+            const lv = vv.fval;
+            res = switch (op) {
+                0 => lv == rv,
+                1 => lv != rv,
+                2 => lv <= rv,
+                3 => lv >= rv,
+                4 => lv < rv,
+                else => lv > rv,
+            };
+        },
+        2 => { // enum — both sides are value indices
+            const rv: i64 = switch (cmpT) { 485 => cmpI, else => return 0 };
+            const lv = vv.ival;
+            res = switch (op) {
+                0 => lv == rv,
+                1 => lv != rv,
+                2 => lv <= rv,
+                3 => lv >= rv,
+                4 => lv < rv,
+                else => lv > rv,
+            };
+        },
+        else => return 0,
+    }
+    return if (res) 1 else 0;
+}
 
 pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) ?SmGraph {
     const sm = sm_idx;
@@ -1602,6 +1726,17 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var t_layer = std.ArrayList(i64).empty;
     var entry_layers = std.ArrayList(i64).empty;
     var entry_slots = std.ArrayList(i64).empty;
+    var t_vmc = std.ArrayList(i64).empty;
+    // VM-condition cluster state (482 + bindable + 447 + 479 + value comp)
+    var vmcActive = false;
+    var vmcBindT: i64 = -1;
+    var vmcOp: u64 = 0;
+    var vmcCmpT: i64 = -1;
+    var vmcCmpI: i64 = 0;
+    var vmcCmpF: f64 = 0.0;
+    var vmcPath = std.ArrayList(u32).empty;
+    var vmVals: ?std.AutoHashMap(u64, VmInstVal) = null;
+    var vmValsInit = false;
     var slot: i64 = -1;
     var curIsAny = false;
     var curStateSlot: i64 = -1;
@@ -1611,6 +1746,22 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     for (dec.objects[sm + 1 ..]) |*o| {
         const tk = o.type_key;
         if (tk == 53) break; // next SM — done
+        // A structural SM object ends any pending VM-condition cluster:
+        // resolve it into the last transition's t_vmc slot (AND semantics).
+        if (vmcActive and (tk == 57 or tk == 61 or tk == 62 or tk == 63 or tk == 64 or tk == 65)) {
+            if (vmcBindT >= 0 and vmcCmpT >= 0 and vmcPath.items.len == 2) {
+                if (!vmValsInit) { vmVals = vmInstanceValues(dec, allocator); vmValsInit = true; }
+                if (vmVals) |*m| {
+                    const r = evalVmCondition(m, vmcBindT, vmcPath.items, vmcCmpT, vmcCmpI, vmcCmpF, vmcOp);
+                    const ti = t_vmc.items.len - 1;
+                    t_vmc.items[ti] = if (ti >= 0 and t_vmc.items[ti] != 0) r else 0;
+                } else if (t_vmc.items.len > 0) t_vmc.items[t_vmc.items.len - 1] = 0;
+            } else if (t_vmc.items.len > 0) {
+                t_vmc.items[t_vmc.items.len - 1] = 0; // incomplete cluster -> never fires
+            }
+            vmcActive = false; vmcBindT = -1; vmcCmpT = -1;
+            vmcPath.clearRetainingCapacity();
+        }
         switch (tk) {
             57 => { curLayer += 1; curIsAny = false; curStateSlot = -1; continue; }, // StateMachineLayer
             62 => { // AnyState
@@ -1657,6 +1808,55 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_op.append(allocator, 0) catch {};
                 t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
                 t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
+                t_vmc.append(allocator, -1) catch {};
+            },
+            482 => { // TransitionViewModelCondition — start a cluster
+                if (curLayer < 0) continue;
+                vmcActive = true; vmcBindT = -1; vmcOp = propUK(o.props, 650, 0);
+                vmcCmpT = -1; vmcCmpI = 0; vmcCmpF = 0; vmcPath.clearRetainingCapacity();
+                continue;
+            },
+            472, 473, 474 => { if (vmcActive and vmcBindT < 0) vmcBindT = @intCast(tk); continue; },
+            447 => { // DataBindContext: prop588 sourcePathIds varints
+                if (vmcActive) {
+                    if (propByKeyK(o.props, 588)) |pv| {
+                        switch (pv) {
+                            .bytes => |bb| {
+                                var i: usize = 0;
+                                while (i < bb.len and vmcPath.items.len < 8) {
+                                    var sh: u6 = 0; var val: u32 = 0;
+                                    while (i < bb.len) {
+                                        const b = bb[i];
+                                        i += 1;
+                                        val |= @as(u32, b & 0x7f) << @intCast(sh);
+                                        if (b & 0x80 == 0) break;
+                                        sh += 7;
+                                    }
+                                    vmcPath.append(allocator, val) catch {};
+                                }
+                            },
+                            else => {},
+                        }
+                    }
+                }
+                continue;
+            },
+            479 => { continue; }, // property-VM comparator (left side) — identity only
+            481, 484, 485 => { // value comparators
+                if (vmcActive and vmcCmpT < 0) {
+                    vmcCmpT = @intCast(tk);
+                    switch (tk) {
+                        481 => { // bool value prop647
+                            if (propByKeyK(o.props, 647)) |pv| {
+                                vmcCmpI = switch (pv) { .boolean => |b| if (b) 1 else 0, else => 0 };
+                            }
+                        },
+                        484 => { vmcCmpF = propFK(o.props, 652, 0.0); },
+                        485 => { vmcCmpI = @intCast(propUK(o.props, 653, 0)); },
+                        else => {},
+                    }
+                }
+                continue;
             },
             71, 70, 68 => { // conditions (bool/number/trigger)
                 if (curLayer < 0 or t_input.items.len == 0) continue;
@@ -1669,6 +1869,19 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         }
     }
 
+    // finalize a trailing VM cluster
+    if (vmcActive and t_vmc.items.len > 0) {
+        if (vmcBindT >= 0 and vmcCmpT >= 0 and vmcPath.items.len == 2) {
+            if (!vmValsInit) { vmVals = vmInstanceValues(dec, allocator); vmValsInit = true; }
+            if (vmVals) |*m| {
+                const r = evalVmCondition(m, vmcBindT, vmcPath.items, vmcCmpT, vmcCmpI, vmcCmpF, vmcOp);
+                const ti = t_vmc.items.len - 1;
+                t_vmc.items[ti] = if (t_vmc.items[ti] == 0) 0 else r;
+            } else t_vmc.items[t_vmc.items.len - 1] = 0;
+        } else {
+            t_vmc.items[t_vmc.items.len - 1] = 0;
+        }
+    }
     if (anims.items.len == 0 or curLayer < 0) return null;
     return .{
         .anims = anims.toOwnedSlice(allocator) catch return null,
@@ -1683,5 +1896,6 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_op = t_op.toOwnedSlice(allocator) catch return null,
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
+        .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
     };
 }
