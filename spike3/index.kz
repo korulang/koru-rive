@@ -487,6 +487,14 @@ const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, cha
 // Per-child-artboard SM anim-mask field reference: child artboard object
 // index -> the Scene field expression its draw sites pass as the `anim` arg.
 const ChildAnimRef = struct { abObj: usize, arg: []const u8 };
+// Animated vertex path: one spec per PointsPath contour carrying keyed
+// vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
+// __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
+// buildPath output length the runtime fn must reproduce exactly.
+const VpathSpec = struct { id: usize, closed: bool, verts: []const PV, ptCount: usize, spts: []const V2 };
+// Animated-pt range inside a draw's concatenated pts array: emitPath swaps
+// literal coords for __vpts_<name> exprs while pp walks [ptStart, +count).
+const APt = struct { ptStart: usize, count: usize, name: []const u8 };
 // Image(100) -> embedded bytes + display size. The Image's assetId (prop 206)
 // is the INDEX into the FileAsset list (backboard_importer uses assetId() as
 // an array index), not FileAsset.assetId's content hash.
@@ -693,9 +701,9 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
     var closed = true;
     if (pathObj.type_key == 16) {
         closed = propB(pathObj.props, 32, false);
-        for (dec.objects) |*c| {
+        for (dec.objects, 0..) |*c, ci| {
             if (c.parent_obj == @as(i64, @intCast(pi)) and isVertexType(c.type_key)) {
-                pvs.append(alloc, fileVert(c)) catch unreachable;
+                pvs.append(alloc, fileVert(c, ci)) catch unreachable;
             }
         }
     } else {
@@ -879,7 +887,7 @@ fn xfTra(alloc: std.mem.Allocator, p0: f32, p2: f32, p4: f32, tx: []const u8, ty
 }
 
 const V2 = struct { x: f32, y: f32 };
-const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0 };
+const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0, vobj: i64 = -1, vtype: u64 = 0 };
 
 // synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
 // vertex ring; buildPath turns it into verbs. (Polygon/Star/Triangle later.)
@@ -1003,8 +1011,25 @@ fn vertOut(v: *const core.RivObj) V2 {
         else => p,
     };
 }
-fn fileVert(v: *const core.RivObj) PV {
-    return .{ .is_cubic = isCubicType(v.type_key), .pos = vertPos(v), .in_p = vertIn(v), .out_p = vertOut(v), .radius = propF(v.props, 26, 0) };
+fn fileVert(v: *const core.RivObj, vidx: usize) PV {
+    return .{ .is_cubic = isCubicType(v.type_key), .pos = vertPos(v), .in_p = vertIn(v), .out_p = vertOut(v), .radius = propF(v.props, 26, 0), .vobj = @intCast(vidx), .vtype = v.type_key };
+}
+// Props that can keyframe a PointsPath vertex: pos 24/25, radius 26, and the
+// handle rot/dist props consumed by vertIn/vertOut per vertex type.
+fn vertAnimProps(ty: u64) []const u16 {
+    return switch (ty) {
+        35 => &.{ 24, 25, 26, 82, 83 },
+        34 => &.{ 24, 25, 26, 79, 80, 81 },
+        6 => &.{ 24, 25, 26, 84, 85, 86, 87 },
+        else => &.{ 24, 25, 26 },
+    };
+}
+fn vertHasAnim(evals: *const std.AutoHashMap(u64, []const u8), vobj: i64, ty: u64) bool {
+    if (vobj < 0) return false;
+    for (vertAnimProps(ty)) |p| {
+        if (evals.contains((@as(u64, @intCast(vobj)) << 16) | @as(u64, p))) return true;
+    }
+    return false;
 }
 
 // buildPath — full radius-aware port of rive/index.kz (oracle-checked):
@@ -1840,35 +1865,46 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     };
     // Emit a path (verbs + points) as path.move/line/cubic/close invocations.
     const emitPath = struct {
-        fn f(invList: *std.ArrayList(ast.Invocation), mq: []const u8, fr: []const u8, alloc: std.mem.Allocator, vbs: []const u8, pnts: []const V2) void {
+        // coordExpr resolves a pts index to a runtime __vpts_<id> call when it
+        // falls inside an animated contour range; null -> caller emits literal.
+        fn coordExpr(ap: []const APt, pp: usize, clockE: []const u8, animE: ?[]const u8, alloc: std.mem.Allocator, coord: u8) ?[]const u8 {
+            if (ap.len == 0) return null;
+            for (ap) |r| {
+                if (pp >= r.ptStart and pp < r.ptStart + r.count) {
+                    return std.fmt.allocPrint(alloc, "{s}({s}, {s})[{d}][{d}]", .{ r.name, clockE, animE orelse "0", pp - r.ptStart, coord }) catch null;
+                }
+            }
+            return null;
+        }
+        fn f(invList: *std.ArrayList(ast.Invocation), mq: []const u8, fr: []const u8, alloc: std.mem.Allocator, vbs: []const u8, pnts: []const V2, ap: []const APt, clockE: []const u8, animE: ?[]const u8) void {
             var pp: usize = 0;
             for (vbs) |v| {
                 switch (v) {
                     0 => { // move
                         const args = alloc.alloc(ast.Arg, 3) catch unreachable;
                         args[0] = mkArg.f(alloc, "f", fr);
-                        args[1] = mkArg.f(alloc, "x", ff(alloc, pnts[pp].x));
-                        args[2] = mkArg.f(alloc, "y", ff(alloc, pnts[pp].y));
+                        args[1] = mkArg.f(alloc, "x", coordExpr(ap, pp, clockE, animE, alloc, 0) orelse ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "y", coordExpr(ap, pp, clockE, animE, alloc, 1) orelse ff(alloc, pnts[pp].y));
                         pp += 1;
                         invList.append(alloc, mkInv.f(alloc, mq, "path.move", args)) catch unreachable;
                     },
                     1 => { // line
                         const args = alloc.alloc(ast.Arg, 3) catch unreachable;
                         args[0] = mkArg.f(alloc, "f", fr);
-                        args[1] = mkArg.f(alloc, "x", ff(alloc, pnts[pp].x));
-                        args[2] = mkArg.f(alloc, "y", ff(alloc, pnts[pp].y));
+                        args[1] = mkArg.f(alloc, "x", coordExpr(ap, pp, clockE, animE, alloc, 0) orelse ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "y", coordExpr(ap, pp, clockE, animE, alloc, 1) orelse ff(alloc, pnts[pp].y));
                         pp += 1;
                         invList.append(alloc, mkInv.f(alloc, mq, "path.line", args)) catch unreachable;
                     },
                     4 => { // cubic
                         const args = alloc.alloc(ast.Arg, 7) catch unreachable;
                         args[0] = mkArg.f(alloc, "f", fr);
-                        args[1] = mkArg.f(alloc, "c1x", ff(alloc, pnts[pp].x));
-                        args[2] = mkArg.f(alloc, "c1y", ff(alloc, pnts[pp].y));
-                        args[3] = mkArg.f(alloc, "c2x", ff(alloc, pnts[pp + 1].x));
-                        args[4] = mkArg.f(alloc, "c2y", ff(alloc, pnts[pp + 1].y));
-                        args[5] = mkArg.f(alloc, "x", ff(alloc, pnts[pp + 2].x));
-                        args[6] = mkArg.f(alloc, "y", ff(alloc, pnts[pp + 2].y));
+                        args[1] = mkArg.f(alloc, "c1x", coordExpr(ap, pp, clockE, animE, alloc, 0) orelse ff(alloc, pnts[pp].x));
+                        args[2] = mkArg.f(alloc, "c1y", coordExpr(ap, pp, clockE, animE, alloc, 1) orelse ff(alloc, pnts[pp].y));
+                        args[3] = mkArg.f(alloc, "c2x", coordExpr(ap, pp + 1, clockE, animE, alloc, 0) orelse ff(alloc, pnts[pp + 1].x));
+                        args[4] = mkArg.f(alloc, "c2y", coordExpr(ap, pp + 1, clockE, animE, alloc, 1) orelse ff(alloc, pnts[pp + 1].y));
+                        args[5] = mkArg.f(alloc, "x", coordExpr(ap, pp + 2, clockE, animE, alloc, 0) orelse ff(alloc, pnts[pp + 2].x));
+                        args[6] = mkArg.f(alloc, "y", coordExpr(ap, pp + 2, clockE, animE, alloc, 1) orelse ff(alloc, pnts[pp + 2].y));
                         pp += 3;
                         invList.append(alloc, mkInv.f(alloc, mq, "path.cubic", args)) catch unreachable;
                     },
@@ -1944,7 +1980,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             args[6] = mkArg.f(allocator, "g", "0.0");
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
-        emitPath.f(&invs, home, frame, allocator, &bgV, &bgP);
+        emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
         const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
         const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
         const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
@@ -1983,6 +2019,26 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
     var dmatSpecs = std.ArrayList(DmatSpec).empty;
     var nmatIdxs = std.ArrayList(usize).empty;
+    var vpathSpecs = std.ArrayList(VpathSpec).empty;
+    defer vpathSpecs.deinit(allocator);
+    // Paints carrying a TrimPath(47) ancestor re-emit a SUBSET of the path
+    // pts — animated-pt ranges index the full array, so vertex-animated
+    // contours on trimmed shapes stay static in v1.
+    var trimmedPaints = std.AutoHashMap(usize, void).init(allocator);
+    defer trimmedPaints.deinit();
+    for (dec.objects) |*to| {
+        if (to.type_key != 47) continue;
+        var tpar = to.parent_obj;
+        var tdep: usize = 0;
+        while (tpar >= 0 and tdep < 32) : (tdep += 1) {
+            const tpo = &dec.objects[@intCast(tpar)];
+            if (tpo.type_key == 20 or tpo.type_key == 24) {
+                trimmedPaints.put(@intCast(tpar), {}) catch {};
+                break;
+            }
+            tpar = tpo.parent_obj;
+        }
+    }
     for (draws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
@@ -2114,7 +2170,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                             args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
                             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
                         }
-                        emitPath.f(&invs, home, frame, allocator, gv.items, gp.items);
+                        emitPath.f(&invs, home, frame, allocator, gv.items, gp.items, &.{}, "", null);
                         {
                             const r = @as(f64, @floatFromInt((textColor >> 16) & 0xFF)) / 255.0;
                             const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
@@ -2210,6 +2266,15 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         var pts = std.ArrayList(V2).empty;
         defer pts.deinit(allocator);
         var anyPath = false;
+        var apRanges = std.ArrayList(APt).empty;
+        defer apRanges.deinit(allocator);
+        var shapeTrimmed = false;
+        for (dec.objects, 0..) |*tp2, tpi| {
+            if (tp2.parent_obj == @as(i64, @intCast(i)) and (tp2.type_key == 20 or tp2.type_key == 24) and trimmedPaints.contains(tpi)) {
+                shapeTrimmed = true;
+                break;
+            }
+        }
         for (dec.objects, 0..) |*pc, pci| {
             if (pc.parent_obj != @as(i64, @intCast(i))) continue;
             if (!(pc.type_key == 4 or pc.type_key == 7 or pc.type_key == 8 or pc.type_key == 16 or pc.type_key == 51 or pc.type_key == 52)) continue;
@@ -2219,9 +2284,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             var cclosed = true;
             if (pc.type_key == 16) {
                 cclosed = propB(pc.props, 32, false);
-                for (dec.objects) |*v| {
+                for (dec.objects, 0..) |*v, vi| {
                     if (v.parent_obj == @as(i64, @intCast(pci)) and isVertexType(v.type_key)) {
-                        cpvs.append(allocator, fileVert(v)) catch unreachable;
+                        cpvs.append(allocator, fileVert(v, vi)) catch unreachable;
                     }
                 }
             } else {
@@ -2233,9 +2298,25 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             defer cpts.deinit(allocator);
             buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
             if (cverbs.items.len > 0) {
+                const ptStart = pts.items.len;
                 verbs.appendSlice(allocator, cverbs.items) catch unreachable;
                 pts.appendSlice(allocator, cpts.items) catch unreachable;
                 anyPath = true;
+                if (!shapeTrimmed and cpts.items.len > 0) {
+                    var hasVAnim = false;
+                    for (cpvs.items) |pv| {
+                        if (vertHasAnim(&trackEvals, pv.vobj, pv.vtype)) {
+                            hasVAnim = true;
+                            break;
+                        }
+                    }
+                    if (hasVAnim) {
+                        const vid = vpathSpecs.items.len;
+                        const vname = std.fmt.allocPrint(allocator, "__vpts_{d}", .{vid}) catch unreachable;
+                        vpathSpecs.append(allocator, .{ .id = vid, .closed = cclosed, .verts = allocator.dupe(PV, cpvs.items) catch unreachable, .ptCount = cpts.items.len, .spts = allocator.dupe(V2, cpts.items) catch unreachable }) catch unreachable;
+                        apRanges.append(allocator, .{ .ptStart = ptStart, .count = cpts.items.len, .name = vname }) catch unreachable;
+                    }
+                }
             }
         }
         if (!anyPath) continue;
@@ -2398,7 +2479,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
         // emit path verbs
-        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items);
+        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
         // emit all paints (Fill 20 + Stroke 24) in stream order — a shape can
         // carry several fills/strokes. Gradient paints (LinearGradient 22 /
         // RadialGradient 17 / AngularGradient 1089 child) bake their stops as
@@ -2459,7 +2540,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 var iP = std.ArrayList(V2).empty;
                 defer iP.deinit(allocator);
                 buildFeatherInnerPath(verbs.items, pts.items, f.strength, f.offX, f.offY, f.space_world, wm, allocator, &iV, &iP);
-                emitPath.f(&invs, home, frame, allocator, iV.items, iP.items);
+                emitPath.f(&invs, home, frame, allocator, iV.items, iP.items, &.{}, "", null);
             }
 
             if (gradientOf(&dec, paintIdx)) |gi| {
@@ -2614,7 +2695,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                             var tP = std.ArrayList(V2).empty;
                             defer tP.deinit(allocator);
                             trimStraightPath(verbs.items, pts.items, tr.start + tr.offset, tr.end + tr.offset, allocator, &tV, &tP);
-                            if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items);
+                            if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items, &.{}, "", null);
                         }
                         const thick = @as(f64, propF(paint.props, 47, 0));
                         const join = propU(paint.props, 49, 0);
@@ -2641,7 +2722,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     args[0] = mkArg.f(allocator, "f", frame);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
                 }
-                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items);
+                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
         }
         // emit transform.pop
@@ -2748,6 +2829,95 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         const dItem = allocator.create(ast.Item) catch unreachable;
         dItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = dcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
         appended.append(allocator, dItem.*) catch unreachable;
+    }
+
+    // ---- animated vertex paths --------------------------------------------
+    // __vpts_<id>(clock, anim) rebuilds a PointsPath contour's pts per frame:
+    // vertex pos/handle/radius props eval via __eval_N, geometry recomputed by
+    // __vbuild (faithful buildPath port, pts-only). If the runtime pt count
+    // diverges from the baked verb stream the fn returns the bind-pose pts —
+    // topology changes need dynamic verbs (residue), never corrupt indexing.
+    if (vpathSpecs.items.len > 0) {
+        var vcode = std.ArrayList(u8).empty;
+        vcode.appendSlice(allocator, "const __VV = struct { cubic: bool, pos: [2]f64, ip: [2]f64, op: [2]f64, rad: f64 };\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vsub(a: [2]f64, b: [2]f64) [2]f64 { return .{ a[0] - b[0], a[1] - b[1] }; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vnorm(v: *[2]f64) f64 { const l = @sqrt(v[0] * v[0] + v[1] * v[1]); if (l > 0) { v[0] /= l; v[1] /= l; } return l; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vcross(a: [2]f64, b: [2]f64) f64 { return a[0] * b[1] - a[1] * b[0]; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vdot(a: [2]f64, b: [2]f64) f64 { return a[0] * b[0] + a[1] * b[1]; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vscaleAdd(pos: [2]f64, dir: [2]f64, s: f64) [2]f64 { return .{ pos[0] + dir[0] * s, pos[1] + dir[1] * s }; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __veq(a: [2]f64, b: [2]f64) bool { return a[0] == b[0] and a[1] == b[1]; }\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __videal(toPrev: [2]f64, toNext: [2]f64, radius: f64) f64 {\n    const angle = @abs(std.math.atan2(__vcross(toPrev, toNext), __vdot(toPrev, toNext)));\n    const t = @tan(angle / 4.0);\n    const factor = if (angle < 3.14159265 / 2.0) 1.0 + @cos(angle) else 2.0 - @sin(angle);\n    return @min(radius, (4.0 / 3.0) * t * radius * factor);\n}\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vrot(np: [2]f64, pp: [2]f64, p: [2]f64, outP: *[2]f64, inP: *[2]f64) void {\n    const v1 = __vsub(pp, np);\n    const v2 = __vsub(p, np);\n    const angle = std.math.atan2(__vcross(v1, v2), __vdot(v1, v2));\n    {\n        const s = @sin(angle * 2);\n        const c = @cos(angle * 2);\n        const dx = outP[0] - pp[0];\n        const dy = outP[1] - pp[1];\n        outP[0] = dx * c - dy * s + pp[0];\n        outP[1] = dx * s + dy * c + pp[1];\n    }\n    {\n        const s = @sin(-angle * 2);\n        const c = @cos(-angle * 2);\n        const dx = inP[0] - np[0];\n        const dy = inP[1] - np[1];\n        inP[0] = dx * c - dy * s + np[0];\n        inP[1] = dx * s + dy * c + np[1];\n    }\n}\n") catch unreachable;
+        vcode.appendSlice(allocator, "fn __vbuild(verts: []const __VV, closed: bool, pts: [] [2]f64) usize {\n    const n = verts.len;\n    if (n < 2) return 0;\n    var np: usize = 0;\n    const first = verts[0];\n    var startIsCubic = false;\n    var prevIsCubic = false;\n    var startIn: [2]f64 = .{ 0, 0 };\n    var start: [2]f64 = .{ 0, 0 };\n    var out: [2]f64 = .{ 0, 0 };\n") catch unreachable;
+        vcode.appendSlice(allocator, "    if (first.cubic) {\n        startIsCubic = true;\n        prevIsCubic = true;\n        startIn = first.ip;\n        out = first.op;\n        start = first.pos;\n        if (np >= pts.len) return np;\n        pts[np] = start;\n        np += 1;\n    } else {\n        const pos = first.pos;\n        const radius = first.rad;\n        if (radius != 0) {\n            const prev = verts[n - 1];\n            var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n            const toPrevLen = __vnorm(&toPrev);\n            const next = verts[1];\n            var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n            const toNextLen = __vnorm(&toNext);\n            const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n            const ideal = __videal(toPrev, toNext, rr);\n            startIn = __vscaleAdd(pos, toPrev, rr);\n            start = startIn;\n            if (np >= pts.len) return np;\n            pts[np] = startIn;\n            np += 1;\n            var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n            var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n            out = __vscaleAdd(pos, toNext, rr);\n            if (radius < 0) __vrot(out, startIn, pos, &outPoint, &inPoint);\n            if (np + 3 > pts.len) return np;\n            pts[np] = outPoint;\n            pts[np + 1] = inPoint;\n            pts[np + 2] = out;\n            np += 3;\n            prevIsCubic = false;\n        } else {\n            startIn = pos;\n            start = pos;\n            out = pos;\n            if (np >= pts.len) return np;\n            pts[np] = out;\n            np += 1;\n        }\n    }\n") catch unreachable;
+        vcode.appendSlice(allocator, "    for (verts[1..], 1..) |vertex, vi| {\n        if (vertex.cubic) {\n            const inP = vertex.ip;\n            const trans = vertex.pos;\n            if (np + 3 > pts.len) return np;\n            pts[np] = out;\n            pts[np + 1] = inP;\n            pts[np + 2] = trans;\n            np += 3;\n            prevIsCubic = true;\n            out = vertex.op;\n        } else {\n            const pos = vertex.pos;\n            const radius = vertex.rad;\n            if (radius != 0) {\n                const prev = verts[vi - 1];\n                var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n                const toPrevLen = __vnorm(&toPrev);\n                const next = verts[(vi + 1) % n];\n                var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n                const toNextLen = __vnorm(&toNext);\n                const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n                const ideal = __videal(toPrev, toNext, rr);\n                const translation = __vscaleAdd(pos, toPrev, rr);\n                if (prevIsCubic) {\n                    if (np + 3 > pts.len) return np;\n                    pts[np] = out;\n                    pts[np + 1] = translation;\n                    pts[np + 2] = translation;\n                    np += 3;\n                } else if (np == 0 or !__veq(pts[np - 1], translation)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = translation;\n                    np += 1;\n                }\n                var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n                var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n                out = __vscaleAdd(pos, toNext, rr);\n                if (radius < 0) __vrot(out, translation, pos, &outPoint, &inPoint);\n                if (np + 3 > pts.len) return np;\n                pts[np] = outPoint;\n                pts[np + 1] = inPoint;\n                pts[np + 2] = out;\n                np += 3;\n                prevIsCubic = false;\n            } else if (prevIsCubic) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = pos;\n                pts[np + 2] = pos;\n                np += 3;\n                prevIsCubic = false;\n                out = pos;\n            } else {\n                if (!__veq(pos, out)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = pos;\n                    np += 1;\n                }\n                out = pos;\n            }\n        }\n    }\n") catch unreachable;
+        vcode.appendSlice(allocator, "    if (closed) {\n        if (prevIsCubic or startIsCubic) {\n            const wrapDegenerate = __veq(verts[n - 1].pos, first.pos) and __veq(out, startIn) and __veq(startIn, start);\n            if (!wrapDegenerate) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = startIn;\n                pts[np + 2] = start;\n                np += 3;\n            }\n        } else if (!__veq(start, out)) {\n            if (np >= pts.len) return np;\n            pts[np] = start;\n            np += 1;\n        }\n    }\n    return np;\n}\n") catch unreachable;
+        const vAnimStr: ?[]const u8 = if (anySm) "anim" else null;
+        for (vpathSpecs.items) |sp| {
+            vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __vpts_{d}(clock: f64, anim: u64) [{d}][2]f64 {{\n", .{ sp.id, sp.ptCount }) catch unreachable) catch unreachable;
+            if (vAnimStr == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            // Per-vertex prop exprs: eval'd where keyed, literal otherwise.
+            var vv = std.ArrayList(u8).empty;
+            for (sp.verts) |pv| {
+                const vo = &dec.objects[@intCast(pv.vobj)];
+                const px = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 24, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 24, 0));
+                const py = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 25, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 25, 0));
+                const rad = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 26, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 26, 0));
+                var ipx: []const u8 = px;
+                var ipy: []const u8 = py;
+                var opx: []const u8 = px;
+                var opy: []const u8 = py;
+                switch (pv.vtype) {
+                    35 => {
+                        const hr = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 82, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 82, 0));
+                        const hd = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 83, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 83, 0));
+                        ipx = std.fmt.allocPrint(allocator, "({s} - @cos({s}) * ({s}))", .{ px, hr, hd }) catch unreachable;
+                        ipy = std.fmt.allocPrint(allocator, "({s} - @sin({s}) * ({s}))", .{ py, hr, hd }) catch unreachable;
+                        opx = std.fmt.allocPrint(allocator, "({s} + @cos({s}) * ({s}))", .{ px, hr, hd }) catch unreachable;
+                        opy = std.fmt.allocPrint(allocator, "({s} + @sin({s}) * ({s}))", .{ py, hr, hd }) catch unreachable;
+                    },
+                    34 => {
+                        const hr = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 79, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 79, 0));
+                        const hid = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 80, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 80, 0));
+                        const hod = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 81, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 81, 0));
+                        ipx = std.fmt.allocPrint(allocator, "({s} - @cos({s}) * ({s}))", .{ px, hr, hid }) catch unreachable;
+                        ipy = std.fmt.allocPrint(allocator, "({s} - @sin({s}) * ({s}))", .{ py, hr, hid }) catch unreachable;
+                        opx = std.fmt.allocPrint(allocator, "({s} + @cos({s}) * ({s}))", .{ px, hr, hod }) catch unreachable;
+                        opy = std.fmt.allocPrint(allocator, "({s} + @sin({s}) * ({s}))", .{ py, hr, hod }) catch unreachable;
+                    },
+                    6 => {
+                        const hir = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 84, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 84, 0));
+                        const hid = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 85, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 85, 0));
+                        const hor = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 86, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 86, 0));
+                        const hod = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 87, "clock", vAnimStr) orelse ff(allocator, propF(vo.props, 87, 0));
+                        ipx = std.fmt.allocPrint(allocator, "({s} + @cos({s}) * ({s}))", .{ px, hir, hid }) catch unreachable;
+                        ipy = std.fmt.allocPrint(allocator, "({s} + @sin({s}) * ({s}))", .{ py, hir, hid }) catch unreachable;
+                        opx = std.fmt.allocPrint(allocator, "({s} + @cos({s}) * ({s}))", .{ px, hor, hod }) catch unreachable;
+                        opy = std.fmt.allocPrint(allocator, "({s} + @sin({s}) * ({s}))", .{ py, hor, hod }) catch unreachable;
+                    },
+                    else => {},
+                }
+                vv.appendSlice(allocator, std.fmt.allocPrint(allocator, "        .{{ .cubic = {s}, .pos = .{{ {s}, {s} }}, .ip = .{{ {s}, {s} }}, .op = .{{ {s}, {s} }}, .rad = {s} }},\n", .{ if (pv.is_cubic) "true" else "false", px, py, ipx, ipy, opx, opy, rad }) catch unreachable) catch unreachable;
+            }
+            vcode.appendSlice(allocator, "    const vs = [_]__VV{\n") catch unreachable;
+            vcode.appendSlice(allocator, vv.items) catch unreachable;
+            vcode.appendSlice(allocator, "    };\n    var buf: [") catch unreachable;
+            vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "{d}", .{sp.ptCount}) catch unreachable) catch unreachable;
+            vcode.appendSlice(allocator, "][2]f64 = undefined;\n    if (__vbuild(vs[0..], ") catch unreachable;
+            vcode.appendSlice(allocator, if (sp.closed) "true" else "false") catch unreachable;
+            vcode.appendSlice(allocator, ", buf[0..]) != ") catch unreachable;
+            vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "{d}", .{sp.ptCount}) catch unreachable) catch unreachable;
+            vcode.appendSlice(allocator, ") return .{ ") catch unreachable;
+            // Static fallback: bind-pose pts literals (topology-divergence guard).
+            for (sp.spts, 0..) |sp2, spi| {
+                if (spi > 0) vcode.appendSlice(allocator, ", ") catch unreachable;
+                vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, ".{{ {s}, {s} }}", .{ ff(allocator, sp2.x), ff(allocator, sp2.y) }) catch unreachable) catch unreachable;
+            }
+            vcode.appendSlice(allocator, "};\n    return buf;\n}\n") catch unreachable;
+        }
+        const vItem = allocator.create(ast.Item) catch unreachable;
+        vItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = vcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
+        appended.append(allocator, vItem.*) catch unreachable;
     }
 
     std.debug.print("spike3 load-scene: {d} objects, artboard {d}, {d} emitted verbs\n", .{ dec.objects.len, ab, invs.items.len });
