@@ -306,12 +306,16 @@ fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
 
 // SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
 // SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
-// SolidColor without a color prop uses it, not black.
+// SolidColor without a color prop uses it, not black. The oracle renders
+// solid fills opaque: the colorValue alpha byte is NOT applied as coverage
+// (clipping_and_draw_order's 0x80EB3500 ellipse composites to (235,54,0),
+// not 50% over black), so the alpha is masked to 0xFF here. Node/paint
+// opacity (prop 18/46) still multiplies on top downstream.
 fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
     // 1. SolidColor child of the paint (the common parent-child form).
     for (dec.objects) |*o| {
         if (o.parent_obj == @as(i64, @intCast(paintIdx)) and o.type_key == 18) {
-            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c, else => 0xFF747474 };
+            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c | 0xFF000000, else => 0xFF747474 };
             return 0xFF747474;
         }
     }
@@ -321,7 +325,7 @@ fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
     while (j < dec.objects.len) : (j += 1) {
         const c = &dec.objects[j];
         if (c.type_key == 18) {
-            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col, else => 0xFF747474 };
+            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
             return 0xFF747474;
         }
         if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
@@ -825,17 +829,123 @@ fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
     return null;
 }
 
-fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
-    for (dec.objects) |*p| {
-        if (p.parent_obj == @as(i64, @intCast(shapeIdx)) and (p.type_key == 20 or p.type_key == 24)) {
-            if (propByKey(p.props, 41)) |v| switch (v) {
-                .boolean => |b| if (!b) continue,
-                .dbl => |x| if (x == 0) continue,
-                .uint => |u| if (u == 0) continue,
-                else => {},
-            };
-            return true;
+// Padding (left,right,top,bottom) of a LayoutComponent, read from its
+// LayoutComponentStyle(420) child's props 512-515. Absent -> 0.
+fn lcPad4(dec: *const core.Decoded, lc: usize) [4]f32 {
+    var p: [4]f32 = .{ 0, 0, 0, 0 };
+    for (dec.objects) |st| {
+        if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(lc))) {
+            p[0] = propF(st.props, 512, 0);
+            p[1] = propF(st.props, 513, 0);
+            p[2] = propF(st.props, 514, 0);
+            p[3] = propF(st.props, 515, 0);
+            break;
         }
+    }
+    return p;
+}
+
+// Embedded font bytes for a fontAssetId — the same FontAsset(...) ->
+// stream-adjacent FileAssetContents(106, prop 212) resolution the text
+// emit path uses.
+fn textFontBytes(dec: *const core.Decoded, fontAssetId: u64) []const u8 {
+    var cnt: usize = 0;
+    var fa: ?usize = null;
+    for (dec.objects, 0..) |*fo, foi| {
+        if (fo.type_key == 103 or fo.type_key == 104 or fo.type_key == 105 or fo.type_key == 141 or fo.type_key == 406 or fo.type_key == 649) {
+            if (cnt == fontAssetId) { fa = foi; break; }
+            cnt += 1;
+        }
+    }
+    const fidx = fa orelse return &.{};
+    var j = fidx + 1;
+    while (j < dec.objects.len) : (j += 1) {
+        const cc = &dec.objects[j];
+        if (cc.type_key == 106) {
+            if (propByKey(cc.props, 212)) |v| switch (v) { .bytes => |b| return b, else => {} };
+            return &.{};
+        }
+        if (cc.type_key == 103 or cc.type_key == 104 or cc.type_key == 105 or cc.type_key == 141) break;
+    }
+    return &.{};
+}
+
+// Laid-out box of a Text(134): advance-sum width and the font's natural
+// line height, from the same TextValueRun(135)/TextStylePaint(137) props
+// the emit path reads. Falls back to declared w/h when unresolvable.
+fn textBoxSize(dec: *const core.Decoded, idx: usize) [2]f32 {
+    const dw = propF(dec.objects[idx].props, 7, 0);
+    const dh = propF(dec.objects[idx].props, 8, 0);
+    var str: []const u8 = &.{};
+    var fontSize: f32 = 0;
+    var fontAssetId: u64 = 0;
+    for (dec.objects) |*c| {
+        if (c.parent_obj != @as(i64, @intCast(idx))) continue;
+        if (c.type_key == 135) {
+            if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
+        } else if (c.type_key == 137) {
+            fontSize = propF(c.props, 274, 0);
+            fontAssetId = propU(c.props, 279, 0);
+        }
+    }
+    if (str.len == 0 or fontSize <= 0) return .{ dw, dh };
+    const fb = textFontBytes(dec, fontAssetId);
+    if (fb.len == 0) return .{ dw, dh };
+    const font = ttf.parse(fb) orelse return .{ dw, dh };
+    const scale = fontSize / @as(f32, @floatFromInt(font.units_per_em));
+    var w: f32 = 0;
+    for (str) |byte| {
+        const cp: u21 = if (byte < 0x80) byte else 0x20;
+        if (ttf.glyphIndex(&font, cp)) |gid| {
+            w += ttf.advance(&font, gid) * scale;
+        } else {
+            w += 10.0 * scale;
+        }
+    }
+    if (w <= 0) return .{ dw, dh };
+    const lh = (@as(f32, @floatFromInt(font.ascent)) - @as(f32, @floatFromInt(font.descent)) + @as(f32, @floatFromInt(font.line_gap))) * scale;
+    return .{ w, lh };
+}
+
+// Outer (border-box) size of a node for fit-content measurement:
+// LayoutComponent recurses, Text measures, leaves use declared w/h.
+fn nodeOuterSize(dec: *const core.Decoded, idx: usize) [2]f32 {
+    switch (dec.objects[idx].type_key) {
+        409 => return lcOuterSize(dec, idx),
+        134 => return textBoxSize(dec, idx),
+        else => return .{ propF(dec.objects[idx].props, 7, 0), propF(dec.objects[idx].props, 8, 0) },
+    }
+}
+
+// Fit-content (hug) outer size of a LayoutComponent: its content child's
+// outer size plus the component's padding. Single-content-child chains
+// (clfp_item's LC->LC->Text card) resolve exactly; multi-child flex layout
+// remains a named residual -> declared w/h fallback.
+fn lcOuterSize(dec: *const core.Decoded, lc: usize) [2]f32 {
+    const dw = propF(dec.objects[lc].props, 7, 0);
+    const dh = propF(dec.objects[lc].props, 8, 0);
+    var contentIdx: ?usize = null;
+    var ncontent: usize = 0;
+    for (dec.objects, 0..) |c, ci| {
+        if (c.parent_obj != @as(i64, @intCast(lc))) continue;
+        const ct = c.type_key;
+        if (ct == 409 or ct == 134 or ct == 3 or ct == 100) {
+            ncontent += 1;
+            contentIdx = ci;
+        }
+    }
+    if (ncontent != 1) return .{ dw, dh };
+    const pad = lcPad4(dec, lc);
+    const cs = nodeOuterSize(dec, contentIdx.?);
+    return .{ cs[0] + pad[0] + pad[1], cs[1] + pad[2] + pad[3] };
+}
+
+// Does a Shape (type 3) carry Fill(20)/Stroke(24) paint children? A clip
+// source with no paints is mask-only — it clips others but has no ink of
+// its own, so collectArtboard skips emitting it as a draw.
+fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
+    for (dec.objects) |c| {
+        if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 20 or c.type_key == 24)) return true;
     }
     return false;
 }
@@ -919,21 +1029,37 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if (po < 0) continue;
             const pob = @as(usize, @intCast(po));
             if (dec.objects[pob].type_key != 1) continue; // artboard parent only
-            var fillW = false;
-            var fillH = false;
+            var scaleW: u64 = 0;
+            var scaleH: u64 = 0;
             for (dec.objects) |st| {
                 if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i))) {
-                    fillW = propU(st.props, 655, 0) == 1;
-                    fillH = propU(st.props, 656, 0) == 1;
+                    scaleW = propU(st.props, 655, 0);
+                    scaleH = propU(st.props, 656, 0);
                     break;
                 }
             }
-            if (!fillW and !fillH) continue;
+            // LayoutScaleType: 0=fixed, 1=fill, 2=hug (fit-content). Non-fill
+            // scale types (clfp_item's Item LC declares 655/656=2=hug) still
+            // paint their own bounds — fill covers the parent box, hug sizes
+            // to content+padding (lcOuterSize), fixed uses declared w/h.
+            // itemBgRect already returns null when the component has no
+            // Fill/Stroke child, so this can't emit a stray rect.
+            const fillW = scaleW == 1;
+            const fillH = scaleH == 1;
+            const hugW = scaleW == 2;
+            const hugH = scaleH == 2;
             if (itemBgRect(dec, i)) |bg0| {
                 const pw = propF(dec.objects[pob].props, 7, 0);
                 const ph = propF(dec.objects[pob].props, 8, 0);
-                const rw = if (fillW) pw else bg0.w;
-                const rh = if (fillH) ph else bg0.h;
+                var rw = bg0.w;
+                var rh = bg0.h;
+                if (hugW or hugH) {
+                    const fs = lcOuterSize(dec, i);
+                    if (hugW) rw = fs[0];
+                    if (hugH) rh = fs[1];
+                }
+                if (fillW) rw = pw;
+                if (fillH) rh = ph;
                 const org = layoutOriginSpike(dec, pob);
                 const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
@@ -1027,6 +1153,16 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
     } else {
         if (!synthParametric(pathObj, &pvs, alloc)) return false;
     }
+    // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
+    // and fileVert emit vertices in the path object's own space, but the
+    // Shape's worldMat alone drops this offset — clip_tests' Ellipse sits at
+    // x=150.1 inside its Shape and rendered ~150px left of the oracle.
+    const pm = localMat(pathObj);
+    for (pvs.items) |*pv| {
+        pv.pos = xformV(pv.pos, pm);
+        pv.in_p = xformV(pv.in_p, pm);
+        pv.out_p = xformV(pv.out_p, pm);
+    }
     buildPath(pvs.items, closed, verbs, pts, alloc);
     return true;
 }
@@ -1038,6 +1174,9 @@ fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
         p.x = x;
         p.y = y;
     }
+}
+fn xformV(v: V2, m: Mat2) V2 {
+    return .{ .x = m[0] * v.x + m[2] * v.y + m[4], .y = m[1] * v.x + m[3] * v.y + m[5] };
 }
 
 fn matInverse(m: Mat2) ?Mat2 {
@@ -2515,7 +2654,23 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             tpar = tpo.parent_obj;
         }
     }
+    // Paint order: a component/item background must sit UNDER its own
+    // content. collectArtboard walks objects in reverse index order, so an
+    // LC's bg DrawCmd lands after its descendants' draws and covers them —
+    // clfp_item's green card hid the Text glyphs (solid card, 0 text px).
+    // Reorder so every bg rect emits first, parents before nested children
+    // (walk draws.items backwards — it is built child-first), then content.
+    var orderedDraws = std.ArrayList(DrawCmd).empty;
+    defer orderedDraws.deinit(allocator);
+    var obi = draws.items.len;
+    while (obi > 0) {
+        obi -= 1;
+        if (draws.items[obi].bg != null) orderedDraws.append(allocator, draws.items[obi]) catch unreachable;
+    }
     for (draws.items) |dc| {
+        if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
+    }
+    for (orderedDraws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
 
