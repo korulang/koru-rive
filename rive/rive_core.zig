@@ -1626,19 +1626,21 @@ const VmInstVal = struct { kind: u8, ival: i64, fval: f64 }; // kind: 0 bool,1 n
 
 fn vmInstanceValues(dec: *const Decoded, allocator: std.mem.Allocator) ?std.AutoHashMap(u64, VmInstVal) {
     var map = std.AutoHashMap(u64, VmInstVal).init(allocator);
-    var instIdx: i64 = -1;
-    var seen437 = false;
+    // path[0] is the ViewModelInstance's viewModelId (prop566), NOT a stream
+    // index — rive-cpp tryGetViewModelProperty matches instance->viewModelId()
+    // == path[0] across all instances (data_context.cpp:297).
+    var curVmId: u64 = std.math.maxInt(u64);
     for (dec.objects) |*o| {
         const tk = o.type_key;
         if (tk == 53) break; // next SM — VM defs live before SMs anyway
-        if (tk == 437) { instIdx += 1; seen437 = true; continue; }
+        if (tk == 437) { curVmId = propUK(o.props, 566, std.math.maxInt(u64)); continue; }
         if (tk == 435) continue;
-        if (!seen437 or instIdx < 0) continue;
+        if (curVmId == std.math.maxInt(u64)) continue;
         // value objects carry prop554 (viewModelPropertyId); stop a run at
         // the next 437 (handled above) — other types are ignored.
         const pid = propUK(o.props, 554, std.math.maxInt(u64));
         if (pid == std.math.maxInt(u64)) continue;
-        const key = (@as(u64, @intCast(instIdx)) << 32) | pid;
+        const key = (curVmId << 32) | pid;
         if (o.type_key == 449) {
             const b = propByKeyK(o.props, 593) orelse continue;
             const bv = switch (b) { .boolean => |x| x, else => false };
