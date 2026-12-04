@@ -89,7 +89,9 @@ const CB_RING: usize = 32;
 var cb_ring: [CB_RING]MTLId = undefined;
 var cb_head: usize = 0;
 var cb_count: usize = 0;
-const MSAA_SAMPLES: u64 = 4;
+// SPIKE3_MSAA=1 disables MSAA (sampleCount=1; resolve becomes passthrough).
+// Diagnostic lever for the run-to-run pixel noise floor.
+var MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 261;
 
@@ -335,7 +337,7 @@ fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
     mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), color_tex);
-    mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
+    if (MSAA_SAMPLES > 1) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
     mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), load_action);
     mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 3));
@@ -389,17 +391,18 @@ fn ensureFrame() void {
     WAIT_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
     if (WAIT_FRAME) READBACK_FRAME = true;
     TESS_CACHE = std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "0", "1");
+    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
-    mtlSend1(void, u64, tdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, tdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, tdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, tdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
     msaa_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
     if (msaa_tex == null) @panic("spike3 metal: MSAA texture allocation failed");
     const sdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_STENCIL, FB_W, FB_H, false);
-    mtlSend1(void, u64, sdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, sdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, sdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, sdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, sdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
@@ -411,7 +414,7 @@ fn ensureFrame() void {
     fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
     const cdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
-    mtlSend1(void, u64, cdesc, mtlSel("setTextureType:"), @as(u64, 4));
+    mtlSend1(void, u64, cdesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
     mtlSend1(void, u64, cdesc, mtlSel("setUsage:"), @as(u64, 4));
     mtlSend1(void, u64, cdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     mtlSend1(void, u64, cdesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
