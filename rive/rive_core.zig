@@ -1586,6 +1586,8 @@ pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx
 // advanceSm evaluates: from the current state, the first transition whose
 // source is the current state or the AnyState and whose condition passes fires,
 // and the active animation advances the clock.
+pub const SmListener = struct { event: i64, key: u64, val: f64 };
+
 pub const SmGraph = struct {
     anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
     t_from: []i64, // transition source slot (-1 = any-state)
@@ -1600,6 +1602,20 @@ pub const SmGraph = struct {
     // never fire, matching rive-cpp's missing-comparator->false), -1 = the
     // transition carries no VM condition. AND-ed with t_input in the tick.
     t_vmc: []i64,
+    // Runtime ViewModel-write machinery (echo's weather cycle): transitions
+    // can fire named events (type-169 StateMachineFireEvent, prop392) which
+    // dispatch listeners (114+474+447-with-DataBindFlags.Direction) that
+    // write VM instance values component->VM. VM conditions therefore must
+    // evaluate LIVE against sm_vm, not baked constants.
+    t_fire: []i64, // per-transition fired eventId (-1 = none)
+    listeners: []SmListener, // eventId -> VM value write
+    // Per-condition VM specs (AND-ed per transition in stream order):
+    // key = vmId<<32|propId (or ~0 sentinel = unevaluable -> always false),
+    // cmp = comparator literal as f64, op = 482 opValue.
+    vmc_ti: []i64,
+    vmc_key: []u64,
+    vmc_cmp: []f64,
+    vmc_op: []u8,
     // Layered SMs (echo: 12 StateMachineLayers run concurrently — rive-cpp
     // keeps per-layer current state). state_layer/t_layer tag each slot;
     // entry_layers/entry_slots give each layer's entry state slot.
@@ -1712,6 +1728,35 @@ fn evalVmCondition(vm: *const std.AutoHashMap(u64, VmInstVal), bindT: i64, pathV
     return if (res) 1 else 0;
 }
 
+const VmcSpec = struct { ti: i64, key: u64, cmp: f64, op: u8 };
+
+// File-wide VM value table for runtime sm_vm: sorted (vmId<<32|propId) keys
+// + initial values as f64 (bool/enum as their int value, number as fval).
+pub const VmTable = struct { keys: []u64, vals: []f64 };
+pub fn vmValueTable(allocator: std.mem.Allocator, dec: *const Decoded) ?VmTable {
+    const m = vmInstanceValues(dec, allocator) orelse return null;
+    const Pair = struct { k: u64, v: f64 };
+    var pairs = allocator.alloc(Pair, m.count()) catch return null;
+    var i: usize = 0;
+    var it = m.iterator();
+    while (it.next()) |e| {
+        pairs[i] = .{ .k = e.key_ptr.*, .v = switch (e.value_ptr.kind) {
+            0 => @floatFromInt(e.value_ptr.ival),
+            1 => e.value_ptr.fval,
+            2 => @floatFromInt(e.value_ptr.ival),
+            else => 0,
+        } };
+        i += 1;
+    }
+    std.sort.pdq(Pair, pairs, {}, struct {
+        fn lt(_: void, a: Pair, b: Pair) bool { return a.k < b.k; }
+    }.lt);
+    var keys = allocator.alloc(u64, pairs.len) catch return null;
+    var vals = allocator.alloc(f64, pairs.len) catch return null;
+    for (pairs, 0..) |p, j| { keys[j] = p.k; vals[j] = p.v; }
+    return .{ .keys = keys, .vals = vals };
+}
+
 pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) ?SmGraph {
     const sm = sm_idx;
 
@@ -1727,6 +1772,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var entry_layers = std.ArrayList(i64).empty;
     var entry_slots = std.ArrayList(i64).empty;
     var t_vmc = std.ArrayList(i64).empty;
+    var t_fire = std.ArrayList(i64).empty;
+    var listeners = std.ArrayList(SmListener).empty;
     // VM-condition cluster state (482 + bindable + 447 + 479 + value comp)
     var vmcActive = false;
     var vmcBindT: i64 = -1;
@@ -1735,8 +1782,20 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var vmcCmpI: i64 = 0;
     var vmcCmpF: f64 = 0.0;
     var vmcPath = std.ArrayList(u32).empty;
+    var vmcSpecs = std.ArrayList(VmcSpec).empty;
+    // listener cluster state: 114 (event listener) -> 474 (value) -> 447 (flags&1 path)
+    var lisPending = false;
+    var lisEvent: i64 = -1;
+    var lisVal: f64 = 0;
+    var lisKey: u64 = 0;
+    var lisHasPath = false;
     var vmVals: ?std.AutoHashMap(u64, VmInstVal) = null;
     var vmValsInit = false;
+    const recordSpec = struct {
+        fn f(ti: i64, key: u64, cmp: f64, op: u8, list: *std.ArrayList(VmcSpec), alloc: std.mem.Allocator) void {
+            list.append(alloc, .{ .ti = ti, .key = key, .cmp = cmp, .op = op }) catch {};
+        }
+    }.f;
     var slot: i64 = -1;
     var curIsAny = false;
     var curStateSlot: i64 = -1;
@@ -1749,15 +1808,24 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         // A structural SM object ends any pending VM-condition cluster:
         // resolve it into the last transition's t_vmc slot (AND semantics).
         if (vmcActive and (tk == 57 or tk == 61 or tk == 62 or tk == 63 or tk == 64 or tk == 65)) {
+            const ti = @as(i64, @intCast(t_to.items.len)) - 1;
             if (vmcBindT >= 0 and vmcCmpT >= 0 and vmcPath.items.len == 2) {
                 if (!vmValsInit) { vmVals = vmInstanceValues(dec, allocator); vmValsInit = true; }
                 if (vmVals) |*m| {
                     const r = evalVmCondition(m, vmcBindT, vmcPath.items, vmcCmpT, vmcCmpI, vmcCmpF, vmcOp);
-                    const ti = t_vmc.items.len - 1;
-                    t_vmc.items[ti] = if (ti >= 0 and t_vmc.items[ti] != 0) r else 0;
-                } else if (t_vmc.items.len > 0) t_vmc.items[t_vmc.items.len - 1] = 0;
-            } else if (t_vmc.items.len > 0) {
-                t_vmc.items[t_vmc.items.len - 1] = 0; // incomplete cluster -> never fires
+                    if (ti >= 0) {
+                        t_vmc.items[@intCast(ti)] = if (t_vmc.items[@intCast(ti)] != 0) r else 0;
+                        const key = (@as(u64, vmcPath.items[0]) << 32) | vmcPath.items[1];
+                        const cmp: f64 = if (vmcCmpT == 484) vmcCmpF else @floatFromInt(vmcCmpI);
+                        recordSpec(ti, key, cmp, @intCast(vmcOp), &vmcSpecs, allocator);
+                    }
+                } else if (ti >= 0) {
+                    t_vmc.items[@intCast(ti)] = 0;
+                    recordSpec(ti, std.math.maxInt(u64), 0, 0, &vmcSpecs, allocator);
+                }
+            } else if (ti >= 0) {
+                t_vmc.items[@intCast(ti)] = 0; // incomplete cluster -> never fires
+                recordSpec(ti, std.math.maxInt(u64), 0, 0, &vmcSpecs, allocator);
             }
             vmcActive = false; vmcBindT = -1; vmcCmpT = -1;
             vmcPath.clearRetainingCapacity();
@@ -1809,6 +1877,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
                 t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
                 t_vmc.append(allocator, -1) catch {};
+                t_fire.append(allocator, -1) catch {};
             },
             482 => { // TransitionViewModelCondition — start a cluster
                 if (curLayer < 0) continue;
@@ -1816,8 +1885,23 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 vmcCmpT = -1; vmcCmpI = 0; vmcCmpF = 0; vmcPath.clearRetainingCapacity();
                 continue;
             },
-            472, 473, 474 => { if (vmcActive and vmcBindT < 0) vmcBindT = @intCast(tk); continue; },
-            447 => { // DataBindContext: prop588 sourcePathIds varints
+            472, 473, 474 => {
+                if (vmcActive and vmcBindT < 0) vmcBindT = @intCast(tk);
+                if (lisPending and !vmcActive and tk == 474) {
+                    if (propByKeyK(o.props, 637)) |pv| lisVal = switch (pv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 0 };
+                }
+                continue;
+            },
+            169 => { // StateMachineFireEvent — fires on the last transition
+                if (t_fire.items.len > 0) t_fire.items[t_fire.items.len - 1] = @intCast(propUK(o.props, 392, 0));
+                continue;
+            },
+            114 => { // StateMachineListenerSingle — start listener cluster
+                lisPending = true; lisEvent = @intCast(propUK(o.props, 399, 0));
+                lisVal = 0; lisKey = 0; lisHasPath = false;
+                continue;
+            },
+            447 => { // DataBindContext — flags&1 = component->VM write
                 if (vmcActive) {
                     if (propByKeyK(o.props, 588)) |pv| {
                         switch (pv) {
@@ -1836,6 +1920,32 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                                 }
                             },
                             else => {},
+                        }
+                    }
+                }
+                if (lisPending) {
+                    const fl = propUK(o.props, 587, 0);
+                    if ((fl & 1) != 0 and vmcPath.items.len == 0) {
+                        // listener path — decode prop588 varints into lisKey
+                        if (propByKeyK(o.props, 588)) |pv| {
+                            switch (pv) {
+                            .bytes => |bb| {
+                                var p0: u64 = 0; var p1: u64 = 0; var idx: usize = 0; var have: usize = 0;
+                                while (idx < bb.len and have < 2) {
+                                    var sh: u6 = 0; var val: u64 = 0;
+                                    while (idx < bb.len) {
+                                        const b = bb[idx]; idx += 1;
+                                        val |= @as(u64, b & 0x7f) << @intCast(sh);
+                                        if (b & 0x80 == 0) break;
+                                        sh += 7;
+                                    }
+                                    if (have == 0) p0 = val else p1 = val;
+                                    have += 1;
+                                }
+                                if (have == 2) { lisKey = (p0 << 32) | p1; lisHasPath = true; }
+                            },
+                            else => {},
+                            }
                         }
                     }
                 }
@@ -1858,6 +1968,13 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 }
                 continue;
             },
+            487 => { // ListenerViewModelChange — closes a listener cluster
+                if (lisPending and lisHasPath and lisEvent >= 0) {
+                    listeners.append(allocator, .{ .event = lisEvent, .key = lisKey, .val = lisVal }) catch {};
+                }
+                lisPending = false; lisHasPath = false;
+                continue;
+            },
             71, 70, 68 => { // conditions (bool/number/trigger)
                 if (curLayer < 0 or t_input.items.len == 0) continue;
                 const ci = t_input.items.len - 1;
@@ -1871,16 +1988,30 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
 
     // finalize a trailing VM cluster
     if (vmcActive and t_vmc.items.len > 0) {
+        const ti = @as(i64, @intCast(t_to.items.len)) - 1;
         if (vmcBindT >= 0 and vmcCmpT >= 0 and vmcPath.items.len == 2) {
             if (!vmValsInit) { vmVals = vmInstanceValues(dec, allocator); vmValsInit = true; }
             if (vmVals) |*m| {
                 const r = evalVmCondition(m, vmcBindT, vmcPath.items, vmcCmpT, vmcCmpI, vmcCmpF, vmcOp);
-                const ti = t_vmc.items.len - 1;
-                t_vmc.items[ti] = if (t_vmc.items[ti] == 0) 0 else r;
-            } else t_vmc.items[t_vmc.items.len - 1] = 0;
+                t_vmc.items[@intCast(ti)] = if (t_vmc.items[@intCast(ti)] == 0) 0 else r;
+                const key = (@as(u64, vmcPath.items[0]) << 32) | vmcPath.items[1];
+                const cmp: f64 = if (vmcCmpT == 484) vmcCmpF else @floatFromInt(vmcCmpI);
+                recordSpec(ti, key, cmp, @intCast(vmcOp), &vmcSpecs, allocator);
+            } else {
+                t_vmc.items[@intCast(ti)] = 0;
+                recordSpec(ti, std.math.maxInt(u64), 0, 0, &vmcSpecs, allocator);
+            }
         } else {
-            t_vmc.items[t_vmc.items.len - 1] = 0;
+            t_vmc.items[@intCast(ti)] = 0;
+            recordSpec(ti, std.math.maxInt(u64), 0, 0, &vmcSpecs, allocator);
         }
+    }
+    var vmcTi = allocator.alloc(i64, vmcSpecs.items.len) catch return null;
+    var vmcKey = allocator.alloc(u64, vmcSpecs.items.len) catch return null;
+    var vmcCmp = allocator.alloc(f64, vmcSpecs.items.len) catch return null;
+    var vmcOpA = allocator.alloc(u8, vmcSpecs.items.len) catch return null;
+    for (vmcSpecs.items, 0..) |sp, si| {
+        vmcTi[si] = sp.ti; vmcKey[si] = sp.key; vmcCmp[si] = sp.cmp; vmcOpA[si] = sp.op;
     }
     if (anims.items.len == 0 or curLayer < 0) return null;
     // prop151 is the target state's index WITHIN its layer (per-layer
@@ -1909,5 +2040,11 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
         .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
+        .t_fire = t_fire.toOwnedSlice(allocator) catch return null,
+        .listeners = listeners.toOwnedSlice(allocator) catch return null,
+        .vmc_ti = vmcTi,
+        .vmc_key = vmcKey,
+        .vmc_cmp = vmcCmp,
+        .vmc_op = vmcOpA,
     };
 }
