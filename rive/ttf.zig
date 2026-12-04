@@ -15,6 +15,8 @@ pub const Font = struct {
     hmtx_off: usize,
     num_hmetrics: u16,
     ascent: i16,
+    descent: i16,
+    line_gap: i16,
     long_loca: bool,
 };
 
@@ -66,6 +68,8 @@ pub fn parse(data: []const u8) ?Font {
         .hmtx_off = hmtx_off orelse return null,
         .num_hmetrics = if (hhea_off) |hh| u16be(data, hh + 34) else 0,
         .ascent = if (hhea_off) |hh| i16be(data, hh + 4) else 0,
+        .descent = if (hhea_off) |hh| i16be(data, hh + 6) else 0,
+        .line_gap = if (hhea_off) |hh| i16be(data, hh + 8) else 0,
         .long_loca = i16be(data, ho + 50) != 0,
     };
 }
