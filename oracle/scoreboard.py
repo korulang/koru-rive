@@ -22,7 +22,7 @@ per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 import hashlib, json, os, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
-ROOT = "/Users/larsde/src/koru-rive-feature-scout"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KORU = "/Users/larsde/src/koru-rive"
 ASSETS = os.path.join(KORU, "rive-cpp/tests/unit_tests/assets")
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
