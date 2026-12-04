@@ -1833,6 +1833,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         trackIdx: usize,
         gateId: i64,
         bindLit: []const u8,
+        timeExpr: []const u8,
     };
     var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
     defer {
@@ -1914,11 +1915,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             }
             break :blk "s.clock";
         };
-        const evalFn = blk: {
-            if (!anySm) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(s: *Scene) f64 {{ return __core.evalKf(&{s}, s.clock); }}\n", .{ trackCount, tname }) catch unreachable;
-            if (gateId >= 0) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(s: *Scene, anim: u64) f64 {{ if ((anim & (@as(u64, 1) << @intCast({d}))) == 0) return {s}; return __core.evalKf(&{s}, {s}); }}\n", .{ trackCount, gateId, bindLit, tname, timeExpr }) catch unreachable;
-            break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(s: *Scene, anim: u64) f64 {{ _ = anim; return __core.evalKf(&{s}, {s}); }}\n", .{ trackCount, tname, timeExpr }) catch unreachable;
-        };
+        const evalFn: []const u8 = "";
         const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), evalFn }) catch unreachable;
         code.appendSlice(allocator, tail) catch unreachable;
         const appItem = allocator.create(ast.Item) catch unreachable;
@@ -1931,7 +1928,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             propTracks.put(key, std.ArrayList(TrkEntry).empty) catch unreachable;
             g = propTracks.getPtr(key);
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit }) catch unreachable;
+        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .timeExpr = timeExpr }) catch unreachable;
         trackCount += 1;
     }
 
@@ -1944,9 +1941,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         const fallback = list[0].bindLit;
         var code = std.ArrayList(u8).empty;
         if (!anySm) {
-            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(clock: f64) f64 {{ return __core.evalKf(&__kf_{d}, clock); }}\n", .{ evalName, list[list.len - 1].trackIdx }) catch unreachable) catch unreachable;
+            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene) f64 {{ return __core.evalKf(&__kf_{d}, s.clock); }}\n", .{ evalName, list[list.len - 1].trackIdx }) catch unreachable) catch unreachable;
         } else {
-            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(clock: f64, anim: u64) f64 {{\n", .{evalName}) catch unreachable) catch unreachable;
+            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene, anim: u64) f64 {{\n", .{evalName}) catch unreachable) catch unreachable;
             var body = std.ArrayList(u8).empty;
             var li = list.len;
             var hasUngated = false;
@@ -1955,10 +1952,10 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 li -= 1;
                 const te = list[li];
                 if (te.gateId >= 0) {
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, clock);\n", .{ te.gateId, te.trackIdx }) catch unreachable) catch unreachable;
+                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
                     usedAnim = true;
                 } else {
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return __core.evalKf(&__kf_{d}, clock);\n", .{te.trackIdx}) catch unreachable) catch unreachable;
+                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return __core.evalKf(&__kf_{d}, {s});\n", .{te.trackIdx, te.timeExpr}) catch unreachable) catch unreachable;
                     hasUngated = true;
                     break;
                 }
