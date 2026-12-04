@@ -1338,8 +1338,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     // SM graph for the selected artboard — needed before the track loop so
     // __eval_N fns can be emitted with the sm_anim gate arity up front.
     const smIdx = core.smForArtboard(&dec, ab);
+    const smGraph = if (smIdx) |si| core.extractSm(allocator, &dec, si) else null;
     const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
-    const smAnimArg: ?[]const u8 = if (smIdx != null) std.fmt.allocPrint(allocator, "{s}.sm_anim", .{scene}) catch null else null;
+    const smAnimArg: ?[]const u8 = if (smIdx != null) std.fmt.allocPrint(allocator, "{s}.sm_anim_mask", .{scene}) catch null else null;
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
     var trackList = std.ArrayList(core.KfTrack).empty;
@@ -1404,8 +1405,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
         const evalFn = blk: {
             if (smIdx == null) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64) f64 {{ return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
-            if (gateId >= 0) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: i64) f64 {{ if (anim != {d}) return {s}; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, gateId, bindLit, tname }) catch unreachable;
-            break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: i64) f64 {{ _ = anim; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
+            if (gateId >= 0) break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: u64) f64 {{ if ((anim & (@as(u64, 1) << @intCast({d}))) == 0) return {s}; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, gateId, bindLit, tname }) catch unreachable;
+            break :blk std.fmt.allocPrint(allocator, "fn __eval_{d}(clock: f64, anim: u64) f64 {{ _ = anim; return __core.evalKf(&{s}, clock); }}\n", .{ trackCount, tname }) catch unreachable;
         };
         const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), evalFn }) catch unreachable;
         code.appendSlice(allocator, tail) catch unreachable;
@@ -1440,7 +1441,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     };
     {
         var sc = std.ArrayList(u8).empty;
-        sc.appendSlice(allocator, "pub const Scene = struct { clock: f64, f: i64, sm_state: i64 = -1, sm_anim: i64 = -1") catch unreachable;
+        const nLayers = if (smGraph) |g| @as(usize, @intCast(g.layers)) else 1;
+        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const Scene = struct {{ clock: f64, f: i64, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0", .{ nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
@@ -1508,13 +1510,19 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     // recorded and the clock advances (30/sec ticks).
     {
         var scode = std.ArrayList(u8).empty;
-        if (smIdx) |si| {
-            if (core.extractSm(allocator, &dec, si)) |g| {
+        if (smGraph) |g| {
                 scode.appendSlice(allocator, "var __sm_anims = [_]i64{") catch unreachable;
                 for (g.anims) |a| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{a}) catch unreachable) catch unreachable;
-                scode.appendSlice(allocator, " };\nconst __sm_entry: i64 = ") catch unreachable;
-                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "{d};\n", .{g.entry}) catch unreachable) catch unreachable;
-                scode.appendSlice(allocator, "var __sm_t_from = [_]i64{") catch unreachable;
+                // Per-layer entry slots: entry_layers/entry_slots pairs from
+                // extractSm; layers without an EntryState stay -1 (inactive).
+                var entryByLayer = std.AutoHashMapUnmanaged(i64, i64){};
+                for (g.entry_layers, g.entry_slots) |el, es| entryByLayer.put(allocator, el, es) catch {};
+                scode.appendSlice(allocator, " };\nvar __sm_entry = [_]i64{") catch unreachable;
+                var eli: i64 = 0;
+                while (eli < g.layers) : (eli += 1) scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{entryByLayer.get(eli) orelse -1}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_layer = [_]i64{") catch unreachable;
+                for (g.t_layer) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_from = [_]i64{") catch unreachable;
                 for (g.t_from) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_t_to = [_]i64{") catch unreachable;
                 for (g.t_to) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
@@ -1522,6 +1530,25 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 for (g.t_input) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_t_op = [_]u8{") catch unreachable;
                 for (g.t_op) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_flags = [_]u8{") catch unreachable;
+                for (g.t_flags) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_exit = [_]f64{") catch unreachable;
+                for (g.t_exit) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
+                // Per-state animation duration (frames) = max keyframe span over
+                // tracks owned by that state's animation — the exit-time
+                // denominator for percentage exits (rive-cpp exitTimeSeconds).
+                var animDurMap = std.AutoHashMapUnmanaged(i64, f64){};
+                for (tracks) |*tr2| {
+                    const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFF) else tr2.prop_key;
+                    const ao2 = animLink.owners.get(.{ .ab = tr2.ab, .slot = tr2.obj_slot, .key = lk2 }) orelse continue;
+                    const aid2 = animLink.ids.get(ao2) orelse continue;
+                    if ((animDurMap.get(aid2) orelse 0.0) < tr2.duration) animDurMap.put(allocator, aid2, tr2.duration) catch {};
+                }
+                scode.appendSlice(allocator, " };\nvar __sm_state_dur = [_]f64{") catch unreachable;
+                for (g.anims) |aid| {
+                    const d = if (aid >= 0) animDurMap.get(aid) orelse 0.0 else 0.0;
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, d)}) catch unreachable) catch unreachable;
+                }
                 scode.appendSlice(allocator, " };\nfn __sm_input_get(s: *Scene, idx: i64) f64 {\n") catch unreachable;
                 if (smInputs.len == 0) {
                     scode.appendSlice(allocator, "    _ = s; _ = idx;\n    return 0.0;\n") catch unreachable;
@@ -1542,12 +1569,15 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     scode.appendSlice(allocator, "        else => 0.0,\n    };\n") catch unreachable;
                 }
                 scode.appendSlice(allocator, "}\n") catch unreachable;
-                scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { return s.sm_state >= 0 and __sm_anims.len > 0; }\n") catch unreachable;
-            }
+                scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { _ = s; return __sm_anims.len > 0; }\n") catch unreachable;
         }
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
         if (smIdx != null) {
-            scode.appendSlice(allocator, "    if (s.sm_state < 0) s.sm_state = __sm_entry;\n    var i: usize = 0;\n    while (i < __sm_t_from.len) : (i += 1) {\n        if (__sm_t_from[i] == -1 or __sm_t_from[i] == s.sm_state) {\n            const ii = __sm_t_input[i];\n            const ok = if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0;\n            if (ok) { s.sm_state = __sm_t_to[i]; break; }\n        }\n    }\n    if (s.sm_state >= 0 and s.sm_state < __sm_anims.len) s.sm_anim = __sm_anims[@intCast(s.sm_state)];\n") catch unreachable;
+            // Per-layer advance (rive-cpp updateState): each StateMachineLayer
+            // owns an independent current state; AnyState transitions of the
+            // layer are tried before the current state's own; exit-time gates
+            // on EnableExitTime; one transition max per layer per advance.
+            scode.appendSlice(allocator, "    var li: usize = 0;\n    while (li < __sm_entry.len) : (li += 1) {\n        const li64 = @as(i64, @intCast(li));\n        if (s.sm_state[li] < 0 and __sm_entry[li] >= 0) s.sm_state[li] = __sm_entry[li];\n        if (s.sm_state[li] < 0) continue;\n        s.sm_state_time[li] += dt * 30.0;\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < __sm_t_from.len) : (i += 1) {\n                if (__sm_t_layer[i] != li64) continue;\n                const isAny = __sm_t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and __sm_t_from[i] != s.sm_state[li]) continue;\n                const ii = __sm_t_input[i];\n                const condOk = if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0;\n                var exitOk = true;\n                if ((__sm_t_flags[i] & 4) != 0) {\n                    const sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0;\n                    const ex = if ((__sm_t_flags[i] & 8) != 0) __sm_t_exit[i] / 100.0 * sd else __sm_t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or s.sm_state_time[li] >= ex;\n                }\n                if (condOk and exitOk) { s.sm_state[li] = __sm_t_to[i]; s.sm_state_time[li] = 0.0; fired = true; break; }\n            }\n            if (fired) break;\n        }\n        if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_anims.len) s.sm_anim[li] = __sm_anims[@intCast(s.sm_state[li])];\n    }\n    s.sm_anim_mask = 0;\n    li = 0;\n    while (li < s.sm_anim.len) : (li += 1) {\n        if (s.sm_anim[li] >= 0) s.sm_anim_mask |= @as(u64, 1) << @intCast(s.sm_anim[li]);\n    }\n") catch unreachable;
             // Triggers are one-shot: fire.<name> latches the field true, the
             // transition eval above consumes it this advance, then reset so
             // it cannot fire again until re-fired (Rive semantics).
@@ -2418,6 +2448,34 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
 
 ~pub tor advance { s: *Scene<instance>, dt: f64 }
 ~proc advance|zig { __advanceSm(s, dt); }
+
+// Frame-series driver: advance(dt) + render per step, saving each BMP as
+// /tmp/spike3-frame-NNNN.bmp. dt/N from SPIKE3_FRAME_DT / SPIKE3_FRAME_COUNT
+// (defaults 1/30 s, 10 frames); SPIKE3_FRAME_DIR overrides the output dir.
+~pub tor frames { s: *Scene<instance> }
+~proc frames|zig {
+    const alloc = std.heap.page_allocator;
+    const dt: f64 = if (std.posix.getenv("SPIKE3_FRAME_DT")) |v|
+        std.fmt.parseFloat(f64, v) catch (1.0 / 30.0)
+    else
+        1.0 / 30.0;
+    const n: usize = if (std.posix.getenv("SPIKE3_FRAME_COUNT")) |v|
+        std.fmt.parseInt(usize, v, 10) catch 10
+    else
+        10;
+    const out_dir = if (std.posix.getenv("SPIKE3_FRAME_DIR")) |v| v else "/tmp";
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        _ = advance_event.handler(.{ .s = s, .dt = dt });
+        if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("frame {d} sm_mask={X} clock={d:.1}\n", .{ i, s.sm_anim_mask, s.clock });
+        _ = render_event.handler(.{ .s = s });
+        var buf: [512]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.bmp", .{ out_dir, i }) catch unreachable;
+        const data = std.fs.cwd().readFileAlloc(alloc, "/tmp/spike3-metal.bmp", 64 * 1024 * 1024) catch unreachable;
+        defer alloc.free(data);
+        std.fs.cwd().writeFile(.{ .sub_path = name, .data = data }) catch {};
+    }
+}
 
 ~pub tor free { s: *Scene<!instance> }
 ~proc free|zig { std.heap.page_allocator.destroy(s); }

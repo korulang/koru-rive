@@ -1572,11 +1572,20 @@ pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx
 // and the active animation advances the clock.
 pub const SmGraph = struct {
     anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
-    entry: i64, // entry state slot
     t_from: []i64, // transition source slot (-1 = any-state)
     t_to: []i64, // transition target slot
     t_input: []i64, // condition input index (-1 = unconditional)
     t_op: []u8, // condition op (0 = equal/true, 1 = notEqual/false)
+    t_flags: []u8, // StateTransition.flags (bit2 EnableExitTime, bit3 ExitTimeIsPercentage)
+    t_exit: []f64, // StateTransition.exitTime (prop 160; % of anim dur or ms)
+    // Layered SMs (echo: 12 StateMachineLayers run concurrently — rive-cpp
+    // keeps per-layer current state). state_layer/t_layer tag each slot;
+    // entry_layers/entry_slots give each layer's entry state slot.
+    layers: i64,
+    state_layer: []i64,
+    t_layer: []i64,
+    entry_layers: []i64,
+    entry_slots: []i64,
 };
 
 pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) ?SmGraph {
@@ -1587,57 +1596,70 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var t_to = std.ArrayList(i64).empty;
     var t_input = std.ArrayList(i64).empty;
     var t_op = std.ArrayList(u8).empty;
-    var entry: i64 = -1;
+    var t_flags = std.ArrayList(u8).empty;
+    var t_exit = std.ArrayList(f64).empty;
+    var state_layer = std.ArrayList(i64).empty;
+    var t_layer = std.ArrayList(i64).empty;
+    var entry_layers = std.ArrayList(i64).empty;
+    var entry_slots = std.ArrayList(i64).empty;
     var slot: i64 = -1;
     var curIsAny = false;
     var curStateSlot: i64 = -1;
     var lastTo: i64 = -1;
-    var inLayer = false;
+    var curLayer: i64 = -1;
 
     for (dec.objects[sm + 1 ..]) |*o| {
         const tk = o.type_key;
         if (tk == 53) break; // next SM — done
         switch (tk) {
-            57 => { inLayer = true; continue; }, // StateMachineLayer
+            57 => { curLayer += 1; curIsAny = false; curStateSlot = -1; continue; }, // StateMachineLayer
             62 => { // AnyState
-                if (!inLayer) continue;
+                if (curLayer < 0) continue;
                 slot += 1;
                 curStateSlot = slot;
                 curIsAny = true;
+                state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
             },
             63 => { // EntryState
-                if (!inLayer) continue;
+                if (curLayer < 0) continue;
                 slot += 1;
                 curStateSlot = slot;
                 curIsAny = false;
-                entry = slot;
+                state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
+                entry_layers.append(allocator, curLayer) catch {};
+                entry_slots.append(allocator, slot) catch {};
             },
             64 => { // ExitState
-                if (!inLayer) continue;
+                if (curLayer < 0) continue;
                 slot += 1;
                 curStateSlot = slot;
                 curIsAny = false;
+                state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
             },
             61 => { // AnimationState
-                if (!inLayer) continue;
+                if (curLayer < 0) continue;
                 slot += 1;
                 curStateSlot = slot;
                 curIsAny = false;
+                state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, @intCast(propUK(o.props, 149, 0))) catch {};
             },
             65 => { // StateTransition
-                if (!inLayer) continue;
+                if (curLayer < 0) continue;
                 lastTo = @intCast(propUK(o.props, 151, 0));
                 t_from.append(allocator, if (curIsAny) -1 else curStateSlot) catch {};
                 t_to.append(allocator, lastTo) catch {};
+                t_layer.append(allocator, curLayer) catch {};
                 t_input.append(allocator, -1) catch {};
                 t_op.append(allocator, 0) catch {};
+                t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
+                t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
             },
             71, 70, 68 => { // conditions (bool/number/trigger)
-                if (!inLayer or t_input.items.len == 0) continue;
+                if (curLayer < 0 or t_input.items.len == 0) continue;
                 const ci = t_input.items.len - 1;
                 t_input.items[ci] = @intCast(propUK(o.props, 155, 0));
                 // op 156: 0 = equal, 1 = notEqual (bool); value 157 for number
@@ -1647,13 +1669,19 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         }
     }
 
-    if (entry < 0 or anims.items.len == 0) return null;
+    if (anims.items.len == 0 or curLayer < 0) return null;
     return .{
         .anims = anims.toOwnedSlice(allocator) catch return null,
-        .entry = entry,
+        .layers = curLayer + 1,
+        .state_layer = state_layer.toOwnedSlice(allocator) catch return null,
+        .t_layer = t_layer.toOwnedSlice(allocator) catch return null,
+        .entry_layers = entry_layers.toOwnedSlice(allocator) catch return null,
+        .entry_slots = entry_slots.toOwnedSlice(allocator) catch return null,
         .t_from = t_from.toOwnedSlice(allocator) catch return null,
         .t_to = t_to.toOwnedSlice(allocator) catch return null,
         .t_input = t_input.toOwnedSlice(allocator) catch return null,
         .t_op = t_op.toOwnedSlice(allocator) catch return null,
+        .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
+        .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
     };
 }
