@@ -858,14 +858,21 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             }
         } else if (o.type_key == 409) {
             // LayoutComponent background: a Fill(20)/Stroke(24) child paints
-            // the component's own bounds rect (clv's blue footer). Position
-            // resolves through the layout edge math (absolute/flex), not
-            // worldMat — layout-positioned ancestors are invisible to it.
+            // the component's own bounds rect (clv's blue footer). Only emit
+            // when the component is absolutely positioned (its style's
+            // positionType 597==2) — flex-positioned components resolve to a
+            // (0,0) fallback origin that would draw a stray rect at the canvas
+            // origin. Full flex layout is a named residual.
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            var absolute = false;
+            for (dec.objects) |st| {
+                if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i)) and propU(st.props, 597, 0) == 2) { absolute = true; break; }
+            }
+            if (!absolute) continue;
             if (itemBgRect(dec, i)) |bg| {
                 const org = layoutOriginSpike(dec, i);
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
-                draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim }) catch unreachable;
+                draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
             }
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
