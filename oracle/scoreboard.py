@@ -164,6 +164,103 @@ def render_ref(spec, tag):
     return None, "ref: " + last
 
 
+FRAMES_KZ = """// scoreboard frames gate — bench-frames driver, env-timed.
+~import kr/spike3
+
+~kr/spike3:create(): s |> kr/spike3:frames(s) |> kr/spike3:free(s)
+"""
+# ours frame-i (spike3-frame-{i}.bmp) = clock i+1 -> ref tick i+1.
+# Sampled motion series: ours frames [0,2,4,6,8] <-> ref ticks [1,3,5,7,9].
+MOTION_PAIRS = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)]
+
+
+def build_frames(spec, tag):
+    """-> list of ours frame PNG paths (sampled indices), or (None, err)."""
+    riv = resolve_riv(spec["riv"])
+    w, h = spec["w"], spec["h"]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames".encode()).hexdigest()[:12]
+    exe = f"{CACHE}/frames_{key}"
+    fdir = f"{CACHE}/frames_{tag}"
+    os.makedirs(fdir, exist_ok=True)
+    if not os.path.exists(exe):
+        kz = os.path.join(ROOT, "bench-frames.kz")
+        if not os.path.exists(kz):
+            open(kz, "w").write(FRAMES_KZ)
+        env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+                   SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
+                   SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
+                   SPIKE3_FRAME_DIR=fdir)
+        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
+        if r.returncode != 0:
+            return None, "frames build: " + (r.stderr or r.stdout)[-300:]
+    env = dict(os.environ, SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
+               SPIKE3_FRAME_DIR=fdir)
+    r = run([exe], env=env, timeout=300)
+    paths = []
+    for i, _ in MOTION_PAIRS:
+        bmp = f"{fdir}/spike3-frame-{i}.bmp"
+        if not os.path.exists(bmp):
+            return None, f"frames run: missing {bmp}"
+        png = f"{CACHE}/{tag}_f{i}.png"
+        Image.open(bmp).convert("RGB").save(png)
+        paths.append(png)
+    return paths, None
+
+
+def ref_series(spec, tag, have_tick1):
+    """-> list of ref PNGs at ticks [1,3,5,7,9] (tick1 reuses static render)."""
+    out = []
+    for t in (1, 3, 5, 7, 9):
+        if t == 1 and have_tick1:
+            out.append(f"{CACHE}/{tag}_ref.png")
+            continue
+        p = f"{CACHE}/{tag}_reft{t}.png"
+        riv = resolve_riv(spec["riv"])
+        env = dict(os.environ, RIVE_FIXTURE=riv)
+        ok = False
+        for _ in range(3):
+            r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
+                     f"{spec['w']}x{spec['h']}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
+            if r.returncode == 0 and os.path.exists(p):
+                ok = True
+                break
+            time.sleep(2)
+        if not ok:
+            return None, f"ref tick{t}: " + (r.stderr or r.stdout)[-200:]
+        out.append(p)
+    return out, None
+
+
+def motion_mag(png_paths):
+    """mean per-pixel max-channel |diff| across consecutive frames (0-255)."""
+    mags = []
+    prev = None
+    for p in png_paths:
+        a = np.asarray(Image.open(p).convert("RGB")).astype(np.int16)
+        if prev is not None:
+            mags.append(float(np.abs(a - prev).max(axis=2).mean()))
+        prev = a
+    return float(np.mean(mags)) if mags else 0.0
+
+
+def motion_term(spec, tag, ours_png):
+    """-> (err, detail) — GAUNTLET w5: |1 - ours_motion/ref_motion|."""
+    ours_frames, err = build_frames(spec, tag)
+    if err:
+        return None, {"error": err}
+    refs, err = ref_series(spec, tag, have_tick1=os.path.exists(ours_png.replace("_ours", "_ref")))
+    if err:
+        return None, {"error": err}
+    om = motion_mag(ours_frames)
+    rm = motion_mag(refs)
+    eps = 0.5  # mean abs diff in 0-255 units; below = static
+    if rm < eps:
+        m_err = 0.0 if om < eps else 1.0
+    else:
+        m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
+    return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3)}
+
+
 def main():
     only = None
     if "--only" in sys.argv:
@@ -208,7 +305,19 @@ def main():
                 try:
                     terms = dist_terms(Image.open(ours_png), Image.open(ref_png))
                     vac = terms.pop("vacuous"); ri = terms.pop("ref_ink"); oi = terms.pop("our_ink")
-                    row.update(dist=terms.pop("dist"), terms=terms, status="ok",
+                    d_static = terms.pop("dist")
+                    # motion term (w5): ours frame series vs ref tick series
+                    m_err, m_det = motion_term(spec, tag, ours_png)
+                    if m_err is None:
+                        terms["motion_ratio_err"] = None
+                        row["motion_error"] = m_det.get("error")
+                        dist = d_static  # keep 4-term mean honest on motion failure
+                    else:
+                        terms["motion_ratio_err"] = round(m_err, 5)
+                        terms.update(m_det)
+                        # d_static = mean(4 static terms, motion=0) = sum4/5
+                        dist = round(d_static + m_err / 5.0, 5)
+                    row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
                                ours_png=ours_png, ref_png=ref_png)
                 except Exception as e:
@@ -237,6 +346,18 @@ def main():
         d = [g["dist"] for g in rows]
         print(f"scored {len(rows)}  mean={np.mean(d):.4f}  min={min(d):.4f}  max={max(d):.4f}")
     else:
+        # --only: merge the row into the existing scoreboard.json in place.
+        if rows and os.path.exists(sb_path):
+            sb = json.load(open(sb_path))
+            by_gate = {g["gate"]: g for g in sb["gates"]}
+            for row in rows:
+                if row["gate"] in by_gate:
+                    by_gate[row["gate"]].update(row)
+            sb["git_rev"] = rev
+            sb["koruc_sha"] = koruc_sha
+            sb["gates"] = [by_gate[g["gate"]] for g in sb["gates"]]
+            json.dump(sb, open(sb_path, "w"), indent=1)
+            print(f"updated {sb_path} row(s): {[r['gate'] for r in rows]}")
         print(json.dumps(rows[0] if rows else {}, indent=1))
 
 
