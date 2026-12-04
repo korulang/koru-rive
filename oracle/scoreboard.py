@@ -230,7 +230,7 @@ def build_frames(spec, tag):
     return paths, None
 
 
-REF_REPS = 5  # browser tick path is nondeterministic; median of K series
+REF_REPS = 1  # oracle is deterministic (document.timeline faked); reps only if it regresses
 
 
 def ref_series(spec, tag, have_tick1, rep=0):
