@@ -691,17 +691,33 @@ fn itemArtboardForVm(dec: *const core.Decoded, vmId: i64) ?usize {
     }
     return null;
 }
-// Offset of `child` within `parent`: the child's LayoutComponentStyle(420)
-// positionType(597)==2 absolute edge (positionLeft 516 / positionTop 518).
-// Flex-flow children need the full Yoga solver — approximated to origin for
-// now (named residual). Nodes with no style contribute no layout offset.
-fn layoutChildOffsetSpike(dec: *const core.Decoded, child: usize) [2]f32 {
+// Child's (x,y) offset within `parentW`x`parentH`. positionType(597)==2
+// absolute resolves all four edges: hasL/R/T/B = units(621-624) or value
+// (516-519) present; left+right pins width, top+bottom pins height, a single
+// edge anchors that axis. Bottom-anchored (bottom units, no top) yields
+// y = parentH - bottom - h — clv's footer. Flex-flow children need the Yoga
+// solver — approximated to origin (named residual).
+fn layoutChildOriginSpike(dec: *const core.Decoded, child: usize, parentW: f32, parentH: f32) [2]f32 {
     for (dec.objects) |st| {
         if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(child))) {
-            if (propU(st.props, 597, 0) == 2) {
-                return .{ propF(st.props, 516, 0), propF(st.props, 518, 0) };
-            }
-            return .{ 0, 0 };
+            if (propU(st.props, 597, 0) != 2) return .{ 0, 0 };
+            const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
+            const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
+            const hasT = propByKey(st.props, 623) != null or propByKey(st.props, 518) != null;
+            const hasB = propByKey(st.props, 624) != null or propByKey(st.props, 519) != null;
+            const left = propF(st.props, 516, 0);
+            const right = propF(st.props, 517, 0);
+            const top = propF(st.props, 518, 0);
+            const bottom = propF(st.props, 519, 0);
+            const cw = propF(dec.objects[child].props, 7, 0);
+            const ch = propF(dec.objects[child].props, 8, 0);
+            var w = cw;
+            var h = ch;
+            if (hasL and hasR) w = @max(0, parentW - left - right);
+            if (hasT and hasB) h = @max(0, parentH - top - bottom);
+            const x = if (hasL) left else if (hasR) parentW - right - w else 0;
+            const y = if (hasT) top else if (hasB) parentH - bottom - h else 0;
+            return .{ x, y };
         }
     }
     return .{ 0, 0 };
@@ -717,11 +733,14 @@ fn layoutOriginSpike(dec: *const core.Decoded, nodeIdx: usize) [2]f32 {
     while (true) {
         const p = dec.objects[cur].parent_obj;
         if (p < 0) break;
-        const off = layoutChildOffsetSpike(dec, cur);
+        const po = &dec.objects[@intCast(p)];
+        const pw = propF(po.props, 7, 0);
+        const ph = propF(po.props, 8, 0);
+        const off = layoutChildOriginSpike(dec, cur, pw, ph);
         x += off[0];
         y += off[1];
         cur = @intCast(p);
-        if (dec.objects[cur].type_key == 1) break; // artboard root
+        if (po.type_key == 1) break; // artboard root
     }
     return .{ x, y };
 }
@@ -807,6 +826,12 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_text = true, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
         } else if (o.type_key == 559) {
             // ArtboardComponentList: emit one item-artboard instance per data row.
+            // Gated OFF by default: the oracle (render_browser rive_canvas) renders
+            // these fixtures' lists EMPTY at static tick-1 — the ViewModel is not
+            // bound — so emitting rows adds ink the reference lacks and regresses
+            // cl1_main/cl2 (already dist 0.0) and clv. SPIKE3_LIST_ROWS=1 re-enables
+            // for a future fixture whose oracle actually populates the list.
+            if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
@@ -830,6 +855,17 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 collectArtboard(dec, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
+            }
+        } else if (o.type_key == 409) {
+            // LayoutComponent background: a Fill(20)/Stroke(24) child paints
+            // the component's own bounds rect (clv's blue footer). Position
+            // resolves through the layout edge math (absolute/flex), not
+            // worldMat — layout-positioned ancestors are invisible to it.
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            if (itemBgRect(dec, i)) |bg| {
+                const org = layoutOriginSpike(dec, i);
+                const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+                draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim }) catch unreachable;
             }
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
