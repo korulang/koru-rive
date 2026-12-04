@@ -385,8 +385,8 @@ def summarize(rows):
             c["scored_green" if g.get("dist", 1) < GREEN_DIST else "scored_red"] += 1
         elif st == "measurement-hole":
             c["measurement_holes"] += 1
-        elif st in c:
-            c[st] += 1
+        elif st in c or st.replace("-", "_") in c:
+            c[st.replace("-", "_")] += 1
     c["parity_credit"] = f"{c['scored_green']}/{len(rows)}"
     return c
 
