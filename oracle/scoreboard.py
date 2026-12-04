@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""SCOREBOARD v1 — dist(F) for every oracle/gates.json fixture + extras.
+
+    oracle/scoreboard.py [--only GATE] [--no-build]
+
+Per GAUNTLET.md: dist(F) = mean of 5 terms, weights all 1.0:
+  frame-diff-frac   px unexplained by any +-1px shift beyond tol 16
+  ref-gap           ref ink px with no ours ink within 4px (po.dilate)
+  ink-mass-ratio-err |1 - ours_ink/ref_ink| clamped
+  bbox-err          ink bbox edge disagreement / frame size
+  motion-ratio-err  0.0 in v1 (no frame series; bench-frames not yet built)
+compile/render failure => dist 1.0. Never silently absent.
+
+ours:     koruc build of a generated gate (.kz, advance dt=tick/30) with
+          SPIKE3_RIV/SPIKE3_AB/SPIKE3_FB_W/H, binary cached per spec.
+reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
+          (3 retries — known 'not ready' flake on large fixtures).
+
+Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
+per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
+"""
+import hashlib, json, os, subprocess, sys, time
+
+ROOT = "/Users/larsde/src/koru-rive-feature-scout"
+KORU = "/Users/larsde/src/koru-rive"
+ASSETS = os.path.join(KORU, "rive-cpp/tests/unit_tests/assets")
+KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
+ORACLE = os.path.join(ROOT, "oracle")
+CACHE = "/tmp/koru-compare/scoreboard"
+THUMBS = "/tmp/campaign_thumbs"
+PY = sys.executable  # must be the dsh python (PIL+numpy)
+sys.path.insert(0, ORACLE)
+
+import numpy as np
+from PIL import Image
+import pixel_oracle as po
+
+GATE_KZ = """// scoreboard gate — generated per spec; advance dt baked.
+~import kr/spike3
+
+~kr/spike3:create(): s |> kr/spike3:advance(s, dt: {dt}) |> kr/spike3:render(s) |> kr/spike3:free(s)
+"""
+
+
+def run(cmd, cwd=ROOT, env=None, timeout=600):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def resolve_riv(name):
+    for base in (ASSETS, os.path.join(KORU, "fixtures"), os.path.join(KORU, "ladder"), KORU):
+        p = os.path.join(base, name)
+        if os.path.exists(p):
+            return p
+    return os.path.join(ASSETS, name)
+
+
+def backdrop_of(png):
+    a = np.asarray(png.convert("RGB"))
+    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    cols, counts = np.unique(border.reshape(-1, 3), axis=0, return_counts=True)
+    return tuple(int(x) for x in cols[counts.argmax()])
+
+
+def dist_terms(ours_png, ref_png):
+    """Five GAUNTLET terms on RGB arrays already sized WxH."""
+    o = np.asarray(ours_png.convert("RGB")).astype(np.int16)
+    r = np.asarray(ref_png.convert("RGB")).astype(np.int16)
+    h, w = r.shape[:2]
+    bg = backdrop_of(ref_png)
+
+    raw = np.abs(o - r).max(axis=2)
+    # frame-diff-frac: explained if any +-1px shift matches within tol 16.
+    match_any = np.zeros((h, w), bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            match_any |= (np.roll(np.roll(raw, dy, 0), dx, 1) <= 16)
+    frame_diff = float((~match_any).mean())
+
+    ref_ink = po.coverage(r.astype(np.float64), bg) > 0.15
+    our_ink = po.coverage(o.astype(np.float64), bg) > 0.15
+    ref_n = int(ref_ink.sum()); our_n = int(our_ink.sum())
+
+    if ref_n == 0:
+        ref_gap = 0.0 if our_n == 0 else 1.0
+    else:
+        covered = po.dilate(our_ink, 4)
+        ref_gap = float((ref_ink & ~covered).sum()) / ref_n
+
+    if ref_n == 0 or our_n == 0:
+        mass_err = 0.0 if ref_n == our_n else 1.0
+    else:
+        mass_err = float(np.clip(abs(1.0 - our_n / ref_n), 0, 1))
+
+    rb, ob = po.bbox(ref_ink), po.bbox(our_ink)
+    if rb is None or ob is None:
+        bbox_err = 0.0 if rb is ob else 1.0
+    else:
+        bbox_err = float(np.clip(
+            (abs(rb[0]-ob[0]) + abs(rb[1]-ob[1]) + abs(rb[2]-ob[2]) + abs(rb[3]-ob[3]))
+            / (2.0 * (w + h)), 0, 1))
+
+    vacuous = ref_n < 100 and our_n < 100
+    return {
+        "frame_diff_frac": round(frame_diff, 5),
+        "ref_gap": round(ref_gap, 5),
+        "ink_mass_err": round(mass_err, 5),
+        "bbox_err": round(bbox_err, 5),
+        "motion_ratio_err": 0.0,
+        "vacuous": vacuous,
+        "ref_ink": ref_n,
+        "our_ink": our_n,
+        "dist": round(float(np.mean([frame_diff, ref_gap, mass_err, bbox_err, 0.0])), 5),
+    }
+
+
+def build_ours(spec, tag):
+    """-> (png_path, error). Cached binary per (riv,ab,w,h,tick)."""
+    riv = resolve_riv(spec["riv"])
+    if not os.path.exists(riv):
+        return None, f"riv not found: {spec['riv']}"
+    w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}".encode()).hexdigest()[:12]
+    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(THUMBS, exist_ok=True)
+    exe = f"{CACHE}/gate_{key}"
+    ours_png = f"{CACHE}/{tag}_ours.png"
+
+    if not os.path.exists(exe):
+        # Gate source must live at repo root for `kr/`+`rive/` resolution.
+        kz = os.path.join(ROOT, f".gate_{key}.kz")
+        dt = tick / 30.0
+        open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
+        env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+                   SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
+        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
+        os.unlink(kz)
+        if r.returncode != 0:
+            return None, "build: " + (r.stderr or r.stdout)[-300:]
+    bmp = f"{CACHE}/{tag}_ours.bmp"
+    r = run([exe], env=dict(os.environ, SPIKE3_OUT_BMP=bmp), timeout=300)
+    if r.returncode != 0 or not os.path.exists(bmp):
+        return None, "run: " + (r.stderr or r.stdout)[-300:]
+    im = Image.open(bmp).convert("RGB")
+    if im.size != (w, h):
+        im = im.resize((w, h), Image.NEAREST)
+    im.save(ours_png)
+    im.save(f"{THUMBS}/{tag}.png")
+    return ours_png, None
+
+
+def render_ref(spec, tag):
+    riv = resolve_riv(spec["riv"])
+    w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
+    ref_png = f"{CACHE}/{tag}_ref.png"
+    env = dict(os.environ, RIVE_FIXTURE=riv)
+    last = ""
+    for attempt in range(3):
+        r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
+                 f"{w}x{h}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
+        if r.returncode == 0 and os.path.exists(ref_png):
+            return ref_png, None
+        last = (r.stderr or r.stdout)[-300:]
+        time.sleep(2)
+    return None, "ref: " + last
+
+
+def main():
+    only = None
+    if "--only" in sys.argv:
+        only = sys.argv[sys.argv.index("--only") + 1]
+    manifest = json.load(open(os.path.join(ORACLE, "scoreboard_manifest.json")))
+    gates_json = {g["gate"] for g in json.load(open(os.path.join(ORACLE, "gates.json")))}
+    have = {m["gate"] for m in manifest}
+    missing = gates_json - have
+    if missing:
+        print("MANIFEST MISSING gates:", sorted(missing))
+        sys.exit(2)
+
+    sb_path = os.path.join(ORACLE, "scoreboard.json")
+    prev = {}
+    if os.path.exists(sb_path):
+        try:
+            prev = {g["gate"]: g.get("dist") for g in json.load(open(sb_path)).get("gates", [])}
+        except Exception:
+            pass
+
+    rev = run(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip()
+    koruc_sha = hashlib.sha256(open(KORUC, "rb").read(1 << 20)).hexdigest()[:16]
+    rows = []
+    for spec in manifest:
+        tag = spec["gate"]
+        if only and tag != only:
+            continue
+        row = {"gate": tag, "riv": spec["riv"], "ab": spec["ab"],
+               "w": spec["w"], "h": spec["h"], "tick": spec.get("tick", 1)}
+        if spec.get("note"):
+            row["note"] = spec["note"]
+        t0 = time.time()
+        ours_png, err = build_ours(spec, tag)
+        if err:
+            row.update(dist=1.0, status="fail", error=err)
+        else:
+            ref_png, err = render_ref(spec, tag)
+            if err:
+                row.update(dist=1.0, status="fail", error=err,
+                           ours_png=ours_png)
+            else:
+                try:
+                    terms = dist_terms(Image.open(ours_png), Image.open(ref_png))
+                    vac = terms.pop("vacuous"); ri = terms.pop("ref_ink"); oi = terms.pop("our_ink")
+                    row.update(dist=terms.pop("dist"), terms=terms, status="ok",
+                               vacuous=vac, ref_ink=ri, our_ink=oi,
+                               ours_png=ours_png, ref_png=ref_png)
+                except Exception as e:
+                    row.update(dist=1.0, status="fail", error=f"diff: {e}")
+        if tag in prev and prev[tag] is not None and row.get("dist") is not None:
+            row["delta"] = round(row["dist"] - prev[tag], 5)
+        row["secs"] = round(time.time() - t0, 1)
+        rows.append(row)
+        print(f"{tag:16s} dist={row['dist']:.4f} {row['status']:4s} {row['secs']:6.1f}s"
+              + (f"  ({row.get('error','')[:80]})" if row["status"] == "fail" else ""),
+              flush=True)
+
+    out = {
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_rev": rev,
+        "koruc_sha": koruc_sha,
+        "koruc": KORUC,
+        "weights": {"frame_diff_frac": 1.0, "ref_gap": 1.0, "ink_mass_err": 1.0,
+                    "bbox_err": 1.0, "motion_ratio_err": 1.0},
+        "motion_term": "v1: 0.0 — no frame series (bench-frames.kz not built)",
+        "gates": rows,
+    }
+    if not only:
+        json.dump(out, open(sb_path, "w"), indent=1)
+        print(f"\nwrote {sb_path}  rev={rev[:8]} koruc={koruc_sha}")
+        d = [g["dist"] for g in rows]
+        print(f"scored {len(rows)}  mean={np.mean(d):.4f}  min={min(d):.4f}  max={max(d):.4f}")
+    else:
+        print(json.dumps(rows[0] if rows else {}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
