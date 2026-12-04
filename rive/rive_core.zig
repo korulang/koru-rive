@@ -1883,6 +1883,18 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         }
     }
     if (anims.items.len == 0 or curLayer < 0) return null;
+    // prop151 is the target state's index WITHIN its layer (per-layer
+    // ordinal over that layer's state objects, Any/Entry/Exit included) —
+    // NOT a global slot. Remap to global slots via each layer's base.
+    {
+        var bases = std.AutoHashMap(i64, i64).init(allocator);
+        for (state_layer.items, 0..) |sl, si| {
+            if (!bases.contains(sl)) bases.put(sl, @intCast(si)) catch {};
+        }
+        for (t_to.items, t_layer.items) |*tv, tl| {
+            if (bases.get(tl)) |base| tv.* = base + tv.*;
+        }
+    }
     return .{
         .anims = anims.toOwnedSlice(allocator) catch return null,
         .layers = curLayer + 1,
