@@ -691,11 +691,46 @@ fn itemArtboardForVm(dec: *const core.Decoded, vmId: i64) ?usize {
     }
     return null;
 }
-// Row slot transform: the 559's world transform composed with a main-axis
-// offset of rowIdx * (item size + gap). Direction/gap from the parent
-// LayoutComponentStyle(420): flexDirection(598) 0=column else row,
-// gapH(498)/gapV(499). Best-effort: worldMat for the list node (layout-
-// positioned ancestors are approximate — full Yoga layout is a named gap).
+// Offset of `child` within `parent`: the child's LayoutComponentStyle(420)
+// positionType(597)==2 absolute edge (positionLeft 516 / positionTop 518).
+// Flex-flow children need the full Yoga solver — approximated to origin for
+// now (named residual). Nodes with no style contribute no layout offset.
+fn layoutChildOffsetSpike(dec: *const core.Decoded, child: usize) [2]f32 {
+    for (dec.objects) |st| {
+        if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(child))) {
+            if (propU(st.props, 597, 0) == 2) {
+                return .{ propF(st.props, 516, 0), propF(st.props, 518, 0) };
+            }
+            return .{ 0, 0 };
+        }
+    }
+    return .{ 0, 0 };
+}
+// World-space origin of a node by summing layout offsets up the ancestor
+// chain (artboard->...->node). Pure-translation compose — these fixtures'
+// layout ancestors carry identity rotation/scale. worldMat is bypassed for
+// flex/absolute-positioned ancestors whose offsets it cannot see.
+fn layoutOriginSpike(dec: *const core.Decoded, nodeIdx: usize) [2]f32 {
+    var x: f32 = 0;
+    var y: f32 = 0;
+    var cur = nodeIdx;
+    while (true) {
+        const p = dec.objects[cur].parent_obj;
+        if (p < 0) break;
+        const off = layoutChildOffsetSpike(dec, cur);
+        x += off[0];
+        y += off[1];
+        cur = @intCast(p);
+        if (dec.objects[cur].type_key == 1) break; // artboard root
+    }
+    return .{ x, y };
+}
+// Row slot transform: list world transform composed with a main-axis offset
+// of rowIdx * (item size + gap). Direction/gap from the parent
+// LayoutComponentStyle(420): flexDirection(598) 2/3=horizontal,
+// gapH(498)/gapV(499). The list's translation is replaced by the
+// layout-resolved origin (layout-positioned ancestors are invisible to
+// worldMat).
 fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, rowIdx: usize) Mat2 {
     const lo = &dec.objects[listIdx];
     var dir: i64 = 2;
@@ -719,7 +754,20 @@ fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, row
     const pitch = if (horiz) iw + gapH else ih + gapV;
     const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
     const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
-    return matMul(worldMat(dec, listIdx), local);
+    const org = layoutOriginSpike(dec, listIdx);
+    const base: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+    return matMul(base, local);
+}
+// Viewport clip AABB for a list: the parent LayoutComponent's bounds in
+// world space (layout origin + declared w/h). Rows fully outside are culled.
+fn listViewportSpike(dec: *const core.Decoded, listIdx: usize) ?struct { x: f32, y: f32, w: f32, h: f32 } {
+    const lo = &dec.objects[listIdx];
+    const p = lo.parent_obj;
+    if (p < 0) return null;
+    const po = &dec.objects[@intCast(p)];
+    if (po.type_key != 409) return null;
+    const org = layoutOriginSpike(dec, @intCast(p));
+    return .{ .x = org[0], .y = org[1], .w = propF(po.props, 7, 0), .h = propF(po.props, 8, 0) };
 }
 // Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
 fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
@@ -762,11 +810,20 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
-            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("list obj={} rows={}\n", .{ i, rows.len });
+            const vp = listViewportSpike(dec, i);
+            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("list obj={} rows={} vp={?}\n", .{ i, rows.len, vp });
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
                 if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("  row{} vmId={} instOrd={} itemAb={}\n", .{ rowIdx, row.vmId, row.instOrd, itemAb });
                 const slot = listRowSlotSpike(dec, i, itemAb, rowIdx);
+                const ia2 = &dec.objects[itemAb];
+                const iw2 = propF(ia2.props, 7, 0);
+                const ih2 = propF(ia2.props, 8, 0);
+                if (vp) |v| {
+                    // Cull rows fully outside the viewport AABB (listRowVisible).
+                    const rx = slot[4]; const ry = slot[5];
+                    if (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h) continue;
+                }
                 const rowBase = matMul(baseMat, slot);
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, itemAb)) |bg| {
