@@ -66,6 +66,10 @@ var FB_H: u64 = 500;
 var frame_w_req: f64 = 0;
 var frame_h_req: f64 = 0;
 var OUT_BMP: [:0]const u8 = "/tmp/spike3-metal.bmp";
+// SPIKE3_READBACK=frame defers the per-draw full-FB readback+BMP write to a
+// single frame.flush verb (one readback per rendered frame). Default "draw"
+// keeps the historical per-draw-op behavior byte-identical.
+var READBACK_FRAME: bool = false;
 const MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 261;
@@ -362,6 +366,7 @@ fn ensureFrame() void {
     FB_W = sz.w;
     FB_H = sz.h;
     if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
+    READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
@@ -613,6 +618,10 @@ fn readbackAndWrite() void {
     writeBmp(OUT_BMP, buf, @intCast(FB_W), @intCast(FB_H));
 }
 
+fn maybeReadback() void {
+    if (!READBACK_FRAME) readbackAndWrite();
+}
+
 const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0 };
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
@@ -802,7 +811,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
-    readbackAndWrite();
+    maybeReadback();
 }
 
 fn drawGradientPath(gd: GradDraw) void {
@@ -836,7 +845,7 @@ fn drawGradientPath(gd: GradDraw) void {
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
-    readbackAndWrite();
+    maybeReadback();
 }
 
 var stroke_xy: std.ArrayList(f64) = .empty;
@@ -903,7 +912,7 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
-    readbackAndWrite();
+    maybeReadback();
 }
 fn buildStrokeGeometry(thickness: f64) bool {
     flattenCurrentPath();
@@ -1135,7 +1144,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     mtlSend(void, cb, mtlSel("waitUntilCompleted"));
-    readbackAndWrite();
+    maybeReadback();
 }
 
 ~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64 }
@@ -1159,4 +1168,10 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     _ = f;
     frame_w_req = width;
     frame_h_req = height;
+}
+
+~pub tor frame.flush { f: i64 }
+~proc frame.flush|zig {
+    _ = f;
+    readbackAndWrite();
 }
