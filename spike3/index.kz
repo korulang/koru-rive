@@ -475,7 +475,8 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
         acc = segEnd;
     }
 }
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, spine: []const SpineEntry = &.{} };
+const BgRect = struct { w: f32, h: f32, color: u32 };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{} };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -601,6 +602,140 @@ fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) AnimLink 
 // artboard, nested content inline at the NestedArtboard's position). Each
 // shape's world matrix is baseMat x its own, where baseMat accumulates the
 // nested-artboard transforms.
+// ---- component-list (ArtboardComponentList 559) row resolution -------------
+// Port of rive/index.kz listRowItems: the 559's trailing DataBindContext(447)
+// with propKey 800 carries sourcePathIds(588) = varuint [viewModelId, propId];
+// resolve to the ViewModelInstance(437) with viewModelId(566)==vmId, then its
+// ViewModelInstanceList(441) with propertyId(554)==propId, then the contiguous
+// ViewModelInstanceListItem(427) run -> rows {viewModelId(549), instanceOrd(550)}.
+fn readVarU64Spike(b: []const u8, pos: *usize) ?u64 {
+    var v: u64 = 0;
+    var shift: u6 = 0;
+    while (pos.* < b.len) {
+        const byte = b[pos.*];
+        pos.* += 1;
+        v |= @as(u64, byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) return v;
+        shift += 7;
+        if (shift > 63) return null;
+    }
+    return null;
+}
+const ListRow = struct { vmId: i64, instOrd: i64 };
+fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Allocator) []ListRow {
+    // find DataBindContext(447) whose nearest-preceding bindable is the 559
+    var lastBindable: i64 = -1;
+    var pathBytes: ?[]const u8 = null;
+    for (dec.objects, 0..) |o, i| {
+        if (o.type_key == 446 or o.type_key == 447) {
+            if (lastBindable == @as(i64, @intCast(listIdx)) and o.type_key == 447) {
+                var pk800 = false;
+                for (o.props) |p| {
+                    if (p.key == 586) {
+                        switch (p.value) { .uint => |u| { if (u == 800) pk800 = true; }, else => {} }
+                    }
+                }
+                if (pk800) {
+                    for (o.props) |p2| {
+                        if (p2.key == 588) {
+                            switch (p2.value) { .bytes => |b| pathBytes = b, else => {} }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        lastBindable = @intCast(i);
+    }
+    const bytes = pathBytes orelse return &.{};
+    var pos: usize = 0;
+    const vmId = readVarU64Spike(bytes, &pos) orelse return &.{};
+    const propId = readVarU64Spike(bytes, &pos) orelse return &.{};
+    // ViewModelInstance(437) with viewModelId(566)==vmId
+    var instIdx: usize = 0;
+    var haveInst = false;
+    for (dec.objects, 0..) |cand, ci| {
+        if (cand.type_key == 437 and propU(cand.props, 566, ~@as(u64, 0)) == vmId) { instIdx = ci; haveInst = true; break; }
+    }
+    if (!haveInst) return &.{};
+    // its ViewModelInstanceList(441) with propertyId(554)==propId
+    var j = instIdx + 1;
+    var listValIdx: usize = 0;
+    var haveList = false;
+    const VM_VALUE_TYPES = [_]u64{ 426, 428, 432, 433, 441, 442, 444, 449, 501, 565, 566, 586, 587, 427, 599 };
+    while (j < dec.objects.len) : (j += 1) {
+        const vo = &dec.objects[j];
+        var isVmVal = false;
+        for (VM_VALUE_TYPES) |t| {
+            if (vo.type_key == t) { isVmVal = true; }
+        }
+        if (!isVmVal) break;
+        if (propU(vo.props, 554, ~@as(u64, 0)) == propId) {
+            if (vo.type_key == 441) { listValIdx = j; haveList = true; }
+            break;
+        }
+    }
+    if (!haveList) return &.{};
+    var rows = std.ArrayList(ListRow).empty;
+    j = listValIdx + 1;
+    while (j < dec.objects.len) : (j += 1) {
+        if (dec.objects[j].type_key != 427) break;
+        rows.append(alloc, .{ .vmId = @intCast(propU(dec.objects[j].props, 549, ~@as(u64, 0))), .instOrd = @intCast(propU(dec.objects[j].props, 550, ~@as(u64, 0))) }) catch break;
+    }
+    return rows.toOwnedSlice(alloc) catch rows.items;
+}
+// Item artboard for a row: the Artboard(1) whose viewModelId(583) == row.vmId.
+fn itemArtboardForVm(dec: *const core.Decoded, vmId: i64) ?usize {
+    for (dec.artboards) |a| {
+        if (propU(dec.objects[a].props, 583, ~@as(u64, 0)) == @as(u64, @intCast(vmId))) return a;
+    }
+    return null;
+}
+// Row slot transform: the 559's world transform composed with a main-axis
+// offset of rowIdx * (item size + gap). Direction/gap from the parent
+// LayoutComponentStyle(420): flexDirection(598) 0=column else row,
+// gapH(498)/gapV(499). Best-effort: worldMat for the list node (layout-
+// positioned ancestors are approximate — full Yoga layout is a named gap).
+fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, rowIdx: usize) Mat2 {
+    const lo = &dec.objects[listIdx];
+    var dir: i64 = 2;
+    var gapH: f32 = 0;
+    var gapV: f32 = 0;
+    const p = lo.parent_obj;
+    if (p >= 0) {
+        for (dec.objects) |st| {
+            if (st.type_key == 420 and st.parent_obj == p) {
+                dir = @intCast(propU(st.props, 598, 2));
+                gapH = propF(st.props, 498, 0);
+                gapV = propF(st.props, 499, 0);
+                break;
+            }
+        }
+    }
+    const ia = &dec.objects[itemAb];
+    const iw = propF(ia.props, 7, 0);
+    const ih = propF(ia.props, 8, 0);
+    const horiz = dir == 2 or dir == 3;
+    const pitch = if (horiz) iw + gapH else ih + gapV;
+    const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
+    const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
+    return matMul(worldMat(dec, listIdx), local);
+}
+// Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
+fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
+    const ab = &dec.objects[abIdx];
+    const w = propF(ab.props, 7, 0);
+    const h = propF(ab.props, 8, 0);
+    for (dec.objects, 0..) |*sp, spi| {
+        if (sp.parent_obj != @as(i64, @intCast(abIdx))) continue;
+        if (sp.type_key != 20 and sp.type_key != 24) continue;
+        const color = paintColor(dec, spi);
+        if ((color >> 24) & 0xFF == 0) continue;
+        return .{ .w = w, .h = h, .color = color };
+    }
+    return null;
+}
+
 fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
@@ -622,6 +757,23 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
         } else if (o.type_key == 134) {
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_text = true, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+        } else if (o.type_key == 559) {
+            // ArtboardComponentList: emit one item-artboard instance per data row.
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            const rows = listRowsSpike(dec, i, alloc);
+            defer if (rows.len > 0) alloc.free(rows);
+            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("list obj={} rows={}\n", .{ i, rows.len });
+            for (rows, 0..) |row, rowIdx| {
+                const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
+                if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("  row{} vmId={} instOrd={} itemAb={}\n", .{ rowIdx, row.vmId, row.instOrd, itemAb });
+                const slot = listRowSlotSpike(dec, i, itemAb, rowIdx);
+                const rowBase = matMul(baseMat, slot);
+                // item artboard background rect (bottom-most for the row)
+                if (itemBgRect(dec, itemAb)) |bg| {
+                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+                }
+                collectArtboard(dec, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
+            }
         } else if (o.type_key == 92) {
             if (resolveNestedArtboard(dec, i)) |child| {
                 // Child artboard frame-origin translate (Artboard::drawContent
@@ -2043,6 +2195,47 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     for (draws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
+
+        // Component-list item artboard background: filled rect of the
+        // artboard bounds in the row's world transform.
+        if (dc.bg) |bg| {
+            const wm = dc.wm;
+            const c = bg.color;
+            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("bg idx={} color={x} w={d} h={d} wm=({d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2})\n", .{ i, c, bg.w, bg.h, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5] });
+            const r = @as(f64, @floatFromInt((c >> 16) & 0xFF)) / 255.0;
+            const g = @as(f64, @floatFromInt((c >> 8) & 0xFF)) / 255.0;
+            const b = @as(f64, @floatFromInt(c & 0xFF)) / 255.0;
+            const a = @as(f64, @floatFromInt((c >> 24) & 0xFF)) / 255.0;
+            const bpts = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bg.w, .y = 0 }, .{ .x = bg.w, .y = bg.h }, .{ .x = 0, .y = bg.h } };
+            const bverb = [_]u8{ 0, 1, 1, 1, 5 };
+            {
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+                args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+                args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+            }
+            emitPath.f(&invs, home, frame, allocator, &bverb, &bpts);
+            {
+                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+            }
+            {
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
 
         // Image(100) drawable: transform.push + draw.image + transform.pop.
         if (dc.is_image) {
