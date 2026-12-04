@@ -23,6 +23,28 @@ import hashlib, json, os, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_SRC_HASH = None
+def src_hash():
+    """Content hash of the renderer sources (spike3/ + rive/) — cache keys must
+    see lane worktree/branch edits that git HEAD cannot (uncommitted or
+    unpushed renderer work). Computed once per process."""
+    global _SRC_HASH
+    if _SRC_HASH is not None:
+        return _SRC_HASH
+    h = hashlib.sha1()
+    for d in ("spike3", "rive"):
+        base = os.path.join(ROOT, d)
+        for dp, _, fns in os.walk(base):
+            for fn in sorted(fns):
+                p = os.path.join(dp, fn)
+                h.update(os.path.relpath(p, ROOT).encode())
+                try:
+                    h.update(open(p, "rb").read())
+                except OSError:
+                    pass
+    _SRC_HASH = h.hexdigest()[:12]
+    return _SRC_HASH
 KORU = "/Users/larsde/src/koru-rive"
 ASSETS = os.path.join(KORU, "rive-cpp/tests/unit_tests/assets")
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
@@ -120,7 +142,7 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|{REV}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -158,7 +180,7 @@ def render_ref(spec, tag):
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
                  f"{w}x{h}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
-        if r.returncode == 0 and os.path.exists(ref_png):
+        if r.returncode == 0 and os.path.exists(ref_png) and os.path.getsize(ref_png) > 1000:
             return ref_png, None
         last = (r.stderr or r.stdout)[-300:]
         time.sleep(2)
@@ -193,7 +215,7 @@ def build_frames(spec, tag):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|{REV}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
@@ -249,7 +271,7 @@ def ref_series(spec, tag, have_tick1):
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
                      f"{spec['w']}x{spec['h']}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
-            if r.returncode == 0 and os.path.exists(p):
+            if r.returncode == 0 and os.path.exists(p) and os.path.getsize(p) > 1000:
                 ok = True
                 break
             time.sleep(2)
