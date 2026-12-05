@@ -480,7 +480,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
     }
 }
 const BgRect = struct { w: f32, h: f32, color: u32 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{} };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -983,6 +983,8 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, i);
+            const clipStart = draws.items.len;
+            const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
                 const slot = listRowSlotSpike(dec, i, itemAb, rowIdx);
@@ -1000,6 +1002,12 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 collectArtboard(dec, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
+            }
+            // Viewport clip: rows straddling the clip bounds must be masked, not
+            // just culled — tag every draw this list emitted so the walk wraps
+            // them in clip.push/pop (clv's bottom-band overflow).
+            if (canvasClip) |cc| {
+                for (draws.items[clipStart..]) |*d| d.clip = cc;
             }
         } else if (o.type_key == 409) {
             // LayoutComponent background: a Fill(20)/Stroke(24) child paints
@@ -1177,6 +1185,29 @@ fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
 }
 fn xformV(v: V2, m: Mat2) V2 {
     return .{ .x = m[0] * v.x + m[2] * v.y + m[4], .y = m[1] * v.x + m[3] * v.y + m[5] };
+}
+
+// Axis-aligned rect {x,y,w,h} -> canvas-space AABB under m (4-corner transform).
+fn aabbXform(x: f32, y: f32, w: f32, h: f32, m: Mat2) [4]f32 {
+    var x0: f32 = 1e30;
+    var y0: f32 = 1e30;
+    var x1: f32 = -1e30;
+    var y1: f32 = -1e30;
+    const cs = [_][2]f32{ .{ x, y }, .{ x + w, y }, .{ x + w, y + h }, .{ x, y + h } };
+    for (cs) |c| {
+        const tx = m[0] * c[0] + m[2] * c[1] + m[4];
+        const ty = m[1] * c[0] + m[3] * c[1] + m[5];
+        if (tx < x0) x0 = tx;
+        if (tx > x1) x1 = tx;
+        if (ty < y0) y0 = ty;
+        if (ty > y1) y1 = ty;
+    }
+    return .{ x0, y0, x1 - x0, y1 - y0 };
+}
+
+fn clipEq(a: ?[4]f32, b: ?[4]f32) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?[0] == b.?[0] and a.?[1] == b.?[1] and a.?[2] == b.?[2] and a.?[3] == b.?[3];
 }
 
 fn matInverse(m: Mat2) ?Mat2 {
@@ -2025,7 +2056,18 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         // tracks to bind. evalKf(tr,0) diverges whenever frame-0 != bind
         // (echo: 9 opacity tracks mismatch, e.g. obj432 bind=0 kf0=0.37).
         const bindLit = blk: {
-            if (tr.prop_key & 0x8000 != 0) break :blk ff(allocator, core.evalKf(tr, 0.0));
+            if (tr.prop_key & 0x8000 != 0) {
+                // Synthetic color channel (0x8000|ch<<8|cb): bind = channel ch
+                // of the object's real packed color prop cb (0xAARRGGBB, same
+                // decode as gradientStops/paintColor) — NOT evalKf(tr,0), whose
+                // frame-0 diverges from bind whenever the track starts elsewhere
+                // (echo __grad_2: fallbacks {0,1,0,0} vs bind blue {0,.44,1,1}).
+                const cb = tr.prop_key & 0xFF;
+                const ch: u6 = @intCast((tr.prop_key >> 8) & 0x7F);
+                const col: u32 = if (propByKey(dec.objects[objIdx].props, cb)) |v| switch (v) { .color => |c| c, else => 0 } else 0;
+                const shift: u5 = switch (ch) { 0 => 16, 1 => 8, 2 => 0, else => 24 };
+                break :blk ff(allocator, @as(f64, @floatFromInt((col >> shift) & 0xFF)) / 255.0);
+            }
             const dflt: f32 = switch (tr.prop_key) {
                 13, 14, 15 => 0.0,
                 16, 17, 18, 46 => 1.0,
@@ -2139,7 +2181,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             if (vmTab) |vt| for (vt.vals) |v| sc.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
             sc.appendSlice(allocator, " };\n") catch unreachable;
         }
-        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const Scene = struct {{ clock: f64, f: i64, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0", .{ nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
+        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const Scene = struct {{ clock: f64, f: i64, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_early: [{d}]u8 = @splat(0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
@@ -2148,7 +2190,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         }
         for (childSms.items, 0..) |cs, k| {
             const cl = @as(usize, @intCast(cs.graph.layers));
-            sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_state_{d}: [{d}]i64 = @splat(-1), sm_anim_{d}: [{d}]i64 = @splat(-1), sm_state_time_{d}: [{d}]f64 = @splat(0.0), sm_anim_mask_{d}: u64 = 0", .{ k, cl, k, cl, k, cl, k }) catch unreachable) catch unreachable;
+            sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_state_{d}: [{d}]i64 = @splat(-1), sm_anim_{d}: [{d}]i64 = @splat(-1), sm_state_time_{d}: [{d}]f64 = @splat(0.0), sm_anim_mask_{d}: u64 = 0, sm_mix_{d}: [{d}]f64 = @splat(0.0), sm_mix_early_{d}: [{d}]u8 = @splat(0)", .{ k, cl, k, cl, k, cl, k, k, cl, k, cl }) catch unreachable) catch unreachable;
             for (cs.inputs) |inp| {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 const ty = if (inp.kind == 1) "f64" else "bool";
@@ -2256,6 +2298,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 for (g.t_flags) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_t_exit = [_]f64{") catch unreachable;
                 for (g.t_exit) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
+                scode.appendSlice(allocator, " };\nvar __sm_t_dur = [_]f64{") catch unreachable;
+                for (g.t_dur) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_t_vmc = [_]i64{") catch unreachable;
                 for (g.t_vmc) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_t_fire = [_]i64{") catch unreachable;
@@ -2335,6 +2379,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             for (g.t_flags) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_t_exit = [_]f64{{", .{pre}) catch unreachable) catch unreachable;
             for (g.t_exit) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_t_dur = [_]f64{{", .{pre}) catch unreachable) catch unreachable;
+            for (g.t_dur) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_t_vmc = [_]i64{{", .{pre}) catch unreachable) catch unreachable;
             for (g.t_vmc) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_t_fire = [_]i64{{", .{pre}) catch unreachable) catch unreachable;
@@ -2384,7 +2430,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             // Generic per-child layered tick — identical semantics to the
             // root __advanceSm body, parameterized on the child's baked arrays
             // and Scene slices. Emits once; each child gets a call site.
-            scode.appendSlice(allocator, "fn __tickSmChild(s: *Scene, dt: f64, entry: []const i64, anims: []const i64, t_layer: []const i64, t_from: []const i64, t_to: []const i64, t_input: []const i64, t_op: []const u8, t_flags: []const u8, t_exit: []const f64, t_vmc: []const i64, vmc: []const __SmVmc, listen: []const __SmListen, tfire: []const i64, vm: []f64, state_dur: []const f64, states: []i64, out_anims: []i64, state_times: []f64, mask: *u64, iget: *const fn (*Scene, i64) f64) void {\n    _ = t_vmc;\n    var li: usize = 0;\n    while (li < entry.len) : (li += 1) {\n        if (states[li] < 0 and entry[li] >= 0) states[li] = entry[li];\n        if (states[li] < 0) continue;\n        state_times[li] += dt * 30.0;\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < t_from.len) : (i += 1) {\n                if (t_layer[i] != @as(i64, @intCast(li))) continue;\n                const isAny = t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and t_from[i] != states[li]) continue;\n                if (t_to[i] == states[li]) continue;\n                const ii = t_input[i];\n                const condOk = __vmcOk(vm, vmc, @as(i64, @intCast(i))) and (if (ii < 0) true else if (t_op[i] == 0) iget(s, ii) != 0.0 else iget(s, ii) == 0.0);\n                var exitOk = true;\n                if ((t_flags[i] & 4) != 0) {\n                    const sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0;\n                    const ex = if ((t_flags[i] & 8) != 0) t_exit[i] / 100.0 * sd else t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or state_times[li] >= ex;\n                }\n                if (condOk and exitOk) { states[li] = t_to[i]; state_times[li] = 0.0; { const ev = tfire[i]; if (ev >= 0) for (listen) |L| { if (L.event == ev) vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        if (states[li] >= 0 and states[li] < anims.len) out_anims[li] = anims[@intCast(states[li])];\n    }\n    mask.* = 0;\n    li = 0;\n    while (li < out_anims.len) : (li += 1) {\n        if (out_anims[li] >= 0) mask.* |= @as(u64, 1) << @intCast(out_anims[li]);\n    }\n}\n") catch unreachable;
+            scode.appendSlice(allocator, "fn __tickSmChild(s: *Scene, dt: f64, entry: []const i64, anims: []const i64, t_layer: []const i64, t_from: []const i64, t_to: []const i64, t_input: []const i64, t_op: []const u8, t_flags: []const u8, t_exit: []const f64, t_dur: []const f64, t_vmc: []const i64, vmc: []const __SmVmc, listen: []const __SmListen, tfire: []const i64, vm: []f64, state_dur: []const f64, states: []i64, out_anims: []i64, state_times: []f64, mix_left: []f64, mix_early: []u8, mask: *u64, iget: *const fn (*Scene, i64) f64) void {\n    _ = t_vmc;\n    var li: usize = 0;\n    while (li < entry.len) : (li += 1) {\n        if (states[li] < 0 and entry[li] >= 0) states[li] = entry[li];\n        if (states[li] < 0) continue;\n        state_times[li] += dt * 30.0;\n        var canChange = true;\n        if (mix_left[li] > 0.0) {\n            mix_left[li] -= dt * 30.0;\n            if (mix_left[li] < 0.0) mix_left[li] = 0.0;\n            canChange = mix_left[li] <= 0.0 or mix_early[li] != 0;\n        }\n        if (canChange) {\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < t_from.len) : (i += 1) {\n                if (t_layer[i] != @as(i64, @intCast(li))) continue;\n                const isAny = t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and t_from[i] != states[li]) continue;\n                if (t_to[i] == states[li]) continue;\n                const ii = t_input[i];\n                const condOk = __vmcOk(vm, vmc, @as(i64, @intCast(i))) and (if (ii < 0) true else if (t_op[i] == 0) iget(s, ii) != 0.0 else iget(s, ii) == 0.0);\n                var exitOk = true;\n                if ((t_flags[i] & 4) != 0) {\n                    const sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0;\n                    const ex = if ((t_flags[i] & 8) != 0) t_exit[i] / 100.0 * sd else t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or state_times[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((t_flags[i] & 2) != 0) { const __sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } states[li] = t_to[i]; state_times[li] = 0.0; mix_left[li] = __mf; mix_early[li] = if ((t_flags[i] & 32) != 0) 1 else 0; { const ev = tfire[i]; if (ev >= 0) for (listen) |L| { if (L.event == ev) vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        }\n        if (states[li] >= 0 and states[li] < anims.len) out_anims[li] = anims[@intCast(states[li])];\n    }\n    mask.* = 0;\n    li = 0;\n    while (li < out_anims.len) : (li += 1) {\n        if (out_anims[li] >= 0) mask.* |= @as(u64, 1) << @intCast(out_anims[li]);\n    }\n}\n") catch unreachable;
         }
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
         if (smIdx != null) {
@@ -2392,7 +2438,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             // owns an independent current state; AnyState transitions of the
             // layer are tried before the current state's own; exit-time gates
             // on EnableExitTime; one transition max per layer per advance.
-            scode.appendSlice(allocator, "    var li: usize = 0;\n    while (li < __sm_entry.len) : (li += 1) {\n        const li64 = @as(i64, @intCast(li));\n        if (s.sm_state[li] < 0 and __sm_entry[li] >= 0) s.sm_state[li] = __sm_entry[li];\n        if (s.sm_state[li] < 0) continue;\n        s.sm_state_time[li] += dt * 30.0;\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < __sm_t_from.len) : (i += 1) {\n                if (__sm_t_layer[i] != li64) continue;\n                const isAny = __sm_t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and __sm_t_from[i] != s.sm_state[li]) continue;\n                if (__sm_t_to[i] == s.sm_state[li]) continue;\n                const ii = __sm_t_input[i];\n                const condOk = __vmcOk(s.sm_vm[0..], __sm_vmc[0..], @as(i64, @intCast(i))) and (if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0);\n                var exitOk = true;\n                if ((__sm_t_flags[i] & 4) != 0) {\n                    const sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0;\n                    const ex = if ((__sm_t_flags[i] & 8) != 0) __sm_t_exit[i] / 100.0 * sd else __sm_t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or s.sm_state_time[li] >= ex;\n                }\n                if (condOk and exitOk) { s.sm_state[li] = __sm_t_to[i]; s.sm_state_time[li] = 0.0; { const ev = __sm_t_fire[i]; if (ev >= 0) for (__sm_listen) |L| { if (L.event == ev and L.vi >= 0) s.sm_vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_anims.len) s.sm_anim[li] = __sm_anims[@intCast(s.sm_state[li])];\n    }\n    s.sm_anim_mask = 0;\n    li = 0;\n    while (li < s.sm_anim.len) : (li += 1) {\n        if (s.sm_anim[li] >= 0) s.sm_anim_mask |= @as(u64, 1) << @intCast(s.sm_anim[li]);\n    }\n") catch unreachable;
+            scode.appendSlice(allocator, "    var li: usize = 0;\n    while (li < __sm_entry.len) : (li += 1) {\n        const li64 = @as(i64, @intCast(li));\n        if (s.sm_state[li] < 0 and __sm_entry[li] >= 0) s.sm_state[li] = __sm_entry[li];\n        if (s.sm_state[li] < 0) continue;\n        s.sm_state_time[li] += dt * 30.0;\n        var canChange = true;\n        if (s.sm_mix[li] > 0.0) {\n            s.sm_mix[li] -= dt * 30.0;\n            if (s.sm_mix[li] < 0.0) s.sm_mix[li] = 0.0;\n            canChange = s.sm_mix[li] <= 0.0 or s.sm_mix_early[li] != 0;\n        }\n        if (canChange) {\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < __sm_t_from.len) : (i += 1) {\n                if (__sm_t_layer[i] != li64) continue;\n                const isAny = __sm_t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and __sm_t_from[i] != s.sm_state[li]) continue;\n                if (__sm_t_to[i] == s.sm_state[li]) continue;\n                const ii = __sm_t_input[i];\n                const condOk = __vmcOk(s.sm_vm[0..], __sm_vmc[0..], @as(i64, @intCast(i))) and (if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0);\n                var exitOk = true;\n                if ((__sm_t_flags[i] & 4) != 0) {\n                    const sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0;\n                    const ex = if ((__sm_t_flags[i] & 8) != 0) __sm_t_exit[i] / 100.0 * sd else __sm_t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or s.sm_state_time[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = __sm_t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((__sm_t_flags[i] & 2) != 0) { const __sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } s.sm_state[li] = __sm_t_to[i]; s.sm_state_time[li] = 0.0; s.sm_mix[li] = __mf; s.sm_mix_early[li] = if ((__sm_t_flags[i] & 32) != 0) 1 else 0; { const ev = __sm_t_fire[i]; if (ev >= 0) for (__sm_listen) |L| { if (L.event == ev and L.vi >= 0) s.sm_vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        }\n        if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_anims.len) s.sm_anim[li] = __sm_anims[@intCast(s.sm_state[li])];\n    }\n    s.sm_anim_mask = 0;\n    li = 0;\n    while (li < s.sm_anim.len) : (li += 1) {\n        if (s.sm_anim[li] >= 0) s.sm_anim_mask |= @as(u64, 1) << @intCast(s.sm_anim[li]);\n    }\n") catch unreachable;
             // Triggers are one-shot: fire.<name> latches the field true, the
             // transition eval above consumes it this advance, then reset so
             // it cannot fire again until re-fired (Rive semantics).
@@ -2408,7 +2454,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             const anf = std.fmt.allocPrint(allocator, "sm_anim_{d}", .{k}) catch unreachable;
             const tmf = std.fmt.allocPrint(allocator, "sm_state_time_{d}", .{k}) catch unreachable;
             const msf = std.fmt.allocPrint(allocator, "sm_anim_mask_{d}", .{k}) catch unreachable;
-            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __tickSmChild(s, dt, {s}_entry[0..], {s}_anims[0..], {s}_t_layer[0..], {s}_t_from[0..], {s}_t_to[0..], {s}_t_input[0..], {s}_t_op[0..], {s}_t_flags[0..], {s}_t_exit[0..], {s}_t_vmc[0..], {s}_vmc[0..], {s}_listen[0..], {s}_t_fire[0..], s.sm_vm[0..], {s}_state_dur[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], &s.{s}, {s}_input_get);\n", .{ pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, stf, anf, tmf, msf, pre }) catch unreachable) catch unreachable;
+            const mxf = std.fmt.allocPrint(allocator, "sm_mix_{d}", .{k}) catch unreachable;
+            const mxef = std.fmt.allocPrint(allocator, "sm_mix_early_{d}", .{k}) catch unreachable;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __tickSmChild(s, dt, {s}_entry[0..], {s}_anims[0..], {s}_t_layer[0..], {s}_t_from[0..], {s}_t_to[0..], {s}_t_input[0..], {s}_t_op[0..], {s}_t_flags[0..], {s}_t_exit[0..], {s}_t_dur[0..], {s}_t_vmc[0..], {s}_vmc[0..], {s}_listen[0..], {s}_t_fire[0..], s.sm_vm[0..], {s}_state_dur[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], &s.{s}, {s}_input_get);\n", .{ pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, stf, anf, tmf, mxf, mxef, msf, pre }) catch unreachable) catch unreachable;
             for (cs.inputs) |inp| {
                 if (inp.kind != 2) continue;
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
@@ -2670,9 +2718,42 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     for (draws.items) |dc| {
         if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
     }
+    var curClip: ?[4]f32 = null;
     for (orderedDraws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
+        // Component-list viewport clip: DrawCmds tagged with a canvas-space
+        // clip AABB (clv's clipped viewport) bracket contiguous runs in
+        // clip.push/pop. orderedDraws splits bg/content, so a list emits two
+        // scopes on the same rect — both mask identically.
+        if (!clipEq(dc.clip, curClip)) {
+            if (curClip != null) {
+                const vpopArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+                vpopArgs[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "clip.pop", vpopArgs)) catch unreachable;
+            }
+            curClip = dc.clip;
+            if (dc.clip) |cc| {
+                const vx0 = cc[0];
+                const vy0 = cc[1];
+                const vx1 = cc[0] + cc[2];
+                const vy1 = cc[1] + cc[3];
+                var vcode = std.ArrayList(u8).empty;
+                vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{ 0.0, 1.0, 1.0, 1.0, 5.0 }};\n", .{clipCount}) catch unreachable) catch unreachable;
+                vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_pts = [_]f64{{ {s}, {s}, {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ clipCount, ff(allocator, vx0), ff(allocator, vy0), ff(allocator, vx1), ff(allocator, vy0), ff(allocator, vx1), ff(allocator, vy1), ff(allocator, vx0), ff(allocator, vy1) }) catch unreachable) catch unreachable;
+                const vItem = allocator.create(ast.Item) catch unreachable;
+                vItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = vcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, vItem.*) catch unreachable;
+                const vvref = std.fmt.allocPrint(allocator, "&__clip_{d}_verbs", .{clipCount}) catch unreachable;
+                const vpref = std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{clipCount}) catch unreachable;
+                clipCount += 1;
+                const vclipArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
+                vclipArgs[0] = mkArg.f(allocator, "f", frame);
+                vclipArgs[1] = mkArg.f(allocator, "verbs", vvref);
+                vclipArgs[2] = mkArg.f(allocator, "pts", vpref);
+                invs.append(allocator, mkInv.f(allocator, home, "clip.push", vclipArgs)) catch unreachable;
+            }
+        }
 
         // Component-list item artboard background: filled rect of the
         // artboard bounds in the row's world transform.
@@ -3446,6 +3527,11 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             args[0] = mkArg.f(allocator, "f", frame);
             invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
         }
+    }
+    if (curClip != null) {
+        const vEndArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+        vEndArgs[0] = mkArg.f(allocator, "f", frame);
+        invs.append(allocator, mkInv.f(allocator, home, "clip.pop", vEndArgs)) catch unreachable;
     }
 
     // ---- ancestor-chain transform fns --------------------------------------

@@ -1594,8 +1594,9 @@ pub const SmGraph = struct {
     t_to: []i64, // transition target slot
     t_input: []i64, // condition input index (-1 = unconditional)
     t_op: []u8, // condition op (0 = equal/true, 1 = notEqual/false)
-    t_flags: []u8, // StateTransition.flags (bit2 EnableExitTime, bit3 ExitTimeIsPercentage)
+    t_flags: []u8, // StateTransition.flags (bit1 DurationIsPercentage, bit2 EnableExitTime, bit5 EnableEarlyExit)
     t_exit: []f64, // StateTransition.exitTime (prop 160; % of anim dur or ms)
+    t_dur: []f64, // StateTransition.duration/mixTime (prop 158; ms or % of anim dur)
     // Per-transition ViewModel-condition verdict (482 clusters): 1 = the
     // condition evaluates true against the file's static VM defaults, 0 =
     // false OR unevaluable (fail-closed — an unevaluated condition must
@@ -1767,6 +1768,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var t_op = std.ArrayList(u8).empty;
     var t_flags = std.ArrayList(u8).empty;
     var t_exit = std.ArrayList(f64).empty;
+    var t_dur = std.ArrayList(f64).empty;
     var state_layer = std.ArrayList(i64).empty;
     var t_layer = std.ArrayList(i64).empty;
     var entry_layers = std.ArrayList(i64).empty;
@@ -1884,6 +1886,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_op.append(allocator, 0) catch {};
                 t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
                 t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
+                t_dur.append(allocator, @floatFromInt(propUK(o.props, 158, 0))) catch {};
                 t_vmc.append(allocator, -1) catch {};
                 t_fire.append(allocator, -1) catch {};
             },
@@ -2047,6 +2050,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_op = t_op.toOwnedSlice(allocator) catch return null,
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
+        .t_dur = t_dur.toOwnedSlice(allocator) catch return null,
         .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
         .t_fire = t_fire.toOwnedSlice(allocator) catch return null,
         .listeners = listeners.toOwnedSlice(allocator) catch return null,
