@@ -883,6 +883,10 @@ fn bindGradient(enc: MTLId, gd: GradDraw) void {
     const A = std.heap.page_allocator;
     const nst = gd.stops.len / 5;
     const params = gradParams(gd, nst);
+    if (std.posix.getenv("SPIKE3_TRACE_GRAD") != null) {
+        const c = currentCtm();
+        std.debug.print("grad kind={d} ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) rot={d:.2} g=({d:.2},{d:.2})-({d:.2},{d:.2}) inv=({d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3})\n", .{ gd.kind, c[4], c[5], c[0], c[3], gd.rot, gd.sx, gd.sy, gd.ex, gd.ey, params[0], params[1], params[2], params[3], params[4], params[5] });
+    }
     const stopsF = A.alloc(f32, nst * 5) catch @panic("spike3 metal: OOM grad stops");
     defer A.free(stopsF);
     for (0..nst) |i| {
@@ -1189,8 +1193,22 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
     flattenCurrentPath();
     path_painted = true;
     if (flat_pts.items.len < 6) return;
+    if (std.posix.getenv("SPIKE3_TRACE_MAT") != null) {
+        const c = currentCtm();
+        var x0: f64 = 1e9; var y0: f64 = 1e9; var x1: f64 = -1e9; var y1: f64 = -1e9;
+        var pi: usize = 0;
+        while (pi + 1 < flat_pts.items.len) : (pi += 2) {
+            const p0 = flat_pts.items[pi]; const p1 = flat_pts.items[pi + 1];
+            const sx = c[0] * p0 + c[2] * p1 + c[4];
+            const sy = c[1] * p0 + c[3] * p1 + c[5];
+            if (sx < x0) x0 = sx; if (sx > x1) x1 = sx;
+            if (sy < y0) y0 = sy; if (sy > y1) y1 = sy;
+        }
+        std.debug.print("drawSolid ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) col=({d:.2},{d:.2},{d:.2},{d:.2}) bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], r, g, b, a, x0, y0, x1, y1 });
+    }
     const tris = collectTris();
     defer std.heap.page_allocator.free(tris);
+    if (std.posix.getenv("SPIKE3_TRACE_MAT") != null) std.debug.print("  tris={d} pts={d}\n", .{ tris.len, flat_pts.items.len });
     if (tris.len == 0) return;
     ensureFrame();
     const nv = tris.len;
@@ -1214,6 +1232,19 @@ fn drawGradientPath(gd: GradDraw) void {
     flattenCurrentPath();
     path_painted = true;
     if (flat_pts.items.len < 6 or gd.stops.len < 5) return;
+    if (std.posix.getenv("SPIKE3_TRACE_MAT") != null) {
+        const c = currentCtm();
+        var x0: f64 = 1e9; var y0: f64 = 1e9; var x1: f64 = -1e9; var y1: f64 = -1e9;
+        var pi: usize = 0;
+        while (pi + 1 < flat_pts.items.len) : (pi += 2) {
+            const p0 = flat_pts.items[pi]; const p1 = flat_pts.items[pi + 1];
+            const sx = c[0] * p0 + c[2] * p1 + c[4];
+            const sy = c[1] * p0 + c[3] * p1 + c[5];
+            if (sx < x0) x0 = sx; if (sx > x1) x1 = sx;
+            if (sy < y0) y0 = sy; if (sy > y1) y1 = sy;
+        }
+        std.debug.print("drawGrad ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) op={d:.2} kind={d} bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], gd.opacity, gd.kind, x0, y0, x1, y1 });
+    }
     const tris = collectTris();
     defer std.heap.page_allocator.free(tris);
     if (tris.len == 0) return;
