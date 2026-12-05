@@ -142,7 +142,7 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(bool(spec.get('bind_vm')))}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -155,7 +155,7 @@ def build_ours(spec, tag):
         open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
         env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
-        if spec.get("bind_vm"):
+        if _lr(spec):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         os.unlink(kz)
@@ -163,7 +163,7 @@ def build_ours(spec, tag):
             return None, "build: " + (r.stderr or r.stdout)[-300:]
     bmp = f"{CACHE}/{tag}_ours.bmp"
     run_env = dict(os.environ, SPIKE3_OUT_BMP=bmp)
-    if spec.get("bind_vm"):
+    if _lr(spec):
         run_env["SPIKE3_LIST_ROWS"] = "1"
     r = run([exe], env=run_env, timeout=300)
     if r.returncode != 0 or not os.path.exists(bmp):
@@ -208,6 +208,12 @@ FRAMES_KZ = """// scoreboard frames gate — bench-frames driver, env-timed.
 MOTION_PAIRS = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)]
 
 
+def _lr(spec):
+    """LIST_ROWS gate: explicit manifest list_rows flag, or implied by bind_vm
+    (VM-bound fixtures need populated rows to test anything)."""
+    return bool(spec.get("list_rows") or spec.get("bind_vm"))
+
+
 COMPILE_TIMES = f"{CACHE}/compile_times.json"
 
 
@@ -226,7 +232,7 @@ def build_frames(spec, tag):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(bool(spec.get('bind_vm')))}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
@@ -252,7 +258,7 @@ def build_frames(spec, tag):
     env = dict(os.environ, SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
-    if spec.get("bind_vm"):
+    if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
     t0 = time.time()
     r = run([exe], env=env, timeout=300)
