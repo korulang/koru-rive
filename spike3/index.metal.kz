@@ -110,6 +110,9 @@ var mtl_ds_always: MTLId = null;
 var mtl_fnV: MTLId = null;
 var mtl_fnF: MTLId = null;
 var mtl_pipe_tex: MTLId = null;
+var mtl_pipe_blur: MTLId = null;
+var mtl_fnBlurV: MTLId = null;
+var mtl_fnBlurF: MTLId = null;
 var mtl_samp: MTLId = null;
 var mtl_ready = false;
 var cur_cb: MTLId = null;
@@ -120,8 +123,8 @@ var msaa_tex: MTLId = null;
 var stencil_tex: MTLId = null;
 var clip_msaa_tex: MTLId = null;
 var clip_full_tex: MTLId = null;
-var clip_stack: [8]MTLId = @splat(null);
-var clip_pool: [8]MTLId = @splat(null);
+var clip_stack: [16]MTLId = @splat(null);
+var clip_pool: [16]MTLId = @splat(null);
 var clip_depth: usize = 0;
 var clip_pool_n: usize = 0;
 
@@ -220,6 +223,48 @@ const MTL_SHADER_TEX =
     \\    float a = t.a * clipCoverage(clipTex, in.pos.xy);
     \\    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     \\    return float4(rgb, a);
+    \\}
+;
+
+// Feather-blur: separable gaussian over a clip-coverage texture. Coverage
+// lives in .a (same convention as clipCoverage). dir selects the axis;
+// parentTex (optional, clip_full_tex = no-op) is multiplied in on the LAST
+// pass so the feathered mask still respects the accumulated clip stack.
+const MTL_SHADER_BLUR =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct BVOut { float4 pos [[position]]; };
+    \\vertex BVOut mtlVertBlur(uint vid [[vertex_id]]) {
+    \\    BVOut o;
+    \\    float2 p = vid == 1 ? float2(3.0, -1.0) : (vid == 2 ? float2(-1.0, 3.0) : float2(-1.0, -1.0));
+    \\    o.pos = float4(p, 0.0, 1.0);
+    \\    return o;
+    \\}
+    \\struct BlurParams { float2 dir; float sigma; float radius; float applyParent; };
+    \\static inline float bCov(texture2d<float> t, float2 p) {
+    \\    int2 sz = int2(t.get_width(0), t.get_height(0));
+    \\    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    \\    return t.read(uint2(uv)).a;
+    \\}
+    \\fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float> parentTex [[texture(1)]], constant BlurParams* bp [[buffer(0)]]) {
+    \\    int2 sz = int2(src.get_width(0), src.get_height(0));
+    \\    float2 c = in.pos.xy;
+    \\    float sigma = max(bp->sigma, 0.35);
+    \\    int R = int(bp->radius + 0.5);
+    \\    float s2 = sigma * sigma;
+    \\    float acc = 0.0;
+    \\    float wsum = 0.0;
+    \\    for (int i = -R; i <= R; i++) {
+    \\        float2 o = bp->dir * float(i);
+    \\        float2 uv = clamp(c + o, float2(0.0), float2(float(sz.x) - 1.0, float(sz.y) - 1.0));
+    \\        int2 px = int2(uv);
+    \\        float w = exp(-0.5 * float(i * i) / s2);
+    \\        acc += src.read(uint2(px)).a * w;
+    \\        wsum += w;
+    \\    }
+    \\    float cov = wsum > 0.0 ? acc / wsum : 0.0;
+    \\    if (bp->applyParent > 0.5) cov *= bCov(parentTex, c);
+    \\    return float4(cov, cov, cov, cov);
     \\}
 ;
 
@@ -343,6 +388,26 @@ fn mtlEnsure() bool {
         mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), @as(u64, 2));
         mtl_samp = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd);
         if (mtl_samp == null) return false;
+    }
+    // Feather-blur pipeline: fullscreen-triangle vertex (vertex_id generated,
+    // no vertex descriptor), 1D gaussian fragment over a coverage texture.
+    {
+        const lib3 = mtlSend3(MTLId, MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newLibraryWithSource:options:error:"), cfStr(MTL_SHADER_BLUR), null, &err);
+        if (lib3 == null) return false;
+        mtl_fnBlurV = mtlSend1(MTLId, MTLId, lib3, mtlSel("newFunctionWithName:"), cfStr("mtlVertBlur"));
+        mtl_fnBlurF = mtlSend1(MTLId, MTLId, lib3, mtlSel("newFunctionWithName:"), cfStr("mtlBlurFrag"));
+        if (mtl_fnBlurV == null or mtl_fnBlurF == null) return false;
+        const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+        mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnBlurV);
+        mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), mtl_fnBlurF);
+        const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
+        const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+        mtlSend1(void, u64, att0, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
+        mtlSend1(void, bool, att0, mtlSel("setBlendingEnabled:"), false);
+        mtlSend1(void, u64, att0, mtlSel("setWriteMask:"), @as(u64, 0xf));
+        var berr: MTLId = null;
+        mtl_pipe_blur = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &berr);
+        if (mtl_pipe_blur == null) return false;
     }
     mtl_ready = true;
     return true;
@@ -917,10 +982,11 @@ fn clipNewMask() MTLId {
     return mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
 }
 
-fn clipPush(verbs: []f64, pts: []f64) void {
-    if (clip_depth >= clip_stack.len) return;
+// Rasterize a path (verbs/pts) into a clip-coverage texture = parentTex ∩ shape.
+// Shared by clip.push (parent = accumulated clip) and feather.push (parent =
+// clip_full_tex for a pure silhouette that is then blurred).
+fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     ensureFrame();
-    const parent = clipBound();
     resetPath();
     var pi: usize = 0;
     for (verbs) |vf| {
@@ -954,14 +1020,14 @@ fn clipPush(verbs: []f64, pts: []f64) void {
     const vbuf = fillVerts(tris, 1, 1, 1, 1);
     defer std.heap.page_allocator.free(vbuf);
     const ctex = clipNewMask();
-    if (ctex == null) return;
+    if (ctex == null) return null;
     const rpd = renderPass(clip_msaa_tex, ctex, 2);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
-    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parent, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 0));
     if (nv > 0) {
         mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_nocolor);
         mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_write);
@@ -975,6 +1041,13 @@ fn clipPush(verbs: []f64, pts: []f64) void {
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     submit(cb);
+    return ctex;
+}
+
+fn clipPush(verbs: []f64, pts: []f64) void {
+    if (clip_depth >= clip_stack.len) return;
+    const ctex = rasterizeMask(verbs, pts, clipBound());
+    if (ctex == null) return;
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
 }
@@ -987,6 +1060,75 @@ fn clipPop() void {
         clip_pool[clip_pool_n] = clip_stack[clip_depth];
         clip_pool_n += 1;
     }
+}
+
+// ---- feather-blur -------------------------------------------------------
+// Simple texture->texture pass descriptor (no MSAA resolve, no stencil).
+fn blurPass(dst: MTLId) MTLId {
+    const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+    const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+    const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+    mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), dst);
+    mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+    mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), @as(u64, 2));
+    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 1));
+    return rpd;
+}
+
+// One separable blur pass: src -> dst along (dx,dy). When applyParent != 0 the
+// fragment also multiplies by parentTex coverage (used on the final pass so the
+// feathered mask still respects the accumulated clip).
+fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32, applyParent: f32, parentTex: MTLId) void {
+    ensureFrame();
+    endCurEnc();
+    const rpd = blurPass(dst);
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_blur);
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), src, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 1));
+    const params = [_]f32{ dx, dy, sigma, radius, applyParent, 0 };
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&params), @sizeOf(@TypeOf(params)), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    submit(cb);
+}
+
+// Horizontal then vertical gaussian over a coverage texture; the vertical pass
+// folds in the parent clip so the result is blur(path) ∩ clipBound().
+fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId) MTLId {
+    const tmp = clipNewMask();
+    const dst = clipNewMask();
+    if (tmp == null or dst == null) return src;
+    blurOnePass(src, tmp, 1, 0, sigma, radius, 0, clip_full_tex);
+    blurOnePass(tmp, dst, 0, 1, sigma, radius, 1, parentTex);
+    if (clip_pool_n < clip_pool.len) {
+        clip_pool[clip_pool_n] = tmp;
+        clip_pool_n += 1;
+    }
+    return dst;
+}
+
+// feather.push: rasterize the feather path to a pure silhouette, gaussian-blur
+// it, intersect with the current clip, and push the result as the active mask.
+// Subsequent draw.* verbs then render the paint through the soft edge.
+fn featherPush(verbs: []f64, pts: []f64, strength: f32) void {
+    if (clip_depth >= clip_stack.len) return;
+    const parent = clipBound();
+    const src = rasterizeMask(verbs, pts, clip_full_tex);
+    if (src == null) return;
+    const sigma = strength;
+    const radius = @min(@as(f32, 24), @max(@as(f32, 1), sigma * 2.5));
+    const blurred = if (std.posix.getenv("SPIKE3_NO_BLUR") != null) src else blurTexture(src, sigma, radius, parent);
+    if (blurred != src and clip_pool_n < clip_pool.len) {
+        clip_pool[clip_pool_n] = src;
+        clip_pool_n += 1;
+    }
+    clip_stack[clip_depth] = blurred;
+    clip_depth += 1;
 }
 
 fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
@@ -1415,6 +1557,26 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 15 }) catch {};
+        return;
+    }
+    clipPop();
+}
+
+~pub tor feather.push { f: i64, verbs: []f64, pts: []f64, strength: f64 }
+~proc feather.push|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 16, .a = @floatFromInt(verbs.len), .b = strength }) catch {};
+        return;
+    }
+    featherPush(verbs, pts, @floatCast(strength));
+}
+
+~pub tor feather.pop { f: i64 }
+~proc feather.pop|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 17 }) catch {};
         return;
     }
     clipPop();

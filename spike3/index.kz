@@ -480,7 +480,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
     }
 }
 const BgRect = struct { w: f32, h: f32, color: u32 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -2909,8 +2909,30 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
-    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null);
+    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
     std.debug.print("spike3 load-scene: draws collected={d} (bindable-slot fix)\n", .{draws.items.len});
+    var dmatSpecs = std.ArrayList(DmatSpec).empty;
+    var nmatIdxs = std.ArrayList(usize).empty;
+    var vpathSpecs = std.ArrayList(VpathSpec).empty;
+    defer vpathSpecs.deinit(allocator);
+    // Paints carrying a TrimPath(47) ancestor re-emit a SUBSET of the path
+    // pts — animated-pt ranges index the full array, so vertex-animated
+    // contours on trimmed shapes stay static in v1.
+    var trimmedPaints = std.AutoHashMap(usize, void).init(allocator);
+    defer trimmedPaints.deinit();
+    for (dec.objects) |*to| {
+        if (to.type_key != 47) continue;
+        var tpar = to.parent_obj;
+        var tdep: usize = 0;
+        while (tpar >= 0 and tdep < 32) : (tdep += 1) {
+            const tpo = &dec.objects[@intCast(tpar)];
+            if (tpo.type_key == 20 or tpo.type_key == 24) {
+                trimmedPaints.put(@intCast(tpar), {}) catch {};
+                break;
+            }
+            tpar = tpo.parent_obj;
+        }
+    }
     // __mm6: runtime 2D-affine multiply for ancestor-chain transform
     // composition (spec §11). Emitted under SPIKE3_MESH; dead fn when no
     // ancestor animates.
@@ -2919,6 +2941,19 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         const mmItem = allocator.create(ast.Item) catch unreachable;
         mmItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = mmCode, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, mmItem.*) catch unreachable;
+    }
+    // Paint order: a component/item background must sit UNDER its own
+    // content. collectArtboard walks objects in reverse index order, so an
+    // LC's bg DrawCmd lands after its descendants' draws and covers them —
+    // clfp_item's green card hid the Text glyphs (solid card, 0 text px).
+    // Reorder so every bg rect emits first, parents before nested children
+    // (walk draws.items backwards — it is built child-first), then content.
+    var orderedDraws = std.ArrayList(DrawCmd).empty;
+    defer orderedDraws.deinit(allocator);
+    var obi = draws.items.len;
+    while (obi > 0) {
+        obi -= 1;
+        if (draws.items[obi].bg != null) orderedDraws.append(allocator, draws.items[obi]) catch unreachable;
     }
     for (draws.items) |dc| {
         if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
@@ -3109,7 +3144,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 mverbs.append(allocator, 1) catch unreachable;
                 mpts.append(allocator, mvs.items[ic]) catch unreachable;
                 mverbs.append(allocator, 5) catch unreachable;
-                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items);
+                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items, &.{}, "", null);
             }
             if (cmvs.items.len >= 3) {
                 mverbs.clearRetainingCapacity();
@@ -3119,7 +3154,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                     mpts.append(allocator, p) catch unreachable;
                 }
                 mverbs.append(allocator, 5) catch unreachable;
-                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items);
+                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items, &.{}, "", null);
             }
             {
                 const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
@@ -3387,23 +3422,75 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
-            const sComp: ?[]const u8 = if (std.posix.getenv("SPIKE3_MESH") != null) ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg) else null;
-            const kx = kfExpr(&trackEvals, allocator, i, 13, clock, smAnimArg);
-            const ky = kfExpr(&trackEvals, allocator, i, 14, clock, smAnimArg);
-            const kr = kfExpr(&trackEvals, allocator, i, 15, clock, smAnimArg);
-            const ksx = kfExpr(&trackEvals, allocator, i, 16, clock, smAnimArg);
-            const ksy = kfExpr(&trackEvals, allocator, i, 17, clock, smAnimArg);
+            const dAnim = dc.anim orelse smAnimArg;
+            var spineAnim = false;
+            for (dc.spine) |se| {
+                if (se.chainAnim) { spineAnim = true; break; }
+            }
+            if (chainXformAnim(&trackEvals, &dec, i) or spineAnim) {
+                // Ancestor-chain keyframes (within artboard OR across type-92
+                // spine): emit __dmat_<id>(clock, anim0..animK) composing
+                // self+ancestors+instance spine at runtime (generated post-loop).
+                const did = dmatSpecs.items.len;
+                dmatSpecs.append(allocator, .{ .id = did, .idx = i, .base = dc.base, .anim = dAnim, .spine = dc.spine }) catch unreachable;
+                var cn = i;
+                var cdepth: usize = 0;
+                while (cdepth < 33) : (cdepth += 1) {
+                    if (nodeXformAnim(&trackEvals, cn)) {
+                        var seen = false;
+                        for (nmatIdxs.items) |x| {
+                            if (x == cn) { seen = true; break; }
+                        }
+                        if (!seen) nmatIdxs.append(allocator, cn) catch unreachable;
+                    }
+                    const po = dec.objects[cn].parent_obj;
+                    if (po < 0) break;
+                    const poo = &dec.objects[@intCast(po)];
+                    if (poo.type_key == 1) break;
+                    cn = @intCast(po);
+                }
+                for (dc.spine) |se| {
+                    var sn = se.instIdx;
+                    var sdepth: usize = 0;
+                    while (sdepth < 33) : (sdepth += 1) {
+                        if (nodeXformAnim(&trackEvals, sn)) {
+                            var seen = false;
+                            for (nmatIdxs.items) |x| {
+                                if (x == sn) { seen = true; break; }
+                            }
+                            if (!seen) nmatIdxs.append(allocator, sn) catch unreachable;
+                        }
+                        const spo = dec.objects[sn].parent_obj;
+                        if (spo < 0) break;
+                        if (dec.objects[@intCast(spo)].type_key == 1) break;
+                        sn = @intCast(spo);
+                    }
+                }
+                // Call prefix: __dmat_<id>(clock, anim0=dAnim, then spine
+                // entries innermost→outermost — spine is stored outermost first).
+                var callPre = std.ArrayList(u8).empty;
+                callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, "__dmat_{d}({s}, {s}", .{ did, clock, dAnim orelse "0" }) catch unreachable) catch unreachable;
+                var sj = dc.spine.len;
+                while (sj > 0) {
+                    sj -= 1;
+                    callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, ", {s}", .{dc.spine[sj].anim orelse "0"}) catch unreachable) catch unreachable;
+                }
+                callPre.appendSlice(allocator, ")") catch unreachable;
+                const argNames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                for (argNames, 0..) |an, j| {
+                    const expr = std.fmt.allocPrint(allocator, "{s}[{d}]", .{ callPre.items, j }) catch unreachable;
+                    args[1 + j] = mkArg.f(allocator, an, expr);
+                    bindVals.put(expr, ff(allocator, dc.wm[j])) catch {};
+                }
+            } else {
+            const kx = kfExpr(&trackEvals, allocator, i, 13, "s", dAnim);
+            const ky = kfExpr(&trackEvals, allocator, i, 14, "s", dAnim);
+            const kr = kfExpr(&trackEvals, allocator, i, 15, "s", dAnim);
+            const ksx = kfExpr(&trackEvals, allocator, i, 16, "s", dAnim);
+            const ksy = kfExpr(&trackEvals, allocator, i, 17, "s", dAnim);
             const linKeys = kr != null or ksx != null or ksy != null;
             const locInv = if (linKeys) matInverse(localMat(o)) else null;
-            if (sComp) |comp| {
-                // Ancestor-chain animation (spec §11): composed runtime
-                // world matrix via __mm6 — replaces the static-wm paths.
-                const snames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
-                var sk: usize = 0;
-                while (sk < 6) : (sk += 1) {
-                    args[sk + 1] = mkArg.f(allocator, snames[sk], std.fmt.allocPrint(allocator, "({s})[{d}]", .{ comp, sk }) catch unreachable);
-                }
-            } else if (linKeys and locInv != null) {
+            if (linKeys and locInv != null) {
                 // rotation/scale keyframes: push = pre x localRuntime, where
                 // pre = wm x localStatic^-1 bakes base+ancestors and
                 // localRuntime rebuilds [c*sx, s*sx, -s*sy, c*sy, x, y] with
@@ -3496,7 +3583,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             // feathered inner path, restore (feather.cpp:85,
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
             // no emit-structure change.
-            const feather = featherOf(&dec, paintIdx);
+            const feather = if (std.posix.getenv("SPIKE3_FEATHER") != null) featherOf(&dec, paintIdx) else null;
             const feathered = feather != null and feather.?.inner and verbs.items.len > 0;
             if (feathered) {
                 const f = feather.?;
@@ -3534,7 +3621,70 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 var iP = std.ArrayList(V2).empty;
                 defer iP.deinit(allocator);
                 buildFeatherInnerPath(verbs.items, pts.items, f.strength, f.offX, f.offY, f.space_world, wm, allocator, &iV, &iP);
+                // feather.push: inner path in world space -> blurred coverage
+                // mask pushed on the clip stack (clip.push(shape) already holds
+                // the hard outer edge, so blur(innerPath)∩shape feathers inward).
+                var fP2 = std.ArrayList(V2).empty;
+                defer fP2.deinit(allocator);
+                fP2.appendSlice(allocator, iP.items) catch unreachable;
+                xformPts(&fP2, wm);
+                var fcode2 = std.ArrayList(u8).empty;
+                fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (iV.items) |v| fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+                fcode2.appendSlice(allocator, " };\n") catch unreachable;
+                fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (fP2.items) |pt| fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+                fcode2.appendSlice(allocator, " };\n") catch unreachable;
+                const fItem2 = allocator.create(ast.Item) catch unreachable;
+                fItem2.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode2.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, fItem2.*) catch unreachable;
+                const fvref2 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{clipCount}) catch unreachable;
+                const fpref2 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{clipCount}) catch unreachable;
+                clipCount += 1;
+                {
+                    const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
+                    fargs[0] = mkArg.f(allocator, "f", frame);
+                    fargs[1] = mkArg.f(allocator, "verbs", fvref2);
+                    fargs[2] = mkArg.f(allocator, "pts", fpref2);
+                    fargs[3] = mkArg.f(allocator, "strength", ff(allocator, f.strength));
+                    invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
+                }
                 emitPath.f(&invs, home, frame, allocator, iV.items, iP.items, &.{}, "", null);
+            }
+
+            // Outer Feather(533): blur the shape's own coverage outward (halo).
+            // feather.push rasterizes+blurs the shape path and pushes it as the
+            // clip mask; rasterizeMask clears the draw path, so re-emit the
+            // shape path before the fill draws it through the soft mask.
+            const outerFeathered = feather != null and !feather.?.inner and verbs.items.len > 0;
+            if (outerFeathered) {
+                const f = feather.?;
+                var oP = std.ArrayList(V2).empty;
+                defer oP.deinit(allocator);
+                oP.appendSlice(allocator, pts.items) catch unreachable;
+                xformPts(&oP, wm);
+                var fcode3 = std.ArrayList(u8).empty;
+                fcode3.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (verbs.items) |v| fcode3.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+                fcode3.appendSlice(allocator, " };\n") catch unreachable;
+                fcode3.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+                for (oP.items) |pt| fcode3.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+                fcode3.appendSlice(allocator, " };\n") catch unreachable;
+                const fItem3 = allocator.create(ast.Item) catch unreachable;
+                fItem3.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode3.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, fItem3.*) catch unreachable;
+                const fvref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{clipCount}) catch unreachable;
+                const fpref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{clipCount}) catch unreachable;
+                clipCount += 1;
+                {
+                    const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
+                    fargs[0] = mkArg.f(allocator, "f", frame);
+                    fargs[1] = mkArg.f(allocator, "verbs", fvref3);
+                    fargs[2] = mkArg.f(allocator, "pts", fpref3);
+                    fargs[3] = mkArg.f(allocator, "strength", ff(allocator, f.strength));
+                    invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
+                }
+                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
 
             if (gradientOf(&dec, paintIdx)) |gi| {
@@ -3751,14 +3901,26 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             }
 
             if (feathered) {
-                // clip.pop, then re-emit the shape path so later paints of the
-                // same shape draw it (not the inner path).
+                // feather.pop (blurred inner-path mask), clip.pop (shape clip),
+                // then re-emit the shape path so later paints of the same shape
+                // draw it (not the inner path).
+                {
+                    const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    invs.append(allocator, mkInv.f(allocator, home, "feather.pop", args)) catch unreachable;
+                }
                 {
                     const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+            }
+            if (outerFeathered) {
+                // feather.pop restores the clip mask pushed before the fill.
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "feather.pop", args)) catch unreachable;
             }
         }
         // emit transform.pop
