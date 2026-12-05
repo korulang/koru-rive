@@ -633,9 +633,11 @@ def main():
             for row in rows:
                 if row["gate"] in by_gate:
                     by_gate[row["gate"]].update(row)
+                else:
+                    sb["gates"].append(row)
             sb["git_rev"] = rev
             sb["koruc_sha"] = koruc_sha
-            sb["gates"] = [by_gate[g["gate"]] for g in sb["gates"]]
+            sb["gates"] = [by_gate.get(g["gate"], g) for g in sb["gates"]]
             sb["summary"] = summarize(sb["gates"])
             json.dump(sb, open(sb_path, "w"), indent=1)
             print(f"updated {sb_path} row(s): {[r['gate'] for r in rows]}")
