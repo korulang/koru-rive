@@ -2625,12 +2625,20 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const shift: u5 = switch (ch) { 0 => 16, 1 => 8, 2 => 0, else => 24 };
                 break :blk ff(allocator, @as(f64, @floatFromInt((col >> shift) & 0xFF)) / 255.0);
             }
+            // Bind = the object's static prop whenever it carries one — not
+            // frame-0. evalKf(tr,0) diverges from bind whenever the track's
+            // first key sits off the static value (the :2611 rule applies to
+            // ALL prop keys, not just transform/opacity). Fall back to frame-0
+            // only for keys the object does not statically carry.
             const dflt: f32 = switch (tr.prop_key) {
                 13, 14, 15 => 0.0,
                 16, 17, 18, 46 => 1.0,
-                else => break :blk ff(allocator, core.evalKf(tr, 0.0)),
+                else => 0.0,
             };
-            break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
+            if (propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
+                break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
+            }
+            break :blk ff(allocator, core.evalKf(tr, 0.0));
         };
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
         // P1: bake the per-state time expr for this track's owning SM layer.
