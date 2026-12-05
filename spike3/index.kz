@@ -280,7 +280,14 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
             const cp: u16 = 0x8000 | (@as(u16, @intCast(ch)) << 8) | cb;
             const keys = alloc.alloc(core.KfKey, ks.len) catch continue;
             for (ks, 0..) |k, ki| {
-                const shift: u6 = @intCast(16 + ch * 8);
+                // 0xAARRGGBB channel extraction must match the static decode
+                // (r=>>16, g=>>8, b=>>0, a=>>24); ch order is R,G,B,A.
+                const shift: u6 = switch (ch) {
+                    0 => 16,
+                    1 => 8,
+                    2 => 0,
+                    else => 24,
+                };
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
@@ -695,6 +702,448 @@ fn itemArtboardForVm(dec: *const core.Decoded, vmId: i64) ?usize {
     }
     return null;
 }
+
+// ---- data-bound property resolution (port of rive/index.kz boundStaticProp/
+// boundColorProp + instance scoping). core.Decoded shares the RivObj/Prop
+// model, so these adapt mechanically: r.objects -> dec.objects. Instance
+// scope is passed explicitly (the mount-resolved VMI object index) rather
+// than the oracle's traversal globals.
+
+fn isVmInstanceValueType(key: u64) bool {
+    return switch (key) {
+        426, 428, 432, 433, 441, 442, 444, 449, 501, 565, 566, 586, 587, 427, 599 => true,
+        else => false,
+    };
+}
+
+fn propColorSpike(props: []const core.Prop, key: u16) u32 {
+    if (propByKey(props, key)) |v| return switch (v) { .color => |c| c, else => 0 };
+    return 0;
+}
+
+// nth type-437 ViewModelInstance with viewModelId(566)==vmId (stream order).
+fn findVmInstanceSpike(dec: *const core.Decoded, vmId: i64, ord: i64) ?usize {
+    var seen: i64 = 0;
+    for (dec.objects, 0..) |cand, ci| {
+        if (cand.type_key == 437 and @as(i64, @intCast(propU(cand.props, 566, ~@as(u64, 0)))) == vmId) {
+            if (seen == ord) return ci;
+            seen += 1;
+        }
+    }
+    return null;
+}
+
+// Ordinal of instance `ii` among same-viewModelId type-437 instances.
+fn vmInstanceOrdinalSpike(dec: *const core.Decoded, ii: usize) i64 {
+    const ivm = propU(dec.objects[ii].props, 566, ~@as(u64, 0));
+    var seen: i64 = 0;
+    for (dec.objects, 0..) |cand, ci| {
+        if (ci > ii) break;
+        if (cand.type_key != 437) continue;
+        if (propU(cand.props, 566, ~@as(u64, 0)) != ivm) continue;
+        if (ci == ii) return seen;
+        seen += 1;
+    }
+    return -1;
+}
+
+// nth type-435 ViewModel in stream order (vmId == ordinal).
+fn vmObjectAtSpike(dec: *const core.Decoded, vmId: i64) ?usize {
+    var ord: i64 = 0;
+    for (dec.objects, 0..) |o, i| {
+        if (o.type_key != 435) continue;
+        if (ord == vmId) return i;
+        ord += 1;
+    }
+    return null;
+}
+
+fn isVmPropertyType(t: u64) bool {
+    return t == 430 or t == 431 or t == 434 or t == 436 or t == 439 or t == 440 or
+        t == 443 or t == 448 or t == 502 or t == 509 or t == 511 or t == 563 or
+        t == 564 or t == 584 or t == 585 or t == 598 or t == 1034 or t == 1043;
+}
+
+// nth ViewModelProperty* object belonging to the ViewModel at vmObjIdx.
+fn vmPropertyAtSpike(dec: *const core.Decoded, vmObjIdx: usize, pid: i64) ?usize {
+    var ord: i64 = 0;
+    var inVm = false;
+    for (dec.objects, 0..) |o, i| {
+        if (o.type_key == 435) {
+            if (i == vmObjIdx) { inVm = true; continue; }
+            if (inVm) break;
+        }
+        if (!inVm or !isVmPropertyType(o.type_key)) continue;
+        if (ord == pid) return i;
+        ord += 1;
+    }
+    return null;
+}
+
+// Walk dataBindPathIds[1..] from instance `cur`: each id selects cur's own
+// 444 ViewModelInstanceViewModel value (prop554=propertyId, prop577=ordinal
+// into the referenced vmId's instance list).
+fn vmInstancePathWalkSpike(dec: *const core.Decoded, start: usize, pids: []const u64) ?usize {
+    var cur = start;
+    for (pids) |pid| {
+        var nextOrd: i64 = -1;
+        var j = cur + 1;
+        while (j < dec.objects.len) : (j += 1) {
+            const vo = &dec.objects[j];
+            if (!isVmInstanceValueType(vo.type_key)) break;
+            if (vo.type_key == 444 and @as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) == @as(i64, @intCast(pid))) {
+                nextOrd = @as(i64, @intCast(propU(vo.props, 577, ~@as(u64, 0))));
+                break;
+            }
+        }
+        if (nextOrd < 0) return null;
+        const cvm = @as(i64, @intCast(propU(dec.objects[cur].props, 566, ~@as(u64, 0))));
+        if (cvm < 0) return null;
+        const vmObj = vmObjectAtSpike(dec, cvm) orelse return null;
+        const po = vmPropertyAtSpike(dec, vmObj, @intCast(pid)) orelse return null;
+        const nextVm = @as(i64, @intCast(propU(dec.objects[po].props, 565, ~@as(u64, 0))));
+        if (nextVm < 0) return null;
+        cur = findVmInstanceSpike(dec, nextVm, nextOrd) orelse return null;
+    }
+    return cur;
+}
+
+// NestedArtboard(92)/mount(451/452).dataBindPathIds(582) -> resolved VMI.
+// hostAb must carry viewModelId(583). car_widgets mounts carry
+// [1,0]/[1,2]/[1,1] -> Main_DB -> G_Meter/TIRE PSI/COMPASS.
+fn mountVmInstanceSpike(dec: *const core.Decoded, mountIdx: usize, hostAbIdx: usize) ?usize {
+    const mo = &dec.objects[mountIdx];
+    const pb = propByKey(mo.props, 582) orelse return null;
+    const bytes = switch (pb) { .bytes => |b| b, else => return null };
+    var pos: usize = 0;
+    var path = std.ArrayList(u64).empty;
+    defer path.deinit(std.heap.page_allocator);
+    while (pos < bytes.len) {
+        const v = readVarU64Spike(bytes, &pos) orelse return null;
+        path.append(std.heap.page_allocator, v) catch return null;
+    }
+    if (path.items.len == 0) return null;
+    const hab = &dec.objects[hostAbIdx];
+    if (propU(hab.props, 583, ~@as(u64, 0)) == ~@as(u64, 0)) return null;
+    const rootVmid = @as(i64, @intCast(path.items[0]));
+    for (dec.objects, 0..) |cand, ci| {
+        if (cand.type_key != 437) continue;
+        if (@as(i64, @intCast(propU(cand.props, 566, ~@as(u64, 0)))) != rootVmid) continue;
+        if (vmInstancePathWalkSpike(dec, ci, path.items[1..])) |end| return end;
+    }
+    return null;
+}
+
+// Value-object scope: direct parentage to the instance, or flat-instance
+// Component.parentId(5)==ordinal parented to the evaluated artboard.
+fn vmValueInScopeSpike(dec: *const core.Decoded, voIdx: usize, ii: usize, instOrd: i64, abIdx: usize) bool {
+    const vo = &dec.objects[voIdx];
+    if (vo.parent_obj == @as(i64, @intCast(ii))) return true;
+    if (vo.parent_obj == dec.objects[ii].parent_obj) return true;
+    if (instOrd < 0) return false;
+    if (vo.parent_obj != @as(i64, @intCast(abIdx))) return false;
+    if (@as(i64, @intCast(propU(vo.props, 5, ~@as(u64, 0)))) != instOrd) return false;
+    return true;
+}
+
+// Scalar value of a VM value object (442 num->575, 449 bool->593, 432 enum->560,
+// 426 color->555). Returns f64; color packed into low bits is handled by callers.
+fn vmScalarNumSpike(o: *const core.RivObj) ?f64 {
+    return switch (o.type_key) {
+        442 => propF(o.props, 575, 0),
+        449 => if (propU(o.props, 593, 0) != 0) 1.0 else 0.0,
+        432 => @floatFromInt(propU(o.props, 560, 0)),
+        565, 566 => @floatFromInt(propU(o.props, 814, 0)),
+        else => null,
+    };
+}
+
+// Resolve a bound COLOR prop: DataBindContext(447) targeting targetIdx with
+// propertyKey(586)==propKey, sourcePathIds(588)=[vmId,propId]. instIdx is the
+// mount-resolved VMI object index (-1 = none); falls back to findVmInstance.
+// Mirrors boundColorProp's value-object scan + vmValueInScope.
+fn boundColorSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize) ?u32 {
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and tk == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                if (flags & 16 != 0) return null;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64Spike(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                const vmId = @as(i64, @intCast(path.items[0]));
+                const propId = @as(i64, @intCast(path.items[1]));
+                // Instance: prefer the mount-resolved VMI when its vmId matches;
+                // else the artboard-local/ord0 resolution.
+                var ii: i64 = -1;
+                if (instIdx >= 0 and @as(i64, @intCast(propU(dec.objects[@intCast(instIdx)].props, 566, ~@as(u64, 0)))) == vmId) {
+                    ii = instIdx;
+                } else if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| {
+                    ii = @intCast(fi);
+                } else if (findVmInstanceSpike(dec, vmId, 0)) |fi| {
+                    ii = @intCast(fi);
+                } else return null;
+                const iiu: usize = @intCast(ii);
+                const instOrd = vmInstanceOrdinalSpike(dec, iiu);
+                var j = iiu + 1;
+                while (j < dec.objects.len) : (j += 1) {
+                    const vo = &dec.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (!vmValueInScopeSpike(dec, j, iiu, instOrd, abIdx)) continue;
+                    if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
+                    if (propByKey(vo.props, 555) == null) return null;
+                    const rc = propColorSpike(vo.props, 555);
+                    if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindColor tgt={d} pk={d} vm={d} prop={d} ii={d} vo={d} tk={d} c={x}\n", .{ targetIdx, propKey, vmId, propId, ii, j, vo.type_key, rc });
+                    return rc;
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// Numeric twin of boundColorSpike (boundStaticProp): same 447-walk + instance
+// scope, but reads the VM scalar (442 num->575, 449 bool->593, 432 enum->560)
+// via vmScalarNumSpike. car_widgets' 69 binds are numbers (opacity/transform/
+// SM conditions), not colors.
+fn boundStaticSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize) ?f64 {
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and tk == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                if (flags & 16 != 0) return null;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64Spike(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                const vmId = @as(i64, @intCast(path.items[0]));
+                const propId = @as(i64, @intCast(path.items[1]));
+                var ii: i64 = -1;
+                if (instIdx >= 0 and @as(i64, @intCast(propU(dec.objects[@intCast(instIdx)].props, 566, ~@as(u64, 0)))) == vmId) {
+                    ii = instIdx;
+                } else if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| {
+                    ii = @intCast(fi);
+                } else if (findVmInstanceSpike(dec, vmId, 0)) |fi| {
+                    ii = @intCast(fi);
+                } else return null;
+                const iiu: usize = @intCast(ii);
+                const instOrd = vmInstanceOrdinalSpike(dec, iiu);
+                var j = iiu + 1;
+                while (j < dec.objects.len) : (j += 1) {
+                    const vo = &dec.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (!vmValueInScopeSpike(dec, j, iiu, instOrd, abIdx)) continue;
+                    if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
+                    const sv = vmScalarNumSpike(vo) orelse return null;
+                    if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindStatic tgt={d} pk={d} vm={d} prop={d} ii={d} vo={d} tk={d} v={d}\n", .{ targetIdx, propKey, vmId, propId, ii, j, vo.type_key, sv });
+                    return sv;
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// SM-condition twin of boundStaticSpike's resolution tail: given a VM
+// (vmId,propId) referenced by a transition condition, resolve the value
+// object scoped to abIdx — mirrors oracle smCondVmScalar's instance +
+// value-object scan (findVmInstanceLocal -> vmValueInScope -> scalar).
+// Returns null when out of scope (oracle's no-value-obj -> operand null ->
+// condition can't fire -> transition blocked). car_widgets: child-SM vmId3
+// values are out of scope for their artboards -> conditions fail -> SMs
+// stay at entry/bind like the oracle.
+fn smCondVmValueSpike(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: usize) ?f64 {
+    const tr = std.posix.getenv("SPIKE3_TRACE_SMCOND") != null;
+    const ii: usize = if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| fi
+        else if (findVmInstanceSpike(dec, vmId, 0)) |fi| fi
+        else return null;
+    const instOrd = vmInstanceOrdinalSpike(dec, ii);
+    var j = ii + 1;
+    while (j < dec.objects.len) : (j += 1) {
+        const vo = &dec.objects[j];
+        if (!isVmInstanceValueType(vo.type_key)) {
+            if (vo.type_key == 446 or vo.type_key == 447) continue;
+            break;
+        }
+        // Instance-boundary parentage gate (oracle smCondVmScalar:2614-2618):
+        // a value object not parented to the instance is admitted only from
+        // the parentless pool when the instance itself is parentless — and
+        // that pool admits ONLY Boolean (449) values. car_widgets' vmId3
+        // numbers/strings are parentless 442/433 -> skipped -> no-value-obj.
+        if (vo.parent_obj != @as(i64, @intCast(ii))) {
+            if (vo.parent_obj == -1 and dec.objects[ii].parent_obj == -1) {
+                if (vo.type_key != 449) continue;
+            } else break;
+        }
+        const sc = vmValueInScopeSpike(dec, j, ii, instOrd, abIdx);
+        const mp = @as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) == propId;
+        if (tr) std.debug.print("smcv vm={d} pid={d} ab={d} ii={d} ord={d} vo={d} tk={d} par={d} scope={} pidmatch={}\n", .{ vmId, propId, abIdx, ii, instOrd, j, vo.type_key, vo.parent_obj, sc, mp });
+        if (!sc) continue;
+        if (!mp) continue;
+        return vmScalarNumSpike(vo);
+    }
+    if (tr) std.debug.print("smcv vm={d} pid={d} ab={d} ii={d} -> NULL\n", .{ vmId, propId, abIdx, ii });
+    return null;
+}
+
+// Text-valued twin (TextValueRun.text propKey 268): same 447-walk + instance
+// scope, reads the VM string value (type 433 -> prop 561 bytes). Number-bound
+// text needs the DataConverter chain (separate surface).
+fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize) ?[]const u8 {
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and tk == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                if (flags & 16 != 0) return null;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64Spike(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                const vmId = @as(i64, @intCast(path.items[0]));
+                const propId = @as(i64, @intCast(path.items[1]));
+                var ii: i64 = -1;
+                if (instIdx >= 0 and @as(i64, @intCast(propU(dec.objects[@intCast(instIdx)].props, 566, ~@as(u64, 0)))) == vmId) {
+                    ii = instIdx;
+                } else if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| {
+                    ii = @intCast(fi);
+                } else if (findVmInstanceSpike(dec, vmId, 0)) |fi| {
+                    ii = @intCast(fi);
+                } else return null;
+                const iiu: usize = @intCast(ii);
+                const instOrd = vmInstanceOrdinalSpike(dec, iiu);
+                var j = iiu + 1;
+                while (j < dec.objects.len) : (j += 1) {
+                    const vo = &dec.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (!vmValueInScopeSpike(dec, j, iiu, instOrd, abIdx)) continue;
+                    if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
+                    if (vo.type_key != 433) return null;
+                    var sb: ?[]const u8 = null;
+                    if (propByKey(vo.props, 561)) |v| switch (v) { .bytes => |b| sb = b, else => {} };
+                    if (sb) |b| {
+                        if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindText tgt={d} vm={d} prop={d} vo={d} s={s}\n", .{ targetIdx, vmId, propId, j, b });
+                        return b;
+                    }
+                    return null;
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// Mount-local instance preference: instance parented to a mount (92/451/452)
+// whose artboardId resolves to targetAb; falls back to file-ord0.
+fn findVmInstanceLocalSpike(dec: *const core.Decoded, vmId: i64, targetAb: usize) ?usize {
+    var ord0: i64 = -1;
+    for (dec.objects, 0..) |cand, ci| {
+        if (cand.type_key != 437 or @as(i64, @intCast(propU(cand.props, 566, ~@as(u64, 0)))) != vmId) continue;
+        if (ord0 < 0) ord0 = @intCast(ci);
+        const par = cand.parent_obj;
+        if (par < 0) continue;
+        const po = &dec.objects[@intCast(par)];
+        if (po.type_key != 92 and po.type_key != 451 and po.type_key != 452) continue;
+        const aid = @as(i64, @intCast(propU(po.props, 197, ~@as(u64, 0))));
+        if (aid < 0) continue;
+        var aseen: i64 = 0;
+        for (dec.objects, 0..) |abo, abi| {
+            if (abo.type_key != 1) continue;
+            if (aseen == aid) {
+                if (abi == targetAb) return ci;
+                break;
+            }
+            aseen += 1;
+        }
+    }
+    if (ord0 < 0) return null;
+    return @as(usize, @intCast(ord0));
+}
+
+// Innermost mount-resolved VMI on a draw's spine (spine stored outermost→
+// innermost, so the last vmi>=0 entry is the deepest active instance).
+fn activeVmiOfSpike(spine: []const SpineEntry) i64 {
+    var v: i64 = -1;
+    for (spine) |se| {
+        if (se.vmi >= 0) {
+            v = se.vmi;
+        }
+    }
+    return v;
+}
+
+// Owning Artboard(1) of an object, walking parent_obj up the component tree.
+fn artboardOfSpike(dec: *const core.Decoded, idx: usize) usize {
+    var p = dec.objects[idx].parent_obj;
+    while (p >= 0) : (p = dec.objects[@intCast(p)].parent_obj) {
+        if (dec.objects[@intCast(p)].type_key == 1) return @intCast(p);
+    }
+    return idx;
+}
+
 // Child's (x,y) offset within `parentW`x`parentH`. positionType(597)==2
 // absolute resolves all four edges: hasL/R/T/B = units(621-624) or value
 // (516-519) present; left+right pins width, top+bottom pins height, a single
@@ -958,6 +1407,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
         const o = &dec.objects[i];
         const owner = owningArtboard(dec, i) orelse continue;
         if (owner != abIdx) continue;
+        if (std.posix.getenv("SPIKE3_NO_SOLO") == null and soloCollapsed(dec, i)) continue;
         if (o.type_key == 3) {
             var isClipSrc = false;
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
@@ -2462,7 +2912,14 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             for (g.t_fire) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_vmc = [_]__SmVmc{{", .{pre}) catch unreachable) catch unreachable;
             for (g.vmc_ti, g.vmc_key, g.vmc_cmp, g.vmc_op) |ti, key, cmpv, opv| {
-                const vi: i64 = if (key == std.math.maxInt(u64)) -1 else vmKeyToVi.get(key) orelse -1;
+                const vi: i64 = blk: {
+                    if (key == std.math.maxInt(u64)) break :blk -1;
+                    if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk -1;
+                    const vmId = @as(i64, @bitCast(key >> 32));
+                    const propId = @as(i64, @bitCast(key & 0xFFFFFFFF));
+                    if (smCondVmValueSpike(&dec, vmId, propId, cs.abObj) == null) break :blk -1;
+                    break :blk vmKeyToVi.get(key) orelse -1;
+                };
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " .{{ .ti = {d}, .vi = {d}, .cmp = {s}, .op = {d} }},", .{ ti, vi, ff(allocator, cmpv), opv }) catch unreachable) catch unreachable;
             }
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_listen = [_]__SmListen{{", .{pre}) catch unreachable) catch unreachable;
@@ -2508,6 +2965,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             scode.appendSlice(allocator, "fn __tickSmChild(s: *Scene, dt: f64, entry: []const i64, anims: []const i64, t_layer: []const i64, t_from: []const i64, t_to: []const i64, t_input: []const i64, t_op: []const u8, t_flags: []const u8, t_exit: []const f64, t_dur: []const f64, t_vmc: []const i64, vmc: []const __SmVmc, listen: []const __SmListen, tfire: []const i64, vm: []f64, state_dur: []const f64, states: []i64, out_anims: []i64, state_times: []f64, mix_left: []f64, mix_early: []u8, mask: *u64, iget: *const fn (*Scene, i64) f64) void {\n    _ = t_vmc;\n    var li: usize = 0;\n    while (li < entry.len) : (li += 1) {\n        if (states[li] < 0 and entry[li] >= 0) states[li] = entry[li];\n        if (states[li] < 0) continue;\n        state_times[li] += dt * 30.0;\n        var canChange = true;\n        if (mix_left[li] > 0.0) {\n            mix_left[li] -= dt * 30.0;\n            if (mix_left[li] < 0.0) mix_left[li] = 0.0;\n            canChange = mix_left[li] <= 0.0 or mix_early[li] != 0;\n        }\n        if (canChange) {\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < t_from.len) : (i += 1) {\n                if (t_layer[i] != @as(i64, @intCast(li))) continue;\n                const isAny = t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and t_from[i] != states[li]) continue;\n                if (t_to[i] == states[li]) continue;\n                const ii = t_input[i];\n                const condOk = __vmcOk(vm, vmc, @as(i64, @intCast(i))) and (if (ii < 0) true else if (t_op[i] == 0) iget(s, ii) != 0.0 else iget(s, ii) == 0.0);\n                var exitOk = true;\n                if ((t_flags[i] & 4) != 0) {\n                    const sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0;\n                    const ex = if ((t_flags[i] & 8) != 0) t_exit[i] / 100.0 * sd else t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or state_times[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((t_flags[i] & 2) != 0) { const __sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } states[li] = t_to[i]; state_times[li] = 0.0; mix_left[li] = __mf; mix_early[li] = if ((t_flags[i] & 32) != 0) 1 else 0; { const ev = tfire[i]; if (ev >= 0) for (listen) |L| { if (L.event == ev) vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        }\n        if (states[li] >= 0 and states[li] < anims.len) out_anims[li] = anims[@intCast(states[li])];\n    }\n    mask.* = 0;\n    li = 0;\n    while (li < out_anims.len) : (li += 1) {\n        if (out_anims[li] >= 0) mask.* |= @as(u64, 1) << @intCast(out_anims[li]);\n    }\n}\n") catch unreachable;
         }
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_VM4\") != null) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4\").?) catch 1.0;\n") catch unreachable;
         if (smIdx != null) {
             // Per-layer advance (rive-cpp updateState): each StateMachineLayer
             // owns an independent current state; AnyState transitions of the
@@ -2523,6 +2981,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{nm}) catch unreachable) catch unreachable;
             }
         }
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_VM4C\") != null) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4C\").?) catch 1.0;\n") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const pre = std.fmt.allocPrint(allocator, "__sm{d}", .{k}) catch unreachable;
             const stf = std.fmt.allocPrint(allocator, "sm_state_{d}", .{k}) catch unreachable;
@@ -2537,6 +2996,13 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{cnm}) catch unreachable) catch unreachable;
             }
+        }
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_BIT\") != null) s.sm_anim_mask |= (@as(u64, 1) << @intCast(std.fmt.parseInt(u8, std.posix.getenv(\"SPIKE3_FORCE_BIT\").?, 10) catch 25));\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_MASK\") != null) s.sm_anim_mask |= std.fmt.parseInt(u64, std.posix.getenv(\"SPIKE3_FORCE_MASK\").?, 16) catch 0;\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_TRACE_MASKS\") != null) std.debug.print(\"ROOT mask={x} st={any} an={any}\\n\", .{ s.sm_anim_mask, s.sm_state[0..], s.sm_anim[0..] });\n") catch unreachable;
+        for (childSms.items, 0..) |_, k| {
+            const fld = std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}, s.sm_state_{d}[0..], s.sm_anim_{d}[0..]", .{ k, k, k }) catch unreachable;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (std.posix.getenv(\"SPIKE3_TRACE_MASKS\") != null) std.debug.print(\"mask_{d}={{x}} st={{any}} an={{any}}\\n\", .{{ {s} }});\n", .{ k, fld }) catch unreachable) catch unreachable;
         }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
