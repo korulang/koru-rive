@@ -1354,6 +1354,7 @@ pub const KfTrack = struct {
     speed: f64,     // LinearAnimation.speed (prop 58) — clock multiplier
     loop: u8,       // LinearAnimation.loopValue (prop 59): 0 oneShot, 1 loop, 2 pingPong
     duration: f64,  // work range in ticks (hiF - loF)·30/fps
+    owner: i64 = -1, // LinearAnimation objidx that owns this track (-1 = none)
 };
 
 fn cubicBezierAt(t: f32, a1: f32, a2: f32) f32 {
@@ -1493,7 +1494,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         // duration = last keyframe tick (max frame·30/fps); explicit
         // duration(57)/work-area(60-62) is a later refinement.
         const duration = keys.items[keys.items.len - 1].frame;
-        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration }) catch {};
+        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .owner = animIdx }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
 }
