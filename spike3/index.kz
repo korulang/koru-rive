@@ -291,7 +291,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
-            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr, .owner = e.key_ptr.owner }) catch {};
+            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr }) catch {};
         }
     }
     return out.toOwnedSlice(alloc) catch &.{};
@@ -1015,10 +1015,6 @@ fn smCondVmValueSpike(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: u
         // numbers/strings are parentless 442/433 -> skipped -> no-value-obj.
         if (vo.parent_obj != @as(i64, @intCast(ii))) {
             if (vo.parent_obj == -1 and dec.objects[ii].parent_obj == -1) {
-                // Parentless pool: Boolean (449) always trusted; a non-Boolean
-                // value is admitted only on an exact propId match — echo 6414's
-                // weather selector is a parentless tk=432 (propId=2) that the
-                // 449-only rule wrongly skipped (vi=-1 -> sun transitions dead).
                 const pidHit = @as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) == propId;
                 if (vo.type_key != 449 and !pidHit) continue;
             } else break;
@@ -2600,11 +2596,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         // Synthetic color-channel keys (0x8000|ch<<8|37) link on the real
         // prop 37 so they gate by the same animation as the SolidColor.
         const linkKey: u16 = if (tr.prop_key & 0x8000 != 0) @as(u16, tr.prop_key & 0xFF) else tr.prop_key;
-        // Prefer the track's own extracted owner (KfTrack.owner) — the
-        // (ab,slot,key)->animObj map collapses when several SM-state
-        // animations drive the same property (echo sun: 9 anims in ab 6414
-        // all resolved to animObj 7722/gateId 7, so only __kf_first fired).
-        const animObj = if (tr.owner >= 0) tr.owner else (animLink.owners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = linkKey }) orelse -1);
+        const animObj = animLink.owners.get(.{ .ab = tr.ab, .slot = tr.obj_slot, .key = linkKey }) orelse -1;
         const trAbHasSm = blk: {
             if (smIdx != null and tr.ab == @as(i64, @intCast(ab))) break :blk true;
             for (childSms.items) |cs| {
@@ -2668,9 +2660,6 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
 
-        if (std.posix.getenv("SPIKE3_DBG_TRK") != null) {
-            std.debug.print("TRK tc={d} objIdx={d} trAb={d} slot={d} pkey={x} animObj={d} gateId={d}\n", .{ trackCount, objIdx, tr.ab, tr.obj_slot, tr.prop_key, animObj, gateId });
-        }
         const key: u64 = (@as(u64, objIdx) << 16) | @as(u64, tr.prop_key);
         var g = propTracks.getPtr(key);
         if (g == null) {
