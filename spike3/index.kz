@@ -1399,6 +1399,42 @@ fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
     return false;
 }
 
+// Solo (type-147): exposes only its activeComponentId child; sibling
+// solo-set-members collapse (hidden). activeComponentId (prop296) is a slot
+// index into the owning artboard's component list — matches the child
+// component's `slot`. Walk i's ancestors; for each Solo, find the direct
+// child of the Solo on i's path and collapse i when that child isn't active.
+fn soloCollapsed(dec: *const core.Decoded, i: usize) bool {
+    var p = dec.objects[i].parent_obj;
+    var childBelow: i64 = @intCast(i);
+    var d: usize = 0;
+    while (p >= 0 and d < 60) : (d += 1) {
+        const pi = @as(usize, @intCast(p));
+        const po = &dec.objects[pi];
+        if (po.type_key == 147) {
+            var actSlot: i64 = -1;
+            var hasAct = false;
+            for (po.props) |pr| {
+                if (pr.key == 296) {
+                    if (pr.value == .uint) { actSlot = @intCast(pr.value.uint); hasAct = true; }
+                    break;
+                }
+            }
+            if (hasAct) {
+                const cb = @as(usize, @intCast(childBelow));
+                const co = &dec.objects[cb];
+                // solo-set-member = a Component child that isn't an excluded
+                // helper (ClippingShape 42 / LayerMask 154). Non-members render.
+                const member = co.type_key != 42 and co.type_key != 154;
+                if (member and co.slot != actSlot) return true;
+            }
+        }
+        childBelow = p;
+        p = po.parent_obj;
+    }
+    return false;
+}
+
 fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
