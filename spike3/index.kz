@@ -2875,8 +2875,14 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 scode.appendSlice(allocator, " };\nvar __sm_t_fire = [_]i64{") catch unreachable;
                 for (g.t_fire) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_vmc = [_]__SmVmc{") catch unreachable;
+                // Oracle bound-ness rule (state_machine_instance.cpp:6029+): VM
+                // conditions resolve against the BOUND viewModelInstance; when the
+                // host artboard carries no default binding (no viewModelId(583))
+                // the instance is null and every VM condition evaluates false.
+                // Bake vi=-1 in that case so __vmcOk fails closed (echo over-fire).
+                const rootVmBound = propU(dec.objects[ab].props, 583, ~@as(u64, 0)) != ~@as(u64, 0);
                 for (g.vmc_ti, g.vmc_key, g.vmc_cmp, g.vmc_op) |ti, key, cmpv, opv| {
-                    const vi: i64 = if (key == std.math.maxInt(u64)) -1 else vmKeyToVi.get(key) orelse -1;
+                    const vi: i64 = if (!rootVmBound or key == std.math.maxInt(u64)) -1 else vmKeyToVi.get(key) orelse -1;
                     scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " .{{ .ti = {d}, .vi = {d}, .cmp = {s}, .op = {d} }},", .{ ti, vi, ff(allocator, cmpv), opv }) catch unreachable) catch unreachable;
                 }
                 scode.appendSlice(allocator, " };\nvar __sm_listen = [_]__SmListen{") catch unreachable;
@@ -2960,6 +2966,9 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const vi: i64 = blk: {
                     if (key == std.math.maxInt(u64)) break :blk -1;
                     if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk -1;
+                    // Oracle bound-ness rule: no viewModelId(583) on the host
+                    // artboard = no bound instance = VM conditions false.
+                    if (propU(dec.objects[cs.abObj].props, 583, ~@as(u64, 0)) == ~@as(u64, 0)) break :blk -1;
                     const vmId = @as(i64, @bitCast(key >> 32));
                     const propId = @as(i64, @bitCast(key & 0xFFFFFFFF));
                     if (smCondVmValueSpike(&dec, vmId, propId, cs.abObj) == null) break :blk -1;
