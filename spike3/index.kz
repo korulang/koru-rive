@@ -2629,6 +2629,166 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             .dbl => |x| if (x == 0) continue,
             else => {},
         };
+        // Artboard backgrounds can be gradient-painted (Fill -> Linear/Radial/
+        // AngularGradient), not just solid. Mirror the shape-paint gradient
+        // emission: bake stops into __grad_N_stops, emit the matching verb.
+        if (gradientOf(&dec, spi)) |gi| {
+            const gStops = gradientStops(&dec, gi.grad_idx, allocator);
+            const gAnimE = smAnimArg;
+            const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
+            const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
+            const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
+            const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
+            var gcode = std.ArrayList(u8).empty;
+            gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+            for (gStops) |s| {
+                const r = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, r), ff(allocator, g), ff(allocator, b), ff(allocator, a), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
+            }
+            gcode.appendSlice(allocator, " };\n") catch unreachable;
+            const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
+            var gAnimAny = false;
+            var gexprs = std.ArrayList([]const u8).empty;
+            for (gStops) |s| {
+                const r = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                const lr = ff(allocator, r); const lg = ff(allocator, g);
+                const lb = ff(allocator, b); const la = ff(allocator, a);
+                const lp = ff(allocator, s.pos);
+                const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
+                const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "s", gstopAnimStr);
+                const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "s", gstopAnimStr);
+                const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "s", gstopAnimStr);
+                const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
+                if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
+                gexprs.appendSlice(allocator, &.{ erO orelse lr, egO orelse lg, ebO orelse lb, eaO orelse la, epO orelse lp }) catch unreachable;
+            }
+            if (gAnimAny) {
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __gstop_{d}(s: *Scene, anim: u64) []f64 {{\n", .{gradCount}) catch unreachable) catch unreachable;
+                if (gstopAnimStr == null) gcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+                for (gexprs.items, 0..) |e, ei| {
+                    if (ei > 0) gcode.appendSlice(allocator, ", ") catch unreachable;
+                    gcode.appendSlice(allocator, e) catch unreachable;
+                }
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\n    return &__grad_{d}_stops;\n}}\n", .{gradCount}) catch unreachable) catch unreachable;
+            }
+            const gItem = allocator.create(ast.Item) catch unreachable;
+            gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+            appended.append(allocator, gItem.*) catch unreachable;
+            const stopsRef = if (gAnimAny)
+                std.fmt.allocPrint(allocator, "__gstop_{d}(s, {s})", .{ gradCount, gAnimE orelse "0" }) catch unreachable
+            else
+                std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
+            if (gi.kind == 22) {
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
+            } else if (gi.kind == 17) {
+                const gdx = gi.ex - gi.sx;
+                const gdy = gi.ey - gi.sy;
+                const gradR = @sqrt(gdx * gdx + gdy * gdy);
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
+            } else {
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\"/>", .{gradCount}) catch unreachable) catch unreachable;
+            }
+            for (gStops) |s| {
+                const sr = (s.color >> 16) & 0xFF;
+                const sg = (s.color >> 8) & 0xFF;
+                const sb = s.color & 0xFF;
+                const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
+            }
+            if (gi.kind == 22 or gi.kind == 17) {
+                gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
+            }
+            gradCount += 1;
+            const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
+            {
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "a", ff(allocator, cfRoot[0]));
+                args[2] = mkArg.f(allocator, "b", ff(allocator, cfRoot[1]));
+                args[3] = mkArg.f(allocator, "c", ff(allocator, cfRoot[2]));
+                args[4] = mkArg.f(allocator, "d", ff(allocator, cfRoot[3]));
+                args[5] = mkArg.f(allocator, "e", ff(allocator, cfRoot[4]));
+                args[6] = mkArg.f(allocator, "g", ff(allocator, cfRoot[5]));
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+            }
+            emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
+            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.opacity, clock, smAnimArg, null);
+            if (gi.kind == 1089) {
+                if (isFill) {
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
+                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
+                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
+                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
+                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
+                } else {
+                    const thick = @as(f64, propF(sp.props, 47, 1.0));
+                    const join = propU(sp.props, 49, 0);
+                    const cap = propU(sp.props, 48, 0);
+                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
+                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
+                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
+                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
+                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
+                    args[7] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                    args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                    args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                    args[10] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeAngularGradient", args)) catch unreachable;
+                }
+            } else {
+                const gKind: i64 = if (gi.kind == 17) 1 else 0;
+                if (isFill) {
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gKind}) catch unreachable);
+                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
+                } else {
+                    const thick = @as(f64, propF(sp.props, 47, 1.0));
+                    const join = propU(sp.props, 49, 0);
+                    const cap = propU(sp.props, 48, 0);
+                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gKind}) catch unreachable);
+                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
+                    args[7] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                    args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                    args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                    args[10] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
+                }
+            }
+            {
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
         const color = paintColor(&dec, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
