@@ -2025,7 +2025,18 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         // tracks to bind. evalKf(tr,0) diverges whenever frame-0 != bind
         // (echo: 9 opacity tracks mismatch, e.g. obj432 bind=0 kf0=0.37).
         const bindLit = blk: {
-            if (tr.prop_key & 0x8000 != 0) break :blk ff(allocator, core.evalKf(tr, 0.0));
+            if (tr.prop_key & 0x8000 != 0) {
+                // Synthetic color channel (0x8000|ch<<8|cb): bind = channel ch
+                // of the object's real packed color prop cb (0xAARRGGBB, same
+                // decode as gradientStops/paintColor) — NOT evalKf(tr,0), whose
+                // frame-0 diverges from bind whenever the track starts elsewhere
+                // (echo __grad_2: fallbacks {0,1,0,0} vs bind blue {0,.44,1,1}).
+                const cb = tr.prop_key & 0xFF;
+                const ch: u6 = @intCast((tr.prop_key >> 8) & 0x7F);
+                const col: u32 = if (propByKey(dec.objects[objIdx].props, cb)) |v| switch (v) { .color => |c| c, else => 0 } else 0;
+                const shift: u5 = switch (ch) { 0 => 16, 1 => 8, 2 => 0, else => 24 };
+                break :blk ff(allocator, @as(f64, @floatFromInt((col >> shift) & 0xFF)) / 255.0);
+            }
             const dflt: f32 = switch (tr.prop_key) {
                 13, 14, 15 => 0.0,
                 16, 17, 18, 46 => 1.0,
