@@ -280,7 +280,14 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
             const cp: u16 = 0x8000 | (@as(u16, @intCast(ch)) << 8) | cb;
             const keys = alloc.alloc(core.KfKey, ks.len) catch continue;
             for (ks, 0..) |k, ki| {
-                const shift: u6 = @intCast(16 + ch * 8);
+                // 0xAARRGGBB channel extraction must match the static decode
+                // (r=>>16, g=>>8, b=>>0, a=>>24); ch order is R,G,B,A.
+                const shift: u6 = switch (ch) {
+                    0 => 16,
+                    1 => 8,
+                    2 => 0,
+                    else => 24,
+                };
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
@@ -958,6 +965,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
         const o = &dec.objects[i];
         const owner = owningArtboard(dec, i) orelse continue;
         if (owner != abIdx) continue;
+        if (std.posix.getenv("SPIKE3_NO_SOLO") == null and soloCollapsed(dec, i)) continue;
         if (o.type_key == 3) {
             var isClipSrc = false;
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
@@ -2508,6 +2516,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             scode.appendSlice(allocator, "fn __tickSmChild(s: *Scene, dt: f64, entry: []const i64, anims: []const i64, t_layer: []const i64, t_from: []const i64, t_to: []const i64, t_input: []const i64, t_op: []const u8, t_flags: []const u8, t_exit: []const f64, t_dur: []const f64, t_vmc: []const i64, vmc: []const __SmVmc, listen: []const __SmListen, tfire: []const i64, vm: []f64, state_dur: []const f64, states: []i64, out_anims: []i64, state_times: []f64, mix_left: []f64, mix_early: []u8, mask: *u64, iget: *const fn (*Scene, i64) f64) void {\n    _ = t_vmc;\n    var li: usize = 0;\n    while (li < entry.len) : (li += 1) {\n        if (states[li] < 0 and entry[li] >= 0) states[li] = entry[li];\n        if (states[li] < 0) continue;\n        state_times[li] += dt * 30.0;\n        var canChange = true;\n        if (mix_left[li] > 0.0) {\n            mix_left[li] -= dt * 30.0;\n            if (mix_left[li] < 0.0) mix_left[li] = 0.0;\n            canChange = mix_left[li] <= 0.0 or mix_early[li] != 0;\n        }\n        if (canChange) {\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var fired = false;\n            var i: usize = 0;\n            while (i < t_from.len) : (i += 1) {\n                if (t_layer[i] != @as(i64, @intCast(li))) continue;\n                const isAny = t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and t_from[i] != states[li]) continue;\n                if (t_to[i] == states[li]) continue;\n                const ii = t_input[i];\n                const condOk = __vmcOk(vm, vmc, @as(i64, @intCast(i))) and (if (ii < 0) true else if (t_op[i] == 0) iget(s, ii) != 0.0 else iget(s, ii) == 0.0);\n                var exitOk = true;\n                if ((t_flags[i] & 4) != 0) {\n                    const sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0;\n                    const ex = if ((t_flags[i] & 8) != 0) t_exit[i] / 100.0 * sd else t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or state_times[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((t_flags[i] & 2) != 0) { const __sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } states[li] = t_to[i]; state_times[li] = 0.0; mix_left[li] = __mf; mix_early[li] = if ((t_flags[i] & 32) != 0) 1 else 0; { const ev = tfire[i]; if (ev >= 0) for (listen) |L| { if (L.event == ev) vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        }\n        if (states[li] >= 0 and states[li] < anims.len) out_anims[li] = anims[@intCast(states[li])];\n    }\n    mask.* = 0;\n    li = 0;\n    while (li < out_anims.len) : (li += 1) {\n        if (out_anims[li] >= 0) mask.* |= @as(u64, 1) << @intCast(out_anims[li]);\n    }\n}\n") catch unreachable;
         }
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_VM4\") != null) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4\").?) catch 1.0;\n") catch unreachable;
         if (smIdx != null) {
             // Per-layer advance (rive-cpp updateState): each StateMachineLayer
             // owns an independent current state; AnyState transitions of the
@@ -2523,6 +2532,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{nm}) catch unreachable) catch unreachable;
             }
         }
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_VM4C\") != null) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4C\").?) catch 1.0;\n") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const pre = std.fmt.allocPrint(allocator, "__sm{d}", .{k}) catch unreachable;
             const stf = std.fmt.allocPrint(allocator, "sm_state_{d}", .{k}) catch unreachable;
@@ -2537,6 +2547,13 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{cnm}) catch unreachable) catch unreachable;
             }
+        }
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_BIT\") != null) s.sm_anim_mask |= (@as(u64, 1) << @intCast(std.fmt.parseInt(u8, std.posix.getenv(\"SPIKE3_FORCE_BIT\").?, 10) catch 25));\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_MASK\") != null) s.sm_anim_mask |= std.fmt.parseInt(u64, std.posix.getenv(\"SPIKE3_FORCE_MASK\").?, 16) catch 0;\n") catch unreachable;
+        scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_TRACE_MASKS\") != null) std.debug.print(\"ROOT mask={x} st={any} an={any}\\n\", .{ s.sm_anim_mask, s.sm_state[0..], s.sm_anim[0..] });\n") catch unreachable;
+        for (childSms.items, 0..) |_, k| {
+            const fld = std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}, s.sm_state_{d}[0..], s.sm_anim_{d}[0..]", .{ k, k, k }) catch unreachable;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (std.posix.getenv(\"SPIKE3_TRACE_MASKS\") != null) std.debug.print(\"mask_{d}={{x}} st={{any}} an={{any}}\\n\", .{{ {s} }});\n", .{ k, fld }) catch unreachable) catch unreachable;
         }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
