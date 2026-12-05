@@ -1374,6 +1374,76 @@ fn xfTra(alloc: std.mem.Allocator, p0: f32, p2: f32, p4: f32, tx: []const u8, ty
     return std.fmt.allocPrint(alloc, "({s}) * ({s}) + ({s}) * ({s}) + ({s})", .{ ff(alloc, p0), tx, ff(alloc, p2), ty, ff(alloc, p4) }) catch unreachable;
 }
 
+// ---- ancestor transform animation (spec §11, SPIKE3_MESH-gated) ----------
+// When any ancestor of a draw carries keyframed transform props (13-17),
+// compose the whole chain as runtime matrices via the emitted __mm6 helper
+// instead of baking dc.wm static. Static ancestors collapse to literal
+// arrays, so the product only grows where animation exists.
+fn hasTKeys(trackEvals: *const std.AutoHashMap(u64, []const u8), idx: usize) bool {
+    var prop: u64 = 13;
+    while (prop <= 17) : (prop += 1) {
+        if (trackEvals.get((@as(u64, idx) << 16) | prop) != null) return true;
+    }
+    return false;
+}
+
+// One level's local matrix as a [_]f64 expr-array string: literal when the
+// object has no transform keys, runtime TRS exprs when it does (same math
+// as the shape linKeys branch, minus the `pre` composition).
+fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), idx: usize, clock: []const u8, anim: ?[]const u8) []const u8 {
+    const o = &dec.objects[idx];
+    const kx = kfExpr(trackEvals, alloc, idx, 13, clock, anim);
+    const ky = kfExpr(trackEvals, alloc, idx, 14, clock, anim);
+    const kr = kfExpr(trackEvals, alloc, idx, 15, clock, anim);
+    const ksx = kfExpr(trackEvals, alloc, idx, 16, clock, anim);
+    const ksy = kfExpr(trackEvals, alloc, idx, 17, clock, anim);
+    const rot = propF(o.props, 15, 0);
+    const sx = propF(o.props, 16, 1);
+    const sy = propF(o.props, 17, 1);
+    const lx = propF(o.props, 13, 0);
+    const ly = propF(o.props, 14, 0);
+    if (kx == null and ky == null and kr == null and ksx == null and ksy == null) {
+        const m = localMat(o);
+        return std.fmt.allocPrint(alloc, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(alloc, m[0]), ff(alloc, m[1]), ff(alloc, m[2]), ff(alloc, m[3]), ff(alloc, m[4]), ff(alloc, m[5]) }) catch unreachable;
+    }
+    const cosE: ?[]const u8 = if (kr) |e| std.fmt.allocPrint(alloc, "@import(\"std\").math.cos({s})", .{e}) catch unreachable else null;
+    const sinE: ?[]const u8 = if (kr) |e| std.fmt.allocPrint(alloc, "@import(\"std\").math.sin({s})", .{e}) catch unreachable else null;
+    const l0 = xfMul(alloc, cosE, @floatCast(@cos(rot)), ksx, @floatCast(sx), false);
+    const l1 = xfMul(alloc, sinE, @floatCast(@sin(rot)), ksx, @floatCast(sx), false);
+    const l2 = xfMul(alloc, sinE, @floatCast(@sin(rot)), ksy, @floatCast(sy), true);
+    const l3 = xfMul(alloc, cosE, @floatCast(@cos(rot)), ksy, @floatCast(sy), false);
+    const tx = xfScalar(alloc, kx, lx);
+    const ty = xfScalar(alloc, ky, ly);
+    return std.fmt.allocPrint(alloc, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ l0, l1, l2, l3, tx, ty }) catch unreachable;
+}
+
+// Full ancestor-chain runtime world matrix as a [6]f64 expr-string, or null
+// when no ancestor (excluding the draw object itself) has transform keys —
+// callers keep their existing static/self-keyed path in that case.
+fn ancestorMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), selfIdx: usize, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
+    var chain = std.ArrayList(usize).empty;
+    defer chain.deinit(alloc);
+    var p = dec.objects[selfIdx].parent_obj;
+    var anyAnc = false;
+    while (p >= 0) : (p = dec.objects[@intCast(p)].parent_obj) {
+        const pi: usize = @intCast(p);
+        if (dec.objects[pi].type_key != 1) {
+            chain.append(alloc, pi) catch unreachable;
+            if (!anyAnc and hasTKeys(trackEvals, pi)) anyAnc = true;
+        }
+    }
+    if (!anyAnc) return null;
+    var acc: ?[]const u8 = null;
+    var k = chain.items.len;
+    while (k > 0) {
+        k -= 1;
+        const lvl = levelMatExpr(alloc, dec, trackEvals, chain.items[k], clock, anim);
+        acc = if (acc) |a| std.fmt.allocPrint(alloc, "__mm6({s}, {s})", .{ a, lvl }) catch unreachable else lvl;
+    }
+    const selfLvl = levelMatExpr(alloc, dec, trackEvals, selfIdx, clock, anim);
+    return std.fmt.allocPrint(alloc, "__mm6({s}, {s})", .{ acc.?, selfLvl }) catch unreachable;
+}
+
 const V2 = struct { x: f32, y: f32 };
 const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0, vobj: i64 = -1, vtype: u64 = 0 };
 
@@ -2629,6 +2699,166 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             .dbl => |x| if (x == 0) continue,
             else => {},
         };
+        // Artboard backgrounds can be gradient-painted (Fill -> Linear/Radial/
+        // AngularGradient), not just solid. Mirror the shape-paint gradient
+        // emission: bake stops into __grad_N_stops, emit the matching verb.
+        if (gradientOf(&dec, spi)) |gi| {
+            const gStops = gradientStops(&dec, gi.grad_idx, allocator);
+            const gAnimE = smAnimArg;
+            const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
+            const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
+            const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
+            const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
+            var gcode = std.ArrayList(u8).empty;
+            gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+            for (gStops) |s| {
+                const r = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, r), ff(allocator, g), ff(allocator, b), ff(allocator, a), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
+            }
+            gcode.appendSlice(allocator, " };\n") catch unreachable;
+            const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
+            var gAnimAny = false;
+            var gexprs = std.ArrayList([]const u8).empty;
+            for (gStops) |s| {
+                const r = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                const lr = ff(allocator, r); const lg = ff(allocator, g);
+                const lb = ff(allocator, b); const la = ff(allocator, a);
+                const lp = ff(allocator, s.pos);
+                const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
+                const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "s", gstopAnimStr);
+                const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "s", gstopAnimStr);
+                const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "s", gstopAnimStr);
+                const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
+                if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
+                gexprs.appendSlice(allocator, &.{ erO orelse lr, egO orelse lg, ebO orelse lb, eaO orelse la, epO orelse lp }) catch unreachable;
+            }
+            if (gAnimAny) {
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __gstop_{d}(s: *Scene, anim: u64) []f64 {{\n", .{gradCount}) catch unreachable) catch unreachable;
+                if (gstopAnimStr == null) gcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+                for (gexprs.items, 0..) |e, ei| {
+                    if (ei > 0) gcode.appendSlice(allocator, ", ") catch unreachable;
+                    gcode.appendSlice(allocator, e) catch unreachable;
+                }
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\n    return &__grad_{d}_stops;\n}}\n", .{gradCount}) catch unreachable) catch unreachable;
+            }
+            const gItem = allocator.create(ast.Item) catch unreachable;
+            gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+            appended.append(allocator, gItem.*) catch unreachable;
+            const stopsRef = if (gAnimAny)
+                std.fmt.allocPrint(allocator, "__gstop_{d}(s, {s})", .{ gradCount, gAnimE orelse "0" }) catch unreachable
+            else
+                std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
+            if (gi.kind == 22) {
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
+            } else if (gi.kind == 17) {
+                const gdx = gi.ex - gi.sx;
+                const gdy = gi.ey - gi.sy;
+                const gradR = @sqrt(gdx * gdx + gdy * gdy);
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
+            } else {
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\"/>", .{gradCount}) catch unreachable) catch unreachable;
+            }
+            for (gStops) |s| {
+                const sr = (s.color >> 16) & 0xFF;
+                const sg = (s.color >> 8) & 0xFF;
+                const sb = s.color & 0xFF;
+                const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
+            }
+            if (gi.kind == 22 or gi.kind == 17) {
+                gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
+            }
+            gradCount += 1;
+            const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
+            {
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "a", ff(allocator, cfRoot[0]));
+                args[2] = mkArg.f(allocator, "b", ff(allocator, cfRoot[1]));
+                args[3] = mkArg.f(allocator, "c", ff(allocator, cfRoot[2]));
+                args[4] = mkArg.f(allocator, "d", ff(allocator, cfRoot[3]));
+                args[5] = mkArg.f(allocator, "e", ff(allocator, cfRoot[4]));
+                args[6] = mkArg.f(allocator, "g", ff(allocator, cfRoot[5]));
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+            }
+            emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
+            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.opacity, clock, smAnimArg, null);
+            if (gi.kind == 1089) {
+                if (isFill) {
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
+                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
+                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
+                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
+                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
+                } else {
+                    const thick = @as(f64, propF(sp.props, 47, 1.0));
+                    const join = propU(sp.props, 49, 0);
+                    const cap = propU(sp.props, 48, 0);
+                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
+                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
+                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
+                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
+                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
+                    args[7] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                    args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                    args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                    args[10] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeAngularGradient", args)) catch unreachable;
+                }
+            } else {
+                const gKind: i64 = if (gi.kind == 17) 1 else 0;
+                if (isFill) {
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gKind}) catch unreachable);
+                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
+                } else {
+                    const thick = @as(f64, propF(sp.props, 47, 1.0));
+                    const join = propU(sp.props, 49, 0);
+                    const cap = propU(sp.props, 48, 0);
+                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gKind}) catch unreachable);
+                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
+                    args[7] = mkArg.f(allocator, "thickness", ff(allocator, thick));
+                    args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
+                    args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
+                    args[10] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
+                }
+            }
+            {
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
         const color = paintColor(&dec, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
@@ -2679,41 +2909,16 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
-    collectArtboard(&dec, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
-    var dmatSpecs = std.ArrayList(DmatSpec).empty;
-    var nmatIdxs = std.ArrayList(usize).empty;
-    var vpathSpecs = std.ArrayList(VpathSpec).empty;
-    defer vpathSpecs.deinit(allocator);
-    // Paints carrying a TrimPath(47) ancestor re-emit a SUBSET of the path
-    // pts — animated-pt ranges index the full array, so vertex-animated
-    // contours on trimmed shapes stay static in v1.
-    var trimmedPaints = std.AutoHashMap(usize, void).init(allocator);
-    defer trimmedPaints.deinit();
-    for (dec.objects) |*to| {
-        if (to.type_key != 47) continue;
-        var tpar = to.parent_obj;
-        var tdep: usize = 0;
-        while (tpar >= 0 and tdep < 32) : (tdep += 1) {
-            const tpo = &dec.objects[@intCast(tpar)];
-            if (tpo.type_key == 20 or tpo.type_key == 24) {
-                trimmedPaints.put(@intCast(tpar), {}) catch {};
-                break;
-            }
-            tpar = tpo.parent_obj;
-        }
-    }
-    // Paint order: a component/item background must sit UNDER its own
-    // content. collectArtboard walks objects in reverse index order, so an
-    // LC's bg DrawCmd lands after its descendants' draws and covers them —
-    // clfp_item's green card hid the Text glyphs (solid card, 0 text px).
-    // Reorder so every bg rect emits first, parents before nested children
-    // (walk draws.items backwards — it is built child-first), then content.
-    var orderedDraws = std.ArrayList(DrawCmd).empty;
-    defer orderedDraws.deinit(allocator);
-    var obi = draws.items.len;
-    while (obi > 0) {
-        obi -= 1;
-        if (draws.items[obi].bg != null) orderedDraws.append(allocator, draws.items[obi]) catch unreachable;
+    collectArtboard(&dec, ab, matIdent(), allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null);
+    std.debug.print("spike3 load-scene: draws collected={d} (bindable-slot fix)\n", .{draws.items.len});
+    // __mm6: runtime 2D-affine multiply for ancestor-chain transform
+    // composition (spec §11). Emitted under SPIKE3_MESH; dead fn when no
+    // ancestor animates.
+    if (std.posix.getenv("SPIKE3_MESH") != null) {
+        const mmCode = "fn __mm6(a: [6]f64, b: [6]f64) [6]f64 { return .{ a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5] }; }\n";
+        const mmItem = allocator.create(ast.Item) catch unreachable;
+        mmItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = mmCode, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+        appended.append(allocator, mmItem.*) catch unreachable;
     }
     for (draws.items) |dc| {
         if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
@@ -2842,6 +3047,93 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
                 const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
+        }
+
+        // Mesh(109) drawable (SPIKE3_MESH): emit bind-pose triangles from
+        // MeshVertex(108) children + u8 triangleIndexBytes (prop 223), plus
+        // ContourMeshVertex(111) children as one ordered polygon. Solid
+        // fallback paint until the shader carrier is resolved. Bone/weight
+        // deformation is phase 2 — vertices emit at bind pose for now.
+        if (dc.is_mesh) {
+            var mvs = std.ArrayList(V2).empty;
+            defer mvs.deinit(allocator);
+            var cmvs = std.ArrayList(V2).empty;
+            defer cmvs.deinit(allocator);
+            var tris: []const u8 = &.{};
+            for (dec.objects[i].props) |p| {
+                if (p.key == 223) switch (p.value) { .bytes => |b| tris = b, else => {} };
+            }
+            for (dec.objects) |*c| {
+                if (c.parent_obj != @as(i64, @intCast(i))) continue;
+                if (c.type_key == 108 or c.type_key == 111) {
+                    const pt: V2 = .{ .x = @floatCast(propF(c.props, 24, 0)), .y = @floatCast(propF(c.props, 25, 0)) };
+                    if (c.type_key == 108) mvs.append(allocator, pt) catch unreachable else cmvs.append(allocator, pt) catch unreachable;
+                }
+            }
+            var targs = allocator.alloc(ast.Arg, 7) catch unreachable;
+            targs[0] = mkArg.f(allocator, "f", frame);
+            const mComp: ?[]const u8 = if (std.posix.getenv("SPIKE3_MESH") != null) ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg) else null;
+            if (mComp) |comp| {
+                const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                var k: usize = 0;
+                while (k < 6) : (k += 1) {
+                    targs[k + 1] = mkArg.f(allocator, mnames[k], std.fmt.allocPrint(allocator, "({s})[{d}]", .{ comp, k }) catch unreachable);
+                }
+            } else {
+                targs[1] = mkArg.f(allocator, "a", ff(allocator, dc.wm[0]));
+                targs[2] = mkArg.f(allocator, "b", ff(allocator, dc.wm[1]));
+                targs[3] = mkArg.f(allocator, "c", ff(allocator, dc.wm[2]));
+                targs[4] = mkArg.f(allocator, "d", ff(allocator, dc.wm[3]));
+                targs[5] = mkArg.f(allocator, "e", ff(allocator, dc.wm[4]));
+                targs[6] = mkArg.f(allocator, "g", ff(allocator, dc.wm[5]));
+            }
+            invs.append(allocator, mkInv.f(allocator, home, "transform.push", targs)) catch unreachable;
+            var mverbs = std.ArrayList(u8).empty;
+            defer mverbs.deinit(allocator);
+            var mpts = std.ArrayList(V2).empty;
+            defer mpts.deinit(allocator);
+            const ntri = tris.len / 3;
+            for (0..ntri) |t| {
+                const ia: usize = tris[t * 3];
+                const ib: usize = tris[t * 3 + 1];
+                const ic: usize = tris[t * 3 + 2];
+                if (ia >= mvs.items.len or ib >= mvs.items.len or ic >= mvs.items.len) continue;
+                mverbs.clearRetainingCapacity();
+                mpts.clearRetainingCapacity();
+                mverbs.append(allocator, 0) catch unreachable;
+                mpts.append(allocator, mvs.items[ia]) catch unreachable;
+                mverbs.append(allocator, 1) catch unreachable;
+                mpts.append(allocator, mvs.items[ib]) catch unreachable;
+                mverbs.append(allocator, 1) catch unreachable;
+                mpts.append(allocator, mvs.items[ic]) catch unreachable;
+                mverbs.append(allocator, 5) catch unreachable;
+                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items);
+            }
+            if (cmvs.items.len >= 3) {
+                mverbs.clearRetainingCapacity();
+                mpts.clearRetainingCapacity();
+                for (cmvs.items, 0..) |p, ci| {
+                    mverbs.append(allocator, if (ci == 0) @as(u8, 0) else @as(u8, 1)) catch unreachable;
+                    mpts.append(allocator, p) catch unreachable;
+                }
+                mverbs.append(allocator, 5) catch unreachable;
+                emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items);
+            }
+            {
+                const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                fargs[0] = mkArg.f(allocator, "f", frame);
+                fargs[1] = mkArg.f(allocator, "r", "0.6");
+                fargs[2] = mkArg.f(allocator, "g", "0.6");
+                fargs[3] = mkArg.f(allocator, "b", "0.6");
+                fargs[4] = mkArg.f(allocator, "a", "1.0");
+                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+            }
+            {
+                const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
+                pargs[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", pargs)) catch unreachable;
             }
             continue;
         }
@@ -3095,75 +3387,23 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
-            const dAnim = dc.anim orelse smAnimArg;
-            var spineAnim = false;
-            for (dc.spine) |se| {
-                if (se.chainAnim) { spineAnim = true; break; }
-            }
-            if (chainXformAnim(&trackEvals, &dec, i) or spineAnim) {
-                // Ancestor-chain keyframes (within artboard OR across type-92
-                // spine): emit __dmat_<id>(clock, anim0..animK) composing
-                // self+ancestors+instance spine at runtime (generated post-loop).
-                const did = dmatSpecs.items.len;
-                dmatSpecs.append(allocator, .{ .id = did, .idx = i, .base = dc.base, .anim = dAnim, .spine = dc.spine }) catch unreachable;
-                var cn = i;
-                var cdepth: usize = 0;
-                while (cdepth < 33) : (cdepth += 1) {
-                    if (nodeXformAnim(&trackEvals, cn)) {
-                        var seen = false;
-                        for (nmatIdxs.items) |x| {
-                            if (x == cn) { seen = true; break; }
-                        }
-                        if (!seen) nmatIdxs.append(allocator, cn) catch unreachable;
-                    }
-                    const po = dec.objects[cn].parent_obj;
-                    if (po < 0) break;
-                    const poo = &dec.objects[@intCast(po)];
-                    if (poo.type_key == 1) break;
-                    cn = @intCast(po);
-                }
-                for (dc.spine) |se| {
-                    var sn = se.instIdx;
-                    var sdepth: usize = 0;
-                    while (sdepth < 33) : (sdepth += 1) {
-                        if (nodeXformAnim(&trackEvals, sn)) {
-                            var seen = false;
-                            for (nmatIdxs.items) |x| {
-                                if (x == sn) { seen = true; break; }
-                            }
-                            if (!seen) nmatIdxs.append(allocator, sn) catch unreachable;
-                        }
-                        const spo = dec.objects[sn].parent_obj;
-                        if (spo < 0) break;
-                        if (dec.objects[@intCast(spo)].type_key == 1) break;
-                        sn = @intCast(spo);
-                    }
-                }
-                // Call prefix: __dmat_<id>(clock, anim0=dAnim, then spine
-                // entries innermost→outermost — spine is stored outermost first).
-                var callPre = std.ArrayList(u8).empty;
-                callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, "__dmat_{d}({s}, {s}", .{ did, clock, dAnim orelse "0" }) catch unreachable) catch unreachable;
-                var sj = dc.spine.len;
-                while (sj > 0) {
-                    sj -= 1;
-                    callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, ", {s}", .{dc.spine[sj].anim orelse "0"}) catch unreachable) catch unreachable;
-                }
-                callPre.appendSlice(allocator, ")") catch unreachable;
-                const argNames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
-                for (argNames, 0..) |an, j| {
-                    const expr = std.fmt.allocPrint(allocator, "{s}[{d}]", .{ callPre.items, j }) catch unreachable;
-                    args[1 + j] = mkArg.f(allocator, an, expr);
-                    bindVals.put(expr, ff(allocator, dc.wm[j])) catch {};
-                }
-            } else {
-            const kx = kfExpr(&trackEvals, allocator, i, 13, "s", dAnim);
-            const ky = kfExpr(&trackEvals, allocator, i, 14, "s", dAnim);
-            const kr = kfExpr(&trackEvals, allocator, i, 15, "s", dAnim);
-            const ksx = kfExpr(&trackEvals, allocator, i, 16, "s", dAnim);
-            const ksy = kfExpr(&trackEvals, allocator, i, 17, "s", dAnim);
+            const sComp: ?[]const u8 = if (std.posix.getenv("SPIKE3_MESH") != null) ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg) else null;
+            const kx = kfExpr(&trackEvals, allocator, i, 13, clock, smAnimArg);
+            const ky = kfExpr(&trackEvals, allocator, i, 14, clock, smAnimArg);
+            const kr = kfExpr(&trackEvals, allocator, i, 15, clock, smAnimArg);
+            const ksx = kfExpr(&trackEvals, allocator, i, 16, clock, smAnimArg);
+            const ksy = kfExpr(&trackEvals, allocator, i, 17, clock, smAnimArg);
             const linKeys = kr != null or ksx != null or ksy != null;
             const locInv = if (linKeys) matInverse(localMat(o)) else null;
-            if (linKeys and locInv != null) {
+            if (sComp) |comp| {
+                // Ancestor-chain animation (spec §11): composed runtime
+                // world matrix via __mm6 — replaces the static-wm paths.
+                const snames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                var sk: usize = 0;
+                while (sk < 6) : (sk += 1) {
+                    args[sk + 1] = mkArg.f(allocator, snames[sk], std.fmt.allocPrint(allocator, "({s})[{d}]", .{ comp, sk }) catch unreachable);
+                }
+            } else if (linKeys and locInv != null) {
                 // rotation/scale keyframes: push = pre x localRuntime, where
                 // pre = wm x localStatic^-1 bakes base+ancestors and
                 // localRuntime rebuilds [c*sx, s*sx, -s*sy, c*sy, x, y] with
