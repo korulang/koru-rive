@@ -1046,8 +1046,62 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
 
 fn clipPush(verbs: []f64, pts: []f64) void {
     if (clip_depth >= clip_stack.len) return;
-    const ctex = rasterizeMask(verbs, pts, clipBound());
+    ensureFrame();
+    const parent = clipBound();
+    resetPath();
+    var pi: usize = 0;
+    for (verbs) |vf| {
+        const code: u8 = @intFromFloat(vf);
+        switch (code) {
+            0, 1 => {
+                if (pi + 2 <= pts.len) {
+                    pushSeg(code, pts[pi .. pi + 2]);
+                    pi += 2;
+                }
+            },
+            4 => {
+                if (pi + 6 <= pts.len) {
+                    pushSeg(3, pts[pi .. pi + 6]);
+                    pi += 6;
+                }
+            },
+            5 => pushSeg(4, &.{}),
+            else => {},
+        }
+    }
+    endCurEnc();
+    const savedDepth = ctm_depth;
+    ctm_depth = 0;
+    flattenCurrentPath();
+    ctm_depth = savedDepth;
+    const tris = collectTris();
+    defer std.heap.page_allocator.free(tris);
+    resetPath();
+    const nv = tris.len;
+    const vbuf = fillVerts(tris, 1, 1, 1, 1);
+    defer std.heap.page_allocator.free(vbuf);
+    const ctex = clipNewMask();
     if (ctex == null) return;
+    const rpd = renderPass(clip_msaa_tex, ctex, 2);
+    const pool = objc_autoreleasePoolPush();
+    defer objc_autoreleasePoolPop(pool);
+    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parent, @as(u64, 0));
+    if (nv > 0) {
+        mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_nocolor);
+        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_write);
+        mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+        mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    }
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_clip);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_test);
+    mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+    mtlSend(void, enc, mtlSel("endEncoding"));
+    mtlSend(void, cb, mtlSel("commit"));
+    submit(cb);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
 }
