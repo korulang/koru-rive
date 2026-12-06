@@ -412,6 +412,49 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
     if (aid < dec.artboards.len) return dec.artboards[@intCast(aid)];
     return null;
 }
+// DrawRules retarget resolution (artboard.cpp:653-731,807-895): walk the
+// drawable's ancestor chain; the nearest ancestor that directly parents a
+// type-49 DrawRules governs it (componentDrawRules/flattenedDrawRules). The
+// rules' drawTargetId(121) names its DrawTarget child by slot; the target's
+// drawableId(119) names the anchor drawable; placementValue(120): 0=before,
+// 1=after. Unresolved refs return null -> drawable stays in main order.
+fn resolveDrawAnchor(dec: *const core.Decoded, aid: u64) ?usize {
+    if (aid < dec.objects.len) {
+        const o = &dec.objects[@intCast(aid)];
+        if (o.type_key == 3 or o.type_key == 100 or o.type_key == 134) return @intCast(aid);
+    }
+    for (dec.objects, 0..) |*ao, ai| {
+        if (ao.slot == @as(i64, @intCast(aid)) and (ao.type_key == 3 or ao.type_key == 100 or ao.type_key == 134)) return ai;
+    }
+    return null;
+}
+fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize) ?DrawRun {
+    var p = dec.objects[i].parent_obj;
+    var d: usize = 0;
+    while (p >= 0 and d < 60) : (d += 1) {
+        const pi = @as(usize, @intCast(p));
+        var rulesIdx: ?usize = null;
+        for (cidx.get(@intCast(pi))) |ci| {
+            if (dec.objects[ci].type_key == 49) rulesIdx = ci;
+        }
+        if (rulesIdx) |ri| {
+            const idv = propByKey(dec.objects[ri].props, 121) orelse return null;
+            const tid: u64 = switch (idv) { .uint => |u| u, else => return null };
+            var tIdx: ?usize = null;
+            for (cidx.get(@intCast(ri))) |ci| {
+                const co = &dec.objects[ci];
+                if (co.type_key == 48 and co.slot == @as(i64, @intCast(tid))) tIdx = ci;
+            }
+            const ti = tIdx orelse return null;
+            const did = propByKey(dec.objects[ti].props, 119) orelse return null;
+            const aid: u64 = switch (did) { .uint => |u| u, else => return null };
+            const anchor = resolveDrawAnchor(dec, aid) orelse return null;
+            return .{ .target = ti, .anchor = anchor, .after = propU(dec.objects[ti].props, 120, 0) == 1 };
+        }
+        p = dec.objects[pi].parent_obj;
+    }
+    return null;
+}
 // A drawable to emit: a Shape(3) plus its precomputed world matrix.
 // TrimPath(47) modifier: start/end/offset re-parameterize a paint's path by
 // arc length. Resolve the trim attached to a specific Fill/Stroke (the trim is
@@ -494,7 +537,13 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
     }
 }
 const BgRect = struct { w: f32, h: f32, color: u32 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null };
+// DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
+// leaves the main paint list and splices as a contiguous run before/after the
+// DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
+// DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
+// placement (0=before,1=after).
+const DrawRun = struct { target: usize, anchor: usize, after: bool };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -1438,6 +1487,7 @@ fn soloCollapsed(dec: *const core.Decoded, i: usize) bool {
                 // solo-set-member = a Component child that isn't an excluded
                 // helper (ClippingShape 42 / LayerMask 154). Non-members render.
                 const member = co.type_key != 42 and co.type_key != 154;
+                if (std.posix.getenv("SPIKE3_DEBUG_SOLO") != null) std.debug.print("SOLOCHK pi={d} actSlot={d} childIdx={d} childType={d} childSlot={d} member={} collapse={}\n", .{ pi, actSlot, cb, co.type_key, co.slot, member, member and co.slot != actSlot });
                 if (member and co.slot != actSlot) return true;
             }
         }
@@ -1480,6 +1530,7 @@ fn computePaintRanks(dec: *const core.Decoded, cidx: *const ChildIndex, rootAb: 
 }
 
 fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
+    if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -1487,20 +1538,20 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
         const o = &dec.objects[i];
         const owner = owningArtboard(dec, i) orelse continue;
         if (owner != abIdx) continue;
-        if (std.posix.getenv("SPIKE3_NO_SOLO") == null and soloCollapsed(dec, i)) continue;
+        if (std.posix.getenv("SPIKE3_NO_SOLO") == null and soloCollapsed(dec, i)) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP solo ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key }); continue; }
         if (o.type_key == 3) {
             var isClipSrc = false;
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
-            if (isClipSrc and !hasShapePaints(dec, cidx, i)) continue;
-            if ((propU(o.props, 129, 0) & 1) != 0) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+            if (isClipSrc and !hasShapePaints(dec, cidx, i)) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP clipsrc ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key }); continue; }
+            if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden3 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .opq = opPrefix, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i) }) catch unreachable;
         } else if (o.type_key == 100) {
-            if ((propU(o.props, 129, 0) & 1) != 0) continue;
-            if (resolveImageBytes(dec, i) == null) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_image = true, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+            if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden100 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
+            if (resolveImageBytes(dec, i) == null) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP imgbytes ab={d} idx={d}\n", .{ abIdx, i }); continue; }
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_image = true, .opq = opPrefix, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i) }) catch unreachable;
         } else if (o.type_key == 134) {
-            if ((propU(o.props, 129, 0) & 1) != 0) continue;
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_text = true, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+            if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden134 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .is_text = true, .opq = opPrefix, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i) }) catch unreachable;
         } else if (o.type_key == 559) {
             // ArtboardComponentList: emit one item-artboard instance per data row.
             // Gated OFF by default: the oracle (render_browser rive_canvas) renders
@@ -1508,8 +1559,8 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             // bound — so emitting rows adds ink the reference lacks and regresses
             // cl1_main/cl2 (already dist 0.0) and clv. SPIKE3_LIST_ROWS=1 re-enables
             // for a bound fixture whose oracle actually populates the list.
-            if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) continue;
-            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP listrows ab={d} idx={d}\n", .{ abIdx, i }); continue; }
+            if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden559 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, cidx, i);
@@ -1546,7 +1597,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             // positionType 597==2) — flex-positioned components resolve to a
             // (0,0) fallback origin that would draw a stray rect at the canvas
             // origin. Full flex layout is a named residual.
-            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden409 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             var absolute = false;
             for (cidx.get(@intCast(i))) |sti| {
                 const st = &dec.objects[sti];
@@ -1639,7 +1690,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
                 collectArtboard(dec, cidx, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine);
-            }
+            } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
 }
@@ -2530,7 +2581,243 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
     const ab = abIdx orelse @panic("spike3 load-scene: artboard not found");
+    if (std.posix.getenv("SPIKE3_LIST_ABS") != null) {
+        for (dec.artboards, 0..) |ai, ord| {
+            const ao = &dec.objects[ai];
+            var anm: []const u8 = "?";
+            if (propByKey(ao.props, 4)) |v| switch (v) { .bytes => |s| anm = s, else => {} };
+            std.debug.print("ABLIST ord={d} idx={d} name={s} w={d} h={d}\n", .{ ord, ai, anm, propF(ao.props, 20, 0), propF(ao.props, 21, 0) });
+            if (std.posix.getenv("SPIKE3_AB_TYPES") != null) {
+                var tc = std.AutoHashMap(u64, usize).init(allocator);
+                defer tc.deinit();
+                for (dec.objects, 0..) |*co, cii| {
+                    if (owningArtboard(&dec, cii)) |oab| {
+                        if (@as(i64, @intCast(oab)) == @as(i64, @intCast(ai))) {
+                            const e = tc.getOrPut(co.type_key) catch continue;
+                            if (!e.found_existing) e.value_ptr.* = 0;
+                            e.value_ptr.* += 1;
+                        }
+                    }
+                }
+                var it = tc.iterator();
+                while (it.next()) |en| std.debug.print("  ABTYPES ord={d} type={d} n={d}\n", .{ ord, en.key_ptr.*, en.value_ptr.* });
+            }
+        }
+    }
 
+    if (std.posix.getenv("SPIKE3_DEBUG_DR") != null) {
+        for (dec.objects, 0..) |*dro, di| {
+            if (dro.type_key != 49 and dro.type_key != 48) continue;
+            const ow = owningArtboard(&dec, di);
+            var oord: usize = ~@as(usize, 0);
+            if (ow) |owi| for (dec.artboards, 0..) |abo, aord| {
+                if (abo == owi) { oord = aord; break; }
+            };
+            std.debug.print("DR obj={d} type={d} ownerOrd={d} parent_obj={d} slot={d} props:", .{ di, dro.type_key, oord, dro.parent_obj, dro.slot });
+            for (dro.props) |pr| {
+                const pv = switch (pr.value) { .uint => |u| std.fmt.allocPrint(allocator, "u{d}", .{u}) catch "?", .dbl => |f| std.fmt.allocPrint(allocator, "f{d:.1}", .{f}) catch "?", .boolean => |b| std.fmt.allocPrint(allocator, "{s}", .{if (b) "T" else "F"}) catch "?", .bytes => "bytes", .color => "color" };
+                std.debug.print(" [{d}]{s}={s}", .{ pr.key, pr.name, pv });
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_TXT") != null) {
+        for (dec.artboards, 0..) |abo, aord| {
+            std.debug.print("ARTLIST ord={d} objIdx={d}\n", .{ aord, abo });
+        }
+        for (dec.objects, 0..) |*to, ti| {
+            if (to.type_key != 134) continue;
+            const ow = owningArtboard(&dec, ti);
+            var oord: usize = ~@as(usize, 0);
+            if (ow) |owi| for (dec.artboards, 0..) |abo, aord| {
+                if (abo == owi) { oord = aord; break; }
+            };
+            std.debug.print("TXT134 idx={d} ownerOrd={d} hidden={d} parent={d}\n", .{ ti, oord, propU(to.props, 129, 0), to.parent_obj });
+        }
+        // Type-2 objects on collected artboards: candidate artboard-instance
+        // carriers (solo-set children are all type-2; ord3/7/8/10 unreachable
+        // via 92/451/452 recursion). Dump prop keys+values to find the
+        // artboard reference mechanism.
+        var n2: usize = 0;
+        for (dec.objects, 0..) |*t2, t2i| {
+            if (t2.type_key != 2) continue;
+            const ow2 = owningArtboard(&dec, t2i);
+            if (ow2 == null) continue;
+            const collected = blk: {
+                const owi = ow2.?;
+                for ([_]usize{ 86, 2663, 2927, 5509, 6002, 6414, 9607, 10495, 10574, 11528, 12112, 12342, 12595, 12703 }) |ca| {
+                    if (ca == owi) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!collected) continue;
+            n2 += 1;
+            if (n2 > 12) break;
+            std.debug.print("T2 idx={d} props:", .{t2i});
+            for (t2.props) |pr| {
+                const pv = switch (pr.value) { .uint => |u| std.fmt.allocPrint(allocator, "u{d}", .{u}) catch "?", .dbl => |f| std.fmt.allocPrint(allocator, "f{d:.1}", .{f}) catch "?", .boolean => |b| std.fmt.allocPrint(allocator, "{s}", .{if (b) "T" else "F"}) catch "?", .bytes => "bytes", .color => "color" };
+                std.debug.print(" [{d}]{s}={s}", .{ pr.key, pr.name, pv });
+            }
+            std.debug.print("\n", .{});
+        }
+        // Artboard-reference scan: dump every object's prop-197 raw value
+        // plus each artboard's slot/prop5 — offline join names the convention.
+        for (dec.artboards, 0..) |abo, aord| {
+            const aobj = &dec.objects[abo];
+            std.debug.print("ABTBL ord={d} objIdx={d} slot={d} p5={d}\n", .{ aord, abo, aobj.slot, propU(aobj.props, 5, ~@as(u64, 0)) });
+        }
+        // Raw-reference scan: any uint prop anywhere equal to an uncollected
+        // artboard's objIdx {5222,7908,8865,9753} — names non-197 instancing.
+        const missing = [_]usize{ 5222, 7908, 8865, 9753 };
+        for (dec.objects, 0..) |*ro, ri| {
+            if (ro.type_key == 559) {
+                std.debug.print("ACL559 idx={d} ownerOrd={d} props:", .{ ri, blk: {
+                    const ow4 = owningArtboard(&dec, ri);
+                    if (ow4) |owi4| for (dec.artboards, 0..) |abo4, aord4| {
+                        if (abo4 == owi4) break :blk aord4;
+                    };
+                    break :blk ~@as(usize, 0);
+                } });
+                for (ro.props) |pr| {
+                    const pv = switch (pr.value) { .uint => |u| std.fmt.allocPrint(allocator, "u{d}", .{u}) catch "?", .dbl => |f| std.fmt.allocPrint(allocator, "f{d:.1}", .{f}) catch "?", .boolean => |b| std.fmt.allocPrint(allocator, "{s}", .{if (b) "T" else "F"}) catch "?", else => "?" };
+                    std.debug.print(" [{d}]{s}={s}", .{ pr.key, pr.name, pv });
+                }
+                std.debug.print("\n", .{});
+            }
+            for (ro.props) |pr| {
+                if (pr.value != .uint) continue;
+                const uv = pr.value.uint;
+                for (missing) |mv| {
+                    if (uv == mv) {
+                        const ow5 = owningArtboard(&dec, ri);
+                        var oord5: usize = ~@as(usize, 0);
+                        if (ow5) |owi5| for (dec.artboards, 0..) |abo5, aord5| {
+                            if (abo5 == owi5) { oord5 = aord5; break; }
+                        };
+                        std.debug.print("RAWREF idx={d} type={d} ownerOrd={d} key={d} name={s} -> objIdx={d}\n", .{ ri, ro.type_key, oord5, pr.key, pr.name, mv });
+                    }
+                }
+            }
+        }
+        for (dec.objects, 0..) |*ro, ri| {
+            const idv = propByKey(ro.props, 197) orelse continue;
+            const idVal = switch (idv) { .uint => |u| u, else => continue };
+            const ow3 = owningArtboard(&dec, ri);
+            var oord3: usize = ~@as(usize, 0);
+            if (ow3) |owi3| for (dec.artboards, 0..) |abo3, aord3| {
+                if (abo3 == owi3) { oord3 = aord3; break; }
+            };
+            std.debug.print("ABREF idx={d} type={d} ownerOrd={d} hidden={d} idVal={d}\n", .{ ri, ro.type_key, oord3, propU(ro.props, 129, 0), idVal });
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_SOLOSET") != null) {
+        for (dec.objects, 0..) |*so, si2| {
+            if (so.type_key != 147) continue;
+            var act: i64 = -1;
+            for (so.props) |pr| if (pr.key == 296 and pr.value == .uint) { act = @intCast(pr.value.uint); break; };
+            std.debug.print("SOLOSET obj={d} actSlot={d} kids:", .{ si2, act });
+            for (cidx.get(@intCast(si2))) |ki| {
+                const ko = &dec.objects[ki];
+                std.debug.print(" {d}(t{d},s{d})", .{ ki, ko.type_key, ko.slot });
+            }
+            std.debug.print("\n", .{});
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_409") != null) {
+        // Full main-layout (last artboard) object dump: every object owned by
+        // the scored artboard with type + prop names — the complete inventory.
+        const labIdx = dec.artboards[dec.artboards.len - 1];
+        for (dec.objects, 0..) |*lo, li| {
+            if (owningArtboard(&dec, li) != labIdx) continue;
+            std.debug.print("LAYOUT obj={d} type={d} parent={d} props:", .{ li, lo.type_key, lo.parent_obj });
+            for (lo.props) |pr| std.debug.print(" [{d}]{s}", .{ pr.key, pr.name });
+            std.debug.print("\n", .{});
+        }
+        // File-level (unowned) object inventory: component definitions and
+        // other objects outside artboard ownership that 409s might reference.
+        var fhist = std.StringHashMap(usize).init(allocator);
+        defer fhist.deinit();
+        var ftotal: usize = 0;
+        for (dec.objects, 0..) |*fo, fi| {
+            if (owningArtboard(&dec, fi) != null) continue;
+            ftotal += 1;
+            const k = std.fmt.allocPrint(allocator, "{d}", .{fo.type_key}) catch unreachable;
+            const g = fhist.get(k) orelse 0;
+            fhist.put(k, g + 1) catch {};
+        }
+        var fit = fhist.iterator();
+        std.debug.print("FILELVL total={d} types:", .{ftotal});
+        while (fit.next()) |e| std.debug.print(" {s}x{d}", .{ e.key_ptr.*, e.value_ptr.* });
+        std.debug.print("\n", .{});
+        for (dec.objects, 0..) |*o420, oi| {
+            if (o420.type_key != 420) continue;
+            std.debug.print("OBJ420 idx={d} parent={d} props:", .{ oi, o420.parent_obj });
+            for (o420.props) |pr| {
+                const pv = switch (pr.value) { .uint => |u| std.fmt.allocPrint(allocator, "u{d}", .{u}) catch "?", .dbl => |f| std.fmt.allocPrint(allocator, "f{d:.2}", .{f}) catch "?", .color => |c| std.fmt.allocPrint(allocator, "c{x}", .{c}) catch "?", .boolean => |b| std.fmt.allocPrint(allocator, "{s}", .{if (b) "true" else "false"}) catch "?", .bytes => |bb| std.fmt.allocPrint(allocator, "bytes{d}", .{bb.len}) catch "?" };
+                std.debug.print(" [{d}]{s}={s}", .{ pr.key, pr.name, pv });
+            }
+            std.debug.print("\n", .{});
+        }
+        for (dec.objects, 0..) |*o409, oi| {
+            if (o409.type_key != 409) continue;
+            std.debug.print("OBJ409 idx={d} parent={d} props:", .{ oi, o409.parent_obj });
+            for (o409.props) |pr| {
+                const pv = switch (pr.value) { .uint => |u| std.fmt.allocPrint(allocator, "u{d}", .{u}) catch "?", .dbl => |f| std.fmt.allocPrint(allocator, "f{d:.2}", .{f}) catch "?", .color => |c| std.fmt.allocPrint(allocator, "c{x}", .{c}) catch "?", .boolean => |b| std.fmt.allocPrint(allocator, "{s}", .{if (b) "true" else "false"}) catch "?", .bytes => |bb| std.fmt.allocPrint(allocator, "bytes{d}", .{bb.len}) catch "?" };
+                std.debug.print(" [{d}]{s}={s}", .{ pr.key, pr.name, pv });
+            }
+            std.debug.print(" kids:", .{});
+            for (cidx.get(@intCast(oi))) |ki| std.debug.print(" {d}({d})", .{ ki, dec.objects[ki].type_key });
+            std.debug.print("\n", .{});
+        }
+        // Descendant histogram per 409 root: walk parent chains, bucket each
+        // object's type under its nearest 409 ancestor.
+        for (dec.objects, 0..) |*o409, oi| {
+            if (o409.type_key != 409) continue;
+            var hist = std.StringHashMap(usize).init(allocator);
+            defer hist.deinit();
+            var total: usize = 0;
+            for (dec.objects, 0..) |*od, di| {
+                if (di == oi) continue;
+                var p = od.parent_obj;
+                var under = false;
+                var hops: usize = 0;
+                while (p >= 0 and hops < 64) : (hops += 1) {
+                    const pi = @as(usize, @intCast(p));
+                    if (pi == oi) { under = true; break; }
+                    p = dec.objects[pi].parent_obj;
+                }
+                if (!under) continue;
+                total += 1;
+                const k = std.fmt.allocPrint(allocator, "{d}", .{od.type_key}) catch unreachable;
+                const g = hist.get(k) orelse 0;
+                hist.put(k, g + 1) catch {};
+            }
+            var it = hist.iterator();
+            std.debug.print("DESC409 root={d} total={d} types:", .{ oi, total });
+            while (it.next()) |e| std.debug.print(" {s}x{d}", .{ e.key_ptr.*, e.value_ptr.* });
+            std.debug.print("\n", .{});
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_FONTS") != null) {
+        var fcnt: usize = 0;
+        for (dec.objects, 0..) |*fo, foi| {
+            if (fo.type_key == 103 or fo.type_key == 104 or fo.type_key == 105 or fo.type_key == 141 or fo.type_key == 406 or fo.type_key == 649) {
+                fcnt += 1;
+                var blen: usize = 0;
+                var j = foi + 1;
+                while (j < dec.objects.len) : (j += 1) {
+                    const cc = &dec.objects[j];
+                    if (cc.type_key == 106) {
+                        if (propByKey(cc.props, 212)) |v| switch (v) { .bytes => |b| blen = b.len, else => {} };
+                        break;
+                    }
+                    if (cc.type_key == 103 or cc.type_key == 104 or cc.type_key == 105 or cc.type_key == 141) break;
+                }
+                std.debug.print("FONT idx={d} type={d} bytes={d}\n", .{ foi, fo.type_key, blen });
+            }
+        }
+        std.debug.print("FONTS total={d}\n", .{fcnt});
+    }
     // SM graph for the selected artboard — needed before the track loop so
     // __eval_N fns can be emitted with the sm_anim gate arity up front.
     const smIdx = core.smForArtboard(&dec, ab);
@@ -2648,6 +2935,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // artboards (nested artboards animate their own content; the bind pose
         // is each animation's frame-0 value at the shared clock).
         const objIdx = slotToIdx(&dec, tr.ab, tr.obj_slot) orelse continue;
+        if (std.posix.getenv("SPIKE3_DEBUG_TRACKS") != null) {
+            const dob = &dec.objects[objIdx];
+            std.debug.print("TRACK ab={d} slot={d} objIdx={d} type={d}({s}) prop={d} keys={d}\n", .{ tr.ab, tr.obj_slot, objIdx, dob.type_key, dob.type_name orelse "?", tr.prop_key, tr.keys.len });
+        }
         // Bake the track as DATA + a thin eval wrapper (__eval_<n>), emitted
         // into THIS module — the mark-multiples prior art.
         var code = std.ArrayList(u8).empty;
@@ -3552,6 +3843,31 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         mmItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = mmCode, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, mmItem.*) catch unreachable;
     }
+    if (std.posix.getenv("SPIKE3_DEBUG_DRAWS") != null) {
+        var dc2 = std.AutoHashMap(i64, usize).init(allocator);
+        defer dc2.deinit();
+        for (draws.items) |dc| {
+            if (owningArtboard(&dec, dc.idx)) |oab| {
+                const e = dc2.getOrPut(@intCast(oab)) catch continue;
+                if (!e.found_existing) e.value_ptr.* = 0;
+                e.value_ptr.* += 1;
+            }
+        }
+        std.debug.print("DRAWS total={d}\n", .{draws.items.len});
+        var dit = dc2.iterator();
+        while (dit.next()) |en| {
+            var ord: i64 = -1;
+            var anm: []const u8 = "?";
+            for (dec.artboards, 0..) |ai2, o2| {
+                if (@as(i64, @intCast(ai2)) == en.key_ptr.*) {
+                    ord = @intCast(o2);
+                    if (propByKey(dec.objects[ai2].props, 4)) |v| switch (v) { .bytes => |s| anm = s, else => {} };
+                    break;
+                }
+            }
+            std.debug.print("  DRAWAB ord={d} idx={d} name={s} draws={d}\n", .{ ord, en.key_ptr.*, anm, en.value_ptr.* });
+        }
+    }
     // Paint order: a component/item background must sit UNDER its own
     // content. collectArtboard walks objects in reverse index order, so an
     // LC's bg DrawCmd lands after its descendants' draws and covers them —
@@ -3586,8 +3902,87 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }.lt);
         for (content.items) |dc| orderedDraws.append(allocator, dc) catch unreachable;
     }
+    // DrawRules retarget (artboard.cpp sortDrawOrder): draws tagged .run leave
+    // the main list and splice as contiguous runs before/after their anchor
+    // drawable. Runs may nest — an anchor inside another run's draw list gets
+    // the splice there, so the inner run travels with its parent.
+    var finalDraws = orderedDraws;
+    {
+        const RunInfo = struct { anchor: usize, after: bool, draws: std.ArrayList(DrawCmd) };
+        var infos = std.ArrayList(RunInfo).empty;
+        defer {
+            for (infos.items) |*ri| ri.draws.deinit(allocator);
+            infos.deinit(allocator);
+        }
+        var tidx = std.AutoHashMap(usize, usize).init(allocator);
+        defer tidx.deinit();
+        var kept = std.ArrayList(DrawCmd).empty;
+        defer kept.deinit(allocator);
+        var anchorSet = std.AutoHashMap(usize, void).init(allocator);
+        defer anchorSet.deinit();
+        for (orderedDraws.items) |dc| anchorSet.put(dc.idx, {}) catch {};
+        for (orderedDraws.items) |dc| {
+            const r = dc.run orelse {
+                kept.append(allocator, dc) catch unreachable;
+                continue;
+            };
+            if (!anchorSet.contains(r.anchor)) {
+                kept.append(allocator, dc) catch unreachable;
+                continue;
+            }
+            const ii = if (tidx.get(r.target)) |si| si else blk: {
+                infos.append(allocator, .{ .anchor = r.anchor, .after = r.after, .draws = std.ArrayList(DrawCmd).empty }) catch unreachable;
+                tidx.put(r.target, infos.items.len - 1) catch unreachable;
+                break :blk infos.items.len - 1;
+            };
+            infos.items[ii].draws.append(allocator, dc) catch unreachable;
+        }
+        if (infos.items.len > 0) {
+            for (infos.items, 0..) |*ri, selfIdx| {
+                var placed = false;
+                var wi: usize = 0;
+                while (wi < kept.items.len) : (wi += 1) {
+                    if (kept.items[wi].idx == ri.anchor) {
+                        const ins = if (ri.after) wi + 1 else wi;
+                        var nw = std.ArrayList(DrawCmd).empty;
+                        nw.ensureTotalCapacity(allocator, kept.items.len + ri.draws.items.len) catch unreachable;
+                        nw.appendSlice(allocator, kept.items[0..ins]) catch unreachable;
+                        nw.appendSlice(allocator, ri.draws.items) catch unreachable;
+                        nw.appendSlice(allocator, kept.items[ins..]) catch unreachable;
+                        kept.deinit(allocator);
+                        kept = nw;
+                        placed = true;
+                        break;
+                    }
+                }
+                if (placed) continue;
+                for (infos.items, 0..) |*other, oi2| {
+                    if (oi2 == selfIdx) continue;
+                    var oi: usize = 0;
+                    while (oi < other.draws.items.len) : (oi += 1) {
+                        if (other.draws.items[oi].idx == ri.anchor) {
+                            const ins = if (ri.after) oi + 1 else oi;
+                            var nd = std.ArrayList(DrawCmd).empty;
+                            nd.ensureTotalCapacity(allocator, other.draws.items.len + ri.draws.items.len) catch unreachable;
+                            nd.appendSlice(allocator, other.draws.items[0..ins]) catch unreachable;
+                            nd.appendSlice(allocator, ri.draws.items) catch unreachable;
+                            nd.appendSlice(allocator, other.draws.items[ins..]) catch unreachable;
+                            other.draws.deinit(allocator);
+                            other.draws = nd;
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (placed) break;
+                }
+                if (!placed) kept.appendSlice(allocator, ri.draws.items) catch unreachable;
+            }
+            finalDraws = kept;
+            kept = std.ArrayList(DrawCmd).empty;
+        }
+    }
     var curClip: ?[4]f32 = null;
-    for (orderedDraws.items) |dc| {
+    for (finalDraws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
         if (std.posix.getenv("SPIKE3_TRACE_DRAWS") != null) std.debug.print("DRAW idx={d} tk={d} slot={d} img={d} txt={d} mesh={d} bg={} wm=({d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}) base=({d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}) clip={}({d:.1},{d:.1},{d:.1},{d:.1}) spine={d}\n", .{ i, o.type_key, o.slot, @intFromBool(dc.is_image), @intFromBool(dc.is_text), @intFromBool(dc.is_mesh), dc.bg != null, dc.wm[0], dc.wm[1], dc.wm[2], dc.wm[3], dc.wm[4], dc.wm[5], dc.base[0], dc.base[1], dc.base[2], dc.base[3], dc.base[4], dc.base[5], dc.clip != null, if (dc.clip) |cc| cc[0] else 0, if (dc.clip) |cc| cc[1] else 0, if (dc.clip) |cc| cc[2] else 0, if (dc.clip) |cc| cc[3] else 0, dc.spine.len });
