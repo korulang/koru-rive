@@ -1447,6 +1447,38 @@ fn soloCollapsed(dec: *const core.Decoded, i: usize) bool {
     return false;
 }
 
+// Paint rank via DFS of the object forest, mirroring collectArtboard's
+// artboard recursion (NestedArtboard expands to the child artboard's tree at
+// the instance's position). Flat shape-index order misorders sibling groups
+// whose children interleave in the stream (G_Meter green arc under dial face).
+// Children iterate in DESCENDING index order to match collectArtboard's
+// reverse-object walk; lower rank = painted earlier = bottom.
+fn dfsRankNode(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, ranks: *std.AutoHashMap(usize, usize), ctr: *usize, depth: usize) void {
+    if (depth > 64) return;
+    ranks.put(idx, ctr.*) catch {};
+    ctr.* += 1;
+    const o = &dec.objects[idx];
+    if (o.type_key == 92 or o.type_key == 451 or o.type_key == 452) {
+        if (resolveNestedArtboard(dec, idx)) |childAb| {
+            const ch = cidx.get(@intCast(childAb));
+            var k = ch.len;
+            while (k > 0) { k -= 1; dfsRankNode(dec, cidx, ch[k], ranks, ctr, depth + 1); }
+        }
+        return;
+    }
+    const ch = cidx.get(@intCast(idx));
+    var k = ch.len;
+    while (k > 0) { k -= 1; dfsRankNode(dec, cidx, ch[k], ranks, ctr, depth + 1); }
+}
+fn computePaintRanks(dec: *const core.Decoded, cidx: *const ChildIndex, rootAb: usize, alloc: std.mem.Allocator) std.AutoHashMap(usize, usize) {
+    var ranks = std.AutoHashMap(usize, usize).init(alloc);
+    var ctr: usize = 0;
+    const roots = cidx.get(@intCast(rootAb));
+    var k = roots.len;
+    while (k > 0) { k -= 1; dfsRankNode(dec, cidx, roots[k], &ranks, &ctr, 0); }
+    return ranks;
+}
+
 fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
@@ -3560,8 +3592,26 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         obi -= 1;
         if (draws.items[obi].bg != null) orderedDraws.append(allocator, draws.items[obi]) catch unreachable;
     }
-    for (draws.items) |dc| {
-        if (dc.bg == null) orderedDraws.append(allocator, dc) catch unreachable;
+    // Tree-DFS paint order: flat shape-index order misorders sibling groups
+    // whose children interleave in the stream (G_Meter green arc under dial).
+    {
+        var content = std.ArrayList(DrawCmd).empty;
+        defer content.deinit(allocator);
+        for (draws.items) |dc| {
+            if (dc.bg == null) content.append(allocator, dc) catch unreachable;
+        }
+        var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
+        defer ranks.deinit();
+        const RCtx = struct { r: *const std.AutoHashMap(usize, usize) };
+        std.sort.insertion(DrawCmd, content.items, RCtx{ .r = &ranks }, struct {
+            fn lt(c: RCtx, a: DrawCmd, b: DrawCmd) bool {
+                const ra = c.r.get(a.idx) orelse std.math.maxInt(usize);
+                const rb = c.r.get(b.idx) orelse std.math.maxInt(usize);
+                if (ra != rb) return ra < rb;
+                return a.idx < b.idx;
+            }
+        }.lt);
+        for (content.items) |dc| orderedDraws.append(allocator, dc) catch unreachable;
     }
     var curClip: ?[4]f32 = null;
     for (orderedDraws.items) |dc| {
