@@ -1151,9 +1151,10 @@ fn artboardOfSpike(dec: *const core.Decoded, idx: usize) usize {
 // edge anchors that axis. Bottom-anchored (bottom units, no top) yields
 // y = parentH - bottom - h — clv's footer. Flex-flow children need the Yoga
 // solver — approximated to origin (named residual).
-fn layoutChildOriginSpike(dec: *const core.Decoded, child: usize, parentW: f32, parentH: f32) [2]f32 {
-    for (dec.objects) |st| {
-        if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(child))) {
+fn layoutChildOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, parentW: f32, parentH: f32) [2]f32 {
+    for (cidx.get(@intCast(child))) |sti| {
+        const st = &dec.objects[sti];
+        if (st.type_key == 420) {
             if (propU(st.props, 597, 0) != 2) return .{ 0, 0 };
             const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
             const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
@@ -1180,7 +1181,7 @@ fn layoutChildOriginSpike(dec: *const core.Decoded, child: usize, parentW: f32, 
 // chain (artboard->...->node). Pure-translation compose — these fixtures'
 // layout ancestors carry identity rotation/scale. worldMat is bypassed for
 // flex/absolute-positioned ancestors whose offsets it cannot see.
-fn layoutOriginSpike(dec: *const core.Decoded, nodeIdx: usize) [2]f32 {
+fn layoutOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, nodeIdx: usize) [2]f32 {
     var x: f32 = 0;
     var y: f32 = 0;
     var cur = nodeIdx;
@@ -1190,7 +1191,7 @@ fn layoutOriginSpike(dec: *const core.Decoded, nodeIdx: usize) [2]f32 {
         const po = &dec.objects[@intCast(p)];
         const pw = propF(po.props, 7, 0);
         const ph = propF(po.props, 8, 0);
-        const off = layoutChildOriginSpike(dec, cur, pw, ph);
+        const off = layoutChildOriginSpike(dec, cidx, cur, pw, ph);
         x += off[0];
         y += off[1];
         cur = @intCast(p);
@@ -1204,15 +1205,16 @@ fn layoutOriginSpike(dec: *const core.Decoded, nodeIdx: usize) [2]f32 {
 // gapH(498)/gapV(499). The list's translation is replaced by the
 // layout-resolved origin (layout-positioned ancestors are invisible to
 // worldMat).
-fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, rowIdx: usize) Mat2 {
+fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: usize, itemAb: usize, rowIdx: usize) Mat2 {
     const lo = &dec.objects[listIdx];
     var dir: i64 = 2;
     var gapH: f32 = 0;
     var gapV: f32 = 0;
     const p = lo.parent_obj;
     if (p >= 0) {
-        for (dec.objects) |st| {
-            if (st.type_key == 420 and st.parent_obj == p) {
+        for (cidx.get(p)) |sti| {
+            const st = &dec.objects[sti];
+            if (st.type_key == 420) {
                 dir = @intCast(propU(st.props, 598, 2));
                 gapH = propF(st.props, 498, 0);
                 gapV = propF(st.props, 499, 0);
@@ -1227,13 +1229,13 @@ fn listRowSlotSpike(dec: *const core.Decoded, listIdx: usize, itemAb: usize, row
     const pitch = if (horiz) iw + gapH else ih + gapV;
     const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
     const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
-    const org = layoutOriginSpike(dec, listIdx);
+    const org = layoutOriginSpike(dec, cidx, listIdx);
     const base: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
     return matMul(base, local);
 }
 // Viewport clip AABB for a list: the parent LayoutComponent's bounds in
 // world space (layout origin + declared w/h). Rows fully outside are culled.
-fn listViewportSpike(dec: *const core.Decoded, listIdx: usize) ?struct { x: f32, y: f32, w: f32, h: f32 } {
+fn listViewportSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: usize) ?struct { x: f32, y: f32, w: f32, h: f32 } {
     // Effective clip = intersection of every ancestor LayoutComponent's
     // content box up to the artboard. cl1_main's list sits in obj27 (500x500
     // pass-through) nested in obj26 (460x300 real container); the direct-parent
@@ -1250,7 +1252,7 @@ fn listViewportSpike(dec: *const core.Decoded, listIdx: usize) ?struct { x: f32,
         const po = &dec.objects[@intCast(p)];
         if (po.type_key == 1) break;
         if (po.type_key == 409) {
-            const org = layoutOriginSpike(dec, @intCast(p));
+            const org = layoutOriginSpike(dec, cidx, @intCast(p));
             const w = propF(po.props, 7, 0);
             const h = propF(po.props, 8, 0);
             if (org[0] > x0) x0 = org[0];
@@ -1323,14 +1325,14 @@ fn textFontBytes(dec: *const core.Decoded, fontAssetId: u64) []const u8 {
 // Laid-out box of a Text(134): advance-sum width and the font's natural
 // line height, from the same TextValueRun(135)/TextStylePaint(137) props
 // the emit path reads. Falls back to declared w/h when unresolvable.
-fn textBoxSize(dec: *const core.Decoded, idx: usize) [2]f32 {
+fn textBoxSize(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) [2]f32 {
     const dw = propF(dec.objects[idx].props, 7, 0);
     const dh = propF(dec.objects[idx].props, 8, 0);
     var str: []const u8 = &.{};
     var fontSize: f32 = 0;
     var fontAssetId: u64 = 0;
-    for (dec.objects) |*c| {
-        if (c.parent_obj != @as(i64, @intCast(idx))) continue;
+    for (cidx.get(@intCast(idx))) |cix| {
+        const c = &dec.objects[cix];
         if (c.type_key == 135) {
             if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
         } else if (c.type_key == 137) {
@@ -1359,10 +1361,10 @@ fn textBoxSize(dec: *const core.Decoded, idx: usize) [2]f32 {
 
 // Outer (border-box) size of a node for fit-content measurement:
 // LayoutComponent recurses, Text measures, leaves use declared w/h.
-fn nodeOuterSize(dec: *const core.Decoded, idx: usize) [2]f32 {
+fn nodeOuterSize(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) [2]f32 {
     switch (dec.objects[idx].type_key) {
-        409 => return lcOuterSize(dec, idx),
-        134 => return textBoxSize(dec, idx),
+        409 => return lcOuterSize(dec, cidx, idx),
+        134 => return textBoxSize(dec, cidx, idx),
         else => return .{ propF(dec.objects[idx].props, 7, 0), propF(dec.objects[idx].props, 8, 0) },
     }
 }
@@ -1371,7 +1373,7 @@ fn nodeOuterSize(dec: *const core.Decoded, idx: usize) [2]f32 {
 // outer size plus the component's padding. Single-content-child chains
 // (clfp_item's LC->LC->Text card) resolve exactly; multi-child flex layout
 // remains a named residual -> declared w/h fallback.
-fn lcOuterSize(dec: *const core.Decoded, lc: usize) [2]f32 {
+fn lcOuterSize(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [2]f32 {
     const dw = propF(dec.objects[lc].props, 7, 0);
     const dh = propF(dec.objects[lc].props, 8, 0);
     var contentIdx: ?usize = null;
@@ -1386,16 +1388,17 @@ fn lcOuterSize(dec: *const core.Decoded, lc: usize) [2]f32 {
     }
     if (ncontent != 1) return .{ dw, dh };
     const pad = lcPad4(dec, lc);
-    const cs = nodeOuterSize(dec, contentIdx.?);
+    const cs = nodeOuterSize(dec, cidx, contentIdx.?);
     return .{ cs[0] + pad[0] + pad[1], cs[1] + pad[2] + pad[3] };
 }
 
 // Does a Shape (type 3) carry Fill(20)/Stroke(24) paint children? A clip
 // source with no paints is mask-only — it clips others but has no ink of
 // its own, so collectArtboard skips emitting it as a draw.
-fn hasShapePaints(dec: *const core.Decoded, shapeIdx: usize) bool {
-    for (dec.objects) |c| {
-        if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 20 or c.type_key == 24)) return true;
+fn hasShapePaints(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize) bool {
+    for (cidx.get(@intCast(shapeIdx))) |cix| {
+        const c = &dec.objects[cix];
+        if (c.type_key == 20 or c.type_key == 24) return true;
     }
     return false;
 }
@@ -1436,7 +1439,7 @@ fn soloCollapsed(dec: *const core.Decoded, i: usize) bool {
     return false;
 }
 
-fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
+fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry) void {
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -1448,7 +1451,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
         if (o.type_key == 3) {
             var isClipSrc = false;
             for (clipSrcs) |cs| { if (cs == i) { isClipSrc = true; break; } }
-            if (isClipSrc and !hasShapePaints(dec, i)) continue;
+            if (isClipSrc and !hasShapePaints(dec, cidx, i)) continue;
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMat(dec, i)), .base = baseMat, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
         } else if (o.type_key == 100) {
@@ -1469,12 +1472,12 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             const rows = listRowsSpike(dec, i, alloc);
             defer if (rows.len > 0) alloc.free(rows);
-            const vp = listViewportSpike(dec, i);
+            const vp = listViewportSpike(dec, cidx, i);
             const clipStart = draws.items.len;
             const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
-                const slot = listRowSlotSpike(dec, i, itemAb, rowIdx);
+                const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx);
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
                 const ih2 = propF(ia2.props, 8, 0);
@@ -1488,7 +1491,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                 if (itemBgRect(dec, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
+                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
             }
             // Viewport clip: rows straddling the clip bounds must be masked, not
             // just culled — tag every draw this list emitted so the walk wraps
@@ -1505,12 +1508,13 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             // origin. Full flex layout is a named residual.
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
             var absolute = false;
-            for (dec.objects) |st| {
-                if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i)) and propU(st.props, 597, 0) == 2) { absolute = true; break; }
+            for (cidx.get(@intCast(i))) |sti| {
+                const st = &dec.objects[sti];
+                if (st.type_key == 420 and propU(st.props, 597, 0) == 2) { absolute = true; break; }
             }
             if (absolute) {
                 if (itemBgRect(dec, i)) |bg| {
-                    const org = layoutOriginSpike(dec, i);
+                    const org = layoutOriginSpike(dec, cidx, i);
                     const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                     draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
@@ -1526,8 +1530,9 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
             if (dec.objects[pob].type_key != 1) continue; // artboard parent only
             var scaleW: u64 = 0;
             var scaleH: u64 = 0;
-            for (dec.objects) |st| {
-                if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(i))) {
+            for (cidx.get(@intCast(i))) |sti| {
+                const st = &dec.objects[sti];
+                if (st.type_key == 420) {
                     scaleW = propU(st.props, 655, 0);
                     scaleH = propU(st.props, 656, 0);
                     break;
@@ -1549,13 +1554,13 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                 var rw = bg0.w;
                 var rh = bg0.h;
                 if (hugW or hugH) {
-                    const fs = lcOuterSize(dec, i);
+                    const fs = lcOuterSize(dec, cidx, i);
                     if (hugW) rw = fs[0];
                     if (hugH) rh = fs[1];
                 }
                 if (fillW) rw = pw;
                 if (fillH) rh = ph;
-                const org = layoutOriginSpike(dec, pob);
+                const org = layoutOriginSpike(dec, cidx, pob);
                 const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
@@ -1593,7 +1598,7 @@ fn collectArtboard(dec: *const core.Decoded, abIdx: usize, baseMat: Mat2, alloc:
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
-                collectArtboard(dec, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine);
+                collectArtboard(dec, cidx, child, matMul(matMul(baseMat, worldMat(dec, i)), origin), alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine);
             }
         }
     }
@@ -2259,17 +2264,36 @@ fn emitQuadCubic(gv: *std.ArrayList(u8), gp: *std.ArrayList(V2), p0: ttf.Pt, c: 
     gp.append(alloc, tp(c2, ox, oy, s)) catch {};
     gp.append(alloc, tp(p1, ox, oy, s)) catch {};
 }
-fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
-    for (dec.objects, 0..) |*c, ci| {
-        if (c.parent_obj == @as(i64, @intCast(textIdx)) and c.type_key == 137) {
-            for (dec.objects, 0..) |*fl, fi| {
-                if (fl.parent_obj == @as(i64, @intCast(ci)) and fl.type_key == 20) {
-                    for (dec.objects) |*sc| {
-                        if (sc.parent_obj == @as(i64, @intCast(fi)) and sc.type_key == 18) {
-                            if (propByKey(sc.props, 37)) |v| switch (v) { .color => |col| return col, else => {} };
-                        }
-                    }
-                }
+// parent->children index: built once per scene decode, replaces the
+// per-draw full-object-list scans that made emit O(draws x objects^2).
+// Measured n^1.5 carrier, ~4us/(draw x object) — the compile wall.
+const ChildIndex = struct {
+    map: std.AutoHashMapUnmanaged(i64, std.ArrayListUnmanaged(usize)) = .{},
+    fn build(alloc: std.mem.Allocator, dec: *const core.Decoded) ChildIndex {
+        var ci = ChildIndex{};
+        for (dec.objects, 0..) |*c, idx| {
+            if (c.parent_obj < 0) continue;
+            const gop = ci.map.getOrPut(alloc, c.parent_obj) catch unreachable;
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.append(alloc, idx) catch unreachable;
+        }
+        return ci;
+    }
+    fn get(self: *const ChildIndex, parent: i64) []const usize {
+        return if (self.map.get(parent)) |l| l.items else &.{};
+    }
+};
+fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usize) ?u32 {
+    for (cidx.get(@intCast(textIdx))) |ci| {
+        const c = &dec.objects[ci];
+        if (c.type_key != 137) continue;
+        for (cidx.get(@intCast(ci))) |fi| {
+            const fl = &dec.objects[fi];
+            if (fl.type_key != 20) continue;
+            for (cidx.get(@intCast(fi))) |si| {
+                const sc = &dec.objects[si];
+                if (sc.type_key != 18) continue;
+                if (propByKey(sc.props, 37)) |v| switch (v) { .color => |col| return col, else => {} };
             }
         }
     }
@@ -2449,6 +2473,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
         @panic("read failed");
     };
     const dec = core.decode(allocator, bytes) orelse @panic("spike3 load-scene: decode failed");
+    const cidx = ChildIndex.build(allocator, &dec);
 
     // Resolve the target artboard: numeric = ordinal index (0-based, in
     // decode order), otherwise a Component.name (prop 4) match.
@@ -3437,7 +3462,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
     }
     var draws = std.ArrayList(DrawCmd).empty;
     defer draws.deinit(allocator);
-    collectArtboard(&dec, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
+    collectArtboard(&dec, &cidx, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{});
     std.debug.print("spike3 load-scene: draws collected={d} (bindable-slot fix)\n", .{draws.items.len});
     var dmatSpecs = std.ArrayList(DmatSpec).empty;
     var nmatIdxs = std.ArrayList(usize).empty;
@@ -3628,8 +3653,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             for (dec.objects[i].props) |p| {
                 if (p.key == 223) switch (p.value) { .bytes => |b| tris = b, else => {} };
             }
-            for (dec.objects) |*c| {
-                if (c.parent_obj != @as(i64, @intCast(i))) continue;
+            for (cidx.get(@intCast(i))) |cix| {
+                const c = &dec.objects[cix];
                 if (c.type_key == 108 or c.type_key == 111) {
                     const pt: V2 = .{ .x = @floatCast(propF(c.props, 24, 0)), .y = @floatCast(propF(c.props, 25, 0)) };
                     if (c.type_key == 108) mvs.append(allocator, pt) catch unreachable else cmvs.append(allocator, pt) catch unreachable;
@@ -3710,8 +3735,8 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             var fontSize: f32 = 0;
             var fontAssetId: u64 = 0;
             var textColor: u32 = 0xFF000000;
-            for (dec.objects) |*c| {
-                if (c.parent_obj != @as(i64, @intCast(i))) continue;
+            for (cidx.get(@intCast(i))) |cix| {
+                const c = &dec.objects[cix];
                 if (c.type_key == 135) {
                     if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
                 } else if (c.type_key == 137) {
@@ -3745,7 +3770,7 @@ fn findTextColor(dec: *const core.Decoded, textIdx: usize) ?u32 {
             if (str.len > 0 and fontBytes.len > 0 and fontSize > 0) {
                 if (ttf.parse(fontBytes)) |font| {
                     // text color: find a SolidColor descendant of this Text's TextStylePaint
-                    textColor = findTextColor(&dec, i) orelse 0xFF000000;
+                    textColor = findTextColor(&dec, &cidx, i) orelse 0xFF000000;
                     const scale = fontSize / @as(f32, @floatFromInt(font.units_per_em));
                     var gv = std.ArrayList(u8).empty;
                     defer gv.deinit(allocator);
