@@ -318,10 +318,11 @@ fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
 // (clipping_and_draw_order's 0x80EB3500 ellipse composites to (235,54,0),
 // not 50% over black), so the alpha is masked to 0xFF here. Node/paint
 // opacity (prop 18/46) still multiplies on top downstream.
-fn paintColor(dec: *const core.Decoded, paintIdx: usize) u32 {
+fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
     // 1. SolidColor child of the paint (the common parent-child form).
-    for (dec.objects) |*o| {
-        if (o.parent_obj == @as(i64, @intCast(paintIdx)) and o.type_key == 18) {
+    for (cidx.get(@intCast(paintIdx))) |oi| {
+        const o = &dec.objects[oi];
+        if (o.type_key == 18) {
             if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c | 0xFF000000, else => 0xFF747474 };
             return 0xFF747474;
         }
@@ -416,16 +417,22 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
 // arc length. Resolve the trim attached to a specific Fill/Stroke (the trim is
 // a descendant of the paint in the parent chain).
 const TrimInfo = struct { start: f32, end: f32, offset: f32 };
-fn trimForPaint(dec: *const core.Decoded, paintIdx: usize) ?TrimInfo {
-    for (dec.objects) |*o| {
-        if (o.type_key != 47) continue;
-        var p = o.parent_obj;
-        var d: usize = 0;
-        while (p >= 0 and d < 32) : (d += 1) {
-            if (p == @as(i64, @intCast(paintIdx))) {
-                return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0) };
-            }
-            p = dec.objects[@intCast(p)].parent_obj;
+fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?TrimInfo {
+    // Descendants of the paint, breadth-first via the child index — the
+    // trim is a descendant of the paint in the parent chain.
+    var queue: [512]usize = undefined;
+    var head: usize = 0;
+    var tail: usize = 0;
+    for (cidx.get(@intCast(paintIdx))) |ci| {
+        if (tail < queue.len) { queue[tail] = ci; tail += 1; }
+    }
+    while (head < tail) : (head += 1) {
+        const o = &dec.objects[queue[head]];
+        if (o.type_key == 47) {
+            return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0) };
+        }
+        for (cidx.get(@intCast(queue[head]))) |ci| {
+            if (tail < queue.len) { queue[tail] = ci; tail += 1; }
         }
     }
     return null;
@@ -1267,14 +1274,14 @@ fn listViewportSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx:
     return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
 }
 // Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
-fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
+fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?BgRect {
     const ab = &dec.objects[abIdx];
     const w = propF(ab.props, 7, 0);
     const h = propF(ab.props, 8, 0);
-    for (dec.objects, 0..) |*sp, spi| {
-        if (sp.parent_obj != @as(i64, @intCast(abIdx))) continue;
+    for (cidx.get(@intCast(abIdx))) |spi| {
+        const sp = &dec.objects[spi];
         if (sp.type_key != 20 and sp.type_key != 24) continue;
-        const color = paintColor(dec, spi);
+        const color = paintColor(dec, cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         return .{ .w = w, .h = h, .color = color };
     }
@@ -1283,10 +1290,11 @@ fn itemBgRect(dec: *const core.Decoded, abIdx: usize) ?BgRect {
 
 // Padding (left,right,top,bottom) of a LayoutComponent, read from its
 // LayoutComponentStyle(420) child's props 512-515. Absent -> 0.
-fn lcPad4(dec: *const core.Decoded, lc: usize) [4]f32 {
+fn lcPad4(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [4]f32 {
     var p: [4]f32 = .{ 0, 0, 0, 0 };
-    for (dec.objects) |st| {
-        if (st.type_key == 420 and st.parent_obj == @as(i64, @intCast(lc))) {
+    for (cidx.get(@intCast(lc))) |sti| {
+        const st = &dec.objects[sti];
+        if (st.type_key == 420) {
             p[0] = propF(st.props, 512, 0);
             p[1] = propF(st.props, 513, 0);
             p[2] = propF(st.props, 514, 0);
@@ -1387,7 +1395,7 @@ fn lcOuterSize(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [2]
         }
     }
     if (ncontent != 1) return .{ dw, dh };
-    const pad = lcPad4(dec, lc);
+    const pad = lcPad4(dec, cidx, lc);
     const cs = nodeOuterSize(dec, cidx, contentIdx.?);
     return .{ cs[0] + pad[0] + pad[1], cs[1] + pad[2] + pad[3] };
 }
@@ -1488,7 +1496,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 const rowBase = matMul(baseMat, slot);
                 // item artboard background rect (bottom-most for the row)
-                if (itemBgRect(dec, itemAb)) |bg| {
+                if (itemBgRect(dec, cidx, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine);
@@ -1513,7 +1521,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (st.type_key == 420 and propU(st.props, 597, 0) == 2) { absolute = true; break; }
             }
             if (absolute) {
-                if (itemBgRect(dec, i)) |bg| {
+                if (itemBgRect(dec, cidx, i)) |bg| {
                     const org = layoutOriginSpike(dec, cidx, i);
                     const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                     draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
@@ -1548,7 +1556,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             const fillH = scaleH == 1;
             const hugW = scaleW == 2;
             const hugH = scaleH == 2;
-            if (itemBgRect(dec, i)) |bg0| {
+            if (itemBgRect(dec, cidx, i)) |bg0| {
                 const pw = propF(dec.objects[pob].props, 7, 0);
                 const ph = propF(dec.objects[pob].props, 8, 0);
                 var rw = bg0.w;
@@ -1790,9 +1798,10 @@ fn buildFeatherInnerPath(
 // emitted structure (clip-to-shape + draw inner path); an outer feather is a
 // paint effect the render vocabulary applies without changing geometry.
 const FeatherInfo = struct { inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
-fn featherOf(dec: *const core.Decoded, paintIdx: usize) ?FeatherInfo {
-    for (dec.objects) |*f| {
-        if (f.parent_obj == @as(i64, @intCast(paintIdx)) and f.type_key == 533) {
+fn featherOf(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?FeatherInfo {
+    for (cidx.get(@intCast(paintIdx))) |fii| {
+        const f = &dec.objects[fii];
+        if (f.type_key == 533) {
             const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
             return .{
                 .inner = inner,
@@ -3412,7 +3421,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             continue;
         }
-        const color = paintColor(&dec, spi);
+        const color = paintColor(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
         {
@@ -4136,7 +4145,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // feathered inner path, restore (feather.cpp:85,
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
             // no emit-structure change.
-            const feather = if (std.posix.getenv("SPIKE3_FEATHER") != null) featherOf(&dec, paintIdx) else null;
+            const feather = if (std.posix.getenv("SPIKE3_FEATHER") != null) featherOf(&dec, &cidx, paintIdx) else null;
             const feathered = feather != null and feather.?.inner and verbs.items.len > 0;
             if (feathered) {
                 const f = feather.?;
@@ -4393,7 +4402,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
                 }
             } else {
-                const color = paintColor(&dec, paintIdx);
+                const color = paintColor(&dec, &cidx, paintIdx);
                 if ((color >> 24) & 0xFF != 0) {
                     const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
                     const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
@@ -4428,7 +4437,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
                     } else {
                         // TrimPath: re-emit the trimmed path before the stroke.
-                        if (trimForPaint(&dec, paintIdx)) |tr| {
+                        if (trimForPaint(&dec, &cidx, paintIdx)) |tr| {
                             var tV = std.ArrayList(u8).empty;
                             defer tV.deinit(allocator);
                             var tP = std.ArrayList(V2).empty;
