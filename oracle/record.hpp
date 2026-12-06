@@ -256,11 +256,16 @@ public:
   {
     auto* rp = static_cast<RecordingPath*>(path);
     auto* pp = static_cast<RecordingPaint*>(paint);
-    char buf[256];
+    char buf[320];
+    // d=<RenderPath*> is a stable per-drawable token: each Shape owns a
+    // distinct RenderPath allocated in creation(≈file) order, so the pointer
+    // disambiguates drawables that are identical by (CTM,colour,style) — the
+    // draw-order permutation needs exactly this identity in the stream.
     snprintf(
         buf,
         sizeof(buf),
-        "drawPath style=%d color=%08x thick=%.3f join=%d cap=%d blend=%d shader=%d(%s) fillRule=%d verbs=%zu pts=%zu",
+        "drawPath d=%p style=%d color=%08x thick=%.3f join=%d cap=%d blend=%d shader=%d(%s) fillRule=%d verbs=%zu pts=%zu",
+        (const void*)path,
         pp->rec.style,
         pp->rec.color,
         pp->rec.thickness,

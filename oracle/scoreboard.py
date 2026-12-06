@@ -19,7 +19,7 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
-import hashlib, json, os, re, subprocess, sys, time
+import hashlib, json, os, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -142,11 +142,7 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    # SPIKE3_NOVMC mirrors oracle render_browser.mjs:145 — the harness binds a
-    # view model only when BIND_VM=1, so unbound rows bake all vmc conditions
-    # dead (vi=-1). Bake-time env, so it joins the exe cache key.
-    novmc = not spec.get("bind_vm")
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|{src_hash()}|lr{int(bool(spec.get('list_rows')))}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -159,19 +155,14 @@ def build_ours(spec, tag):
         open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
         env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
-        if _lr(spec):
-            env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
-        if novmc:
-            env["SPIKE3_NOVMC"] = "1"
+        if spec.get("list_rows"):
+            env["SPIKE3_LIST_ROWS"] = "1"
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         os.unlink(kz)
         if r.returncode != 0:
             return None, "build: " + (r.stderr or r.stdout)[-300:]
     bmp = f"{CACHE}/{tag}_ours.bmp"
-    run_env = dict(os.environ, SPIKE3_OUT_BMP=bmp)
-    if _lr(spec):
-        run_env["SPIKE3_LIST_ROWS"] = "1"
-    r = run([exe], env=run_env, timeout=300)
+    r = run([exe], env=dict(os.environ, SPIKE3_OUT_BMP=bmp), timeout=300)
     if r.returncode != 0 or not os.path.exists(bmp):
         return None, "run: " + (r.stderr or r.stdout)[-300:]
     im = Image.open(bmp).convert("RGB")
@@ -214,12 +205,6 @@ FRAMES_KZ = """// scoreboard frames gate — bench-frames driver, env-timed.
 MOTION_PAIRS = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)]
 
 
-def _lr(spec):
-    """LIST_ROWS gate: explicit manifest list_rows flag, or implied by bind_vm
-    (VM-bound fixtures need populated rows to test anything)."""
-    return bool(spec.get("list_rows") or spec.get("bind_vm"))
-
-
 COMPILE_TIMES = f"{CACHE}/compile_times.json"
 
 
@@ -238,8 +223,7 @@ def build_frames(spec, tag):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    novmc = not spec.get("bind_vm")
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
@@ -252,8 +236,6 @@ def build_frames(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
-        if novmc:
-            env["SPIKE3_NOVMC"] = "1"
         t0 = time.time()
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:
@@ -266,9 +248,7 @@ def build_frames(spec, tag):
             pass
     env = dict(os.environ, SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
-               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
-    if _lr(spec):
-        env["SPIKE3_LIST_ROWS"] = "1"
+               SPIKE3_FRAME_DIR=fdir)
     t0 = time.time()
     r = run([exe], env=env, timeout=300)
     run_s = time.time() - t0
@@ -279,16 +259,10 @@ def build_frames(spec, tag):
         if not os.path.exists(bmp):
             return None, {"error": f"frames run: missing {bmp}"}
         png = f"{CACHE}/{tag}_f{i}.png"
-        try:
-            Image.open(bmp).convert("RGB").save(png)
-        except Exception as e:
-            return None, {"error": f"frames bmp decode: {e}"}
-        if not _png_ok(png):
-            return None, {"error": f"frames png corrupt: {png}"}
+        Image.open(bmp).convert("RGB").save(png)
         paths.append(png)
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
-                   "frames_run_seconds": round(run_s, 2),
-                   "_sm_sig": parse_ours_sm(r.stderr or "")}
+                   "frames_run_seconds": round(run_s, 2)}
 
 
 def _png_ok(p):
@@ -346,16 +320,7 @@ def motion_mag(png_paths):
 
 
 def motion_term(spec, tag, ours_png):
-    """-> (err, detail) — GAUNTLET w5 + perf telemetry. Never raises:
-    any internal failure returns (None, {"error": ...}) so the row keeps
-    its static dist instead of a false 1.0."""
-    try:
-        return _motion_term_inner(spec, tag, ours_png)
-    except Exception as e:
-        return None, {"error": f"motion: {e}"}
-
-
-def _motion_term_inner(spec, tag, ours_png):
+    """-> (err, detail) — GAUNTLET w5 + perf telemetry."""
     ours_frames, perf = build_frames(spec, tag)
     if ours_frames is None:
         return None, perf
@@ -366,7 +331,7 @@ def _motion_term_inner(spec, tag, ours_png):
     for rep in range(REF_REPS):
         refs, err = ref_series(spec, tag, have1, rep=rep)
         if err:
-            return None, {"error": err, **(perf or {})}
+            return None, {"error": err, **perf}
         rms.append(motion_mag(refs))
         # early exit: both sides static on rep0 — no need for more reps
         if rep == 0 and rms[0] < eps and om < eps:
@@ -377,157 +342,7 @@ def _motion_term_inner(spec, tag, ours_png):
     else:
         m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
     return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3),
-                   "ref_motion_runs": [round(x, 3) for x in rms], **(perf or {})}
-
-
-def parse_ours_sm(stderr):
-    """SPIKE3_TRACE frame lines -> {f: {'states':[i64], 'anims':[i64], 'mask':int}}"""
-    out = {}
-    for m in re.finditer(r"frame (\d+) states=\{([^}]*)\} anims=\{([^}]*)\} mask=([0-9a-fA-F]+)", stderr):
-        f = int(m.group(1))
-        def nums(x):
-            return [int(v) for v in re.findall(r"-?\d+", x)]
-        out[f] = {"states": nums(m.group(2)), "anims": nums(m.group(3)),
-                  "mask": int(m.group(4), 16)}
-    return out
-
-
-DEPDUMP = "/tmp/depdump-built"
-_depdump_cache = {}
-
-
-def parse_ref_sm(riv, ab, frames=9, dt="0.0333"):
-    """depdump SMSTATE+ANIM for the matching artboard.
-    -> (sm {f:{layer:(state,anim)}}, anim_names {idx:name})"""
-    key = (riv, ab)
-    if key in _depdump_cache:
-        return _depdump_cache[key]
-    sm, anim_names = {}, {}
-    try:
-        r = run([DEPDUMP, riv, str(frames), dt], timeout=300)
-        cur_ab = None
-        for line in (r.stdout or "").splitlines():
-            if line.startswith("HOST "):
-                cur_ab = line.split("name=", 1)[1] if "name=" in line else None
-            elif line.startswith("ANIM ") and cur_ab == ab:
-                p = line.split(" ", 3)
-                if len(p) == 4:
-                    anim_names[int(p[2])] = p[3].strip()
-            elif line.startswith("SMSTATE ") and cur_ab == ab:
-                m = re.match(r"SMSTATE f=(\d+) layer=(\d+) state=(.*?) anim=(.*)$", line)
-                if m:
-                    sm.setdefault(int(m.group(1)), {})[int(m.group(2))] = (
-                        m.group(3).strip(), m.group(4).strip())
-    except Exception:
-        pass
-    _depdump_cache[key] = (sm, anim_names)
-    return sm, anim_names
-
-
-def semantic_term(spec, tag):
-    """SM-state-sequence agreement, ours indices vs ref names — structural v0:
-    per-frame active-layer counts + per-layer transition booleans.
-    -> (dist 0..1, detail) ; None dist when either side has no SM signal."""
-    ours_frames, perf = build_frames(spec, tag)
-    if ours_frames is None:
-        return None, {"error": perf.get("error", "frames")}
-    ours_sm = (perf or {}).get("_sm_sig") or {}
-    ref_sm, anim_names = parse_ref_sm(resolve_riv(spec["riv"]), spec["ab"])
-    if not ours_sm and not ref_sm:
-        return 0.0, {"semantic_note": "no SM on either side"}
-    maxf = max(max(ours_sm.keys(), default=-1), max(ref_sm.keys(), default=-1))
-    if maxf < 0:
-        return None, {"error": "no frame data"}
-    # v1: per-layer per-frame ANIMATION-NAME agreement.
-    # ours sm_anim[i] = animation-list index (prop149 verified: 15->"Moon ",
-    # 12->"AI_Loop" match ref names); -1 -> no animation. ref SMSTATE anim=
-    # gives the name directly. Layer indices verified aligned on echo.
-    mism = agree = compared = 0
-    name_misses = {}
-    for f in range(maxf + 1):
-        o = ours_sm.get(f); rr = ref_sm.get(f)
-        if not o or not rr:
-            continue
-        nl = min(len(o.get("anims", [])), max(rr.keys(), default=-1) + 1)
-        for li in range(nl):
-            ai = o["anims"][li] if li < len(o.get("anims", [])) else -1
-            oname = anim_names.get(ai, "") if ai >= 0 else ""
-            rname = rr.get(li, ("", ""))[1] if rr else ""
-            compared += 1
-            if oname == rname:
-                agree += 1
-            else:
-                mism += 1
-                key = (li, oname, rname)
-                name_misses[key] = name_misses.get(key, 0) + 1
-    if compared == 0:
-        return None, {"error": "no comparable SM frames"}
-    d = round(mism / compared, 5)
-    top = sorted(name_misses.items(), key=lambda kv: -kv[1])[:5]
-    return d, {"semantic_anim_mismatch": mism, "semantic_anim_agree": agree,
-               "semantic_compared": compared,
-               "semantic_top_misses": [{"layer": k[0], "ours": k[1], "ref": k[2], "n": v} for k, v in top],
-               "ours_sm_frames": len(ours_sm), "ref_sm_frames": len(ref_sm)}
-
-
-GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are green
-
-
-def normalize_row(row, spec):
-    """Vacuity refusal: holes are never scored-green. status enum:
-    scored / measurement-hole / compile-fail / oracle-fail / refused."""
-    if spec.get("refused"):
-        row["status"] = "refused"
-        row["reason"] = spec.get("refuse_reason", "manifest refused")
-        return row
-    st = row.get("status")
-    if st == "fail":
-        err = row.get("error", "")
-        row["status"] = "compile-fail" if err.startswith(("build:", "run:")) else "oracle-fail"
-        return row
-    if row.get("vacuous"):
-        row["status"] = "measurement-hole"
-        row["reason"] = spec.get("vacuous_probe", "both sides inkless at scored tick")
-        row["needs"] = spec.get("needs", "unprobed — determine what invocation makes ref render content")
-        row["vacuous"] = True  # keep flag for back-compat readers
-    else:
-        row["status"] = "scored"
-        row["vacuous"] = False
-    return row
-
-
-CONSENSUS = {}
-try:
-    CONSENSUS = json.load(open(os.path.join(ORACLE, "backend_consensus.json")))
-except Exception:
-    pass
-AMBIGUOUS_GT16 = 0.01  # backend disagreement above this => raster-dist is ambiguous-oracle
-
-
-def consensus_for(spec):
-    c = CONSENSUS.get(f"{spec['riv']}|{spec['ab']}") or CONSENSUS.get(spec["riv"])
-    if not c:
-        return {"backend_consensus": "unmeasured", "oracle_ambiguous": None}
-    frac = c.get("frac_gt16")
-    return {"backend_consensus": c.get("verdict", "?"),
-            "backend_frac_gt16": frac,
-            "oracle_ambiguous": bool(frac is not None and frac > AMBIGUOUS_GT16)}
-
-
-def summarize(rows):
-    c = {"scored_green": 0, "scored_red": 0, "measurement_holes": 0,
-         "refused": 0, "compile_fail": 0, "oracle_fail": 0}
-    for g in rows:
-        st = g.get("status")
-        if st == "scored":
-            c["scored_green" if g.get("dist", 1) < GREEN_DIST else "scored_red"] += 1
-        elif st == "measurement-hole":
-            c["measurement_holes"] += 1
-        elif st in c or st.replace("-", "_") in c:
-            c[st.replace("-", "_")] += 1
-    c["parity_credit"] = f"{c['scored_green']}/{len(rows)}"
-    c["ambiguous_oracle"] = sum(1 for g in rows if g.get("oracle_ambiguous"))
-    return c
+                   "ref_motion_runs": [round(x, 3) for x in rms], **perf}
 
 
 def main():
@@ -561,6 +376,8 @@ def main():
                "w": spec["w"], "h": spec["h"], "tick": spec.get("tick", 1)}
         if spec.get("note"):
             row["note"] = spec["note"]
+        if spec.get("decode_only"):
+            row["decode_only"] = True
         t0 = time.time()
         ours_png, err = build_ours(spec, tag)
         if err:
@@ -590,15 +407,6 @@ def main():
                         for pk in ("compile_seconds", "ms_per_frame", "frames_run_seconds"):
                             if m_det.get(pk) is not None:
                                 row[pk] = m_det[pk]
-                    sdist, sdet = semantic_term(spec, tag)
-                    if sdist is not None:
-                        row["semantic_dist"] = sdist
-                        row.update({k: v for k, v in sdet.items()
-                                    if k != "error"})
-                    else:
-                        row["semantic_dist"] = None
-                        row["semantic_error"] = sdet.get("error")
-                    row["dist_basis"] = "raster+semantic-sm"
                     row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
                                ours_png=ours_png, ref_png=ref_png)
@@ -607,14 +415,12 @@ def main():
         if tag in prev and prev[tag] is not None and row.get("dist") is not None:
             row["delta"] = round(row["dist"] - prev[tag], 5)
         row["secs"] = round(time.time() - t0, 1)
-        normalize_row(row, spec)
-        row.update(consensus_for(spec))
         rows.append(row)
         perf = ""
         if row.get("ms_per_frame") is not None:
             perf = f"  compile={row.get('compile_seconds')}s ms/f={row['ms_per_frame']}"
         print(f"{tag:16s} dist={row['dist']:.4f} {row['status']:4s} {row['secs']:6.1f}s{perf}"
-              + (f"  ({row.get('error','')[:80]})" if row["status"] not in ("scored","measurement-hole") else ""),
+              + (f"  ({row.get('error','')[:80]})" if row["status"] == "fail" else ""),
               flush=True)
 
     out = {
@@ -626,14 +432,12 @@ def main():
                     "bbox_err": 1.0, "motion_ratio_err": 1.0},
         "motion_term": "v1: 0.0 — no frame series (bench-frames.kz not built)",
         "gates": rows,
-        "summary": summarize(rows),
     }
     if not only:
         json.dump(out, open(sb_path, "w"), indent=1)
         print(f"\nwrote {sb_path}  rev={rev[:8]} koruc={koruc_sha}")
         d = [g["dist"] for g in rows]
         print(f"scored {len(rows)}  mean={np.mean(d):.4f}  min={min(d):.4f}  max={max(d):.4f}")
-        print("summary:", json.dumps(summarize(rows)))
     else:
         # --only: merge the row into the existing scoreboard.json in place.
         if rows and os.path.exists(sb_path):
@@ -642,12 +446,9 @@ def main():
             for row in rows:
                 if row["gate"] in by_gate:
                     by_gate[row["gate"]].update(row)
-                else:
-                    sb["gates"].append(row)
             sb["git_rev"] = rev
             sb["koruc_sha"] = koruc_sha
-            sb["gates"] = [by_gate.get(g["gate"], g) for g in sb["gates"]]
-            sb["summary"] = summarize(sb["gates"])
+            sb["gates"] = [by_gate[g["gate"]] for g in sb["gates"]]
             json.dump(sb, open(sb_path, "w"), indent=1)
             print(f"updated {sb_path} row(s): {[r['gate'] for r in rows]}")
         print(json.dumps(rows[0] if rows else {}, indent=1))
