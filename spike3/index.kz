@@ -219,7 +219,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key == 1) curAb = @intCast(i);
         artboard[i] = curAb;
-        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        if ((o.type_key == 31 or o.type_key == 61)) { curAnim = @intCast(i); owner[i] = -1; continue; }
         owner[i] = curAnim;
         if (!isKfClusterLocal(o.type_key, o.type_name)) curAnim = -1;
     }
@@ -449,7 +449,7 @@ fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize) ?Draw
             const did = propByKey(dec.objects[ti].props, 119) orelse return null;
             const aid: u64 = switch (did) { .uint => |u| u, else => return null };
             const anchor = resolveDrawAnchor(dec, aid) orelse return null;
-            return .{ .target = ti, .anchor = anchor, .after = propU(dec.objects[ti].props, 120, 0) == 1 };
+            return .{ .target = ti, .anchor = anchor, .after = propU(dec.objects[ti].props, 120, 0) == 1, .rules = ri };
         }
         p = dec.objects[pi].parent_obj;
     }
@@ -542,7 +542,7 @@ const BgRect = struct { w: f32, h: f32, color: u32 };
 // DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
-const DrawRun = struct { target: usize, anchor: usize, after: bool };
+const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
 const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
@@ -633,7 +633,7 @@ fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) AnimLink 
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key == 1) curAb = @intCast(i);
         artboard[i] = curAb;
-        if (o.type_key == 31) {
+        if ((o.type_key == 31 or o.type_key == 61)) {
             curAnim = @intCast(i);
             owner[i] = -1;
             const ord = ordinals.get(curAb) orelse 0;
@@ -2605,6 +2605,62 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
 
+    if (std.posix.getenv("SPIKE3_DEBUG_SMOBJ") != null) {
+        for (dec.objects, 0..) |*so, si| {
+            switch (so.type_key) {
+                1, 31, 53, 54, 55, 56, 58, 59, 61, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 127, 446, 447, 482, 559 => {
+                    var props = std.ArrayList(u8).empty;
+                    defer props.deinit(allocator);
+                    for (so.props) |p| {
+                        const vs = switch (p.value) {
+                            .uint => |u| std.fmt.allocPrint(allocator, "{d}=u{d} ", .{ p.key, u }) catch continue,
+                            .dbl => |f| std.fmt.allocPrint(allocator, "{d}=f{d:.2} ", .{ p.key, f }) catch continue,
+                            .boolean => |bb| std.fmt.allocPrint(allocator, "{d}=b{} ", .{ p.key, bb }) catch continue,
+                            .color => |c| std.fmt.allocPrint(allocator, "{d}=c{x} ", .{ p.key, c }) catch continue,
+                            .bytes => |b| std.fmt.allocPrint(allocator, "{d}=by:{s} ", .{ p.key, b }) catch continue,
+                        };
+                        props.appendSlice(allocator, vs) catch {};
+                    }
+                    std.debug.print("SMOBJ idx={d} type={d}({s}) parent={d} slot={d} props={s}\n", .{ si, so.type_key, so.type_name orelse "?", so.parent_obj, so.slot, props.items });
+                },
+                else => {},
+            }
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_ANIMTYPES") != null) {
+        var ac = std.AutoHashMap(u64, usize).init(allocator);
+        defer ac.deinit();
+        for (dec.objects) |*ao| {
+            switch (ao.type_key) {
+                27, 31, 55, 56, 57, 58, 59, 61, 74, 75, 77, 93, 96, 97, 98 => {
+                    const e = ac.getOrPut(ao.type_key) catch continue;
+                    if (!e.found_existing) e.value_ptr.* = 0;
+                    e.value_ptr.* += 1;
+                },
+                else => {},
+            }
+        }
+        var ait = ac.iterator();
+        while (ait.next()) |en| std.debug.print("ANIMTYPE type={d}({s}) n={d}\n", .{ en.key_ptr.*, dec.objects[0].type_name orelse "?", en.value_ptr.* });
+        var kf = std.AutoHashMap(u64, usize).init(allocator);
+        defer kf.deinit();
+        for (dec.objects) |*ko| {
+            const kn = ko.type_name orelse "";
+            if (std.mem.startsWith(u8, kn, "KeyFrame")) {
+                const e = kf.getOrPut(ko.type_key) catch continue;
+                if (!e.found_existing) e.value_ptr.* = 0;
+                e.value_ptr.* += 1;
+            }
+        }
+        var kit = kf.iterator();
+        while (kit.next()) |en| std.debug.print("KFCLUSTER type={d} n={d}\n", .{ en.key_ptr.*, en.value_ptr.* });
+        for (dec.objects, 0..) |*ao, ai| {
+            const an = ao.type_name orelse "";
+            if (ao.type_key == 27 or ao.type_key == 30 or ao.type_key == 31 or ao.type_key == 50 or ao.type_key == 57 or ao.type_key == 61 or std.mem.startsWith(u8, an, "KeyFrame")) {
+                std.debug.print("ANIMOBJ idx={d} type={d}({s}) parent={d} slot={d}\n", .{ ai, ao.type_key, an, ao.parent_obj, ao.slot });
+            }
+        }
+    }
     if (std.posix.getenv("SPIKE3_DEBUG_DR") != null) {
         for (dec.objects, 0..) |*dro, di| {
             if (dro.type_key != 49 and dro.type_key != 48) continue;
@@ -2869,6 +2925,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
         }
     }
+    // Same-artboard additional SMs: smForArtboard returns only the first
+    // type-53 after the artboard; files can carry several (cdo_host's
+    // "State Machine 1" x2). Extras join childSms for namespaced state
+    // fields + __tickSmChild; their mask bits share the artboard's
+    // animation-ordinal space so they OR into the main sm_anim_mask.
+    for (core.smForArtboardAll(allocator, &dec, ab)) |extraSm| {
+        const isMain = if (smIdx) |si| extraSm == si else false;
+        if (isMain) continue;
+        if (core.extractSm(allocator, &dec, extraSm)) |g| {
+            childSms.append(allocator, .{ .abObj = ab, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, extraSm) }) catch {};
+        }
+    }
     const anySm = smIdx != null or childSms.items.len > 0;
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
@@ -2934,7 +3002,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // Resolve the keyed object to an index and include tracks from ALL
         // artboards (nested artboards animate their own content; the bind pose
         // is each animation's frame-0 value at the shared clock).
-        const objIdx = slotToIdx(&dec, tr.ab, tr.obj_slot) orelse continue;
+        const objIdx = slotToIdx(&dec, tr.ab, tr.obj_slot) orelse {
+            if (std.posix.getenv("SPIKE3_DEBUG_TRACKS") != null) std.debug.print("TRACKMISS ab={d} slot={d} prop={d} keys={d}\n", .{ tr.ab, tr.obj_slot, tr.prop_key, tr.keys.len });
+            continue;
+        };
         if (std.posix.getenv("SPIKE3_DEBUG_TRACKS") != null) {
             const dob = &dec.objects[objIdx];
             std.debug.print("TRACK ab={d} slot={d} objIdx={d} type={d}({s}) prop={d} keys={d}\n", .{ tr.ab, tr.obj_slot, objIdx, dob.type_key, dob.type_name orelse "?", tr.prop_key, tr.keys.len });
@@ -3426,6 +3497,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{cnm}) catch unreachable) catch unreachable;
             }
+        }
+        // Same-artboard extra SMs share the artboard's animation-ordinal
+        // space: fold their active-animation bits into the main mask so
+        // host-scope tracks gate on the union of both SMs' playback.
+        for (childSms.items, 0..) |cs, k| {
+            if (cs.abObj != ab) continue;
+            const msf2 = std.fmt.allocPrint(allocator, "sm_anim_mask_{d}", .{k}) catch unreachable;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask |= s.{s};\n", .{msf2}) catch unreachable) catch unreachable;
         }
         scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_BIT\") != null) s.sm_anim_mask |= (@as(u64, 1) << @intCast(std.fmt.parseInt(u8, std.posix.getenv(\"SPIKE3_FORCE_BIT\").?, 10) catch 25));\n") catch unreachable;
         scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_MASK\") != null) s.sm_anim_mask |= std.fmt.parseInt(u64, std.posix.getenv(\"SPIKE3_FORCE_MASK\").?, 16) catch 0;\n") catch unreachable;
@@ -3921,7 +4000,62 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var anchorSet = std.AutoHashMap(usize, void).init(allocator);
         defer anchorSet.deinit();
         for (orderedDraws.items) |dc| anchorSet.put(dc.idx, {}) catch {};
+        // Animated drawTargetId: a rules object whose prop-121 is keyframed
+        // expands each governed draw into one gated copy per distinct target
+        // value; the gate folds into opq so exactly the active variant paints
+        // at its own splice position (discrete ref switching, no interp).
+        var expanded = std.ArrayList(DrawCmd).empty;
+        defer expanded.deinit(allocator);
         for (orderedDraws.items) |dc| {
+            const r = dc.run orelse {
+                expanded.append(allocator, dc) catch unreachable;
+                continue;
+            };
+            if (std.posix.getenv("SPIKE3_DEBUG_DR2") != null) std.debug.print("DR2 run idx={d} rules={d} hasEval={}\n", .{ dc.idx, r.rules, trackEvals.get((@as(u64, r.rules) << 16) | 121) != null });
+            if (r.rules == 0 or trackEvals.get((@as(u64, r.rules) << 16) | 121) == null) {
+                expanded.append(allocator, dc) catch unreachable;
+                continue;
+            }
+            const evalE = kfExpr(&trackEvals, allocator, r.rules, 121, clock, smAnimArg) orelse {
+                if (std.posix.getenv("SPIKE3_DEBUG_DR2") != null) std.debug.print("DR2 rules={d} NOEVAL\n", .{r.rules});
+                expanded.append(allocator, dc) catch unreachable;
+                continue;
+            };
+            if (std.posix.getenv("SPIKE3_DEBUG_DR2") != null) std.debug.print("DR2 rules={d} eval={s}\n", .{ r.rules, evalE });
+            var vals = std.ArrayList(u64).empty;
+            vals.append(allocator, propU(dec.objects[r.rules].props, 121, 0)) catch unreachable;
+            for (tracks) |*tr2| {
+                if (tr2.prop_key != 121) continue;
+                const tidx2 = slotToIdx(&dec, tr2.ab, tr2.obj_slot) orelse continue;
+                if (tidx2 != r.rules) continue;
+                for (tr2.keys) |k| vals.append(allocator, @as(u64, @intFromFloat(k.value))) catch unreachable;
+            }
+            var emitted = false;
+            var seen = std.AutoHashMap(u64, void).init(allocator);
+            defer seen.deinit();
+            for (vals.items) |V| {
+                if (seen.contains(V)) continue;
+                seen.put(V, {}) catch {};
+                var tv: ?usize = null;
+                for (cidx.get(@intCast(r.rules))) |ci| {
+                    const co = &dec.objects[ci];
+                    if (co.type_key == 48 and co.slot == @as(i64, @intCast(V))) tv = ci;
+                }
+                const tvi = tv orelse continue;
+                const didv = propByKey(dec.objects[tvi].props, 119) orelse continue;
+                const aidv: u64 = switch (didv) { .uint => |u| u, else => continue };
+                const anch = resolveDrawAnchor(&dec, aidv) orelse continue;
+                const gate = std.fmt.allocPrint(allocator, "if ({s} == {d}.0) 1.0 else 0.0", .{ evalE, V }) catch continue;
+                var cp = dc;
+                cp.opq = if (dc.opq) |old| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ old, gate }) catch gate else gate;
+                cp.run = .{ .target = tvi, .anchor = anch, .after = propU(dec.objects[tvi].props, 120, 0) == 1, .rules = r.rules };
+                expanded.append(allocator, cp) catch unreachable;
+                emitted = true;
+            }
+            vals.deinit(allocator);
+            if (!emitted) expanded.append(allocator, dc) catch unreachable;
+        }
+        for (expanded.items) |dc| {
             const r = dc.run orelse {
                 kept.append(allocator, dc) catch unreachable;
                 continue;

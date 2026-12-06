@@ -1412,7 +1412,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key == 1) curAb = @intCast(i);
         artboard[i] = curAb;
-        if (o.type_key == 31) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        if ((o.type_key == 31 or o.type_key == 61)) { curAnim = @intCast(i); owner[i] = -1; continue; }
         owner[i] = curAnim;
         if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
     }
@@ -1567,6 +1567,19 @@ pub fn smForArtboard(dec: *const Decoded, ab_idx: usize) ?usize {
         if (o.type_key == 53 and curAb == @as(i64, @intCast(ab_idx))) return i;
     }
     return null;
+}
+
+// All StateMachine objects belonging to an artboard (stream-order association,
+// same rule as smForArtboard). Files can carry several SMs per artboard —
+// cdo_host has two "State Machine 1" objects; only the first was modeled.
+pub fn smForArtboardAll(allocator: std.mem.Allocator, dec: *const Decoded, ab_idx: usize) []usize {
+    var out = std.ArrayList(usize).empty;
+    var curAb: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        if (o.type_key == 53 and curAb == @as(i64, @intCast(ab_idx))) out.append(allocator, i) catch {};
+    }
+    return out.toOwnedSlice(allocator) catch &.{};
 }
 
 pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usize) []SmInput {
