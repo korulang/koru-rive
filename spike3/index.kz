@@ -3665,6 +3665,62 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             continue;
         }
 
+        // ClippingShape(42) clip stack: a CS clips every drawable that is a
+        // descendant-or-self of its parent. Compute this drawable's wanted CS
+        // set (stream order == sorted by object index), diff against the held
+        // stack, and emit clip.pop/clip.push transitions. Each pushed clip's
+        // source path (sourceId shape) is built in WORLD space and baked.
+        // Runs for image/text/shape draws (bg continued above) — images and
+        // text previously skipped this and rendered unclipped (cdo_host bleed).
+        var wantCs = std.ArrayList(usize).empty;
+        defer wantCs.deinit(allocator);
+        for (dec.objects, 0..) |*cc, ci| {
+            if (cc.type_key != 42) continue;
+            if (cc.parent_obj < 0) continue;
+            if (clipSourceIdx(&dec, ci) == null) continue;
+            if (isAncestorOrSelf(&dec, i, @intCast(cc.parent_obj))) {
+                wantCs.append(allocator, ci) catch unreachable;
+            }
+        }
+        var csCommon: usize = 0;
+        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
+        var popI = clipStack.items.len;
+        while (popI > csCommon) {
+            popI -= 1;
+            const popArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+            popArgs[0] = mkArg.f(allocator, "f", frame);
+            invs.append(allocator, mkInv.f(allocator, home, "clip.pop", popArgs)) catch unreachable;
+        }
+        clipStack.items.len = csCommon;
+        for (wantCs.items[csCommon..]) |wci| {
+            const srcIdx = clipSourceIdx(&dec, wci).?;
+            var cVerbs = std.ArrayList(u8).empty;
+            defer cVerbs.deinit(allocator);
+            var cPts = std.ArrayList(V2).empty;
+            defer cPts.deinit(allocator);
+            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
+            xformPts(&cPts, worldMat(&dec, srcIdx));
+            var ccode = std.ArrayList(u8).empty;
+            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+            for (cVerbs.items) |v| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+            ccode.appendSlice(allocator, " };\n") catch unreachable;
+            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
+            for (cPts.items) |pt| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+            ccode.appendSlice(allocator, " };\n") catch unreachable;
+            const cItem = allocator.create(ast.Item) catch unreachable;
+            cItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ccode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+            appended.append(allocator, cItem.*) catch unreachable;
+            const vref = std.fmt.allocPrint(allocator, "&__clip_{d}_verbs", .{clipCount}) catch unreachable;
+            const pref = std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{clipCount}) catch unreachable;
+            clipCount += 1;
+            const clipArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
+            clipArgs[0] = mkArg.f(allocator, "f", frame);
+            clipArgs[1] = mkArg.f(allocator, "verbs", vref);
+            clipArgs[2] = mkArg.f(allocator, "pts", pref);
+            invs.append(allocator, mkInv.f(allocator, home, "clip.push", clipArgs)) catch unreachable;
+            clipStack.append(allocator, wci) catch unreachable;
+        }
+
         // Image(100) drawable: transform.push + draw.image + transform.pop.
         if (dc.is_image) {
             const ib = resolveImageBytes(&dec, i).?;
@@ -3916,60 +3972,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // Drawable.drawableFlags(129) bit0 = DrawableFlag::Hidden — rive-cpp's
         // willDraw() culls these before the drawable list; skip the shape.
         if ((propU(o.props, 129, 0) & 1) != 0) continue;
-
-        // ClippingShape(42) clip stack: a CS clips every drawable that is a
-        // descendant-or-self of its parent. Compute this shape's wanted CS set
-        // (stream order == sorted by object index), diff against the held
-        // stack, and emit clip.pop/clip.push transitions. Each pushed clip's
-        // source path (sourceId shape) is built in WORLD space and baked.
-        var wantCs = std.ArrayList(usize).empty;
-        defer wantCs.deinit(allocator);
-        for (dec.objects, 0..) |*cc, ci| {
-            if (cc.type_key != 42) continue;
-            if (cc.parent_obj < 0) continue;
-            if (clipSourceIdx(&dec, ci) == null) continue;
-            if (isAncestorOrSelf(&dec, i, @intCast(cc.parent_obj))) {
-                wantCs.append(allocator, ci) catch unreachable;
-            }
-        }
-        var csCommon: usize = 0;
-        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
-        var popI = clipStack.items.len;
-        while (popI > csCommon) {
-            popI -= 1;
-            const popArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
-            popArgs[0] = mkArg.f(allocator, "f", frame);
-            invs.append(allocator, mkInv.f(allocator, home, "clip.pop", popArgs)) catch unreachable;
-        }
-        clipStack.items.len = csCommon;
-        for (wantCs.items[csCommon..]) |wci| {
-            const srcIdx = clipSourceIdx(&dec, wci).?;
-            var cVerbs = std.ArrayList(u8).empty;
-            defer cVerbs.deinit(allocator);
-            var cPts = std.ArrayList(V2).empty;
-            defer cPts.deinit(allocator);
-            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
-            xformPts(&cPts, worldMat(&dec, srcIdx));
-            var ccode = std.ArrayList(u8).empty;
-            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
-            for (cVerbs.items) |v| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
-            ccode.appendSlice(allocator, " };\n") catch unreachable;
-            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_pts = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
-            for (cPts.items) |pt| ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
-            ccode.appendSlice(allocator, " };\n") catch unreachable;
-            const cItem = allocator.create(ast.Item) catch unreachable;
-            cItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ccode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
-            appended.append(allocator, cItem.*) catch unreachable;
-            const vref = std.fmt.allocPrint(allocator, "&__clip_{d}_verbs", .{clipCount}) catch unreachable;
-            const pref = std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{clipCount}) catch unreachable;
-            clipCount += 1;
-            const clipArgs = allocator.alloc(ast.Arg, 3) catch unreachable;
-            clipArgs[0] = mkArg.f(allocator, "f", frame);
-            clipArgs[1] = mkArg.f(allocator, "verbs", vref);
-            clipArgs[2] = mkArg.f(allocator, "pts", pref);
-            invs.append(allocator, mkInv.f(allocator, home, "clip.push", clipArgs)) catch unreachable;
-            clipStack.append(allocator, wci) catch unreachable;
-        }
 
         // find path child: Ellipse 4 / Rectangle 7 / Triangle 8 / PointsPath 16
         // world transform (precomputed by collectArtboard, incl. nested)
