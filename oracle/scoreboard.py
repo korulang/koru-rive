@@ -142,7 +142,11 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|{src_hash()}".encode()).hexdigest()[:12]
+    # SPIKE3_NOVMC mirrors oracle render_browser.mjs:145 — the harness binds a
+    # view model only when BIND_VM=1, so unbound rows bake all vmc conditions
+    # dead (vi=-1). Bake-time env, so it joins the exe cache key.
+    novmc = not spec.get("bind_vm")
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -157,6 +161,8 @@ def build_ours(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
         if _lr(spec):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
+        if novmc:
+            env["SPIKE3_NOVMC"] = "1"
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         os.unlink(kz)
         if r.returncode != 0:
@@ -232,7 +238,8 @@ def build_frames(spec, tag):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|{src_hash()}".encode()).hexdigest()[:12]
+    novmc = not spec.get("bind_vm")
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
@@ -245,6 +252,8 @@ def build_frames(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
+        if novmc:
+            env["SPIKE3_NOVMC"] = "1"
         t0 = time.time()
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:
