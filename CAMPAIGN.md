@@ -1,0 +1,75 @@
+# koru-rive campaign — north star
+
+## The objective
+
+Compile real .riv files through Koru to Metal — correctly (oracle-verified)
+and fast enough to iterate. This is the flagship stress test of the Koru
+toolchain thesis: comptime-heavy metacircular compilation of real content
+at real scale. The correctness board is the receipt; the compile wall is
+the blocker. They are the SAME campaign: correctness iteration on hard
+fixtures costs a rebuild, and rebuilds cost hours because of the wall.
+
+## Where things stand (2025-12 session)
+
+- Board: mean 0.0286, parity 24/38, compile_fail 0. Master b8bc014.
+- Dead families: cdo, clip x3, clfp_item x4, clv x3, off_road_car.
+- Red surface: jellyfish UNKNOWN (0.4916 was stale-frames artifact — scoreboard
+  cache frozen since Dec 4; current binary animates fine; re-measurement in
+  flight; residual candidates: mesh-gate coverage gap, glow sat, missing
+  vignette), echo 0.307 (raster paint-layer ONLY — SM exonerated 2025-12:
+  semantic_dist 0.025, over-fire dead; residual = brightness/opacity,
+  mask=2001f020 signature), car_widgets 0.1395 (ordering residual).
+- RESOLVED: echo SM-condition saga — oracle harness binds VMs only when
+  manifest bind_vm=1; SPIKE3_NOVMC bake gate (c59a340) + scoreboard env
+  injection mirrors render_browser.mjs:145 exactly.
+- THE WALL: koruc backend emit on jellyfish costs 400+ min — interpreter
+  throughput on index.kz comptime emit, NOT output size. Per repo law a
+  koruc wall is a compiler defect: fix lands in koru, never worked around.
+- Compile-emit redesign (§14 mesh 5264b61, §15 shapes e7735d0/d1b2e30,
+  XFORMS ea4e1ee, XEVAL c9f0c2e on lane kr-jelly-mesh): output-compile
+  -26.7% zombie-scale, pixel-proven small fixtures. Partial win — does
+  NOT fix the backend wall. Unintegrated.
+- Banked not ported: car_widgets DFS commit 5dbb417 (dist 0.1128) on kr-carw.
+- Unfixed koru defect: identical-semantics proc-boundary-split produces
+  different binary (clip arc — worked around, never fixed in koru).
+
+## Drive rules — how we don't lose the thread again
+
+1. PROFILE BEFORE REDESIGN. No compile-time work without a measured
+   flame shape first. Synthetic scale-up ladders (100/500/1000 verts)
+   measure in minutes; never blind multi-hour builds as first evidence.
+2. Small-fixture validation earns the right to big-fixture measurement.
+3. Correctness fixes get thorough diagnosis BEFORE the first fix attempt
+   when iteration cost is high — pixel forensics and trace audits are free.
+4. Model mixing is deliberate, not accidental: lanes get commissioned
+   across models (Devin/SWE, Gemini, others). When a lane circularizes —
+   same receipt twice, plan re-stated without execution — the move is a
+   cross-model probe on the stuck point, not another re-drive.
+5. The scoreboard lane is the neutral judge; lanes never self-verify.
+6. Lane receipts answer to THIS doc's objective, not to the lane's
+   local sub-goal.
+
+## Campaign sequence
+
+1. koruc backend emit profiling — where do the 400+ minutes go
+   (prime suspect: per-vertex allocPrint+appendSlice in emit loops,
+   possibly quadratic). Fix in koru.
+2. Jellyfish correctness (trace-audit forensics in flight, §18 in
+   /tmp/koru-rive-arch-probe.md).
+3. Echo VM bound-ness decode question.
+4. car_widgets ordering residual (t102 owns geometry arc).
+
+## Compile wall — two-wall decomposition (COMPLETE, measured)
+
+Wall 1 — DEAD (3ab583c): per-draw full-object scans, n^1.5 carrier,
+~4us/(draw x object). ChildIndex build-once + lookup. Verified: echo
+compile -62%, cl1_main -72%, car_widgets -32%, dists bit-identical.
+
+Wall 2 — MEASURED, fix queued: zig-compile-of-emitted is LINEAR at
+~100KB/s of emitted bytes. Mesh literals drive volume: jellyfish emits
+21.6KB/verb vs 0.4-1.2KB typical — LLVM parse/sema on giant literal
+arrays is the hours-regime. FIX SHAPE: emit-side data compression —
+shared vertex buffers / extern arrays instead of per-vertex literals
+(one array per mesh, not per triangle). Queue position: after mesh
+correctness + echo raster — compressing emitted data is semantics-
+neutral and measurable on the same board.
