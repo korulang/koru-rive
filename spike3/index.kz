@@ -2604,6 +2604,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     }
 
     var trackCount: usize = 0;
+    if (std.posix.getenv("SPIKE3_DEBUG_GATES") != null) {
+        if (smGraph) |g| {
+            std.debug.print("SMANIMS", .{});
+            for (g.anims) |ga| std.debug.print(" {d}", .{ga});
+            std.debug.print("\n", .{});
+        }
+    }
     for (tracks) |*tr| {
         // Resolve the keyed object to an index and include tracks from ALL
         // artboards (nested artboards animate their own content; the bind pose
@@ -2642,6 +2649,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             if (animObj < 0) break :blk -1;
             break :blk animLink.ids.get(animObj) orelse -1;
         } else -1;
+        if (std.posix.getenv("SPIKE3_DEBUG_GATES") != null) {
+            var inSet = false;
+            if (smGraph) |g| {
+                for (g.anims) |ga| {
+                    if (ga == gateId) { inSet = true; break; }
+                }
+            }
+            std.debug.print("GATE obj={d} prop={d} animObj={d} gateId={d} inSmSet={any}\n", .{ objIdx, tr.prop_key, animObj, gateId, inSet });
+        }
         // Inactive-animation fallback must be the object's BIND value (its
         // static prop), not the track's frame-0 — Rive reverts unplayed
         // tracks to bind. evalKf(tr,0) diverges whenever frame-0 != bind
@@ -3496,9 +3512,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
     // __mm6: runtime 2D-affine multiply for ancestor-chain transform
-    // composition (spec §11). Emitted under SPIKE3_MESH; dead fn when no
-    // ancestor animates.
-    if (std.posix.getenv("SPIKE3_MESH") != null) {
+    // composition (spec §11). Always emitted — ancestorMatExpr consumers now
+    // span mesh, image, text and shape draws; dead fn when nothing animates.
+    {
         const mmCode = "fn __mm6(a: [6]f64, b: [6]f64) [6]f64 { return .{ a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5] }; }\n";
         const mmItem = allocator.create(ast.Item) catch unreachable;
         mmItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = mmCode, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
@@ -3605,12 +3621,21 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
-                args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
-                args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
-                args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-                args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
-                args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                const mComp: ?[]const u8 = ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg);
+                if (mComp) |comp| {
+                    const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                    var k: usize = 0;
+                    while (k < 6) : (k += 1) {
+                        args[k + 1] = mkArg.f(allocator, mnames[k], std.fmt.allocPrint(allocator, "({s})[{d}]", .{ comp, k }) catch unreachable);
+                    }
+                } else {
+                    args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
+                    args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                    args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                    args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
+                    args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                    args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                }
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
             }
             {
