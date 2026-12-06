@@ -59,6 +59,14 @@ fixtures costs a rebuild, and rebuilds cost hours because of the wall.
 3. Echo VM bound-ness decode question.
 4. car_widgets ordering residual (t102 owns geometry arc).
 
+## Feature-blocked rows (commissioned deliberately, not probed)
+
+- **jellyfish motion** — bone-deformation phase-2 (t9j owns). 113/177 tracks skeletal; FORCE_MASK proved gating innocent.
+- **cdo_host motion** — DrawRules.drawTargetId retargeting unimplemented (type 49 absent from index.kz). Evidence: SPIKE3_DEBUG_TRACKS dump, 3 tracks total.
+- **clip_anim_layout content** — flex-layout engine unimplemented. 409 LayoutComponents carry no artboard reference; oracle renders the layout system itself (leaf Component rects from sizing props + SolidColor paints). Topology fully mapped in t9g evidence pack. Reference: rive-cpp layout resolver in-repo.
+- **transform-motion freeze (campaign-wide candidate)** — verb-consumption layer: transform.push carries correct live values per frame, bitmap never changes. Metal-arm surface, t9r/Lars.
+- **paint-consumption blackening** — teal gradient stops decode correctly, output black; solid mid-grays darken too. Metal-arm surface, evidence pack /tmp/tire2.bmp vs /tmp/tire_ref.png.
+
 ## Compile wall — two-wall decomposition (COMPLETE, measured)
 
 Wall 1 — DEAD (3ab583c): per-draw full-object scans, n^1.5 carrier,
