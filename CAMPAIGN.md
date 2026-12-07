@@ -106,3 +106,13 @@ squashing the weather-Kids panel over the clock digits. FORCE_EVAL_733=1.0 snaps
 panel to oracle-exact geometry (3.66 uniform). Root: gateId assignment collapses
 per-prop instead of per-track-owning-animation ordinal. Shared mechanism for
 echo+jellyfish+orc — the biggest single emission fix on the board.
+
+## ANIMATION MIXING — echo's root mechanism, campaign-wide
+Rive SM transitions CROSSFADE: from-state anim holds full weight, to-state lerps in
+over mixTime (state_machine_instance.cpp:1103). Ours hard-cuts: mask carries only
+the TO animation at full weight instantly. echo numerically: SM-2 layer5 entry->state24
+t_dur=400ms, at tick1 w~0.04, rive sy=lerp(1.0,0.214,0.04)~0.98=oracle uniform panel;
+ours 0.214 flat=squash. vm4=0 was correct all along — states right, WEIGHTS wrong.
+Retro-explains all SM-state falsifications. Fixtures with settled states or zero-delta
+tracks survive — why 28/50 passed. Fix shape: per-layer sm_canim/sm_fanim/sm_mixw,
+mask |= bit(to)|bit(from) during mix, weighted eval accumulation. THE campaign fix.
