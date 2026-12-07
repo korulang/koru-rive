@@ -218,9 +218,9 @@ const MTL_SHADER_TEX =
     \\    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
     \\    return t.read(uint2(uv)).a;
     \\}
-    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]]) {
+    \\fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]]) {
     \\    float4 t = tx.sample(smp, in.uv);
-    \\    float a = t.a * clipCoverage(clipTex, in.pos.xy);
+    \\    float a = t.a * (*imgOp) * clipCoverage(clipTex, in.pos.xy);
     \\    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     \\    return float4(rgb, a);
     \\}
@@ -1554,7 +1554,7 @@ fn decodeImage(bytes: []const u8) ?DecodedImg {
 
 const TVtx = extern struct { x: f32, y: f32, u: f32, v: f32 };
 
-fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
+fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) void {
     ensureFrame();
     const m = currentCtm();
     var verts = [_]TVtx{
@@ -1579,21 +1579,73 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64) void {
     cur_enc_clip = null; // index 0 now holds img.tex, not clipBound()
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
+    var opf: f32 = @floatCast(op);
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
 }
 
-~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64 }
+// draw.skinnedMesh: CPU vertex deform (rive-cpp Weight::deform port).
+// boneMats = 6 floats per bone slot ([0]=identity, tendon t -> slot t+1);
+// each slot = boneWorld * inverseBind evaluated per frame. verts = pre-multiplied
+// skinWorld * bindPos pairs; widx/wval = 4 packed bone-slot/weight bytes per
+// vertex (weight/255). Deformed positions are world-space -> caller pushes
+// identity transform.
+~pub tor draw.skinnedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64 }
+~proc draw.skinnedMesh|zig {
+    const nv = verts.len / 2;
+    const ntri = tris.len / 3;
+    var dv = std.ArrayList(f64).empty;
+    defer dv.deinit(std.heap.page_allocator);
+    dv.resize(std.heap.page_allocator, nv * 2) catch unreachable;
+    for (0..nv) |v| {
+        var m = [6]f64{ 0, 0, 0, 0, 0, 0 };
+        for (0..4) |sl| {
+            const w = wval[v * 4 + sl];
+            if (w == 0) continue;
+            const b = @as(usize, @intCast(widx[v * 4 + sl]));
+            const o = b * 6;
+            const nw = w / 255.0;
+            for (0..6) |j| m[j] += boneMats[o + j] * nw;
+        }
+        const qx = verts[v * 2];
+        const qy = verts[v * 2 + 1];
+        dv.items[v * 2] = m[0] * qx + m[2] * qy + m[4];
+        dv.items[v * 2 + 1] = m[1] * qx + m[3] * qy + m[5];
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
+        var x0: f64 = 1e30; var x1: f64 = -1e30; var y0: f64 = 1e30; var y1: f64 = -1e30;
+        for (0..nv) |v| {
+            const X = dv.items[v * 2]; const Y = dv.items[v * 2 + 1];
+            if (X < x0) x0 = X; if (X > x1) x1 = X;
+            if (Y < y0) y0 = Y; if (Y > y1) y1 = Y;
+        }
+        std.debug.print("SKM f={d} nv={d} bbox=({d:.1},{d:.1})-({d:.1},{d:.1})\n", .{ f, nv, x0, y0, x1, y1 });
+    }
+    for (0..ntri) |t| {
+        const t0 = @as(usize, @intCast(tris[t * 3]));
+        const t1 = @as(usize, @intCast(tris[t * 3 + 1]));
+        const t2 = @as(usize, @intCast(tris[t * 3 + 2]));
+        if (t0 >= nv or t1 >= nv or t2 >= nv) continue;
+        pushSeg(0, &.{ dv.items[t0 * 2], dv.items[t0 * 2 + 1] });
+        pushSeg(1, &.{ dv.items[t1 * 2], dv.items[t1 * 2 + 1] });
+        pushSeg(1, &.{ dv.items[t2 * 2], dv.items[t2 * 2 + 1] });
+        pushSeg(4, &.{});
+    }
+}
+
+~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64 }
 ~proc draw.image|zig {
     _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 13, .a = w, .b = h, .c = ox, .d = oy }) catch {};
         return;
     }
+    if (std.posix.getenv("SPIKE3_DEBUG_IMGOP") != null) std.debug.print("IMGOP o={d:.4} w={d} h={d}\n", .{ o, w, h });
     const img = decodeImage(bytes) orelse { resetPath(); return; };
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
     const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
-    drawImageQuad(img, dw, dh, ox, oy);
+    drawImageQuad(img, dw, dh, ox, oy, o);
 }
 
 ~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
