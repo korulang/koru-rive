@@ -2083,6 +2083,18 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
     buildPath(pvs.items, closed, verbs, pts, alloc);
     return true;
 }
+// True when a clip source's path object is flagged a hidden contour
+// (Path.pathFlags key128 bit0). A fully-hidden clip source has an EMPTY clip
+// region — clipped content must mask to nothing, not render unclipped
+// (clip_tests Empty-Shape / One-Clipping-Shape-Visible-One-Hidden -> blank).
+fn clipSrcHidden(dec: *const core.Decoded, srcIdx: usize) bool {
+    for (dec.objects) |*c| {
+        if (c.parent_obj == @as(i64, @intCast(srcIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
+            return (propU(c.props, 128, 0) & 1) != 0;
+        }
+    }
+    return false;
+}
 // Transform all points by Mat2 [a,b,c,d,tx,ty].
 fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
     for (pts.items) |*p| {
@@ -4753,6 +4765,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 wantCs.append(allocator, ci) catch unreachable;
             }
         }
+        // A wanted clip whose source path is entirely hidden contours has an
+        // EMPTY clip region — the intersection masks everything, so this
+        // drawable renders nothing. Skip it outright (clip_tests
+        // Empty-Shape / One-Clipping-Shape-Visible-One-Hidden -> blank ref).
+        var fullyClipped = false;
+        for (wantCs.items) |wci| {
+            if (clipSourceIdx(&dec, wci)) |srcIdx| {
+                if (clipSrcHidden(&dec, srcIdx)) { fullyClipped = true; break; }
+            }
+        }
+        if (fullyClipped) continue;
         var csCommon: usize = 0;
         while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
         var popI = clipStack.items.len;
