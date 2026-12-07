@@ -116,3 +116,13 @@ ours 0.214 flat=squash. vm4=0 was correct all along — states right, WEIGHTS wr
 Retro-explains all SM-state falsifications. Fixtures with settled states or zero-delta
 tracks survive — why 28/50 passed. Fix shape: per-layer sm_canim/sm_fanim/sm_mixw,
 mask |= bit(to)|bit(from) during mix, weighted eval accumulation. THE campaign fix.
+
+## ECHO CLOSED — negative-speed loop wrap (494a546)
+Longest forensic arc of the campaign (15+ falsifications, 4 real fixes landed en route:
+per-track gateId fa059f7, SM chain fixpoint, animation mixing 9ab7e34, loop wrap 494a546).
+Root: rive-cpp Loop::loop is DIRECTION-AWARE — negative-speed animations wrap to
+end-remainder; ours did posMod unconditionally = mirror-image position. FaceMain opacity
+blink evaluated 0 vs oracle 1.0 -> entire 85-draw screen layer multiplied to invisible.
+Echo digits mean 12->137, white% 0->15.5 (ref 123/18.9). Guard: touches only speed<0
+looped tracks. SM semantic stack now correct: chain fixpoint, ordering, enum compare,
+owner gating, mixing, loop direction.
