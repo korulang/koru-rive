@@ -859,6 +859,10 @@ const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex:
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
     var inv: [6]f64 = undefined;
+    var sx = gd.sx;
+    var sy = gd.sy;
+    var ex = gd.ex;
+    var ey = gd.ey;
     if (gd.kind == 2) {
         const c = @cos(gd.rot);
         const s = @sin(gd.rot);
@@ -868,13 +872,25 @@ fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
         const trs = metalMatMul(tmat, metalMatMul(rmat, smat));
         inv = metalMatInverse(trs) orelse .{ 1, 0, 0, 1, 0, 0 };
     } else {
-        inv = metalMatInverse(currentCtm()) orelse .{ 1, 0, 0, 1, 0, 0 };
+        // rive-cpp applyTo() transforms gradient endpoints into world space
+        // before rasterizing; evaluating in world space keeps non-uniform CTM
+        // scale from distorting the gradient (local-space eval would warp it).
+        const ctm = currentCtm();
+        const nsx = ctm[0] * sx + ctm[2] * sy + ctm[4];
+        const nsy = ctm[1] * sx + ctm[3] * sy + ctm[5];
+        const nex = ctm[0] * ex + ctm[2] * ey + ctm[4];
+        const ney = ctm[1] * ex + ctm[3] * ey + ctm[5];
+        sx = nsx;
+        sy = nsy;
+        ex = nex;
+        ey = ney;
+        inv = .{ 1, 0, 0, 1, 0, 0 };
     }
     const k: f32 = if (gd.kind == 1) 1.0 else if (gd.kind == 2) 2.0 else 0.0;
     return .{
         @floatCast(inv[0]), @floatCast(inv[1]), @floatCast(inv[2]), @floatCast(inv[3]),
         @floatCast(inv[4]), @floatCast(inv[5]), k, @floatFromInt(@min(nstops, 255)),
-        @floatCast(gd.sx), @floatCast(gd.sy), @floatCast(gd.ex), @floatCast(gd.ey),
+        @floatCast(sx), @floatCast(sy), @floatCast(ex), @floatCast(ey),
         @floatCast(gd.opacity), 0, 0, 0,
     };
 }
