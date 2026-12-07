@@ -1958,7 +1958,7 @@ fn xfBindVal(e: ?[]const u8, staticV: f64, bindVals: *std.StringHashMap([]const 
     const lit = bindVals.get(s[0..lp]) orelse return staticV;
     return std.fmt.parseFloat(f64, lit) catch staticV;
 }
-fn xfScalar(alloc: std.mem.Allocator, e: ?[]const u8, v: f32) []const u8 {
+fn xfScalar(alloc: std.mem.Allocator, e: ?[]const u8, v: f64) []const u8 {
     return e orelse ff(alloc, v);
 }
 fn xfMul(alloc: std.mem.Allocator, tE: ?[]const u8, tLit: f64, oE: ?[]const u8, oLit: f64, neg: bool) []const u8 {
@@ -1988,6 +1988,15 @@ fn hasTKeys(trackEvals: *const std.AutoHashMap(u64, []const u8), idx: usize) boo
     return false;
 }
 
+// Databind scalar read for transform props: a 447 DataBindContext whose
+// lastBindable is idx and propertyKey==propKey overrides the authored static
+// prop with the VM instance value (boundStaticSpike). instIdx=-1 -> local/ord0
+// instance resolution. Returns null when unbound.
+fn boundPropF(dec: *const core.Decoded, idx: usize, propKey: u16, dflt: f64) f64 {
+    const ab = owningArtboard(dec, idx) orelse return dflt;
+    return boundStaticSpike(dec, idx, propKey, -1, ab) orelse dflt;
+}
+
 // One level's local matrix as a [_]f64 expr-array string: literal when the
 // object has no transform keys, runtime TRS exprs when it does (same math
 // as the shape linKeys branch, minus the `pre` composition).
@@ -1998,13 +2007,15 @@ fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: 
     const kr = kfExpr(trackEvals, alloc, idx, 15, clock, anim);
     const ksx = kfExpr(trackEvals, alloc, idx, 16, clock, anim);
     const ksy = kfExpr(trackEvals, alloc, idx, 17, clock, anim);
-    const rot = propF(o.props, 15, 0);
-    const sx = propF(o.props, 16, 1);
-    const sy = propF(o.props, 17, 1);
-    const lx = propF(o.props, 13, 0);
-    const ly = propF(o.props, 14, 0);
+    const rot = if (kr == null) boundPropF(dec, idx, 15, propF(o.props, 15, 0)) else propF(o.props, 15, 0);
+    const sx = if (ksx == null) boundPropF(dec, idx, 16, propF(o.props, 16, 1)) else propF(o.props, 16, 1);
+    const sy = if (ksy == null) boundPropF(dec, idx, 17, propF(o.props, 17, 1)) else propF(o.props, 17, 1);
+    const lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
+    const ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
     if (kx == null and ky == null and kr == null and ksx == null and ksy == null) {
-        const m = localMat(o);
+        const c = @cos(rot);
+        const s = @sin(rot);
+        const m: Mat2 = .{ @floatCast(c * sx), @floatCast(s * sx), @floatCast(-s * sy), @floatCast(c * sy), @floatCast(lx), @floatCast(ly) };
         return std.fmt.allocPrint(alloc, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(alloc, m[0]), ff(alloc, m[1]), ff(alloc, m[2]), ff(alloc, m[3]), ff(alloc, m[4]), ff(alloc, m[5]) }) catch unreachable;
     }
     const cosE: ?[]const u8 = if (kr) |e| std.fmt.allocPrint(alloc, "@import(\"std\").math.cos({s})", .{e}) catch unreachable else null;
@@ -2393,20 +2404,28 @@ const ChildIndex = struct {
     }
 };
 fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usize) ?u32 {
+    var shadowColor: ?u32 = null;
     for (cidx.get(@intCast(textIdx))) |ci| {
         const c = &dec.objects[ci];
         if (c.type_key != 137) continue;
         for (cidx.get(@intCast(ci))) |fi| {
             const fl = &dec.objects[fi];
             if (fl.type_key != 20) continue;
+            var hasFeather = false;
+            for (cidx.get(@intCast(fi))) |f2| {
+                if (dec.objects[f2].type_key == 533) { hasFeather = true; break; }
+            }
             for (cidx.get(@intCast(fi))) |si| {
                 const sc = &dec.objects[si];
                 if (sc.type_key != 18) continue;
-                if (propByKey(sc.props, 37)) |v| switch (v) { .color => |col| return col, else => {} };
+                if (propByKey(sc.props, 37)) |v| switch (v) { .color => |col| {
+                    if (!hasFeather) return col;
+                    if (shadowColor == null) shadowColor = col;
+                }, else => {} };
             }
         }
     }
-    return null;
+    return shadowColor;
 }
 
 // ---- the comptime scene loader ------------------------------------------
@@ -2625,7 +2644,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     if (std.posix.getenv("SPIKE3_DEBUG_SMOBJ") != null) {
         for (dec.objects, 0..) |*so, si| {
             switch (so.type_key) {
-                1, 3, 31, 53, 54, 55, 56, 58, 59, 61, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 92, 100, 127, 134, 409, 420, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 451, 452, 482, 513, 559, 584, 586, 588, 598, 599 => {
+                1, 3, 31, 53, 54, 55, 56, 58, 59, 61, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 92, 100, 127, 134, 409, 420, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 451, 452, 472, 473, 474, 479, 481, 484, 485, 482, 513, 559, 584, 586, 588, 598, 599 => {
                     var props = std.ArrayList(u8).empty;
                     defer props.deinit(allocator);
                     for (so.props) |p| {
@@ -2903,6 +2922,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     var vmKeyToVi = std.AutoHashMapUnmanaged(u64, i64){};
     if (vmTab) |vt| {
         for (vt.keys, 0..) |k, vi| vmKeyToVi.put(allocator, k, @intCast(vi)) catch {};
+        if (std.posix.getenv("SPIKE3_DEBUG_VMC") != null) {
+            for (vt.keys, vt.vals, 0..) |k, v, vi| std.debug.print("VMTAB vi={d} key={X} val={d}\n", .{ vi, k, v });
+            var curVm: u64 = std.math.maxInt(u64);
+            for (dec.objects, 0..) |*o, oi| {
+                if (o.type_key == 437) { curVm = propU(o.props, 566, std.math.maxInt(u64)); std.debug.print("VMINST437 idx={d} vmId={d}\n", .{ oi, curVm }); continue; }
+                if (curVm == std.math.maxInt(u64)) continue;
+                const pid = propU(o.props, 554, std.math.maxInt(u64));
+                if (pid == std.math.maxInt(u64)) continue;
+                if (o.type_key == 442) std.debug.print("  VMVAL442 vmId={d} pid={d} val={d}\n", .{ curVm, pid, propF(o.props, 575, 0.0) })
+                else if (o.type_key == 449) std.debug.print("  VMVAL449 vmId={d} pid={d} bool={}\n", .{ curVm, pid, propB(o.props, 593, false) });
+            }
+        }
     }
     const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
 
@@ -4538,6 +4569,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const c = &dec.objects[cix];
                 if (c.type_key == 135) {
                     if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
+                    if (owningArtboard(&dec, cix)) |tab| {
+                        if (boundTextSpike(&dec, cix, 268, -1, tab)) |bs| str = bs;
+                    }
                 } else if (c.type_key == 137) {
                     fontSize = propF(c.props, 274, 0);
                     fontAssetId = propU(c.props, 279, 0);
@@ -4567,7 +4601,32 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
             }
             if (std.posix.getenv("SPIKE3_DEBUG_TXT2") != null) {
-                std.debug.print("TXT2emit idx={d} str={d} fontBytes={d} fontSize={d:.1} pos=({d:.0},{d:.0})\n", .{ i, str.len, fontBytes.len, fontSize, dc.wm[4], dc.wm[5] });
+                std.debug.print("TXT2emit idx={d} str={d} fontBytes={d} fontSize={d:.1} pos=({d:.0},{d:.0}) color={x}\n", .{ i, str.len, fontBytes.len, fontSize, dc.wm[4], dc.wm[5], findTextColor(&dec, &cidx, i) orelse 0 });
+                var d1: usize = 0;
+                for (cidx.get(@intCast(i))) |ci| {
+                    const c1 = &dec.objects[ci];
+                    std.debug.print("  TXT2child idx={d} t={d}\n", .{ ci, c1.type_key });
+                    var d2: usize = 0;
+                    for (cidx.get(@intCast(ci))) |cj| {
+                        const c2 = &dec.objects[cj];
+                        std.debug.print("    TXT2g idx={d} t={d} props=", .{ cj, c2.type_key });
+                        for (c2.props) |pr| std.debug.print("k{d}({s})={any} ", .{ pr.key, pr.name, pr.value });
+                        std.debug.print("\n", .{});
+                        var d3: usize = 0;
+                        for (cidx.get(@intCast(cj))) |ck| {
+                            const c3 = &dec.objects[ck];
+                            std.debug.print("      TXT2h idx={d} t={d} props=", .{ ck, c3.type_key });
+                            for (c3.props) |pr| std.debug.print("k{d}({s})={any} ", .{ pr.key, pr.name, pr.value });
+                            std.debug.print("\n", .{});
+                            d3 += 1;
+                            if (d3 > 10) break;
+                        }
+                        d2 += 1;
+                        if (d2 > 14) break;
+                    }
+                    d1 += 1;
+                    if (d1 > 10) break;
+                }
             }
             if (str.len > 0 and fontBytes.len > 0 and fontSize > 0) {
                 if (ttf.parse(fontBytes)) |font| {
