@@ -1329,6 +1329,150 @@ fn artboardOfSpike(dec: *const core.Decoded, idx: usize) usize {
     return idx;
 }
 
+// Flex child rect {x,y,w,h} within a type-409 LayoutComponent parent. Minimal
+// Yoga slice: row/column by flexDirection(598, 2/3=horizontal), gap(498/499),
+// padding(512-515), fixed/fill/hug sizing via the child's 420-style
+// scaleTypes(655/656: 0=fixed,1=fill,2=hug) + declared w/h(7/8). All observed
+// clip_anim_layout children are scaleType=fill. justify/align default to
+// start/stretch (their props are absent in this fixture). Returns {0,0,0,0}
+// when the parent is not a 409 or the child is not a flex-flow participant.
+fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32) [4]f32 {
+    if (dec.objects[pidx].type_key != 409) return .{ 0, 0, 0, 0 };
+    // Parent container style = the 420 child of pidx.
+    var dir: u64 = 2;
+    var gapH: f32 = 0;
+    var gapV: f32 = 0;
+    var padL: f32 = 0;
+    var padR: f32 = 0;
+    var padT: f32 = 0;
+    var padB: f32 = 0;
+    for (cidx.get(@intCast(pidx))) |si| {
+        const st = &dec.objects[si];
+        if (st.type_key != 420) continue;
+        dir = propU(st.props, 598, 2);
+        gapH = propF(st.props, 498, 0);
+        gapV = propF(st.props, 499, 0);
+        padL = propF(st.props, 512, 0);
+        padR = propF(st.props, 513, 0);
+        padT = propF(st.props, 514, 0);
+        padB = propF(st.props, 515, 0);
+        break;
+    }
+    const horiz = dir == 2 or dir == 3;
+    const cw = parentW - padL - padR;
+    const ch = parentH - padT - padB;
+    if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
+    const availMain = if (horiz) cw else ch;
+    const crossExtent = if (horiz) ch else cw;
+    // Collect flex-flow children of pidx (skip style/meta + hidden).
+    var kids = std.ArrayList(usize).empty;
+    defer kids.deinit(std.heap.page_allocator);
+    for (cidx.get(@intCast(pidx))) |ci| {
+        const co = &dec.objects[ci];
+        const ct = co.type_key;
+        if (ct == 420 or ct == 1056 or ct == 1057 or ct == 1066) continue;
+        if ((propU(co.props, 129, 0) & 1) != 0) continue;
+        kids.append(std.heap.page_allocator, ci) catch {};
+    }
+    const n = kids.items.len;
+    if (n == 0) return .{ 0, 0, 0, 0 };
+    const gap = if (horiz) gapH else gapV;
+    // Per-child scale on each axis + declared sizes.
+    var mScale = std.ArrayList(u64).empty;
+    var cScale = std.ArrayList(u64).empty;
+    var mDecl = std.ArrayList(f32).empty;
+    var cDecl = std.ArrayList(f32).empty;
+    var mUnit = std.ArrayList(u64).empty;
+    var cUnit = std.ArrayList(u64).empty;
+    defer mScale.deinit(std.heap.page_allocator);
+    defer cScale.deinit(std.heap.page_allocator);
+    defer mDecl.deinit(std.heap.page_allocator);
+    defer cDecl.deinit(std.heap.page_allocator);
+    defer mUnit.deinit(std.heap.page_allocator);
+    defer cUnit.deinit(std.heap.page_allocator);
+    var totalFixedMain: f32 = 0;
+    var nFill: f32 = 0;
+    for (kids.items) |ki| {
+        var sw: u64 = 0;
+        var sh: u64 = 0;
+        var wu: u64 = 1;
+        var hu: u64 = 1;
+        for (cidx.get(@intCast(ki))) |si| {
+            const st = &dec.objects[si];
+            if (st.type_key == 420) {
+                sw = propU(st.props, 655, 0);
+                sh = propU(st.props, 656, 0);
+                wu = propU(st.props, 607, 1);
+                hu = propU(st.props, 608, 1);
+                break;
+            }
+        }
+        const ms = if (horiz) sw else sh;
+        const cs = if (horiz) sh else sw;
+        const mu = if (horiz) wu else hu;
+        const cu = if (horiz) hu else wu;
+        const md = if (horiz) propF(dec.objects[ki].props, 7, 0) else propF(dec.objects[ki].props, 8, 0);
+        const cd = if (horiz) propF(dec.objects[ki].props, 8, 0) else propF(dec.objects[ki].props, 7, 0);
+        mScale.append(std.heap.page_allocator, ms) catch {};
+        cScale.append(std.heap.page_allocator, cs) catch {};
+        mDecl.append(std.heap.page_allocator, md) catch {};
+        cDecl.append(std.heap.page_allocator, cd) catch {};
+        mUnit.append(std.heap.page_allocator, mu) catch {};
+        cUnit.append(std.heap.page_allocator, cu) catch {};
+        if (ms == 1) {
+            nFill += 1;
+        } else {
+            // Non-fill main size: percent units resolve against the parent's
+            // content main extent (availMain); point/auto use the raw value.
+            totalFixedMain += if (mu == 2) md * availMain / 100 else md;
+        }
+    }
+    const gapsTotal = if (n > 1) gap * @as(f32, @floatFromInt(n - 1)) else 0;
+    var leftover = availMain - totalFixedMain - gapsTotal;
+    if (leftover < 0) leftover = 0;
+    const fillShare = if (nFill > 0) leftover / nFill else 0;
+    // Walk children: main offset accumulates; resolve target's rect.
+    var acc: f32 = if (horiz) padL else padT;
+    for (kids.items, 0..) |ki, k| {
+        const ms = mScale.items[k];
+        const cs = cScale.items[k];
+        const mainSz = if (ms == 1) fillShare else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+        const crossSz = if (cs == 1) crossExtent else if (cUnit.items[k] == 2) cDecl.items[k] * crossExtent / 100 else cDecl.items[k];
+        if (ki == child) {
+            const ox = if (horiz) acc else (if (horiz) padT else padL);
+            const oy = if (horiz) (if (horiz) padT else padL) else acc;
+            const w = if (horiz) mainSz else crossSz;
+            const h = if (horiz) crossSz else mainSz;
+            return .{ ox, oy, w, h };
+        }
+        acc += mainSz + gap;
+    }
+    return .{ 0, 0, 0, 0 };
+}
+fn flexChildOffset(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32) [2]f32 {
+    const r = flexChildRect(dec, cidx, child, pidx, parentW, parentH);
+    return .{ r[0], r[1] };
+}
+
+// World-space (artboard-relative) border-box rect {x,y,w,h} of a flex child,
+// resolved recursively up the 409 chain. {0,0,0,0} when not flex-resolvable.
+fn flexWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) [4]f32 {
+    const p = dec.objects[idx].parent_obj;
+    if (p < 0) return .{ 0, 0, 0, 0 };
+    const po = &dec.objects[@intCast(p)];
+    if (po.type_key == 1) {
+        // Child of artboard: fills artboard content box at origin.
+        return .{ 0, 0, propF(po.props, 7, 0), propF(po.props, 8, 0) };
+    }
+    if (po.type_key != 409) return .{ 0, 0, 0, 0 };
+    const pr = flexWorldRect(dec, cidx, @intCast(p));
+    // flexChildRect expects the parent's border-box size (it subtracts the
+    // container padding itself to get the content box).
+    const r = flexChildRect(dec, cidx, idx, @intCast(p), pr[2], pr[3]);
+    if (r[2] <= 0 or r[3] <= 0) return .{ 0, 0, 0, 0 };
+    return .{ pr[0] + r[0], pr[1] + r[1], r[2], r[3] };
+}
+
 // Child's (x,y) offset within `parentW`x`parentH`. positionType(597)==2
 // absolute resolves all four edges: hasL/R/T/B = units(621-624) or value
 // (516-519) present; left+right pins width, top+bottom pins height, a single
@@ -1339,7 +1483,12 @@ fn layoutChildOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, chi
     for (cidx.get(@intCast(child))) |sti| {
         const st = &dec.objects[sti];
         if (st.type_key == 420) {
-            if (propU(st.props, 597, 0) != 2) return .{ 0, 0 };
+            if (propU(st.props, 597, 0) != 2) {
+                // Flex-flow child: resolve via the parent's flex layout.
+                const p = dec.objects[child].parent_obj;
+                if (p >= 0) return flexChildOffset(dec, cidx, child, @intCast(p), parentW, parentH);
+                return .{ 0, 0 };
+            }
             const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
             const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
             const hasT = propByKey(st.props, 623) != null or propByKey(st.props, 518) != null;
@@ -1767,6 +1916,19 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             const po = dec.objects[i].parent_obj;
             if (po < 0) continue;
             const pob = @as(usize, @intCast(po));
+            if (dec.objects[pob].type_key == 409) {
+                // Nested flex child: resolve its world rect through the
+                // recursive flex chain (flexWorldRect) and paint its Fill.
+                const fr = flexWorldRect(dec, cidx, i);
+                if (fr[2] > 0 and fr[3] > 0) {
+                    if (itemBgRect(dec, cidx, i)) |bg0| {
+                        const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color };
+                        const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0], fr[1] };
+                        draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+                    }
+                }
+                continue;
+            }
             if (dec.objects[pob].type_key != 1) continue; // artboard parent only
             var scaleW: u64 = 0;
             var scaleH: u64 = 0;
