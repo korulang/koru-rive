@@ -67,27 +67,10 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
 <script>
   window.__rafQueue=[]; window.__fakeNow=0; window.__DT=1000/30;
   performance.now = () => window.__fakeNow;
-  // rive.js also reads Date.now()/new Date() on its clock path — fake them too
-  // or wall-clock leaks into advance dt and motion measurements drift run to run.
-  const __RealDate = Date;
-  window.Date = class extends __RealDate {
-    constructor(...a){ super(...(a.length ? a : [window.__fakeNow])); }
-    static now(){ return window.__fakeNow; }
-  };
   window.requestAnimationFrame = cb => { window.__rafQueue.push(cb); return 1; };
   window.cancelAnimationFrame = () => {};
-  // drawFrame reads document.timeline.currentTime (real wall clock) as its
-  // frame time — fake it or every advance dt is nondeterministic.
-  try {
-    Object.defineProperty(Document.prototype, 'timeline', {
-      configurable: true,
-      get: () => ({ currentTime: window.__fakeNow }),
-    });
-  } catch (e) {}
   window.__pump = n => { for (let i=0;i<n;i++){ window.__fakeNow += window.__DT;
-    const q=window.__rafQueue; window.__rafQueue=[];
-    (window.__cbCounts=window.__cbCounts||[]).push(q.length);
-    for (const cb of q) cb(window.__fakeNow); } };
+    const q=window.__rafQueue; window.__rafQueue=[]; for (const cb of q) cb(window.__fakeNow); } };
 </script>
 <script src="/node_modules/${m}/rive.js"></script>
 <script>
@@ -117,21 +100,15 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
           try {
             // Bind by artboard name if possible, else the first ViewModel.
             // Hardcoding a VM name is how the dsm probe first read blank.
-            const vmNames = ${JSON.stringify(VMNAME)} ? [${JSON.stringify(VMNAME)}, ${JSON.stringify(AB)}, 'Main', 'Default'] : [${JSON.stringify(AB)}, 'Main', 'Default'];
-            // Candidates: name matches first (existing priority), then every VM
-            // by index. Prefer the first whose instance exposes a list-typed
-            // property — that is the ViewModel a component list actually binds.
-            // A blind first-index pick starves clv (index0=ItemVM has no list;
-            // the items live in Doc@idx1), which read as an empty list.
-            const cands = []; const seen = new Set();
-            const pushVm = (v) => { if (v && !seen.has(v)) { seen.add(v); cands.push(v); } };
-            for (const n of vmNames) { try { pushVm(r.viewModelByName ? r.viewModelByName(n) : null); } catch (e) {} }
-            for (let i = 0; i < 64; i++) { try { pushVm(r.viewModelByIndex ? r.viewModelByIndex(i) : null); } catch (e) { break; } }
-            const instOf = (v) => { try { return (v.instanceByName && v.instanceByName('Default')) || (v.defaultInstance && v.defaultInstance()) || (v.instance && v.instance()) || (v.instanceByIndex && v.instanceByIndex(0)) || null; } catch (e) { return null; } };
-            const hasListProp = (v) => { try { const ins = instOf(v); const ps = ins && ins.properties; return Array.isArray(ps) && ps.some(p => p && p.type === 'list'); } catch (e) { return false; } };
             let vm = null;
-            for (const c of cands) { if (hasListProp(c)) { vm = c; break; } }
-            if (!vm && cands.length) vm = cands[0];
+            const vmNames = ${JSON.stringify(VMNAME)} ? [${JSON.stringify(VMNAME)}, ${JSON.stringify(AB)}, 'Main', 'Default'] : [${JSON.stringify(AB)}, 'Main', 'Default'];
+            for (const n of vmNames) {
+              if (vm) break;
+              try { vm = r.viewModelByName ? r.viewModelByName(n) : null; } catch (e) {}
+            }
+            for (let i = 0; !vm && i < 64; i++) {
+              try { vm = r.viewModelByIndex ? r.viewModelByIndex(i) : null; } catch (e) { break; }
+            }
             let inst = null;
             const instIdx = parseInt(${JSON.stringify(VMINST)} || '-1', 10);
             if (vm && instIdx >= 0) {
@@ -270,8 +247,7 @@ if (stats.maxA === 0 || stats.nonEmpty === 0) {
 fs.writeFileSync(out, buf);
 const bound = await page.evaluate(() => window.__bound || false);
 const smLog = await page.evaluate(() => window.__smLog || []).catch(() => []);
-const cbCounts = await page.evaluate(() => window.__cbCounts || []).catch(() => []);
-console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, cbCounts, errors: errors.slice(0, 2) }));
+console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, errors: errors.slice(0, 2) }));
 await browser.close();
 server.close();
 process.exit(0);

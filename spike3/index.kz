@@ -401,6 +401,24 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
         }
         if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
     }
+    // 3. Parentless SolidColor parked after the parent shape's geometry
+    //    (coop-stream layout: Fill objects cluster at the tail while their
+    //    SolidColor sits right after the shape's last child). Scan forward
+    //    from the shape index; first type-18 wins, stop at the next
+    //    Shape/Node boundary.
+    const shapeIdx = dec.objects[paintIdx].parent_obj;
+    if (shapeIdx >= 0 and dec.objects[@intCast(shapeIdx)].type_key == 3) {
+        var j2: usize = @as(usize, @intCast(shapeIdx)) + 1;
+        while (j2 < dec.objects.len) : (j2 += 1) {
+            const c2 = &dec.objects[j2];
+            if (c2.parent_obj == shapeIdx) continue; // shape's own geometry
+            if (c2.type_key == 18) {
+                if (propByKey(c2.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
+                return 0xFF747474;
+            }
+            if (c2.type_key == 3 or c2.type_key == 2 or c2.type_key == 20 or c2.type_key == 24) break;
+        }
+    }
     return 0;
 }
 
@@ -426,6 +444,35 @@ fn gradientOf(dec: *const core.Decoded, paintIdx: usize) ?GradInfo {
                 .scy = propF(g.props, 1107, 1),
                 .grad_idx = gi,
             };
+        }
+    }
+    // Parentless gradient parked after the parent shape's content (same
+    // coop-stream layout as SolidColor): scan forward from the shape,
+    // first type 17/22/1089 with parent -1 before next Shape/Node boundary.
+    const shapeIdx = dec.objects[paintIdx].parent_obj;
+    if (shapeIdx >= 0 and dec.objects[@intCast(shapeIdx)].type_key == 3) {
+        var j2: usize = @as(usize, @intCast(shapeIdx)) + 1;
+        while (j2 < dec.objects.len) : (j2 += 1) {
+            const c2 = &dec.objects[j2];
+            if (c2.type_key == 17 or c2.type_key == 22 or c2.type_key == 1089) {
+                if (c2.parent_obj < 0) {
+                    return .{
+                        .kind = c2.type_key,
+                        .opacity = propF(c2.props, 46, 1),
+                        .sx = propF(c2.props, 42, 0),
+                        .sy = propF(c2.props, 33, 0),
+                        .ex = propF(c2.props, 34, 0),
+                        .ey = propF(c2.props, 35, 0),
+                        .tx = propF(c2.props, 1103, 0),
+                        .ty = propF(c2.props, 1104, 0),
+                        .rot = propF(c2.props, 1105, 0),
+                        .scx = propF(c2.props, 1106, 1),
+                        .scy = propF(c2.props, 1107, 1),
+                        .grad_idx = j2,
+                    };
+                }
+            }
+            if (c2.type_key == 3 or c2.type_key == 2 or c2.type_key == 20 or c2.type_key == 24) break;
         }
     }
     return null;
@@ -1632,6 +1679,10 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             }
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden134 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMatB(dec, i, bindMap)), .base = baseMat, .is_text = true, .opq = opPrefix, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i) }) catch unreachable;
+        } else if (o.type_key == 109 and std.posix.getenv("SPIKE3_MESH") != null) {
+            // Mesh(109): contour/triangle geometry deformed by bones (jellyfish).
+            if ((propU(o.props, 129, 0) & 1) != 0) continue;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMatB(dec, i, bindMap)), .base = baseMat, .is_mesh = true, .opq = opPrefix, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i) }) catch unreachable;
         } else if (o.type_key == 559) {
             // ArtboardComponentList: emit one item-artboard instance per data row.
             // Gated OFF by default: the oracle (render_browser rive_canvas) renders
@@ -4517,13 +4568,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (std.posix.getenv("SPIKE3_TRACE") != null) {
                     std.debug.print("  image obj={d} w={d} h={d} ox={d} oy={d}\n", .{ i, ib.w, ib.h, ox, oy });
                 }
-                const args = allocator.alloc(ast.Arg, 6) catch unreachable;
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 args[1] = mkArg.f(allocator, "bytes", quoted);
                 args[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
                 args[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
                 args[4] = mkArg.f(allocator, "ox", ff(allocator, ox));
                 args[5] = mkArg.f(allocator, "oy", ff(allocator, oy));
+                const ownOp = opacityProduct(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
+                const opExpr: []const u8 = if (ownOp) |oo| blk: {
+                    if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
+                    break :blk oo;
+                } else if (dc.opq) |pre| pre else "1.0";
+                args[6] = mkArg.f(allocator, "o", opExpr);
                 invs.append(allocator, mkInv.f(allocator, home, "draw.image", args)) catch unreachable;
             }
             {
@@ -4540,10 +4597,40 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // fallback paint until the shader carrier is resolved. Bone/weight
         // deformation is phase 2 — vertices emit at bind pose for now.
         if (dc.is_mesh) {
+            if (std.posix.getenv("SPIKE3_DEBUG_SKIN") != null) {
+                std.debug.print("MESH idx={d} children:", .{i});
+                for (cidx.get(@intCast(i))) |cix| {
+                    const c = &dec.objects[cix];
+                    std.debug.print(" [{d}]t{d}", .{ cix, c.type_key });
+                    if (c.type_key == 43) {
+                        for (cidx.get(@intCast(cix))) |tx| {
+                            const t = &dec.objects[tx];
+                            std.debug.print("  T[{d}]t{d} props:", .{ tx, t.type_key });
+                            for (t.props) |pr| std.debug.print(" k{d}", .{pr.key});
+                            std.debug.print("\n", .{});
+                        }
+                    }
+                    if (c.type_key == 108 or c.type_key == 111) {
+                        for (cidx.get(@intCast(cix))) |wx| {
+                            const w = &dec.objects[wx];
+                            std.debug.print("  W[{d}]t{d} props:", .{ wx, w.type_key });
+                            for (w.props) |pr| std.debug.print(" k{d}={any}", .{ pr.key, pr.value });
+                            std.debug.print("\n", .{});
+                        }
+                    }
+                }
+                std.debug.print("\n", .{});
+            }
             var mvs = std.ArrayList(V2).empty;
             defer mvs.deinit(allocator);
             var cmvs = std.ArrayList(V2).empty;
             defer cmvs.deinit(allocator);
+            var vobj = std.ArrayList(usize).empty;
+            defer vobj.deinit(allocator);
+            var uverts = std.ArrayList(V2).empty;
+            defer uverts.deinit(allocator);
+            var uvobj = std.ArrayList(usize).empty;
+            defer uvobj.deinit(allocator);
             var tris: []const u8 = &.{};
             for (dec.objects[i].props) |p| {
                 if (p.key == 223) switch (p.value) { .bytes => |b| tris = b, else => {} };
@@ -4552,7 +4639,171 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const c = &dec.objects[cix];
                 if (c.type_key == 108 or c.type_key == 111) {
                     const pt: V2 = .{ .x = @floatCast(propF(c.props, 24, 0)), .y = @floatCast(propF(c.props, 25, 0)) };
-                    if (c.type_key == 108) mvs.append(allocator, pt) catch unreachable else cmvs.append(allocator, pt) catch unreachable;
+                    uverts.append(allocator, pt) catch unreachable;
+                    uvobj.append(allocator, cix) catch unreachable;
+                    if (c.type_key == 108) {
+                        mvs.append(allocator, pt) catch unreachable;
+                        vobj.append(allocator, cix) catch unreachable;
+                    } else cmvs.append(allocator, pt) catch unreachable;
+                }
+            }
+            // Skinned mesh (Skin 43 child): port of rive-cpp Skin::deform +
+            // Weight::deform. boneDelta_t = boneWorld_t * inverseBind_t as a
+            // runtime expr; deformed vert = (Sum w*boneDelta) * (skinWorld*bind).
+            var skinIdx: ?usize = null;
+            for (cidx.get(@intCast(i))) |cix2| {
+                if (dec.objects[cix2].type_key == 43) { skinIdx = cix2; break; }
+            }
+            if (std.posix.getenv("SPIKE3_DEBUG_SKIN") != null) std.debug.print("SKINCHK idx={d} skin={} vobj={d} mvs={d}\n", .{ i, skinIdx != null, vobj.items.len, mvs.items.len });
+            if (skinIdx) |si2| {
+                const sob = &dec.objects[si2];
+                const sw: Mat2 = .{ propF(sob.props, 104, 1), propF(sob.props, 106, 0), propF(sob.props, 105, 0), propF(sob.props, 107, 1), propF(sob.props, 108, 0), propF(sob.props, 109, 0) };
+                var tendons = std.ArrayList(usize).empty;
+                defer tendons.deinit(allocator);
+                for (cidx.get(@intCast(si2))) |tx| {
+                    if (dec.objects[tx].type_key == 44) tendons.append(allocator, tx) catch unreachable;
+                }
+                const nt = tendons.items.len;
+                if (std.posix.getenv("SPIKE3_DEBUG_SKIN") != null) std.debug.print("SKINFOUND idx={d} si2={d} nt={d}\n", .{ i, si2, nt });
+                if (nt > 0 and uvobj.items.len > 0) {
+                    const tag = std.fmt.allocPrint(allocator, "__skm_{d}", .{i}) catch unreachable;
+                    // boneMats runtime fn: slot0 identity + per-tendon deltas.
+                    var bcode = std.ArrayList(u8).empty;
+                    defer bcode.deinit(allocator);
+                    bcode.appendSlice(allocator, "var ") catch unreachable;
+                    bcode.appendSlice(allocator, tag) catch unreachable;
+                    bcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "_bm: [{d}]f64 = undefined;\nfn ", .{6 * (nt + 1)}) catch unreachable) catch unreachable;
+                    bcode.appendSlice(allocator, tag) catch unreachable;
+                    bcode.appendSlice(allocator, "_bmf(s: *Scene) []f64 {\n    ") catch unreachable;
+                    bcode.appendSlice(allocator, tag) catch unreachable;
+                    bcode.appendSlice(allocator, "_bm = [_]f64{ 1, 0, 0, 1, 0, 0,") catch unreachable;
+                    var anyBoneAnim = false;
+                    for (tendons.items) |tidx| {
+                        const to = &dec.objects[tidx];
+                        const boneId = propU(to.props, 95, 0);
+                        var boneIdx: ?usize = null;
+                        for (dec.objects, 0..) |*bo, bi| {
+                            if ((bo.type_key == 40 or bo.type_key == 41) and bo.slot == @as(i64, @intCast(boneId))) { boneIdx = bi; break; }
+                        }
+                        const bind: Mat2 = .{ propF(to.props, 96, 1), propF(to.props, 98, 0), propF(to.props, 97, 0), propF(to.props, 99, 1), propF(to.props, 100, 0), propF(to.props, 101, 0) };
+                        const det = bind[0] * bind[3] - bind[2] * bind[1];
+                        var invB: Mat2 = .{ 1, 0, 0, 1, 0, 0 };
+                        if (@abs(det) > 1e-9) {
+                            const ii0 = bind[3] / det; const ii1 = -bind[1] / det; const ii2 = -bind[2] / det; const ii3 = bind[0] / det;
+                            invB = .{ ii0, ii1, ii2, ii3, -(ii0 * bind[4] + ii2 * bind[5]), -(ii1 * bind[4] + ii3 * bind[5]) };
+                        }
+                        const ibLit = std.fmt.allocPrint(allocator, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, invB[0]), ff(allocator, invB[1]), ff(allocator, invB[2]), ff(allocator, invB[3]), ff(allocator, invB[4]), ff(allocator, invB[5]) }) catch unreachable;
+                        if (boneIdx) |bi2| {
+                            if (ancestorMatExpr(allocator, &dec, &trackEvals, bi2, clock, smAnimArg)) |be| {
+                                anyBoneAnim = true;
+                                for (0..6) |k| {
+                                    bcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " ((__mm6({s}, {s}))[{d}]),", .{ be, ibLit, k }) catch unreachable) catch unreachable;
+                                }
+                            } else {
+                                const wst = worldMatB(&dec, bi2, &bindMap);
+                                const dl = matMul(wst, invB);
+                                for (0..6) |k| bcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, dl[k])}) catch unreachable) catch unreachable;
+                            }
+                        } else {
+                            bcode.appendSlice(allocator, " 0, 0, 0, 0, 0, 0,") catch unreachable;
+                        }
+                    }
+                    if (!anyBoneAnim) bcode.appendSlice(allocator, "    _ = s;\n") catch unreachable;
+                    bcode.appendSlice(allocator, " };\n    return &") catch unreachable;
+                    bcode.appendSlice(allocator, tag) catch unreachable;
+                    bcode.appendSlice(allocator, "_bm;\n}\n") catch unreachable;
+                    const bItem = allocator.create(ast.Item) catch unreachable;
+                    bItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = bcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                    appended.append(allocator, bItem.*) catch unreachable;
+                    // static arrays: verts = skinWorld*bindPos, widx/wval, tris
+                    var scode = std.ArrayList(u8).empty;
+                    defer scode.deinit(allocator);
+                    scode.appendSlice(allocator, "var ") catch unreachable;
+                    scode.appendSlice(allocator, tag) catch unreachable;
+                    scode.appendSlice(allocator, "_verts = [_]f64{") catch unreachable;
+                    for (uverts.items) |p| {
+                        const qx = sw[0] * @as(f64, p.x) + sw[2] * @as(f64, p.y) + sw[4];
+                        const qy = sw[1] * @as(f64, p.x) + sw[3] * @as(f64, p.y) + sw[5];
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, qx), ff(allocator, qy) }) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                    scode.appendSlice(allocator, tag) catch unreachable;
+                    scode.appendSlice(allocator, "_widx = [_]i64{") catch unreachable;
+                    for (uvobj.items) |vi| {
+                        var wi: u32 = 1; var wv: u32 = 255; var hasW = false;
+                        for (cidx.get(@intCast(vi))) |wx| {
+                            const wo = &dec.objects[wx];
+                            if (wo.type_key == 45) {
+                                hasW = true;
+                                if (propByKey(wo.props, 103)) |pv| switch (pv) { .uint => |u| wi = @intCast(u), else => {} };
+                                if (propByKey(wo.props, 102)) |pv| switch (pv) { .uint => |u| wv = @intCast(u), else => {} };
+                                break;
+                            }
+                        }
+                        if (!hasW) { wi = 1; wv = 255 << 24; } // unweighted -> identity slot
+                        for (0..4) |sl| {
+                            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{@as(u32, wi >> @intCast(sl * 8)) & 0xFF}) catch unreachable) catch unreachable;
+                        }
+                    }
+                    scode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                    scode.appendSlice(allocator, tag) catch unreachable;
+                    scode.appendSlice(allocator, "_wval = [_]f64{") catch unreachable;
+                    for (uvobj.items) |vi| {
+                        var wi: u32 = 1; var wv: u32 = 255; var hasW = false;
+                        for (cidx.get(@intCast(vi))) |wx| {
+                            const wo = &dec.objects[wx];
+                            if (wo.type_key == 45) {
+                                hasW = true;
+                                if (propByKey(wo.props, 103)) |pv| switch (pv) { .uint => |u| wi = @intCast(u), else => {} };
+                                if (propByKey(wo.props, 102)) |pv| switch (pv) { .uint => |u| wv = @intCast(u), else => {} };
+                                break;
+                            }
+                        }
+                        if (!hasW) { wi = 1; wv = 255 << 24; } // unweighted -> identity slot
+                        for (0..4) |sl| {
+                            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{@as(u32, wv >> @intCast(sl * 8)) & 0xFF}) catch unreachable) catch unreachable;
+                        }
+                    }
+                    scode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                    scode.appendSlice(allocator, tag) catch unreachable;
+                    scode.appendSlice(allocator, "_tris = [_]i64{") catch unreachable;
+                    for (tris) |tb| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{tb}) catch unreachable) catch unreachable;
+                    scode.appendSlice(allocator, " };\n") catch unreachable;
+                    const sItem = allocator.create(ast.Item) catch unreachable;
+                    sItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = scode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                    appended.append(allocator, sItem.*) catch unreachable;
+                    // invocations: identity push, skinnedMesh, fill, pop
+                    {
+                        const t2 = allocator.alloc(ast.Arg, 7) catch unreachable;
+                        t2[0] = mkArg.f(allocator, "f", frame);
+                        t2[1] = mkArg.f(allocator, "a", "1.0"); t2[2] = mkArg.f(allocator, "b", "0.0");
+                        t2[3] = mkArg.f(allocator, "c", "0.0"); t2[4] = mkArg.f(allocator, "d", "1.0");
+                        t2[5] = mkArg.f(allocator, "e", "0.0"); t2[6] = mkArg.f(allocator, "g", "0.0");
+                        invs.append(allocator, mkInv.f(allocator, home, "transform.push", t2)) catch unreachable;
+                    }
+                    {
+                        const dargs = allocator.alloc(ast.Arg, 6) catch unreachable;
+                        dargs[0] = mkArg.f(allocator, "f", frame);
+                        dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
+                        dargs[2] = mkArg.f(allocator, "verts", std.fmt.allocPrint(allocator, "&{s}_verts", .{tag}) catch unreachable);
+                        dargs[3] = mkArg.f(allocator, "widx", std.fmt.allocPrint(allocator, "&{s}_widx", .{tag}) catch unreachable);
+                        dargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{tag}) catch unreachable);
+                        dargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{tag}) catch unreachable);
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.skinnedMesh", dargs)) catch unreachable;
+                    }
+                    {
+                        const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        fargs[0] = mkArg.f(allocator, "f", frame);
+                        fargs[1] = mkArg.f(allocator, "r", "0.6"); fargs[2] = mkArg.f(allocator, "g", "0.6");
+                        fargs[3] = mkArg.f(allocator, "b", "0.6"); fargs[4] = mkArg.f(allocator, "a", "1.0");
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+                    }
+                    {
+                        const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
+                        pargs[0] = mkArg.f(allocator, "f", frame);
+                        invs.append(allocator, mkInv.f(allocator, home, "transform.pop", pargs)) catch unreachable;
+                    }
+                    continue;
                 }
             }
             var targs = allocator.alloc(ast.Arg, 7) catch unreachable;
