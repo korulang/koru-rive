@@ -1508,7 +1508,14 @@ pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
     if (track.duration > 0) {
         switch (track.loop) {
             0 => t = @min(@max(t, 0.0), track.duration), // oneShot clamp
-            1 => t = posModF64(t, track.duration), // loop wrap
+            1 => { // loop wrap — rive Loop::loop is direction-aware: negative
+                // speed wraps to end-remainder (mirrored), not posMod(t).
+                if (track.speed < 0) {
+                    t = track.duration - posModF64(clock * (-track.speed), track.duration);
+                } else {
+                    t = posModF64(t, track.duration);
+                }
+            },
             2 => { // pingPong
                 const ph = posModF64(t, 2.0 * track.duration);
                 t = if (ph <= track.duration) ph else 2.0 * track.duration - ph;
