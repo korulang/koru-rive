@@ -98,3 +98,11 @@ TRANSFORM-level: specific subtrees' world matrices diverge (purple-panel subtree
 animated transforms — same family as jellyfish skeletal gating. NOT bone math:
 authored-zero scales + SM-mask-gated restoration. The mask-ordinal commission
 is the shared line for echo-residual + jellyfish + possibly orc.
+
+## MASK-ORDINAL COLLISION — CONFIRMED WITH PIXEL PROOF
+Echo's whole residual = ONE gateId collision: six tracks from DIFFERENT animations
+all emit gateId bit8; first-match returns the wrong track (sy 0.5 instead of 1.0),
+squashing the weather-Kids panel over the clock digits. FORCE_EVAL_733=1.0 snaps the
+panel to oracle-exact geometry (3.66 uniform). Root: gateId assignment collapses
+per-prop instead of per-track-owning-animation ordinal. Shared mechanism for
+echo+jellyfish+orc — the biggest single emission fix on the board.
