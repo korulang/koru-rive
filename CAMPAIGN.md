@@ -89,3 +89,12 @@ Echo falsification chain (11 mechanisms) closed at the pixel layer: screen conte
 draws — geometry collapses to a point, renders invisible. Same feature class as
 jellyfish's banked bone-deform gap. echo+jellyfish (+possibly orc) = ONE commission:
 bone-transform evaluation. Biggest single fix on the board.
+
+## Echo residual banked — mask-ordinal animated-transform family
+Echo arc complete (12+ falsifications, pixel-verified): draw streams structurally
+near-identical to oracle (same content, same order, same fills). Residual is
+TRANSFORM-level: specific subtrees' world matrices diverge (purple-panel subtree
+~2x scale difference). Mechanism: mask-ordinal space for nested artboards'
+animated transforms — same family as jellyfish skeletal gating. NOT bone math:
+authored-zero scales + SM-mask-gated restoration. The mask-ordinal commission
+is the shared line for echo-residual + jellyfish + possibly orc.
