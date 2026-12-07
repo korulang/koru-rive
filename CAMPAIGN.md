@@ -82,3 +82,10 @@ shared vertex buffers / extern arrays instead of per-vertex literals
 (one array per mesh, not per triangle). Queue position: after mesh
 correctness + echo raster — compressing emitted data is semantics-
 neutral and measurable on the same board.
+
+## Echo convergence — bone-deform is THE shared root (receipted)
+Echo falsification chain (11 mechanisms) closed at the pixel layer: screen content
+(digits/weather icon) emits but with ZERO world matrices on spine=1/2 bone-deform
+draws — geometry collapses to a point, renders invisible. Same feature class as
+jellyfish's banked bone-deform gap. echo+jellyfish (+possibly orc) = ONE commission:
+bone-transform evaluation. Biggest single fix on the board.
