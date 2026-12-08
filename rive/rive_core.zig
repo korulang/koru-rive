@@ -1339,7 +1339,7 @@ fn propUK(props: []const Prop, key: u16, default: u64) u64 {
     return default;
 }
 
-pub const Ease = struct { x1: f32, y1: f32, x2: f32, y2: f32 };
+pub const Ease = struct { x1: f32, y1: f32, x2: f32, y2: f32, itype: u8 };
 pub const KfKey = struct {
     frame: f64,   // ticks = frame * 30 / fps
     value: f64,   // scalar value (KeyFrameDouble)
@@ -1462,7 +1462,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
                 if (ioIdx >= 0 and ioIdx < n) {
                     const io = &dec.objects[@intCast(ioIdx)];
                     if (io.type_key == 28 or io.type_key == 138) {
-                        ease = .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0) };
+                        ease = .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0), .itype = @intCast(io.type_key) };
                     }
                 }
             }
@@ -1580,12 +1580,19 @@ pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
     if (span <= 0) return t1.value;
     if (t0.interp == 0) return t0.value; // hold
     const u = (t - t0.frame) / span;
-    if (t0.interp == 3 and t0.ease != null) {
-        const e = t0.ease.?;
+    if (t0.ease) |e| {
         const tt = cubicSolverT(e.x1, e.x2, @floatCast(u));
-        const a = t1.value + 3.0 * (e.y1 - e.y2) - t0.value;
-        const b = 3.0 * (e.y2 - 2.0 * e.y1 + t0.value);
-        const c = 3.0 * (e.y1 - t0.value);
+        if (e.itype == 28) {
+            // CubicEaseInterpolator: eased factor -> lerp values.
+            const s = 1.0 - tt;
+            const by = 3.0 * s * s * tt * @as(f64, e.y1) + 3.0 * s * tt * tt * @as(f64, e.y2) + tt * tt * tt;
+            return t0.value + (t1.value - t0.value) * by;
+        }
+        // CubicValueInterpolator(138): value-space cubic through
+        // {from, ease.y1, ease.y2, to} evaluated at solverT.
+        const a = t1.value + 3.0 * (@as(f64, e.y1) - @as(f64, e.y2)) - t0.value;
+        const b = 3.0 * (@as(f64, e.y2) - 2.0 * @as(f64, e.y1) + t0.value);
+        const c = 3.0 * (@as(f64, e.y1) - t0.value);
         return ((a * tt + b) * tt + c) * tt + t0.value;
     }
     return t0.value + (t1.value - t0.value) * u; // linear
