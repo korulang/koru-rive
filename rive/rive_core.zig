@@ -1354,6 +1354,8 @@ pub const KfTrack = struct {
     speed: f64,     // LinearAnimation.speed (prop 58) — clock multiplier
     loop: u8,       // LinearAnimation.loopValue (prop 59): 0 oneShot, 1 loop, 2 pingPong
     duration: f64,  // work range in ticks (hiF - loF)·30/fps
+    start: f64 = 0.0, // work-area lo in ticks (workStart·30/fps); 0 = none
+    span: f64 = 0.0,  // work-area range in ticks; 0 = fall back to duration
     owner: i64 = -1, // LinearAnimation objidx that owns this track (-1 = none)
 };
 
@@ -1486,15 +1488,39 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         const animIdx = entry.key_ptr.owner;
         var speed: f64 = 1.0;
         var loop: u8 = 1;
+        var wStart: f64 = 0.0;
+        var wSpan: f64 = 0.0;
         if (animIdx >= 0 and animIdx < n) {
             const ao = &dec.objects[@intCast(animIdx)];
             speed = propFK(ao.props, 58, 1.0);
             loop = @intCast(propUK(ao.props, 59, 1));
+            // rive-cpp LinearAnimationInstance: m_time starts at
+            // startTime()=workStart/fps (enableWorkArea) else 0 and loops
+            // wrap frames into [workStart,workEnd] (or [0,duration]).
+            // Keyframe lookup is at absolute file-frame seconds, so the
+            // work-area offset must shift the eval clock or pre-work-area
+            // tracks wrongly hold their first key.
+            const afps: f64 = if (propByKeyK(ao.props, 56)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
+            const wa = if (propByKeyK(ao.props, 62)) |fv| switch (fv) { .boolean => |b| b, else => false } else false;
+            const numProp = struct {
+                fn get(props: []const Prop, key: u16) f64 {
+                    if (propByKeyK(props, key)) |v| return switch (v) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 0 };
+                    return 0;
+                }
+            }.get;
+            if (wa) {
+                const ws = numProp(ao.props, 60);
+                const we = numProp(ao.props, 61);
+                if (we > ws and afps > 0) {
+                    wStart = ws * 30.0 / afps;
+                    wSpan = (we - ws) * 30.0 / afps;
+                }
+            }
         }
         // duration = last keyframe tick (max frame·30/fps); explicit
         // duration(57)/work-area(60-62) is a later refinement.
         const duration = keys.items[keys.items.len - 1].frame;
-        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .owner = animIdx }) catch {};
+        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .start = wStart, .span = wSpan, .owner = animIdx }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
 }
@@ -1505,7 +1531,25 @@ pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
     if (ks.len == 0) return 0;
     // apply speed, then loop/clamp into the work range
     var t = clock * track.speed;
-    if (track.duration > 0) {
+    if (track.span > 0) {
+        // work-area semantics (rive-cpp LinearAnimationInstance): absolute
+        // time = start + elapsed; loops wrap elapsed into [0,span).
+        switch (track.loop) {
+            0 => t = track.start + @min(@max(t, 0.0), track.span), // oneShot clamp
+            1 => { // loop wrap — direction-aware like the duration path
+                if (track.speed < 0) {
+                    t = track.start + track.span - posModF64(clock * (-track.speed), track.span);
+                } else {
+                    t = track.start + posModF64(t, track.span);
+                }
+            },
+            2 => { // pingPong
+                const ph = posModF64(t, 2.0 * track.span);
+                t = track.start + (if (ph <= track.span) ph else 2.0 * track.span - ph);
+            },
+            else => { t = track.start + t; },
+        }
+    } else if (track.duration > 0) {
         switch (track.loop) {
             0 => t = @min(@max(t, 0.0), track.duration), // oneShot clamp
             1 => { // loop wrap — rive Loop::loop is direction-aware: negative
