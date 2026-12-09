@@ -15161,9 +15161,20 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     // Component-list rows: ArtboardComponentList(559) items(427) with a
     // ViewModel id -> embedded artboard (prop 583) renders at its own
     // layout transform — same composed pass as emitOps rows mode.
+    var listOrder = std.ArrayList(usize).empty;
+    defer listOrder.deinit(alloc);
     for (r.objects, 0..) |lo, li| {
         if (lo.type_key != 559) continue;
         if (owningArtboard(r, li) != abIdx) continue;
+        listOrder.append(alloc, li) catch {};
+    }
+    // Drawable draw order is reverse of the artboard's object order:
+    // m_FirstDrawable walks prev from the last pushed drawable, so host
+    // component lists emit later-object-first — quiet_interpolator_rows Main
+    // draws Gates(obj40) before Rows(obj38).
+    std.mem.reverse(usize, listOrder.items);
+    for (listOrder.items) |li| {
+        const lo = r.objects[li];
         if (listHostCollapsed(r, li, frame)) continue;
         const items = listRowItems(r, li, alloc);
         defer if (items.len > 0) alloc.free(items);
