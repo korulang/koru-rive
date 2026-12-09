@@ -193,6 +193,8 @@ def render_ref(spec, tag):
         env["RIVE_VM"] = spec["vm_name"]
     if spec.get("vm_inst") is not None:
         env["RIVE_VM_INST"] = str(spec["vm_inst"])
+    if spec.get("inputs"):
+        env["RIVE_INPUTS"] = spec["inputs"]
     last = ""
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
@@ -239,7 +241,7 @@ def build_frames(spec, tag):
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
     novmc = not spec.get("bind_vm")
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|in{spec.get("inputs","")}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     fdir = f"{CACHE}/frames_{tag}"
     os.makedirs(fdir, exist_ok=True)
@@ -269,6 +271,8 @@ def build_frames(spec, tag):
                SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
     if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
+    if spec.get("inputs"):
+        env["SPIKE3_INPUTS"] = spec["inputs"]
     t0 = time.time()
     r = run([exe], env=env, timeout=300)
     run_s = time.time() - t0
@@ -319,6 +323,8 @@ def ref_series(spec, tag, have_tick1, rep=0):
             env["RIVE_VM"] = spec["vm_name"]
         if spec.get("vm_inst") is not None:
             env["RIVE_VM_INST"] = str(spec["vm_inst"])
+        if spec.get("inputs"):
+            env["RIVE_INPUTS"] = spec["inputs"]
         ok = False
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
@@ -646,6 +652,8 @@ def main():
             for row in rows:
                 if row["gate"] in by_gate:
                     by_gate[row["gate"]].update(row)
+                    if row.get("status") in ("ok", "scored", "measurement-hole"):
+                        by_gate[row["gate"]].pop("error", None)
                 else:
                     sb["gates"].append(row)
             sb["git_rev"] = rev
