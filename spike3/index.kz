@@ -273,6 +273,50 @@ const COL_R: u16 = 0x8000 | (0 << 8) | 37;
 const COL_G: u16 = 0x8000 | (1 << 8) | 37;
 const COL_B: u16 = 0x8000 | (2 << 8) | 37;
 const COL_A: u16 = 0x8000 | (3 << 8) | 37;
+
+const BlendContrib = struct { aid: i64, source: u8, mix: f64, inputId: i64, vmKey: u64 };
+fn blendContribs(alloc: std.mem.Allocator, dec: *const core.Decoded, ab: i64) []BlendContrib {
+    var out = std.ArrayList(BlendContrib).empty;
+    var curAb: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        if (o.type_key != 77 or curAb != ab) continue;
+        var vmKey: u64 = std.math.maxInt(u64);
+        if (propU(o.props, 298, 0) == 2) {
+            var j = i;
+            var ctx: usize = 0;
+            var haveCtx = false;
+            var haveBind = false;
+            while (j > 0) {
+                j -= 1;
+                const bt = dec.objects[j].type_key;
+                if (!haveCtx and bt == 447) { ctx = j; haveCtx = true; continue; }
+                if (haveCtx and bt == 473) { haveBind = true; break; }
+                if (bt == 77 or bt == 73) break;
+            }
+            if (haveCtx and haveBind) {
+                if (propByKey(dec.objects[ctx].props, 588)) |pv| switch (pv) {
+                    .bytes => |bb| {
+                        var pos: usize = 0;
+                        const p0 = readVarU64Spike(bb, &pos) orelse std.math.maxInt(u64);
+                        const p1 = readVarU64Spike(bb, &pos) orelse std.math.maxInt(u64);
+                        if (p0 != std.math.maxInt(u64) and p1 != std.math.maxInt(u64)) vmKey = (p0 << 32) | p1;
+                    },
+                    else => {},
+                };
+            }
+        }
+        out.append(alloc, .{
+            .aid = @intCast(propU(o.props, 165, 0)),
+            .source = @intCast(propU(o.props, 298, 0)),
+            .mix = propF(o.props, 297, 100.0) / 100.0,
+            .inputId = @intCast(propU(o.props, 168, 0)),
+            .vmKey = vmKey,
+        }) catch {};
+    }
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
 fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core.KfTrack {
     const n = dec.objects.len;
     var artboard = alloc.alloc(i64, n) catch return &.{};
@@ -354,7 +398,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
-            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr }) catch {};
+            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr, .owner = e.key_ptr.owner }) catch {};
         }
     }
     return out.toOwnedSlice(alloc) catch &.{};
@@ -540,6 +584,69 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
     if (aid < dec.artboards.len) return dec.artboards[@intCast(aid)];
     return null;
 }
+// NestedNumber(124) children of a NestedStateMachine initialize the child
+// SM's number input (rive-cpp NestedStateMachine::initialize ->
+// NestedNumber::applyValue). inputId(237) is the child input ordinal;
+// nestedValue(239) is its initial value.
+fn applyNestedNumberDefaults(dec: *const core.Decoded, childAb: usize, inputs: []core.SmInput) void {
+    for (dec.objects) |*o| {
+        if (o.type_key != 124) continue;
+        var p = o.parent_obj;
+        var nestedSm: i64 = -1;
+        var hops: usize = 0;
+        while (p >= 0 and hops < 16) : (hops += 1) {
+            const po = &dec.objects[@intCast(p)];
+            if (po.type_key == 95) { nestedSm = p; break; }
+            p = po.parent_obj;
+        }
+        if (nestedSm < 0) continue;
+        const so = &dec.objects[@intCast(nestedSm)];
+        if (so.parent_obj < 0) continue;
+        const child = resolveNestedArtboard(dec, @intCast(so.parent_obj)) orelse continue;
+        if (child != childAb) continue;
+        const inputId = propU(o.props, 237, std.math.maxInt(u64));
+        if (inputId >= inputs.len) continue;
+        if (inputs[@intCast(inputId)].kind == 1) inputs[@intCast(inputId)].value = propF(o.props, 239, @floatCast(inputs[@intCast(inputId)].value));
+    }
+}
+
+
+
+// Direct-blend contributions share the populated blend state's layer even
+// though only the representative animation ordinal is stored in SmGraph.anims.
+// Map every contributing animation to that layer so per-property evaluators
+// can use the live state/input path.
+fn augmentBlendAnimLayers(dec: *const core.Decoded, abObj: usize, graph: *const core.SmGraph, map: *std.AutoHashMap(i64, i64)) void {
+    var blendAb: i64 = -1;
+    var firstBlendAid: i64 = -1;
+    var directBlendAid: i64 = -1;
+    for (dec.objects, 0..) |*bo, bi| {
+        if (bo.type_key == 1) blendAb = @intCast(bi);
+        if (bo.type_key != 77 or blendAb != @as(i64, @intCast(abObj))) continue;
+        const aid = propU(bo.props, 165, std.math.maxInt(u64));
+        if (aid == std.math.maxInt(u64)) continue;
+        const aidI = @as(i64, @intCast(aid));
+        if (firstBlendAid < 0) firstBlendAid = aidI;
+        if (propU(bo.props, 298, 0) == 1) directBlendAid = aidI;
+    }
+    const rep = if (directBlendAid >= 0) directBlendAid else firstBlendAid;
+    if (rep < 0) return;
+    var repLayer: i64 = -1;
+    for (graph.anims, graph.state_layer) |aid, layer| {
+        if (aid == rep) { repLayer = layer; break; }
+    }
+    if (repLayer < 0) return;
+    blendAb = -1;
+    for (dec.objects, 0..) |*bo, bi| {
+        if (bo.type_key == 1) blendAb = @intCast(bi);
+        if (bo.type_key != 77 or blendAb != @as(i64, @intCast(abObj))) continue;
+        const aid = propU(bo.props, 165, std.math.maxInt(u64));
+        if (aid == std.math.maxInt(u64) or aid > 62) continue;
+        const aidI = @as(i64, @intCast(aid));
+        if (!map.contains(aidI)) map.put(aidI, repLayer) catch {};
+    }
+}
+
 // DrawRules retarget resolution (artboard.cpp:653-731,807-895): walk the
 // drawable's ancestor chain; the nearest ancestor that directly parents a
 // type-49 DrawRules governs it (componentDrawRules/flattenedDrawRules). The
@@ -2013,7 +2120,43 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
-                collectArtboard(dec, cidx, child, matMul(matMul(baseMat, worldMatB(dec, i, bindMap)), origin), alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
+                var instWm = worldMatB(dec, i, bindMap);
+                const ip = dec.objects[i].parent_obj;
+                if (o.type_key == 452 and ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
+                    var org = layoutOriginSpike(dec, cidx, i);
+                    const lc = &dec.objects[@intCast(ip)];
+                    var aln: u64 = std.math.maxInt(u64);
+                    for (cidx.get(@intCast(ip))) |sti| {
+                        const st = &dec.objects[sti];
+                        if (st.type_key == 420 and propByKey(st.props, 632) != null) {
+                            aln = propU(st.props, 632, 0);
+                            break;
+                        }
+                    }
+                    const gp = lc.parent_obj;
+                    if (aln != std.math.maxInt(u64) and aln < 9 and gp >= 0) {
+                        const pw = propF(dec.objects[@intCast(gp)].props, 7, 0);
+                        var lcw = propF(lc.props, 7, 0);
+                        const lch = propF(lc.props, 8, 0);
+                        for (cidx.get(@intCast(ip))) |sti2| {
+                            const st2 = &dec.objects[sti2];
+                            if (st2.type_key == 420) {
+                                if (propU(st2.props, 655, 0) == 1) lcw = pw;
+                                break;
+                            }
+                        }
+                        org[0] = switch (aln % 3) { 0 => 0, 1 => (lcw - cw) / 2, else => lcw - cw };
+                        const row = aln / 3;
+                        org[1] = switch (row) { 0 => 0, 1 => (lch - ch) / 2, else => lch - ch };
+                    }
+                    instWm[4] = org[0];
+                    instWm[5] = org[1];
+                }
+                const childBase = matMul(matMul(baseMat, instWm), origin);
+                if (itemBgRect(dec, cidx, child)) |bg| {
+                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                }
+                collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
@@ -3304,6 +3447,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // extraction, namespaced sm_state_{k}[]/sm_anim_{k}[]/sm_state_time_{k}[]/
     // sm_anim_mask_{k} fields, ticked per-layer inside __advanceSm (the
     // spike3 port of rive/index.kz's per-target smActiveAnimIdx resolution).
+
     const ChildSm = struct { abObj: usize, graph: core.SmGraph, inputs: []core.SmInput };
     var childSms = std.ArrayList(ChildSm).empty;
     {
@@ -3335,7 +3479,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const already = for (childSms.items) |cs| { if (cs.abObj == cand) break true; } else false;
             if (already) continue;
             if (core.extractSm(allocator, &dec, smObj)) |g| {
-                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, smObj) }) catch {};
+                const inputs = core.extractSmInputs(allocator, &dec, smObj);
+                applyNestedNumberDefaults(&dec, cand, inputs);
+                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = inputs }) catch {};
             }
         }
     }
@@ -3361,11 +3507,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     if (smGraph) |*g2| {
         var m = std.AutoHashMap(i64, i64).init(allocator);
         for (g2.anims, g2.state_layer) |aid, sl| if (aid >= 0 and !m.contains(@intCast(aid))) m.put(@intCast(aid), sl) catch {};
+        augmentBlendAnimLayers(&dec, ab, g2, &m);
         animLayerRoot = m;
     }
     for (childSms.items) |cs| {
         var m = std.AutoHashMap(i64, i64).init(allocator);
         for (cs.graph.anims, cs.graph.state_layer) |aid, sl| if (aid >= 0 and !m.contains(@intCast(aid))) m.put(@intCast(aid), sl) catch {};
+        augmentBlendAnimLayers(&dec, cs.abObj, &cs.graph, &m);
         animLayerChild.append(allocator, m) catch {};
     }
     const animLayerMaps: AnimLayerMaps = .{ .root = animLayerRoot, .child = animLayerChild.items };
@@ -3399,6 +3547,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         timeExpr: []const u8,
         smK: i64,
         smL: i64,
+        blendMix: f64,
+        inBlend: bool,
+        blendRep: i64,
+        constVal: f64,
+        ab: i64,
     };
     const WExprs = struct { f: []const u8, fw: []const u8, ft: []const u8, a: []const u8, w: []const u8 };
     var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
@@ -3487,7 +3640,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // (echo __grad_2: fallbacks {0,1,0,0} vs bind blue {0,.44,1,1}).
                 const cb = tr.prop_key & 0xFF;
                 const ch: u6 = @intCast((tr.prop_key >> 8) & 0x7F);
-                const col: u32 = if (propByKey(dec.objects[objIdx].props, cb)) |v| switch (v) { .color => |c| c, else => 0 } else 0;
+                const so = &dec.objects[objIdx];
+                const col: u32 = if (propByKey(so.props, cb)) |v| switch (v) { .color => |c| c, else => 0 } else blk2: {
+                    break :blk2 if (so.type_key == 18 and cb == 37) 0xFF747474 else 0;
+                };
                 const shift: u5 = switch (ch) { 0 => 16, 1 => 8, 2 => 0, else => 24 };
                 break :blk ff(allocator, @as(f64, @floatFromInt((col >> shift) & 0xFF)) / 255.0);
             }
@@ -3575,7 +3731,29 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             propTracks.put(key, std.ArrayList(TrkEntry).empty) catch unreachable;
             g = propTracks.getPtr(key);
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL }) catch unreachable;
+        var blendMix: f64 = 1.0;
+        var inBlend = false;
+        var blendRep: i64 = -1;
+        if (gateId >= 0) {
+            var blendAb: i64 = -1;
+            var firstBlendAid: i64 = -1;
+            var directBlendAid: i64 = -1;
+            for (dec.objects, 0..) |*bo, bi| {
+                if (bo.type_key == 1) blendAb = @intCast(bi);
+                if (bo.type_key != 77 or blendAb != tr.ab) continue;
+                const aid = propU(bo.props, 165, std.math.maxInt(u64));
+                if (aid == std.math.maxInt(u64)) continue;
+                const aidI = @as(i64, @intCast(aid));
+                if (firstBlendAid < 0) firstBlendAid = aidI;
+                if (propU(bo.props, 298, 0) == 1) directBlendAid = aidI;
+                if (aidI == gateId) {
+                    inBlend = true;
+                    if (propU(bo.props, 298, 0) == 1) blendMix = propF(bo.props, 297, 100.0) / 100.0;
+                }
+            }
+            blendRep = if (directBlendAid >= 0) directBlendAid else firstBlendAid;
+        }
+        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         trackCount += 1;
     }
 
@@ -3656,7 +3834,46 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             .a = std.fmt.allocPrint(allocator, "s.sm_anim_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
                             .w = std.fmt.allocPrint(allocator, "s.sm_mixw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
                         };
-                        body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                        if (te.inBlend) {
+                            var firstTargetAid: i64 = -1;
+                            var repTargetsProp = false;
+                            for (blendContribs(allocator, &dec, te.ab)) |bc0| {
+                                var hasTarget = false;
+                                for (list) |tt0| {
+                                    if (tt0.gateId == bc0.aid) { hasTarget = true; break; }
+                                }
+                                if (!hasTarget) continue;
+                                if (firstTargetAid < 0) firstTargetAid = bc0.aid;
+                                if (bc0.aid == te.blendRep) repTargetsProp = true;
+                            }
+                            const emitAid = if (repTargetsProp) te.blendRep else firstTargetAid;
+                            if (te.gateId == emitAid) {
+                            var bx = std.ArrayList(u8).empty;
+                            bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) {{\n        var __vacc = __v;\n        const __n: usize = @intFromFloat(@round({s}) + 1.0);\n        for (1..(__n + 1)) |__step| {{\n            const __tj = @as(f64, @floatFromInt(__step - 1));\n", .{ te.blendRep, wex.a, te.blendRep, te.timeExpr }) catch unreachable) catch unreachable;
+                            for (blendContribs(allocator, &dec, te.ab)) |bc| {
+                                var targetTrack: ?usize = null;
+                                for (list) |tt| {
+                                    if (tt.gateId == bc.aid) { targetTrack = tt.trackIdx; break; }
+                                }
+                                if (targetTrack == null) continue;
+                                const mex = switch (bc.source) {
+                                    1 => ff(allocator, bc.mix),
+                                    0 => if (te.smK < 0) std.fmt.allocPrint(allocator, "(__sm_input_get_step(s, {d}, __step) / 100.0)", .{bc.inputId}) catch "0.0" else std.fmt.allocPrint(allocator, "(__sm{d}_input_get(s, {d}) / 100.0)", .{ te.smK, bc.inputId }) catch "0.0",
+                                    2 => blk: {
+                                        if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk "0.0";
+                                        const vi = vmKeyToVi.get(bc.vmKey) orelse break :blk "0.0";
+                                        break :blk std.fmt.allocPrint(allocator, "(s.sm_vm[{d}] / 100.0)", .{vi}) catch "0.0";
+                                    },
+                                    else => "0.0",
+                                };
+                                bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "            {{ const __m = ({s}) * {s}; const __target = __core.evalKf(&__kf_{d}, __tj); __vacc = (1.0 - __m) * __vacc + __m * __target; }}\n", .{ mex, wex.w, targetTrack.? }) catch unreachable) catch unreachable;
+                            }
+                            bx.appendSlice(allocator, "        }\n        __v = __vacc;\n    }\n") catch unreachable;
+                            body.appendSlice(allocator, bx.toOwnedSlice(allocator) catch unreachable) catch unreachable;
+                            }
+                        } else {
+                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                        }
                     } else {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
                     }
@@ -3732,7 +3949,35 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const vn: usize = if (vmTab) |vt| vt.vals.len else 0;
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_vm: [{d}]f64 = __vm_init", .{vn}) catch unreachable) catch unreachable;
         }
-        sc.appendSlice(allocator, "\n};\n") catch unreachable;
+        var hasSchedNumInputs = false;
+        for (smInputs) |inp| {
+            if (inp.kind == 1) hasSchedNumInputs = true;
+        }
+        for (childSms.items) |cs| {
+            for (cs.inputs) |inp| {
+                if (inp.kind == 1) hasSchedNumInputs = true;
+            }
+        }
+        if (!hasSchedNumInputs) {
+            sc.appendSlice(allocator, "\n};\nfn __applyScheduledInputs(s: *Scene, frame: i64) void { _ = s; _ = frame; }\n") catch unreachable;
+        } else {
+            sc.appendSlice(allocator, "\n};\nfn __applyScheduledInputs(s: *Scene, frame: i64) void {\n    const env = std.posix.getenv(\"SPIKE3_INPUTS\") orelse return;\n    var entries = std.mem.tokenizeScalar(u8, env, ';');\n    while (entries.next()) |raw| {\n        const at = std.mem.lastIndexOfScalar(u8, raw, '@') orelse continue;\n        const tick = std.fmt.parseInt(i64, raw[at + 1 ..], 10) catch continue;\n        if (tick != frame) continue;\n        const left = raw[0..at];\n        const colon = std.mem.indexOfScalar(u8, left, ':') orelse continue;\n        const name = left[0..colon];\n        const value = std.fmt.parseFloat(f64, left[colon + 1 ..]) catch continue;\n") catch unreachable;
+            for (smInputs) |inp| {
+                if (inp.kind == 1) {
+                    const nm = sanitize.f(allocator, inp.name);
+                    sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (std.mem.eql(u8, name, \"{s}\")) s.input_{s} = value;\n", .{ inp.name, nm }) catch unreachable) catch unreachable;
+                }
+            }
+            for (childSms.items, 0..) |cs, k| {
+                for (cs.inputs) |inp| {
+                    if (inp.kind == 1) {
+                        const nm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
+                        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (std.mem.eql(u8, name, \"{s}\")) s.input_{s} = value;\n", .{ inp.name, nm }) catch unreachable) catch unreachable;
+                    }
+                }
+            }
+            sc.appendSlice(allocator, "    }\n}\n") catch unreachable;
+        }
         const scItem = allocator.create(ast.Item) catch unreachable;
         scItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = sc.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
         appended.append(allocator, scItem.*) catch unreachable;
@@ -3811,6 +4056,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // extractSm; layers without an EntryState stay -1 (inactive).
                 var entryByLayer = std.AutoHashMapUnmanaged(i64, i64){};
                 for (g.entry_layers, g.entry_slots) |el, es| entryByLayer.put(allocator, el, es) catch {};
+                scode.appendSlice(allocator, " };\nvar __sm_state_direct = [_]u8{") catch unreachable;
+                for (g.state_direct) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_entry = [_]i64{") catch unreachable;
                 var eli: i64 = 0;
                 while (eli < g.layers) : (eli += 1) scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{entryByLayer.get(eli) orelse -1}) catch unreachable) catch unreachable;
@@ -3889,8 +4136,32 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     scode.appendSlice(allocator, "        else => 0.0,\n    };\n") catch unreachable;
                 }
                 scode.appendSlice(allocator, "}\n") catch unreachable;
+                // Historical input value for blend application `step`. The
+                // browser oracle applies RIVE_INPUTS after that tick's advance,
+                // so a value scheduled @T first affects application T+1. The
+                // stateless affine recurrence replays prior applications; it
+                // must therefore use the pre-schedule default for earlier
+                // steps rather than today's mutated field.
+                var hasRootNumInputs = false;
+                for (smInputs) |inp| {
+                    if (inp.kind == 1) hasRootNumInputs = true;
+                }
+                if (!hasRootNumInputs) {
+                    scode.appendSlice(allocator, "fn __sm_input_get_step(s: *Scene, idx: i64, step: usize) f64 { _ = step; return __sm_input_get(s, idx); }\n") catch unreachable;
+                } else {
+                    scode.appendSlice(allocator, "fn __sm_input_get_step(s: *Scene, idx: i64, step: usize) f64 {\n    const current = __sm_input_get(s, idx);\n    const env = std.posix.getenv(\"SPIKE3_INPUTS\") orelse return current;\n    var out = switch (idx) {\n") catch unreachable;
+                    for (smInputs, 0..) |inp, ii| {
+                        if (inp.kind == 1) scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {d} => {s},\n", .{ ii, ff(allocator, inp.value) }) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, "        else => current,\n    };\n    var saw = false;\n    var entries = std.mem.tokenizeScalar(u8, env, ';');\n    while (entries.next()) |raw| {\n        const at = std.mem.lastIndexOfScalar(u8, raw, '@') orelse continue;\n        const tick = std.fmt.parseInt(i64, raw[at + 1 ..], 10) catch continue;\n        const left = raw[0..at];\n        const colon = std.mem.indexOfScalar(u8, left, ':') orelse continue;\n        const name = left[0..colon];\n        const value = std.fmt.parseFloat(f64, left[colon + 1 ..]) catch continue;\n") catch unreachable;
+                    for (smInputs, 0..) |inp, ii| {
+                        if (inp.kind == 1) scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (idx == {d} and std.mem.eql(u8, name, \"{s}\")) {{ saw = true; if (tick < @as(i64, @intCast(step))) out = value; }}\n", .{ ii, inp.name }) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, "    }\n    return if (saw) out else current;\n}\n") catch unreachable;
+                }
                 scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { _ = s; return __sm_anims.len > 0; }\n") catch unreachable;
         }
+        if (smGraph == null) scode.appendSlice(allocator, "var __sm_state_direct = [_]u8{};\n") catch unreachable;
         // Per-child-artboard SMs: same layered flat-array bake, namespaced
         // __sm{k}_*. State lives on s.sm_state_{k}[]/s.sm_anim_{k}[]/
         // s.sm_state_time_{k}[]/s.sm_anim_mask_{k}; inputs on s.input_c{k}_*.
@@ -6359,8 +6630,16 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     while (i < n) : (i += 1) {
         const t0 = if (is_bench) std.time.nanoTimestamp() else 0;
         _ = advance_event.handler(.{ .s = s, .dt = dt });
+        __applyScheduledInputs(s, @intCast(i + 1));
         const t1 = if (is_bench) std.time.nanoTimestamp() else 0;
-        if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("frame {d} states={any} anims={any} mask={X} clock={d:.1}\n", .{ i, s.sm_state, s.sm_anim, s.sm_anim_mask, s.clock });
+        if (std.posix.getenv("SPIKE3_TRACE") != null) {
+            var trace_anims = s.sm_anim;
+            for (&trace_anims, 0..) |*ta, li| {
+                const st = s.sm_state[li];
+                if (st >= 0 and st < __sm_state_direct.len and __sm_state_direct[@intCast(st)] != 0) ta.* = -1;
+            }
+            std.debug.print("frame {d} states={any} anims={any} mask={X} clock={d:.1}\n", .{ i, s.sm_state, trace_anims, s.sm_anim_mask, s.clock });
+        }
         _ = render_event.handler(.{ .s = s });
         const t2 = if (is_bench) std.time.nanoTimestamp() else 0;
         if (is_bench) {

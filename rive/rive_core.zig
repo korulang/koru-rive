@@ -1668,6 +1668,7 @@ pub const SmListener = struct { event: i64, key: u64, val: f64 };
 
 pub const SmGraph = struct {
     anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
+    state_direct: []u8, // 1 when the state slot is BlendStateDirect
     t_from: []i64, // transition source slot (-1 = any-state)
     t_to: []i64, // transition target slot
     t_input: []i64, // condition input index (-1 = unconditional)
@@ -1840,6 +1841,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     const sm = sm_idx;
 
     var anims = std.ArrayList(i64).empty;
+    var state_direct = std.ArrayList(u8).empty;
     var t_from = std.ArrayList(i64).empty;
     var t_to = std.ArrayList(i64).empty;
     var t_input = std.ArrayList(i64).empty;
@@ -1919,6 +1921,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 curIsAny = true;
                 state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
+                state_direct.append(allocator, 0) catch {};
             },
             63 => { // EntryState
                 if (curLayer < 0) continue;
@@ -1927,6 +1930,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 curIsAny = false;
                 state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
+                state_direct.append(allocator, 0) catch {};
                 entry_layers.append(allocator, curLayer) catch {};
                 entry_slots.append(allocator, slot) catch {};
             },
@@ -1937,8 +1941,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 curIsAny = false;
                 state_layer.append(allocator, curLayer) catch {};
                 anims.append(allocator, -1) catch {};
+                state_direct.append(allocator, 0) catch {};
             },
-            61 => { // AnimationState
+            61, 73 => { // AnimationState / BlendStateDirect
                 if (curLayer < 0) continue;
                 slot += 1;
                 curStateSlot = slot;
@@ -1948,13 +1953,28 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 // prop149 has NO animation — absent must map to -1, not the
                 // propUK default 0 (which would alias animation ordinal 0,
                 // e.g. echo L10 spuriously playing MoonClearSky-Kids).
-                const aid: i64 = if (propByKeyK(o.props, 149)) |pv| switch (pv) {
+                const aid: i64 = if (tk == 61) (if (propByKeyK(o.props, 149)) |pv| switch (pv) {
                     .uint => |u| @intCast(u),
                     else => -1,
-                } else -1;
+                } else -1) else blk: {
+                    const oi = (@intFromPtr(o) - @intFromPtr(dec.objects.ptr)) / @sizeOf(@TypeOf(dec.objects[0]));
+                    var first: i64 = -1;
+                    var direct: i64 = -1;
+                    var j = oi + 1;
+                    while (j < dec.objects.len) : (j += 1) {
+                        const bt = dec.objects[j].type_key;
+                        if (bt == 53 or bt == 57 or bt == 61 or bt == 62 or bt == 63 or bt == 64 or bt == 65 or bt == 73) break;
+                        if (bt != 77) continue;
+                        const ba: i64 = @intCast(propUK(dec.objects[j].props, 165, 0));
+                        if (first < 0) first = ba;
+                        if (propUK(dec.objects[j].props, 298, 0) == 1 and direct < 0) direct = ba;
+                    }
+                    break :blk if (direct >= 0) direct else first;
+                };
                 anims.append(allocator, aid) catch {};
+                state_direct.append(allocator, if (tk == 73) 1 else 0) catch {};
             },
-            65 => { // StateTransition
+            65, 78 => { // StateTransition / BlendStateTransition
                 if (curLayer < 0) continue;
                 lastTo = @intCast(propUK(o.props, 151, 0));
                 t_from.append(allocator, if (curIsAny) -1 else curStateSlot) catch {};
@@ -2117,6 +2137,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     }
     return .{
         .anims = anims.toOwnedSlice(allocator) catch return null,
+        .state_direct = state_direct.toOwnedSlice(allocator) catch return null,
         .layers = curLayer + 1,
         .state_layer = state_layer.toOwnedSlice(allocator) catch return null,
         .t_layer = t_layer.toOwnedSlice(allocator) catch return null,
