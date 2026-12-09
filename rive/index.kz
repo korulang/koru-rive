@@ -1851,15 +1851,11 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     if (envOn("RIVE_TRACE_BONE") and o.slot == 16) {
         std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
     }
-    // A VM-bound transform prop resolves through boundStaticProp (the bind
-    // applies post-apply — csv2's mounted star rotates because its
-    // Node.rotation binds to the mounted VMI's keyframed 'rotation' value).
+    // A VM-bound transform prop resolves through boundStaticProp in target
+    // units: DataBind applies the converter output directly, so a
+    // DegsToRads-bound rotation is already radians (csv2's mounted star).
     const oi: usize = @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
-    // A bound 'rotation' number arrives in degrees (the VM author's
-    // degrees-unit value — csv2's keyframed 0->360 deg over 60f reads as
-    // 12.0/frame); the matrix math needs radians, so the bound value
-    // converts deg->rad here.
-    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o, 15, frame)) else propF(o.props, 15, 0);
+    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o, 15, frame)) else propF(o.props, 15, 0);
     // IKConstraint(81) solved rotation overrides the authored/keyed bone
     // rotation — the inline solve wrote it into this instance's slab cell
     // (constrainRotation rewrites bone->transform() in the reference).
@@ -2471,13 +2467,24 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                     @intCast(g_instObj)
                 else blk: {
                     var wantOrd: i64 = -1;
+                    var haveScope = false;
                     if (g_rowInstOrd >= 0) {
+                        haveScope = true;
                         if (g_rowVmid == @as(i64, @intCast(vmId))) wantOrd = g_rowInstOrd;
                     } else if (r.vm_bound) {
+                        haveScope = true;
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else return null;
-                    break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    }
+                    if (wantOrd >= 0) break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    if (haveScope) return null;
+                    const abIdx = owningArtboard(r, targetIdx);
+                    if (abIdx < r.objects.len and r.objects[abIdx].type_key == 1 and
+                        propU(r.objects[abIdx].props, 583, -1) >= 0 and artboardIsMountTarget(r, abIdx))
+                    {
+                        break :blk findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                    }
+                    return null;
                 };
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
@@ -9924,25 +9931,38 @@ fn boundRunText(r: *const Riv, targetIdx: usize, alloc: std.mem.Allocator) ?[]co
                     haveInst = true;
                 } else {
                     var wantOrd: i64 = -1;
+                    var haveWant = false;
                     if (g_rowInstOrd >= 0) {
+                        haveWant = true;
                         if (g_rowVmid == @as(i64, @intCast(vmId))) wantOrd = g_rowInstOrd;
                     } else if (r.vm_bound) {
+                        haveWant = true;
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else {
-                        // No row scope, no explicit binding: the run keeps the
-                        // template text (cl1_item's reference "text").
-                        return null;
                     }
-                    var seen: i64 = 0;
-                    for (r.objects, 0..) |cand, ci| {
-                        if (cand.type_key == 437 and propU(cand.props, 566, -1) == @as(i64, @intCast(vmId))) {
-                            if (wantOrd < 0 or seen == wantOrd) {
-                                instIdx = ci;
-                                haveInst = true;
-                                break;
+                    if (haveWant) {
+                        var seen: i64 = 0;
+                        for (r.objects, 0..) |cand, ci| {
+                            if (cand.type_key == 437 and propU(cand.props, 566, -1) == @as(i64, @intCast(vmId))) {
+                                if (wantOrd < 0 or seen == wantOrd) {
+                                    instIdx = ci;
+                                    haveInst = true;
+                                    break;
+                                }
+                                seen += 1;
                             }
-                            seen += 1;
+                        }
+                    } else {
+                        const abIdx = owningArtboard(r, targetIdx);
+                        if (abIdx < r.objects.len and r.objects[abIdx].type_key == 1 and
+                            propU(r.objects[abIdx].props, 583, -1) >= 0 and artboardIsMountTarget(r, abIdx))
+                        {
+                            instIdx = findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                            haveInst = true;
+                        } else {
+                            // No row scope, no explicit binding: the run keeps the
+                            // template text (cl1_item's reference "text").
+                            return null;
                         }
                     }
                 }
