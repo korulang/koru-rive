@@ -4056,6 +4056,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // extractSm; layers without an EntryState stay -1 (inactive).
                 var entryByLayer = std.AutoHashMapUnmanaged(i64, i64){};
                 for (g.entry_layers, g.entry_slots) |el, es| entryByLayer.put(allocator, el, es) catch {};
+                scode.appendSlice(allocator, " };\nvar __sm_state_direct = [_]u8{") catch unreachable;
+                for (g.state_direct) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
                 scode.appendSlice(allocator, " };\nvar __sm_entry = [_]i64{") catch unreachable;
                 var eli: i64 = 0;
                 while (eli < g.layers) : (eli += 1) scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{entryByLayer.get(eli) orelse -1}) catch unreachable) catch unreachable;
@@ -4159,6 +4161,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
                 scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { _ = s; return __sm_anims.len > 0; }\n") catch unreachable;
         }
+        if (smGraph == null) scode.appendSlice(allocator, "var __sm_state_direct = [_]u8{};\n") catch unreachable;
         // Per-child-artboard SMs: same layered flat-array bake, namespaced
         // __sm{k}_*. State lives on s.sm_state_{k}[]/s.sm_anim_{k}[]/
         // s.sm_state_time_{k}[]/s.sm_anim_mask_{k}; inputs on s.input_c{k}_*.
@@ -6629,7 +6632,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         _ = advance_event.handler(.{ .s = s, .dt = dt });
         __applyScheduledInputs(s, @intCast(i + 1));
         const t1 = if (is_bench) std.time.nanoTimestamp() else 0;
-        if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("frame {d} states={any} anims={any} mask={X} clock={d:.1}\n", .{ i, s.sm_state, s.sm_anim, s.sm_anim_mask, s.clock });
+        if (std.posix.getenv("SPIKE3_TRACE") != null) {
+            var trace_anims = s.sm_anim;
+            for (&trace_anims, 0..) |*ta, li| {
+                const st = s.sm_state[li];
+                if (st >= 0 and st < __sm_state_direct.len and __sm_state_direct[@intCast(st)] != 0) ta.* = -1;
+            }
+            std.debug.print("frame {d} states={any} anims={any} mask={X} clock={d:.1}\n", .{ i, s.sm_state, trace_anims, s.sm_anim_mask, s.clock });
+        }
         _ = render_event.handler(.{ .s = s });
         const t2 = if (is_bench) std.time.nanoTimestamp() else 0;
         if (is_bench) {
