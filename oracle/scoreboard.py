@@ -444,8 +444,12 @@ def semantic_term(spec, tag):
     # gives the name directly. Layer indices verified aligned on echo.
     mism = agree = compared = 0
     name_misses = {}
+    # Frame-origin alignment: depdump f0 is the pre-advance entry state,
+    # while ours frame0 is the first rendered frame after one advance (the
+    # same mapping the raster oracle uses: ours f0 -> ref tick1). Compare
+    # post-advance sequences, not the reference's extra initial frame.
     for f in range(maxf + 1):
-        o = ours_sm.get(f); rr = ref_sm.get(f)
+        o = ours_sm.get(f); rr = ref_sm.get(f + 1)
         if not o or not rr:
             continue
         nl = min(len(o.get("anims", [])), max(rr.keys(), default=-1) + 1)
