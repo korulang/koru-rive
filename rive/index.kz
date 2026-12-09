@@ -1304,6 +1304,12 @@ const Riv = struct {
     // containers recomputes its subtree exponentially (car_widgets took
     // 60s/probe before the cache).
     layout_content: []ContentSize = &.{},
+    ls_valid: bool = false,
+    ls_rowVmid: i64 = -1,
+    ls_rowOrd: i64 = -1,
+    ls_rowIdx: i64 = -1,
+    ls_instObj: i64 = -1,
+    ls_instVmid: i64 = -1,
     // One-pass child/style indexes: the solver used to scan every object per
     // container, which is O(n * containers) and made car_widgets a minute
     // per probe. head/next preserve stream order.
@@ -8103,9 +8109,22 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
 // Solve every artboard once, lazily: the table is per handle, so two open
 // files cannot share boxes (LEAF_CONTRACT R1).
 fn ensureLayout(r: *const Riv) void {
-    if (r.layout_boxes.len == r.objects.len) return;
+    const scopeV = g_rowVmid;
+    const scopeO = g_rowInstOrd;
+    const scopeI = g_rowIdx;
+    const scopeObj = g_instObj;
+    const scopeInst = g_instVmid;
     const m = @constCast(r);
+    if (m.layout_boxes.len == r.objects.len and m.ls_valid and
+        m.ls_rowVmid == scopeV and m.ls_rowOrd == scopeO and m.ls_rowIdx == scopeI and
+        m.ls_instObj == scopeObj and m.ls_instVmid == scopeInst) return;
     if (m.layout_solving) return;
+    if (m.layout_boxes.len > 0) { hotHeap.free(m.layout_boxes); m.layout_boxes = &.{}; }
+    if (m.layout_content.len > 0) { hotHeap.free(m.layout_content); m.layout_content = &.{}; }
+    if (m.kids_head.len > 0) { hotHeap.free(m.kids_head); m.kids_head = &.{}; }
+    if (m.kids_next.len > 0) { hotHeap.free(m.kids_next); m.kids_next = &.{}; }
+    if (m.style_of.len > 0) { hotHeap.free(m.style_of); m.style_of = &.{}; }
+    m.ls_valid = false;
     const t0 = std.time.milliTimestamp();
     m.layout_solving = true;
     defer m.layout_solving = false;
@@ -8156,6 +8175,12 @@ fn ensureLayout(r: *const Riv) void {
         layoutBoxSet(m, i, 0, 0, es.w, es.h);
         solveLayoutChildren(m, i);
     }
+    m.ls_valid = true;
+    m.ls_rowVmid = scopeV;
+    m.ls_rowOrd = scopeO;
+    m.ls_rowIdx = scopeI;
+    m.ls_instObj = scopeObj;
+    m.ls_instVmid = scopeInst;
     if (envOn("RIVE_TRACE_LAYOUT")) {
         for (m.layout_boxes, 0..) |b, i| {
             if (!b.valid) continue;
