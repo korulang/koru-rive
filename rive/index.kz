@@ -3313,7 +3313,7 @@ fn propColorAnimOr(r: *const Riv, v: *const RivObj, key: u16, frame: i64, dflt: 
         std.debug.print("] scopeAb={d} val={x}\n", .{ g_kfScopeAb, propColorAnim(r, v, key, frame) });
     }
     const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
-    if (!(frame >= 0 and hasKeyframed(r, v.slot, key))) {
+    if (!(frame >= 0 and hasKeyframedColor(r, v.slot, key))) {
         if (boundColorProp(r, vidx, key, frame)) |bc| return bc;
         if (propByKey(v.props, key) == null) return dflt;
     }
@@ -5949,6 +5949,26 @@ fn kfColorTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfCtr))
     return &g_kfColorTracks;
 }
 
+// Color-plane twin of hasKeyframed: KeyFrameColor carriers may omit the
+// frame/interpolation props kfTracksFor requires (frame defaults to 0), so
+// the generic index reports them absent and bound/static colour wins over a
+// real keyframed track (quiet_interpolator_rows Gated Row High).
+fn hasKeyframedColor(r: *const Riv, objSlot: i64, propKey: u16) bool {
+    for (g_scrubOverrides.items) |ov| {
+        if (ov.slot == objSlot and ov.key == propKey) return true;
+    }
+    const cand = kfColorTracksFor(r).get(.{ .slot = objSlot, .key = propKey }) orelse return false;
+    for (cand.items) |tr| {
+        if (!kfOwnerOk(r, tr.hdr)) continue;
+        if (g_kfScopeAb >= 0) {
+            const kfOwn0 = animOwnerOf(r, @as(usize, @intCast(tr.hdr)));
+            if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
 fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
     var kf = std.ArrayList(struct { f: f32, v: u32, own: i64, itp: i64, iid: i64 }).empty;
@@ -6059,7 +6079,7 @@ fn lerpColor(c0: u32, c1: u32, t: f32) u32 {
 // propColorAnim wrapper below reads the WP_COLOR plane first; this body
 // evaluates tracks directly (used by the write pass and store misses).
 fn propColorAnimAmbientRaw(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
-    if (frame >= 0 and hasKeyframed(r, v.slot, key)) {
+    if (frame >= 0 and hasKeyframedColor(r, v.slot, key)) {
         // Blend-from-static sentinel (-2): the SM transitioned from a
         // non-anim source (Entry/AnyState) — sweep the serialized value
         // to the keyframed target over the transition duration. t=0
@@ -14322,6 +14342,19 @@ fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
     }
 }
 
+// Component-list rows are skipped by advanceInstanceTree (instPathUnderRow)
+// because their clock is driven from the emit-side row loop, not the root
+// driver. artboard_component_list.cpp advances each realized row's
+// StateMachineInstance inside advanceComponent before the row artboard draws;
+// mirror that here by replaying the row instance's own ticks to feval.
+fn advanceRowState(r: *Riv, st: *InstanceState, feval: i64) void {
+    if (feval < 0 or st.epoch != r.epoch) return;
+    while (st.aux.tick < feval) {
+        st.aux.tick += 1;
+        advanceApplyInstance(r, st, st.path_id);
+    }
+}
+
 // §4.3 backward access: reset this root's instance subtree to the load
 // state, then the driver replays forward. Slab cells are per-frame
 // scratch (refilled by the shadow fill) and path interning is
@@ -14710,14 +14743,14 @@ fn smTransDurMs(t: SmPlanTrans) i64 {
 // condition, then the VM edge gate (482 conditions fire on false->true
 // edges; smVmEdgeStep owns that history and must see every tick's result
 // for eligible transitions).
-fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64) bool {
+fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64, vmEdge: bool) bool {
     var pass = t.structOk;
     if (pass) {
         for (t.conds) |c| {
             if (!smCondPassAt(r, plan, st, rt, c, tick)) { pass = false; break; }
         }
     }
-    if (t.hasVm) {
+    if (t.hasVm and vmEdge) {
         const vfire = smVmEdgeStep(st.def_idx, @intCast(plan.smi), t.id, pass);
         return pass and vfire;
     }
@@ -14835,6 +14868,10 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
         if (rt.smStart < 0) rt.smStart = tick;
         for (rt.layers, 0..) |*lr, li| {
             const base = plan.layerBases[li];
+            var entryIdx: i64 = -1;
+            for (plan.entryIdxs) |e| {
+                if (e.base == base) { entryIdx = e.idx; break; }
+            }
             // EnableEarlyExit: ref's isTransitioning() blocks updateState
             // while a nonzero-duration mix is in flight unless the ACTIVE
             // transition carries the flag (state_machine_instance.cpp:640).
@@ -14848,7 +14885,8 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
                 // re-fires to its own target every time the early-exit
                 // gate opens, restarting the blend (hit_test_solos flicker).
                 if (t.to >= 0 and @as(i64, @intCast(t.base)) + t.to == lr.cur) continue;
-                if (!smTransPassAt(r, plan, st, rt, t, tick)) continue;
+                const vmEdge = t.from < 0 or t.from == entryIdx;
+                if (!smTransPassAt(r, plan, st, rt, t, tick, vmEdge)) continue;
                 // Exit-time gate runs AFTER conditions (ref allowed()
                 // order): a waitingForExit transition still evaluated
                 // its conditions this tick.
@@ -15015,7 +15053,7 @@ fn rowSmCacheClear(alloc: std.mem.Allocator) void {
 // animation index; on a hit the SM output globals (g_smAnimList,
 // g_blendFrom/g_blendT/g_blendStaticFrom) are restored and syncActiveAnims
 // re-run so g_activeAnims/g_activeAnimTicks match a fresh eval exactly.
-fn rowSmActiveAnimIdx(r: *Riv, ai2: usize, feval: i64) i64 {
+fn rowSmActiveAnimIdx(r: *Riv, st: ?*InstanceState, ai2: usize, feval: i64) i64 {
     const alloc = hotHeap;
     const nestH = rowSmKeyHash();
     const trigH = nestH; // nestInOvr+nestTrig folded into one signature
@@ -15036,7 +15074,11 @@ fn rowSmActiveAnimIdx(r: *Riv, ai2: usize, feval: i64) i64 {
         }
     }
     g_smCaller = 5;
-    const ret = smActiveAnimIdx(r, ai2, feval, -1);
+    const ret = if (feval >= 0 and st != null) blk: {
+        break :blk smResolveEmit(r, st.?, ai2, feval, -1);
+    } else blk: {
+        break :blk smActiveAnimIdx(r, ai2, feval, -1);
+    };
     g_smCaller = -1;
     syncActiveAnims();
     const sl = alloc.dupe(i64, g_smAnimList.items) catch &.{};
@@ -15183,7 +15225,11 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // is resolved above (findArtboard), stored on the
                     // record, never in the key.
                     const rowPath = r.inst_paths.intern(currentInstancePath(r, abIdx), ROW_KEY_BASE + itemKeyIdFor(r, row.vmId, row.instOrd));
-                    _ = ensureInstanceState(r, rowPath, ai2);
+                    var rowSt: ?*InstanceState = null;
+                    if (ensureInstanceState(r, rowPath, ai2)) |s| {
+                        rowSt = s;
+                        advanceRowState(r, s, frame + 1);
+                    }
                     if (pOn) g_prof.rowFind +%= @as(u64, @intCast(profNow() - ptRF));
                     const ptRS = if (pOn) profNow() else 0;
                     // Rows render at their BASE pose: a component list lays its
@@ -15254,7 +15300,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // at b5b5b5 (fr1) when the host is at fr0. Memoised per
                     // (artboard def, eval frame, row scope) — rows sharing
                     // the Item def skip the identical re-resolve.
-                    g_activeAnim = rowSmActiveAnimIdx(r, ai2, frame + 1);
+                    g_activeAnim = rowSmActiveAnimIdx(r, rowSt, ai2, frame + 1);
                     if (pOn) g_prof.rowSm +%= @as(u64, @intCast(profNow() - ptRM));
                     // Component-list rows are instance-expanded too: the
                     // embedded artboard inherits every CS covering the
