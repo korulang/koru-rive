@@ -2445,11 +2445,13 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
         {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) return null;
@@ -2511,11 +2513,25 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         const vpid = vmValuePathId(r, j);
                         if (writeStoreLookup(vpid, @intCast(j), vk)) |sv| {
                             if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore HIT  bsp obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid, frame, sv, g_instPathLen, g_nestedTicks });
+                            if (conv >= 0) {
+                                const cv = vmScalarToNumberOwned(r, conv, .{ .num = @as(f64, @floatCast(sv)) }, hotHeap, 0) orelse return null;
+                                return switch (cv) {
+                                    .num => |x| @as(f32, @floatCast(x)),
+                                    else => null,
+                                };
+                            }
                             return sv;
                         }
                         if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore MISS bsp obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
+                    if (conv >= 0) {
+                        const cv = vmScalarToNumberOwned(r, conv, scalar, hotHeap, 0) orelse return null;
+                        return switch (cv) {
+                            .num => |x| @as(f32, @floatCast(x)),
+                            else => null,
+                        };
+                    }
                     return switch (scalar) {
                         .num => |x| @as(f32, @floatCast(x)),
                         .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
@@ -2544,11 +2560,13 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
             if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) { if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval-fail tgt={d} pk={d} stage=flags16\n", .{ targetIdx, propKey }); return null; }
@@ -2641,13 +2659,19 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         if (writeStoreLookup(vpid2, @intCast(j), vk)) |kv| {
                             if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_instPathLen, g_nestedTicks });
                             if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
-                            return .{ .num = @floatCast(kv) };
+                            const kvScalar: VmScalar = .{ .num = @floatCast(kv) };
+                            if (conv >= 0) return vmScalarConvertOwned(r, conv, kvScalar, hotHeap, 0);
+                            return kvScalar;
                         }
                         if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore MISS cond obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid2, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
-                    if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, scalar });
-                    return scalar;
+                    const out: VmScalar = if (conv >= 0)
+                        vmScalarConvertOwned(r, conv, scalar, hotHeap, 0) orelse return null
+                    else
+                        scalar;
+                    if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, out });
+                    return out;
                 }
                 if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} propId={d} inst={d} stage=no-value-obj\n", .{ targetIdx, propKey, vmId, propId, ii });
                 return null;
@@ -5426,11 +5450,13 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
             {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != 70) return null;
                 if (flags & 16 != 0) return null; // NameBased: manifest resolver absent
@@ -5463,7 +5489,11 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
                     if (!isVmInstanceValueType(vo.type_key)) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     const scalar = vmScalarOf(vo) orelse return null;
-                    const rv = switch (scalar) {
+                    const cv = if (conv >= 0)
+                        vmScalarToNumberOwned(r, conv, scalar, hotHeap, 0) orelse return null
+                    else
+                        scalar;
+                    const rv = switch (cv) {
                         .num => |x| @as(f32, @floatCast(x)),
                         .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
                         .enumv => |v| @as(f32, @floatFromInt(v)),
@@ -9278,42 +9308,316 @@ fn vmScalarOf(o: *const RivObj) ?VmScalar {
     };
 }
 
-// nth object whose type name starts with "DataConverter" (stream order =
-// file m_DataConverters order).
-fn dataConverterAt(r: *const Riv, n: i64) ?*const RivObj {
+const data_converter_type_keys = [_]u64{ 177, 489, 490, 499, 500, 504, 514, 515, 516, 517, 519, 530, 531, 532, 534, 535, 536, 568, 591, 617, 629 };
+
+fn isDataConverterTypeKey(key: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = data_converter_type_keys.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (data_converter_type_keys[mid] < key) lo = mid + 1 else hi = mid;
+    }
+    return lo < data_converter_type_keys.len and data_converter_type_keys[lo] == key;
+}
+
+fn dataConverterObjIndex(r: *const Riv, n: i64) ?usize {
     var seen: i64 = 0;
-    for (r.objects) |*o| {
-        const tn = o.type_name orelse continue;
-        if (!std.mem.startsWith(u8, tn, "DataConverter")) continue;
-        if (seen == n) return o;
+    for (r.objects, 0..) |o, i| {
+        if (!isDataConverterTypeKey(o.type_key)) continue;
+        if (seen == n) return i;
         seen += 1;
     }
     return null;
 }
 
-fn vmScalarToString(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
-    const conv = if (convIdx >= 0) dataConverterAt(r, convIdx) else null;
-    const ckey = if (conv) |c| c.type_key else 0;
-    switch (ckey) {
-        490 => { // DataConverterToString — every arm must return OWNED:
-            // boundRunText callers free() unconditionally, and "1"/"0"
-            // literals + borrowed .str slices are not heap allocations
-            // (incorrect-alignment panic on str/bool-resolving bound text).
-            return switch (s) {
-                .symbol => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
-                .enumv => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
-                .boolean => |b| alloc.dupe(u8, if (b) "1" else "0") catch null,
-                .str => |b| alloc.dupe(u8, b) catch null,
-                .num => |x| std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch null,
-                .color => null, // colorFormat() empty -> "" in rive-cpp; unhandled
-            };
+fn dataConverterAt(r: *const Riv, n: i64) ?*const RivObj {
+    const idx = dataConverterObjIndex(r, n) orelse return null;
+    return &r.objects[idx];
+}
+
+// DataConverterGroupItem(498) attaches to the most recent group importer in
+// stream order (ImportStack.latest<DataConverterGroupImporter>(499)); it is
+// not itself a m_DataConverters entry. converterId(679) indexes
+// m_DataConverters, same as DataBind.converterId(660).
+fn dataConverterGroupItemConverter(r: *const Riv, groupSlot: usize, itemSlot: usize) i64 {
+    var seenGroups: usize = 0;
+    var seenItems: usize = 0;
+    var haveGroup = false;
+    for (r.objects) |o| {
+        if (o.type_key == 499) {
+            seenGroups += 1;
+            seenItems = 0;
+            haveGroup = true;
+            continue;
+        }
+        if (o.type_key != 498 or !haveGroup) continue;
+        if (seenGroups - 1 != groupSlot) continue;
+        if (seenItems == itemSlot) return propU(o.props, 679, -1);
+        seenItems += 1;
+    }
+    return -1;
+}
+
+fn dataConverterGroupItemCount(r: *const Riv, groupObjIdx: usize) usize {
+    var groupSlot: usize = 0;
+    var found = false;
+    for (r.objects, 0..) |o, i| {
+        if (i == groupObjIdx) { found = o.type_key == 499; break; }
+        if (o.type_key == 499) groupSlot += 1;
+    }
+    if (!found) return 0;
+    var n: usize = 0;
+    var slot: usize = 0;
+    var inGroup = false;
+    for (r.objects) |o| {
+        if (o.type_key == 499) {
+            if (inGroup) break;
+            inGroup = slot == groupSlot;
+            slot += 1;
+            continue;
+        }
+        if (inGroup and o.type_key == 498) n += 1;
+    }
+    return n;
+}
+
+fn vmScalarToF64(s: VmScalar) f64 {
+    return switch (s) {
+        .num => |x| x,
+        .str => |b| vmStrToF64(b),
+        .boolean => |b| if (b) 1.0 else 0.0,
+        .enumv => |v| @as(f64, @floatFromInt(v)),
+        .color => |c| @as(f64, @floatFromInt(c)),
+        .symbol => |v| @as(f64, @floatFromInt(v)),
+    };
+}
+
+fn dataConverterGroupSlot(r: *const Riv, groupObjIdx: usize) ?usize {
+    var slot: usize = 0;
+    for (r.objects, 0..) |o, i| {
+        if (i == groupObjIdx) return if (o.type_key == 499) slot else null;
+        if (o.type_key == 499) slot += 1;
+    }
+    return null;
+}
+
+fn vmOperationInput(s: VmScalar) ?f64 {
+    return switch (s) {
+        .num => |v| v,
+        .symbol => |v| @as(f64, @floatFromInt(v)),
+        else => null,
+    };
+}
+
+fn vmOperationApply(op: i64, x: f64, value: f64) f64 {
+    var resultValue = value;
+    switch (op) {
+        0 => resultValue = x + resultValue,
+        1 => resultValue = x - resultValue,
+        2 => resultValue = x * resultValue,
+        3 => resultValue = x / resultValue,
+        4 => {
+            const range = @abs(resultValue);
+            if (range == 0) return 0.0;
+            var v = x - range * @floor(x / range);
+            if (v < 0) v += range;
+            resultValue = v;
         },
-        0 => return switch (s) { // no converter: only a string source can land on text
+        5 => resultValue = @sqrt(x),
+        6 => resultValue = std.math.pow(f64, x, resultValue),
+        7 => resultValue = @exp(x),
+        8 => resultValue = @log(x),
+        9 => resultValue = @cos(x),
+        10 => resultValue = @sin(x),
+        11 => resultValue = @tan(x),
+        12 => resultValue = std.math.acos(x),
+        13 => resultValue = std.math.asin(x),
+        14 => resultValue = std.math.atan(x),
+        15 => resultValue = std.math.atan2(x, resultValue),
+        16 => resultValue = @round(x),
+        17 => resultValue = @floor(x),
+        18 => resultValue = @ceil(x),
+        else => {},
+    }
+    return resultValue;
+}
+
+fn vmScalarConvertOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?VmScalar {
+    if (convIdx < 0) return s;
+    if (depth > 32) return null;
+    const convObjIdx = dataConverterObjIndex(r, convIdx) orelse return null;
+    const conv = &r.objects[convObjIdx];
+    if (conv.type_key == 499) {
+        const groupSlot = dataConverterGroupSlot(r, convObjIdx) orelse return null;
+        const n = dataConverterGroupItemCount(r, convObjIdx);
+        var cur = s;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const cid = dataConverterGroupItemConverter(r, groupSlot, i);
+            if (cid < 0) return null;
+            cur = vmScalarConvertOwned(r, cid, cur, alloc, depth + 1) orelse return null;
+        }
+        return cur;
+    }
+    switch (conv.type_key) {
+        617 => return .{ .num = vmScalarToF64(s) },
+        490 => {
+            const t = vmToStringConverter(conv, s, alloc) orelse return null;
+            return .{ .str = t };
+        },
+        489 => {
+            const x: f64 = switch (s) {
+                .num => |v| v,
+                else => 0.0,
+            };
+            const places = @max(@as(i64, 0), @min(propU(conv.props, 669, 0), 308));
+            var rounder: f64 = 1.0;
+            for (0..@as(usize, @intCast(places))) |_| rounder *= 10.0;
+            return .{ .num = @round(x * rounder) / rounder };
+        },
+        500, 514, 515 => {
+            const op = propU(conv.props, 682, 0);
+            const value = @as(f64, @floatCast(propF(conv.props, 681, 1.0)));
+            const x = vmOperationInput(s) orelse return .{ .num = 0.0 };
+            return .{ .num = vmOperationApply(op, x, value) };
+        },
+        else => return null,
+    }
+}
+
+fn vmScalarToNumberOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?VmScalar {
+    const v = vmScalarConvertOwned(r, convIdx, s, alloc, depth) orelse return null;
+    return switch (v) {
+        .num => v,
+        else => null,
+    };
+}
+
+fn vmScalarToTextOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?[]const u8 {
+    if (convIdx < 0) {
+        return switch (s) {
             .str => |b| alloc.dupe(u8, b) catch null,
             else => null,
-        },
-        else => return null, // other converters unimplemented — named gap
+        };
     }
+    const v = vmScalarConvertOwned(r, convIdx, s, alloc, depth) orelse return null;
+    return switch (v) {
+        .str => |b| alloc.dupe(u8, b) catch null,
+        else => null,
+    };
+}
+
+fn vmStrToF64(b: []const u8) f64 {
+    var pos: usize = 0;
+    while (pos < b.len and (b[pos] == ' ' or b[pos] == '\t' or b[pos] == '\n' or b[pos] == '\r')) pos += 1;
+    var end = b.len;
+    while (end > pos and (b[end - 1] == ' ' or b[end - 1] == '\t' or b[end - 1] == '\n' or b[end - 1] == '\r')) end -= 1;
+    const s = b[pos..end];
+    if (s.len == 0) return 0.0;
+    var i: usize = 0;
+    var neg = false;
+    if (s[0] == '-') { neg = true; i = 1; } else if (s[0] == '+') i = 1;
+    var mant: f64 = 0.0;
+    var any = false;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        mant = mant * 10.0 + @as(f64, @floatFromInt(s[i] - '0'));
+        any = true;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        var scale: f64 = 0.1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+            mant += @as(f64, @floatFromInt(s[i] - '0')) * scale;
+            scale *= 0.1;
+            any = true;
+        }
+    }
+    if (!any) return 0.0;
+    var exp: i32 = 0;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        var eneg = false;
+        if (i < s.len and s[i] == '-') { eneg = true; i += 1; } else if (i < s.len and s[i] == '+') i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) exp = exp * 10 + @as(i32, @intCast(s[i] - '0'));
+        if (eneg) exp = -exp;
+    }
+    var v = mant;
+    if (exp > 0) {
+        var k: i32 = 0;
+        while (k < exp) : (k += 1) v *= 10.0;
+    } else if (exp < 0) {
+        var k: i32 = 0;
+        while (k > exp) : (k -= 1) v /= 10.0;
+    }
+    return if (neg) -v else v;
+}
+
+fn formatFixedF64(alloc: std.mem.Allocator, x: f64, decimals: i64) ?[]const u8 {
+    return switch (decimals) {
+        0 => std.fmt.allocPrint(alloc, "{d:.0}", .{x}) catch null,
+        1 => std.fmt.allocPrint(alloc, "{d:.1}", .{x}) catch null,
+        2 => std.fmt.allocPrint(alloc, "{d:.2}", .{x}) catch null,
+        3 => std.fmt.allocPrint(alloc, "{d:.3}", .{x}) catch null,
+        4 => std.fmt.allocPrint(alloc, "{d:.4}", .{x}) catch null,
+        5 => std.fmt.allocPrint(alloc, "{d:.5}", .{x}) catch null,
+        6 => std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch null,
+        7 => std.fmt.allocPrint(alloc, "{d:.7}", .{x}) catch null,
+        8 => std.fmt.allocPrint(alloc, "{d:.8}", .{x}) catch null,
+        9 => std.fmt.allocPrint(alloc, "{d:.9}", .{x}) catch null,
+        10 => std.fmt.allocPrint(alloc, "{d:.10}", .{x}) catch null,
+        11 => std.fmt.allocPrint(alloc, "{d:.11}", .{x}) catch null,
+        12 => std.fmt.allocPrint(alloc, "{d:.12}", .{x}) catch null,
+        13 => std.fmt.allocPrint(alloc, "{d:.13}", .{x}) catch null,
+        14 => std.fmt.allocPrint(alloc, "{d:.14}", .{x}) catch null,
+        15 => std.fmt.allocPrint(alloc, "{d:.15}", .{x}) catch null,
+        16 => std.fmt.allocPrint(alloc, "{d:.16}", .{x}) catch null,
+        17 => std.fmt.allocPrint(alloc, "{d:.17}", .{x}) catch null,
+        18 => std.fmt.allocPrint(alloc, "{d:.18}", .{x}) catch null,
+        else => null,
+    };
+}
+
+fn vmToStringConverter(conv: *const RivObj, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
+    const flags = propU(conv.props, 764, 0);
+    const decimals = propU(conv.props, 765, 0);
+    switch (s) {
+        .num => |x| {
+            var base: []const u8 = if (flags & 1 != 0)
+                formatFixedF64(alloc, x, decimals) orelse return null
+            else
+                std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch return null;
+            if (flags & 2 != 0) {
+                var dot: ?usize = null;
+                for (base, 0..) |ch, i| {
+                    if (ch == '.') {
+                        dot = i;
+                        break;
+                    }
+                }
+                if (dot) |d| {
+                    var end = base.len;
+                    while (end > d + 1 and base[end - 1] == '0') end -= 1;
+                    if (end == d + 1) end = d;
+                    const trimmed = base[0..end];
+                    if (trimmed.len != base.len) {
+                        const owned = alloc.dupe(u8, trimmed) catch return null;
+                        alloc.free(base);
+                        base = owned;
+                    }
+                }
+            }
+            return base;
+        },
+        .boolean => |b| return alloc.dupe(u8, if (b) "1" else "0") catch null,
+        .str => |b| return alloc.dupe(u8, b) catch null,
+        .enumv => |v| return std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
+        .symbol => |v| return std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
+        .color => |c| return std.fmt.allocPrint(alloc, "{d}", .{c}) catch null,
+    }
+}
+
+fn vmScalarToString(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
+    return vmScalarToTextOwned(r, convIdx, s, alloc, 0);
 }
 
 // Resolve the DataBindContext targeting targetIdx with propertyKey==268
