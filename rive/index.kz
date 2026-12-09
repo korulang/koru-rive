@@ -2569,7 +2569,10 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
 // without an explicit/instance bind, so this sibling falls back to
 // instance ord=0 for the requested vmId.
 fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abIdx: usize) ?VmScalar {
-    if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return .{ .num = @floatCast(v) };
+    const bt = r.objects[targetIdx].type_key;
+    if (bt == 473 or bt == 567) {
+        if (boundStaticProp(r, targetIdx, propKey, frame)) |v| return .{ .num = @floatCast(v) };
+    }
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
@@ -2678,7 +2681,12 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         if (writeStoreLookup(vpid2, @intCast(j), vk)) |kv| {
                             if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_instPathLen, g_nestedTicks });
                             if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
-                            const kvScalar: VmScalar = .{ .num = @floatCast(kv) };
+                            const kvScalar: VmScalar = switch (vo.type_key) {
+                                449 => .{ .boolean = kv != 0 },
+                                432 => .{ .enumv = @as(u64, @intFromFloat(kv)) },
+                                426 => .{ .color = @as(u32, @intFromFloat(kv)) },
+                                else => .{ .num = @floatCast(kv) },
+                            };
                             if (conv >= 0) return vmScalarConvertOwned(r, conv, kvScalar, hotHeap, 0);
                             return kvScalar;
                         }
@@ -2839,6 +2847,25 @@ fn smCondCompare(op: i64, l: SmCondVal, r: SmCondVal) bool {
         4 => if (smCondKindOrd(l, r)) |o| o < 0 else false,
         5 => if (smCondKindOrd(l, r)) |o| o > 0 else false,
         else => false,
+    };
+}
+
+fn smCondValKindOpt(v: ?SmCondVal) []const u8 {
+    const x = v orelse return "null";
+    return switch (x) {
+        .num => "num",
+        .boolean => "bool",
+        .str => "str",
+        .color => "color",
+        .enumv => "enum",
+    };
+}
+
+fn smCondValBoolOpt(v: ?SmCondVal) ?bool {
+    const x = v orelse return null;
+    return switch (x) {
+        .boolean => |b| b,
+        else => null,
     };
 }
 
@@ -14485,6 +14512,25 @@ fn resetInstanceSubtree(r: *Riv, rootPath: u32) void {
     }
 }
 
+// TransitionViewModelCondition::readsPendingChanges
+// (transition_viewmodel_condition.cpp:1157-1185): only self/value-trigger
+// comparators, VM trigger bindables, and component triggers make the compare
+// pending-change. Ordinary VM value compares evaluate the current value on
+// every allowed() pass, so they must not take the false->true edge gate.
+fn smVmCondReadsPending(r: *const Riv, condIdx: usize, end: usize) bool {
+    var ci = condIdx + 1;
+    while (ci < end) : (ci += 1) {
+        const co = &r.objects[ci];
+        if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
+        if (co.type_key == 593 or co.type_key == 505 or co.type_key == 503) return true;
+        if (co.type_key == 667) {
+            const pk = propU(co.props, 978, -1);
+            if (pk == 870 or pk == 687) return true;
+        }
+    }
+    return false;
+}
+
 // Positional scan of one StateMachine section -> SmPlan (cached per smi).
 // Mirrors the walk inside smActiveAnimIdx but records condition object
 // references instead of evaluating them: the same condZone/condEnd stray
@@ -14502,7 +14548,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
     var inputNumDefs = std.ArrayList(f64).empty;
     var stateAnimId = std.ArrayList(i64).empty;
     var stateIsAnim = std.ArrayList(bool).empty;
-    const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, structOk: bool, conds: std.ArrayList(SmCondRef), flags: u64, exitRaw: i64, fromAnim: i64, fromDurSec: f32, fromStartSec: f32, fromLoopAdj: bool, exitRate: f32, exitTimeSec: f32, exitHoldTicks: f32 };
+    const TransB = struct { to: i64, base: usize, from: i64, dur: i64, id: i64, hasVm: bool, vmPending: bool, structOk: bool, conds: std.ArrayList(SmCondRef), flags: u64, exitRaw: i64, fromAnim: i64, fromDurSec: f32, fromStartSec: f32, fromLoopAdj: bool, exitRate: f32, exitTimeSec: f32, exitHoldTicks: f32 };
     var trans = std.ArrayList(TransB).empty;
     var stateObjIdx = std.ArrayList(i64).empty;
     var curTo: i64 = -1;
@@ -14517,6 +14563,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
     // matching the legacy non-anim-from path.
     var lastStateAny = false;
     var curHasVm = false;
+    var curVmPending = false;
     var curStructOk = true;
     var curFlags: u64 = 0;
     var curExitRaw: i64 = 0;
@@ -14562,7 +14609,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         }
         if (so.type_key == 65) {
             if (haveTrans) {
-                trans.append(hotHeap, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
+                trans.append(hotHeap, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .vmPending = curVmPending, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
                 curConds = std.ArrayList(SmCondRef).empty;
             }
             curTo = propU(so.props, 151, -1);
@@ -14572,6 +14619,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
             curId = @intCast(si);
             curFrom = if (lastStateAny) -1 else if (stateAnimId.items.len > 0) @as(i64, @intCast(stateAnimId.items.len - 1)) else -1;
             curHasVm = false;
+            curVmPending = false;
             curStructOk = true;
             // Disabled(1): the transition can never pass (ref allowed()'s
             // isDisabled() early-out) — fail it closed at plan time.
@@ -14604,6 +14652,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
                 if (co.type_key == 65 or co.type_key == 482 or co.type_key == 71 or isLayerStateType(co.type_key)) break;
             }
             condEnd = ci;
+            if (!curVmPending) curVmPending = smVmCondReadsPending(r, si, condEnd);
             continue;
         }
         // stray VM-cluster fail-close — identical predicate to the legacy
@@ -14614,7 +14663,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         }
     }
     if (haveTrans) {
-        trans.append(hotHeap, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
+        trans.append(hotHeap, .{ .to = curTo, .base = transBase, .from = curFrom, .dur = curDur, .id = curId, .hasVm = curHasVm, .vmPending = curVmPending, .structOk = curStructOk, .conds = curConds, .flags = curFlags, .exitRaw = curExitRaw, .fromAnim = -1, .fromDurSec = 0, .fromStartSec = 0, .fromLoopAdj = false, .exitRate = 0, .exitTimeSec = 0, .exitHoldTicks = -1 }) catch {};
     }
     // Exit-time / mix-duration resolution: fill each transition's
     // from-animation params (file-static) — see SmPlanTrans.
@@ -14648,7 +14697,7 @@ fn smPlanFor(r: *Riv, smi: usize) ?*SmPlan {
         .trans = blk: {
             var out = std.ArrayList(SmPlanTrans).empty;
             for (trans.items) |t| {
-                out.append(hotHeap, .{ .to = t.to, .base = t.base, .from = t.from, .dur = t.dur, .id = t.id, .hasVm = t.hasVm, .structOk = t.structOk, .conds = t.conds.items, .flags = t.flags, .fromAnim = t.fromAnim, .fromDurSec = t.fromDurSec, .fromStartSec = t.fromStartSec, .fromLoopAdj = t.fromLoopAdj, .exitRate = t.exitRate, .exitTimeSec = t.exitTimeSec, .exitHoldTicks = t.exitHoldTicks }) catch {};
+                out.append(hotHeap, .{ .to = t.to, .base = t.base, .from = t.from, .dur = t.dur, .id = t.id, .hasVm = t.hasVm, .vmPending = t.vmPending, .structOk = t.structOk, .conds = t.conds.items, .flags = t.flags, .fromAnim = t.fromAnim, .fromDurSec = t.fromDurSec, .fromStartSec = t.fromStartSec, .fromLoopAdj = t.fromLoopAdj, .exitRate = t.exitRate, .exitTimeSec = t.exitTimeSec, .exitHoldTicks = t.exitHoldTicks }) catch {};
             }
             break :blk out.items;
         },
@@ -14750,6 +14799,7 @@ fn smCondPassAt(r: *const Riv, plan: *const SmPlan, st: *const InstanceState, rt
         const v = smCondComparatorValue(r, ci, bindIdx, bindPk, abIdx, tick);
         if (left == null) left = v else right = v;
     }
+    if (envOn("RIVE_TRACE_COND")) std.debug.print("cond482-pass obj={d} op={d} Lk={s} Rk={s} Lb={?} Rb={?} bind={?} pk={d}\n", .{ c.obj, op, smCondValKindOpt(left), smCondValKindOpt(right), smCondValBoolOpt(left), smCondValBoolOpt(right), bindIdx, bindPk });
     return if (left != null and right != null) smCondCompare(op, left.?, right.?) else false;
 }
 
@@ -14851,7 +14901,8 @@ fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *co
             if (!smCondPassAt(r, plan, st, rt, c, tick)) { pass = false; break; }
         }
     }
-    if (t.hasVm and vmEdge) {
+    if (envOn("RIVE_TRACE_COND") and t.hasVm) std.debug.print("smtrans-pass smi={d} tid={d} pass={} pending={} edge={} tick={d}\n", .{ plan.smi, t.id, pass, t.vmPending, vmEdge, tick });
+    if (t.hasVm and t.vmPending and vmEdge) {
         const vfire = smVmEdgeStep(st.def_idx, @intCast(plan.smi), t.id, pass);
         return pass and vfire;
     }
@@ -15321,7 +15372,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
             g_rowIdx = @intCast(rowIdx);
             // Color props tick at frame+1 alongside the row's SM blend —
             // the embedded Item's fill sweeps ccccccc->b5b5b5 at host fr0.
-            g_cframe = frame + 1;
+            g_cframe = frame;
             // findArtboard (artboard_component_list.cpp): ArtboardListMapRule
             // first — 935=viewModelId -> 934=artboardId (artboard-list index);
             // else first artboard whose viewModelId(583) matches; null -> no row.
@@ -15340,7 +15391,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     var rowSt: ?*InstanceState = null;
                     if (ensureInstanceState(r, rowPath, ai2)) |s| {
                         rowSt = s;
-                        advanceRowState(r, s, frame + 1);
+                        advanceRowState(r, s, frame);
                     }
                     if (pOn) g_prof.rowFind +%= @as(u64, @intCast(profNow() - ptRF));
                     const ptRS = if (pOn) profNow() else 0;
@@ -15350,7 +15401,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // Index (634-645). The row therefore draws at its own SM
                     // tick (frame+1), not the host frame and not static -1 —
                     // dsm's Row rect keyframes width 100->150 under SM1.
-                    const rowEvalFrame: i64 = if (frame >= 0) frame + 1 else -1;
+                    const rowEvalFrame: i64 = if (frame >= 0) frame else -1;
                     var slot = listRowSlot(r, li, ai2, rowIdx, rowCountOf(items), frame);
                     // ListFollowPathConstraint (625): rive spaces rows between
                     // distance and distanceEnd along the target's path
@@ -16831,6 +16882,9 @@ const SmPlanTrans = struct {
     dur: i64,
     id: i64,
     hasVm: bool,
+    // At least one 482 condition reads pending changes (self/value trigger,
+    // VM trigger bindable, component trigger); only those take the edge gate.
+    vmPending: bool = false,
     // stray VM-cluster fail-close result — time-invariant, folded out of
     // the per-tick condition eval.
     structOk: bool,
