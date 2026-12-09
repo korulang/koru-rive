@@ -388,6 +388,7 @@ def ours_digest(path, ab, frame, koruc, root, timeout):
          "paths": 0, "matpush": 0, "matpop": 0, "draws": [], "keys": []}
     mat = None
     buf = []
+    bufops = []
 
     def pt(line, xg, yg):
         mx = re.search(xg + r"=(-?[0-9.]+)", line)
@@ -402,6 +403,8 @@ def ours_digest(path, ab, frame, koruc, root, timeout):
         kind = int(m.group(1))
         if kind in GEOMETRY_KINDS:
             d["points"] += 1
+            vals = {k: float(v) for k, v in re.findall(r"(x[123]|y[123])=(-?[0-9.]+)", line)}
+            bufops.append((kind, vals))
             if kind in (1, 2):
                 pt(line, "x1", "y1")
             elif kind == 3:
@@ -419,6 +422,9 @@ def ours_digest(path, ab, frame, koruc, root, timeout):
         if kind == 0:
             d["paths"] += 1  # path open — NOT a save
             buf = []
+            bufops = [("m", {})]
+        elif kind == 5:
+            bufops.append(("c", {}))
         elif kind == 6:
             d["matpush"] += 1
             mv = dict(re.findall(r'([a-z0-9]+)=(-?[0-9.]+)', line))
@@ -439,8 +445,33 @@ def ours_digest(path, ab, frame, koruc, root, timeout):
             d["rules"].append(int(me.group(1)) if me else 0)
             d["keys"].append((mat, d["colors"][-1], d["styles"][-1]))
             d.setdefault("objs", []).append(len(d["keys"]) - 1)
-            d["draws"].append(list(buf))
+            tail = set()
+            last = None
+            for bi, e in enumerate(bufops):
+                if e[0] in ("m", "c"):
+                    if last is not None:
+                        tail.add(last)
+                    last = None
+                else:
+                    last = bi
+            if last is not None:
+                tail.add(last)
+            sel = []
+            for bi, e in enumerate(bufops):
+                ek, vals = e
+                if ek in ("m", "c"):
+                    continue
+                if ek == 4 and bi in tail:
+                    sel.append((vals["x2"], vals["y2"]))
+                elif ek in (1, 2):
+                    sel.append((vals["x1"], vals["y1"]))
+                elif ek == 3:
+                    sel.append((vals["x2"], vals["y2"]))
+                elif ek == 4:
+                    sel.append((vals["x3"], vals["y3"]))
+            d["draws"].append(sel)
             buf = []
+            bufops = []
     d["bboxes"] = [_bbox(p) for p in d["draws"]]
     d["phashes"] = [_phash(p) for p in d["draws"]]
     return d, None
