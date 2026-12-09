@@ -84,6 +84,56 @@ def oracle(ref_png, ours_png, bg):
     return verdict, fails
 
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _sh(cmd, cwd=None):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def measure1_record(row, ctx, gate_name="pixel_oracle"):
+    """measure/1 receipt — one per fixture. A perf number is citable ONLY
+    when gate.verdict == 'pass'; citable is computed, not conventional."""
+    gate_verdict = {"PASS": "pass", "FAIL": "fail"}.get(row["verdict"], "none")
+    return {
+        "schema": "measure/1",
+        "workload": f"{row['fixture']}:{row['artboard']}",
+        "gate": {"name": gate_name, "verdict": gate_verdict},
+        "metric": {"name": "compile_ms", "value": row["compile_ms"], "unit": "ms"},
+        "hardware": ctx["hardware"],
+        "clock": {"source": "monotonic", "resolution": "ms"},
+        "runner": ctx["runner"],
+        "citable": gate_verdict == "pass",
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+
+
+def measure1_context():
+    chip = _sh(["sysctl", "-n", "machdep.cpu.brand_string"]) or "unknown"
+    mem = _sh(["sysctl", "-n", "hw.memsize"])
+    koru_rev = _sh(["git", "-C", os.path.expanduser("~/src/koru"),
+                    "rev-parse", "--short", "HEAD"]) or "unknown"
+    return {
+        "hardware": {"chip": chip,
+                     "mem_gb": round(int(mem) / 2**30) if mem.isdigit() else 0},
+        "runner": {"repo": "koru-rive",
+                   "rev": _sh(["git", "rev-parse", "--short", "HEAD"],
+                              cwd=SCRIPT_DIR) or "unknown",
+                   "config_key": f"koru@{koru_rev}|koruc build -O ReleaseFast --build=metal"},
+    }
+
+
+def emit_measure1(rows, path=None):
+    path = path or os.path.join(SCRIPT_DIR, "measure1.jsonl")
+    ctx = measure1_context()
+    recs = [measure1_record(r, ctx) for r in rows]
+    with open(path, "w") as f:
+        for rec in recs:
+            f.write(json.dumps(rec) + "\n")
+    return path, recs
+
+
 def main():
     rows = []
     for riv, ab in MANIFEST:
@@ -102,6 +152,9 @@ def main():
         rows.append(dict(fixture=name, artboard=ab, objects=c["objects"], verbs=c["verbs"],
                          compile_ms=c["compile_ms"], verdict=verdict, fails=fails))
 
+    m1_path, m1_recs = emit_measure1(rows)
+    citable = sum(1 for r in m1_recs if r["citable"])
+
     graded = [r for r in rows if r["verdict"] in ("PASS", "FAIL")]
     passed = sum(1 for r in graded if r["verdict"] == "PASS")
     total_ms = sum(r["compile_ms"] for r in rows)
@@ -117,7 +170,8 @@ def main():
         print(f"CORRECTNESS: {passed}/{len(graded)} pass "
               f"({sum(1 for r in rows if r['verdict']=='SKIP')} no-content, "
               f"{sum(1 for r in rows if r['verdict']=='REF_FAIL')} ref-fail)")
-        print(f"SPEED: {len(rows)} scenes, {total_ms:.0f} ms total compile")
+        print(f"SPEED: {len(rows)} scenes, {total_ms:.0f} ms total compile "
+              f"({citable}/{len(rows)} citable -> {m1_path})")
     else:
         print(json.dumps(rows, indent=2))
 
