@@ -16490,6 +16490,17 @@ fn depIsTargetedConstraintType(k: u64) bool {
     return k == 82 or k == 83 or k == 87 or k == 88 or k == 89;
 }
 
+// ShapePaintContainer::from (shape_paint_container.cpp): the type set a
+// Fill/Stroke's parent must have before Stroke::buildDependencies /
+// Fill::buildDependencies add a pathBuilder->paint edge. A paint parented to
+// a plain Node gets NO edge in the reference — adding composer edges anyway
+// invents path->paint edges that can close a cycle (off_road_car obj946
+// PointsPath parented to its own Stroke obj1027).
+fn depIsShapePaintContainer(k: u64) bool {
+    return k == 1 or k == 3 or k == 137 or k == 409 or k == 513 or
+        k == 571 or k == 572 or k == 574 or k == 575 or k == 1069;
+}
+
 fn depTargetIndex(r: *const Riv, ci: usize) ?usize {
     const c = &r.objects[ci];
     const ts = propU(c.props, 173, -1);
@@ -16661,7 +16672,10 @@ fn buildDepGraph(r: *Riv, abIdx: usize) void {
                 }
             }
         }
-        // Rows 8/9: shape path builder -> fill-with-effects/stroke.
+        // Rows 8/9: shape path builder -> fill-with-effects/stroke. The
+        // reference gates on ShapePaintContainer::from(parent()) != nullptr
+        // (stroke.cpp:96, fill.cpp:35) — a paint under a plain Node adds no
+        // edge at all.
         if (o.type_key == 20 or o.type_key == 24) {
             var effects = o.type_key == 24;
             if (o.type_key == 20) {
@@ -16669,7 +16683,9 @@ fn buildDepGraph(r: *Riv, abIdx: usize) void {
                     if (e.parent_obj == ii and (e.type_key == 47 or e.type_key == 506 or e.type_key == 507 or e.type_key == 640 or e.type_key == 645)) effects = true;
                 }
             }
-            if (effects and o.parent_obj >= 0) depAddComposerEdges(r, adj, o.parent_obj, i, span.start, span.end);
+            if (effects and o.parent_obj >= 0 and
+                depIsShapePaintContainer(r.objects[@intCast(o.parent_obj)].type_key))
+                depAddComposerEdges(r, adj, o.parent_obj, i, span.start, span.end);
         }
         // Row 10: shape composer (or non-shape container) -> feather. Feather
         // is a child of the paint, so the paint's parent is the container.
