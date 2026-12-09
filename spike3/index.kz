@@ -2013,7 +2013,43 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
-                collectArtboard(dec, cidx, child, matMul(matMul(baseMat, worldMatB(dec, i, bindMap)), origin), alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
+                var instWm = worldMatB(dec, i, bindMap);
+                const ip = dec.objects[i].parent_obj;
+                if (o.type_key == 452 and ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
+                    var org = layoutOriginSpike(dec, cidx, i);
+                    const lc = &dec.objects[@intCast(ip)];
+                    var aln: u64 = std.math.maxInt(u64);
+                    for (cidx.get(@intCast(ip))) |sti| {
+                        const st = &dec.objects[sti];
+                        if (st.type_key == 420 and propByKey(st.props, 632) != null) {
+                            aln = propU(st.props, 632, 0);
+                            break;
+                        }
+                    }
+                    const gp = lc.parent_obj;
+                    if (aln != std.math.maxInt(u64) and aln < 9 and gp >= 0) {
+                        const pw = propF(dec.objects[@intCast(gp)].props, 7, 0);
+                        var lcw = propF(lc.props, 7, 0);
+                        const lch = propF(lc.props, 8, 0);
+                        for (cidx.get(@intCast(ip))) |sti2| {
+                            const st2 = &dec.objects[sti2];
+                            if (st2.type_key == 420) {
+                                if (propU(st2.props, 655, 0) == 1) lcw = pw;
+                                break;
+                            }
+                        }
+                        org[0] = switch (aln % 3) { 0 => 0, 1 => (lcw - cw) / 2, else => lcw - cw };
+                        const row = aln / 3;
+                        org[1] = switch (row) { 0 => 0, 1 => (lch - ch) / 2, else => lch - ch };
+                    }
+                    instWm[4] = org[0];
+                    instWm[5] = org[1];
+                }
+                const childBase = matMul(matMul(baseMat, instWm), origin);
+                if (itemBgRect(dec, cidx, child)) |bg| {
+                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                }
+                collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
