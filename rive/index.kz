@@ -3340,6 +3340,9 @@ var g_activeAnim: i64 = -1;
 // is the transient per-call result smActiveAnimIdx fills.
 var g_activeAnims = std.ArrayList(i64){};
 var g_smAnimList = std.ArrayList(i64){};
+// Entry tick (SmLayerRt.trFire) parallel to g_smAnimList: an AnimationState
+// entered on the current advance emits at local time 0 on that frame.
+var g_smAnimEntry = std.ArrayList(i64){};
 // Per-layer animation timebases, parallel to g_activeAnims: each layer's
 // resolved animation has its own speed/work-area/loop, so local keyframe
 // time differs per layer even at the same host frame. Populated only on
@@ -4767,6 +4770,42 @@ fn nestedAnimTicks(r: *const Riv, nIdx: i64, aidx: i64, frame: i64, scale: f32) 
     return t;
 }
 
+// Root-SM per-animation local clock: same work-area/speed/loop/quantize tail
+// as nestedAnimTicks, minus the NestedAnimation mount multipliers. `elapsed`
+// is already entry-adjusted ticks (0 on the frame an AnimationState is
+// entered).
+fn smAnimLocalTicks(r: *const Riv, aidx: i64, elapsed: f32) f32 {
+    if (aidx < 0) return -1;
+    const anim = &r.objects[@intCast(aidx)];
+    const fps = animFps(r, aidx);
+    const warea = propU(anim.props, 62, 0) != 0;
+    const loF = if (warea) propU(anim.props, 60, 0) else 0;
+    const hiF = if (warea) propU(anim.props, 61, 0) else propU(anim.props, 57, 0);
+    const aSpeed = propF(anim.props, 58, 1);
+    const k30 = 30.0 / fps;
+    const loT = @as(f32, @floatFromInt(loF)) * k30;
+    const hiT = @as(f32, @floatFromInt(hiF)) * k30;
+    const startT = if (aSpeed >= 0) loT else hiT;
+    var t = startT + elapsed * aSpeed;
+    const rng = hiT - loT;
+    switch (propU(anim.props, 59, 0)) {
+        0 => t = @min(@max(t, @min(loT, hiT)), @max(loT, hiT)),
+        1 => t = loT + posModF(t - loT, rng),
+        2 => {
+            if (rng > 0) {
+                const ph = posModF(t - loT, 2 * rng);
+                t = if (ph <= rng) loT + ph else hiT - (ph - rng);
+            }
+        },
+        else => {},
+    }
+    if (propByKey(anim.props, 376)) |v| {
+        const q = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false };
+        if (q) t = @floor(t * fps / 30.0) * 30.0 / fps;
+    }
+    return t;
+}
+
 // SM's artboard: the LinearAnimations between the previous StateMachine
 // and this one belong to it (exporter groups [content][anims][SM]).
 fn smArtboard(r: *const Riv, smIdx: usize) i64 {
@@ -4820,6 +4859,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         return -1;
     }
     g_smAnimList.clearRetainingCapacity();
+    g_smAnimEntry.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     for (r.objects, 0..) |o, smi| {
@@ -7887,14 +7927,27 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         const sti = layoutStyleOf(r, i) orelse continue;
         const st = &r.objects[sti];
         if (propU(st.props, 597, 0) != 2) continue;
-        const hasL = propByKey(st.props, 621) != null or propByKey(st.props, 516) != null;
-        const hasR = propByKey(st.props, 622) != null or propByKey(st.props, 517) != null;
-        const hasT = propByKey(st.props, 623) != null or propByKey(st.props, 518) != null;
-        const hasB = propByKey(st.props, 624) != null or propByKey(st.props, 519) != null;
+        // Position edges are defined by their units keys (621-624); a bare
+        // value with units absent is YGUnitUndefined and does not constrain
+        // the axis (CompactValue drops YGUnitUndefined). Opposing defined
+        // insets size the axis; otherwise a hug axis measures content.
+        const hasL = propByKey(st.props, 621) != null;
+        const hasR = propByKey(st.props, 622) != null;
+        const hasT = propByKey(st.props, 623) != null;
+        const hasB = propByKey(st.props, 624) != null;
+        const ast = layoutScaleTypesOf(r, i);
         var w = layoutFixedAxis(r, i, 0, cw);
         var h = layoutFixedAxis(r, i, 1, ch);
-        if (hasL and hasR) w = @max(0, pb.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
-        if (hasT and hasB) h = @max(0, pb.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
+        if (hasL and hasR) {
+            w = @max(0, pb.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
+        } else if (ast.sx == 2) {
+            w = layoutHugAxis(r, i, 0);
+        }
+        if (hasT and hasB) {
+            h = @max(0, pb.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
+        } else if (ast.sy == 2) {
+            h = layoutHugAxis(r, i, 1);
+        }
         const x = if (hasL) propF(st.props, 516, 0) else if (hasR) pb.w - propF(st.props, 517, 0) - w else 0;
         const y = if (hasT) propF(st.props, 518, 0) else if (hasB) pb.h - propF(st.props, 519, 0) - h else 0;
         layoutBoxSet(r, i, x, y, w, h);
@@ -8163,6 +8216,64 @@ fn layoutOffsetOf(r: *const Riv, idx: usize) Mat2 {
         }
     }
     return .{ 1, 0, 0, 1, padL + ax, padT + ay };
+}
+
+// NestedArtboardLeaf(451) fit: rive-cpp NestedArtboardLeaf::update composes
+// computeAlignment(fit, alignment, sizingLayout->localBounds(),
+// artboard->bounds()) onto the leaf world transform. fitToLayoutParent(1098)
+// is absent in older files -> size against the direct LayoutComponent parent
+// only (nested_artboard_leaf.cpp:22-36).
+fn nestedLeafFitView(r: *const Riv, leafIdx: usize) ?Mat2 {
+    const leaf = &r.objects[leafIdx];
+    if (leaf.type_key != 451) return null;
+    const target = artboardTargetByAid(r, propU(leaf.props, 197, -1)) orelse return null;
+    const to = &r.objects[target];
+    const es = artboardIntrinsicSize(r, target, propF(to.props, 7, 0), propF(to.props, 8, 0));
+    if (es.w <= 0 or es.h <= 0) return null;
+    var sizing: i64 = -1;
+    var fitToParent = false;
+    if (propByKey(leaf.props, 1098)) |v| fitToParent = switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false };
+    var p = leaf.parent_obj;
+    if (fitToParent) {
+        while (p >= 0) : (p = r.objects[@intCast(p)].parent_obj) {
+            const pt = r.objects[@intCast(p)].type_key;
+            if (pt == 409) { sizing = p; break; }
+            if (pt == 1) break;
+        }
+    } else if (p >= 0 and r.objects[@intCast(p)].type_key == 409) {
+        sizing = p;
+    }
+    var fsW = es.w;
+    var fsH = es.h;
+    if (sizing >= 0) {
+        const ls = layoutSizeOf(r, @intCast(sizing));
+        fsW = ls.w;
+        fsH = ls.h;
+    }
+    if (fsW <= 0 or fsH <= 0) return null;
+    const cw = es.w;
+    const ch = es.h;
+    const fit = propU(leaf.props, 538, 0);
+    var sx: f32 = 1;
+    var sy: f32 = 1;
+    switch (fit) {
+        0 => { sx = fsW / cw; sy = fsH / ch; }, // fill
+        1 => { const s = @min(fsW / cw, fsH / ch); sx = s; sy = s; }, // contain
+        2 => { const s = @max(fsW / cw, fsH / ch); sx = s; sy = s; }, // cover
+        3 => { const s = fsW / cw; sx = s; sy = s; }, // fitWidth
+        4 => { const s = fsH / ch; sx = s; sy = s; }, // fitHeight
+        6 => { const s = @min(@min(fsW / cw, fsH / ch), 1); sx = s; sy = s; }, // scaleDown
+        else => {}, // none/layout keep scale 1
+    }
+    const alignX = propF(leaf.props, 644, 0);
+    const alignY = propF(leaf.props, 645, 0);
+    const contentLeft = -cw * propF(to.props, 11, 0);
+    const contentTop = -ch * propF(to.props, 12, 0);
+    const x = -contentLeft - cw * 0.5 - alignX * cw * 0.5;
+    const y = -contentTop - ch * 0.5 - alignY * ch * 0.5;
+    const tx = fsW * 0.5 + alignX * fsW * 0.5;
+    const ty = fsH * 0.5 + alignY * fsH * 0.5;
+    return .{ sx, 0, 0, sy, sx * x + tx, sy * y + ty };
 }
 
 fn isLayoutParent(t: u64) bool {
@@ -14381,6 +14492,7 @@ fn smLayerBlendT(lr: SmLayerRt, tick: i64) f32 {
 // "transition just fired -> prior state holds" rule).
 fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i64) i64 {
     g_smAnimList.clearRetainingCapacity();
+    g_smAnimEntry.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     g_blendStaticFrom = false;
@@ -14409,6 +14521,7 @@ fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i
         if (smLayerBlendT(lr, tick) <= 0) continue;
         const aid = plan.stateAnimId[@intCast(lr.cur)];
         g_smAnimList.append(hotHeap, artboardAnimAt(r, abIdx, aid)) catch {};
+        g_smAnimEntry.append(hotHeap, if (lr.hasTr and lr.trFire >= 0) lr.trFire else -1) catch {};
         animId = aid;
         winLi = li;
         haveWin = true;
@@ -14468,6 +14581,23 @@ fn smResolveEmit(r: *const Riv, st: ?*const InstanceState, abIdx: usize, frame: 
         return smEmitFromRt(r, s, abIdx, onlySm);
     }
     return smActiveAnimIdx(r, abIdx, frame, onlySm);
+}
+
+// Root-collectOps entry clock: smEmitFromRt recorded each winning layer's
+// transition fire tick; the first emit after entry evaluates at local time 0
+// (tick-entry-1), later emits advance normally. Nested kind-95 mounts keep
+// their own nestedAnimTicks timebase and never call this.
+fn smApplyEntryTicks(r: *const Riv, tick: i64) void {
+    if (g_activeAnimTicks.items.len > 0 or g_smAnimList.items.len == 0) return;
+    if (g_smAnimEntry.items.len != g_smAnimList.items.len) return;
+    var ticks = std.ArrayList(f32).empty;
+    defer ticks.deinit(hotHeap);
+    for (g_smAnimList.items, 0..) |wa, ai| {
+        const entry = g_smAnimEntry.items[ai];
+        const elapsed: i64 = if (entry >= 0) @max(0, tick - entry - 1) else tick;
+        ticks.append(hotHeap, smAnimLocalTicks(r, wa, @as(f32, @floatFromInt(elapsed)))) catch {};
+    }
+    g_activeAnimTicks.appendSlice(hotHeap, ticks.items) catch {};
 }
 
 // ---- per-frame row-SM memo ------------------------------------------------
@@ -14591,6 +14721,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_activeAnim = smResolveEmit(r, drvSt, abIdx, instTick, -1);
     g_smCaller = -1;
     syncActiveAnims();
+    if (instTick >= 0) smApplyEntryTicks(r, instTick);
     if (pOn) g_prof.drvsm +%= @as(u64, @intCast(profNow() - ptS));
     if (envOn("RIVE_TRACE_SM")) {
         std.debug.print("sm ab={d} frame={d} activeAnim={d} winners=[", .{ abIdx, instTick, g_activeAnim });
@@ -16911,6 +17042,9 @@ fn shadowFillInstance(r: *Riv, abIdx: usize, frame: i64, pathId: u32) void {
                 } else {
                     applyConstraintPrimitive(r, st, oi, frame, c, &cell.world);
                 }
+            }
+            if (o.type_key == 451) {
+                if (nestedLeafFitView(r, oi)) |fv| cell.world = matMul(cell.world, fv);
             }
         }
         cell.opacity = shadowOpacityValue(r, oi, frame);
