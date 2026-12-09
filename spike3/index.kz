@@ -354,7 +354,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
-            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr }) catch {};
+            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr, .owner = e.key_ptr.owner }) catch {};
         }
     }
     return out.toOwnedSlice(alloc) catch &.{};
@@ -3435,6 +3435,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         timeExpr: []const u8,
         smK: i64,
         smL: i64,
+        blendMix: f64,
     };
     const WExprs = struct { f: []const u8, fw: []const u8, ft: []const u8, a: []const u8, w: []const u8 };
     var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
@@ -3614,7 +3615,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             propTracks.put(key, std.ArrayList(TrkEntry).empty) catch unreachable;
             g = propTracks.getPtr(key);
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL }) catch unreachable;
+        var blendMix: f64 = 1.0;
+        if (gateId >= 0 and tr.keys.len == 1) {
+            var blendAb: i64 = -1;
+            for (dec.objects, 0..) |*bo, bi| {
+                if (bo.type_key == 1) blendAb = @intCast(bi);
+                if (bo.type_key == 77 and blendAb == tr.ab and propU(bo.props, 165, std.math.maxInt(u64)) == @as(u64, @intCast(gateId)) and propU(bo.props, 298, 0) == 1) {
+                    blendMix = propF(bo.props, 297, 100.0) / 100.0;
+                    break;
+                }
+            }
+        }
+        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix }) catch unreachable;
         trackCount += 1;
     }
 
@@ -3695,7 +3707,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             .a = std.fmt.allocPrint(allocator, "s.sm_anim_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
                             .w = std.fmt.allocPrint(allocator, "s.sm_mixw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
                         };
-                        body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                        if (te.blendMix < 1.0) {
+                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) {{ const __target = __core.evalKf(&__kf_{d}, {s}); const __n = @round({s}) + 1.0; const __m = {s} * {s}; __v = __target + (__v - __target) * std.math.pow(f64, 1.0 - __m, __n); }}\n", .{ te.gateId, wex.a, te.gateId, te.trackIdx, te.timeExpr, te.timeExpr, ff(allocator, te.blendMix), wex.w }) catch unreachable) catch unreachable;
+                        } else {
+                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                        }
                     } else {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
                     }
