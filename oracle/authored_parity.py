@@ -553,7 +553,7 @@ def attribute(path, artboard, koruc, root, timeout):
 VM_BOUND = {
     "component_list_1", "component_list_2", "component_list_follow_path",
     "component_stateful_vm_instance", "component_stateful_vm_instance_2",
-    "component_list_default_state_machine",
+    "component_list_default_state_machine", "quiet_interpolator_rows",
 }
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -615,8 +615,9 @@ def main():
             # measure against an unbound oracle otherwise — guaranteed
             # false divergence (t4g). Route them to the binding dump.
             dump_bin = args.dump
-            if os.path.basename(path)[:-4] in VM_BOUND and os.path.exists(os.path.join(HERE, "dump_vmbound")):
-                dump_bin = os.path.join(HERE, "dump_vmbound")
+            vmbound = os.environ.get("KORU_DUMP_VMBOUND", os.path.join(HERE, "dump_vmbound"))
+            if os.path.basename(path)[:-4] in VM_BOUND and os.path.exists(vmbound):
+                dump_bin = vmbound
             blocks, artboards, ref_err = ref_blocks(path, args.frames, args.dt, dump_bin, args.timeout)
         if ref_err:
             rec.update(status="ref-unavailable", detail=ref_err)

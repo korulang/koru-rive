@@ -2488,6 +2488,9 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (envOn("RIVE_TRACE_BSP")) std.debug.print("  bsp match obj={d} type={d} pobj={d} slot={d} pk554={d}\n", .{ j, vo.type_key, vo.parent_obj, vo.slot, propU(vo.props, 554, -1) });
+                    g_vmConvActive = conv >= 0;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, 0);
                     // Keyframed VM value: the value-type's propertyValue key
                     // (442 Number=575, 449 Boolean=593, 433 String=561,
                     // 432 Enum=560, 426 Color=555) — Timeline-1 animates
@@ -2644,6 +2647,9 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                     // instead (keyboard_listener: values parent to the
                     // artboard, not the instance).
                     if (!vmValueInScope(r, j, ii, instOrd, abIdx)) continue;
+                    g_vmConvActive = conv >= 0;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, @as(u64, @intCast(abIdx)));
                     const vk: u16 = switch (vo.type_key) {
                         442 => 575, 433 => 561, 449 => 593, 432 => 560, 426 => 555, 565, 566 => 814,
                         else => 575,
@@ -2827,18 +2833,20 @@ fn smCondCompare(op: i64, l: SmCondVal, r: SmCondVal) bool {
 // selection, but reads the VM color value's carrier (prop555 on
 // ViewModelInstanceColor, type 426) as u32. Used for binds like
 // SolidColor.colorValue(37) — csvmi_2 obj60/61.
-fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
+fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?u32 {
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
             if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) return null;
@@ -2874,7 +2882,16 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (propByKey(vo.props, 555) == null) return null;
-                    return propColor(vo.props, 555);
+                    const raw = propColor(vo.props, 555);
+                    if (conv < 0) return raw;
+                    g_vmConvActive = true;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, 0);
+                    const cv = vmScalarConvertOwned(r, conv, .{ .color = raw }, hotHeap, 0) orelse return null;
+                    return switch (cv) {
+                        .color => |c| c,
+                        else => null,
+                    };
                 }
                 return null;
             }
@@ -3295,10 +3312,10 @@ fn propColorAnimOr(r: *const Riv, v: *const RivObj, key: u16, frame: i64, dflt: 
         for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
         std.debug.print("] scopeAb={d} val={x}\n", .{ g_kfScopeAb, propColorAnim(r, v, key, frame) });
     }
-    if (!(frame >= 0 and hasKeyframed(r, v.slot, key)) and propByKey(v.props, key) == null) {
-        const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
-        if (boundColorProp(r, vidx, key)) |bc| return bc;
-        return dflt;
+    const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
+    if (!(frame >= 0 and hasKeyframed(r, v.slot, key))) {
+        if (boundColorProp(r, vidx, key, frame)) |bc| return bc;
+        if (propByKey(v.props, key) == null) return dflt;
     }
     return propColorAnim(r, v, key, frame);
 }
@@ -5489,6 +5506,9 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
                     if (!isVmInstanceValueType(vo.type_key)) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     const scalar = vmScalarOf(vo) orelse return null;
+                    g_vmConvActive = false;
+                    g_vmConvFrame = -1;
+                    g_vmConvTag = 0;
                     const cv = if (conv >= 0)
                         vmScalarToNumberOwned(r, conv, scalar, hotHeap, 0) orelse return null
                     else
@@ -9442,6 +9462,161 @@ fn vmOperationApply(op: i64, x: f64, value: f64) f64 {
     return resultValue;
 }
 
+const VmInterpKind = enum { none, num, color };
+
+const VmInterpState = struct {
+    kind: VmInterpKind = .none,
+    lastFrame: i64 = -1,
+    advanceCount: u8 = 0,
+    elapsed: f64 = 0,
+    duration: f64 = 1,
+    fromNum: f64 = 0,
+    toNum: f64 = 0,
+    curNum: f64 = 0,
+    fromCol: u32 = 0,
+    toCol: u32 = 0,
+    curCol: u32 = 0,
+};
+
+var g_vmInterpStates: std.AutoHashMap(u64, VmInterpState) = undefined;
+var g_vmInterpReady = false;
+var g_vmConvActive = false;
+var g_vmConvFrame: i64 = -1;
+var g_vmConvTag: u64 = 0;
+const VM_CONV_DT: f64 = 1.0 / 30.0;
+
+fn vmInterpMap() *std.AutoHashMap(u64, VmInterpState) {
+    if (!g_vmInterpReady) {
+        g_vmInterpStates = std.AutoHashMap(u64, VmInterpState).init(hotHeap);
+        g_vmInterpReady = true;
+    }
+    return &g_vmInterpStates;
+}
+
+fn vmMixU64(h: *u64, v: u64) void {
+    h.* ^= v;
+    h.* *%= 1099511628211;
+}
+
+fn vmConvTagVal(targetIdx: i64, propKey: u16, propId: u64, voIdx: usize, extra: u64) u64 {
+    var h: u64 = 1469598103934665603;
+    vmMixU64(&h, @bitCast(targetIdx));
+    vmMixU64(&h, @as(u64, propKey));
+    vmMixU64(&h, propId);
+    vmMixU64(&h, @as(u64, @intCast(voIdx)));
+    vmMixU64(&h, extra);
+    return h;
+}
+
+fn vmInterpKey(r: *const Riv, convObjIdx: usize) u64 {
+    var h: u64 = 1469598103934665603;
+    vmMixU64(&h, @as(u64, @intCast(convObjIdx)));
+    vmMixU64(&h, g_vmConvTag);
+    vmMixU64(&h, @bitCast(g_instObj));
+    vmMixU64(&h, @bitCast(g_rowInstOrd));
+    vmMixU64(&h, @bitCast(g_rowVmid));
+    vmMixU64(&h, @bitCast(g_instVmid));
+    vmMixU64(&h, @as(u64, g_instPathLen));
+    vmMixU64(&h, @bitCast(r.vm_vmid));
+    vmMixU64(&h, @bitCast(r.vm_inst));
+    return h;
+}
+
+fn vmLerpByte(a: u32, b: u32, f: f64) u32 {
+    const x = @as(f64, @floatFromInt(a));
+    const y = @as(f64, @floatFromInt(b));
+    const v = @round(x + (y - x) * f);
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return @as(u32, @intFromFloat(v));
+}
+
+fn vmColorLerp(a: u32, b: u32, f: f64) u32 {
+    const t = @min(@max(f, 0.0), 1.0);
+    const aa = vmLerpByte((a >> 24) & 0xff, (b >> 24) & 0xff, t);
+    const rr = vmLerpByte((a >> 16) & 0xff, (b >> 16) & 0xff, t);
+    const gg = vmLerpByte((a >> 8) & 0xff, (b >> 8) & 0xff, t);
+    const bb = vmLerpByte(a & 0xff, b & 0xff, t);
+    return (aa << 24) | (rr << 16) | (gg << 8) | bb;
+}
+
+fn vmInterpF(st: *const VmInterpState) f64 {
+    if (st.duration <= 0) return 1.0;
+    return @min(@max(st.elapsed / st.duration, 0.0), 1.0);
+}
+
+fn vmInterpApply(st: *VmInterpState) void {
+    const f = vmInterpF(st);
+    switch (st.kind) {
+        .num => st.curNum = st.fromNum + (st.toNum - st.fromNum) * f,
+        .color => st.curCol = vmColorLerp(st.fromCol, st.toCol, f),
+        .none => {},
+    }
+}
+
+fn vmInterpAdvance(st: *VmInterpState, step: f64) void {
+    if (st.duration <= 0) {
+        st.elapsed = 0;
+        vmInterpApply(st);
+        return;
+    }
+    if (st.elapsed >= st.duration) return;
+    st.elapsed += step;
+    if (st.elapsed > st.duration) st.elapsed = st.duration;
+    vmInterpApply(st);
+}
+
+fn vmInterpReset(st: *VmInterpState, kind: VmInterpKind, s: VmScalar) void {
+    st.kind = kind;
+    st.elapsed = 0;
+    st.advanceCount = 0;
+    st.lastFrame = g_vmConvFrame;
+    switch (s) {
+        .num => |v| {
+            st.fromNum = v;
+            st.toNum = v;
+            st.curNum = v;
+        },
+        .color => |c| {
+            st.fromCol = c;
+            st.toCol = c;
+            st.curCol = c;
+        },
+        else => {},
+    }
+}
+
+fn vmInterpRetarget(st: *VmInterpState, s: VmScalar) void {
+    st.elapsed = 0;
+    switch (s) {
+        .num => |v| {
+            st.fromNum = st.curNum;
+            st.toNum = v;
+        },
+        .color => |c| {
+            st.fromCol = st.curCol;
+            st.toCol = c;
+        },
+        else => {},
+    }
+}
+
+fn vmInterpCurrentScalar(st: *const VmInterpState) VmScalar {
+    return switch (st.kind) {
+        .num => .{ .num = st.curNum },
+        .color => .{ .color = st.curCol },
+        .none => .{ .num = 0.0 },
+    };
+}
+
+fn vmInterpInputEq(st: *const VmInterpState, s: VmScalar) bool {
+    return switch (s) {
+        .num => |v| v == st.toNum,
+        .color => |c| c == st.toCol,
+        else => false,
+    };
+}
+
 fn vmScalarConvertOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?VmScalar {
     if (convIdx < 0) return s;
     if (depth > 32) return null;
@@ -9481,6 +9656,43 @@ fn vmScalarConvertOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem
             const x = vmOperationInput(s) orelse return .{ .num = 0.0 };
             return .{ .num = vmOperationApply(op, x, value) };
         },
+        534 => {
+            const duration = @as(f64, @floatCast(propF(conv.props, 756, 1.0)));
+            const kind: VmInterpKind = switch (s) {
+                .num => .num,
+                .color => .color,
+                else => return s,
+            };
+            if (!g_vmConvActive or g_vmConvFrame < 0 or duration <= 0) return s;
+            const map = vmInterpMap();
+            const key = vmInterpKey(r, convObjIdx);
+            const entry = map.getOrPut(key) catch return s;
+            const st = entry.value_ptr;
+            if (!entry.found_existing) st.* = .{};
+            if (st.kind == .none or st.kind != kind) {
+                vmInterpReset(st, kind, s);
+                st.duration = duration;
+                return s;
+            }
+            st.duration = duration;
+            if (g_vmConvFrame != st.lastFrame) {
+                const diff = g_vmConvFrame - st.lastFrame;
+                if (diff > 0) {
+                    if (st.advanceCount < 2) st.advanceCount += 1;
+                    vmInterpAdvance(st, VM_CONV_DT * @as(f64, @floatFromInt(diff)));
+                }
+                st.lastFrame = g_vmConvFrame;
+            }
+            if (st.advanceCount < 2) {
+                vmInterpReset(st, kind, s);
+                return s;
+            }
+            if (!vmInterpInputEq(st, s)) {
+                vmInterpRetarget(st, s);
+                return vmInterpCurrentScalar(st);
+            }
+            return vmInterpCurrentScalar(st);
+        },
         else => return null,
     }
 }
@@ -9494,6 +9706,9 @@ fn vmScalarToNumberOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.me
 }
 
 fn vmScalarToTextOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?[]const u8 {
+    g_vmConvActive = false;
+    g_vmConvFrame = -1;
+    g_vmConvTag = 0;
     if (convIdx < 0) {
         return switch (s) {
             .str => |b| alloc.dupe(u8, b) catch null,
