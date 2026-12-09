@@ -1851,15 +1851,11 @@ fn localMatA(r: *const Riv, o: *const RivObj, frame: i64) Mat2 {
     if (envOn("RIVE_TRACE_BONE") and o.slot == 16) {
         std.debug.print("bone16 frame={d} hk17={} kv17={d:.4} hk91={} kv91={d:.4} actAnim={d} actAnims={d}\n", .{ frame, hasKeyframed(r, o.slot, 17), if (hasKeyframed(r, o.slot, 17)) keyframedValue(r, o, 17, frame) else -1, hasKeyframed(r, o.slot, 91), if (hasKeyframed(r, o.slot, 91)) keyframedValue(r, o, 91, frame) else -1, g_activeAnim, g_activeAnims.items.len });
     }
-    // A VM-bound transform prop resolves through boundStaticProp (the bind
-    // applies post-apply — csv2's mounted star rotates because its
-    // Node.rotation binds to the mounted VMI's keyframed 'rotation' value).
+    // A VM-bound transform prop resolves through boundStaticProp in target
+    // units: DataBind applies the converter output directly, so a
+    // DegsToRads-bound rotation is already radians (csv2's mounted star).
     const oi: usize = @divExact(@as(usize, @intCast(@intFromPtr(o) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj));
-    // A bound 'rotation' number arrives in degrees (the VM author's
-    // degrees-unit value — csv2's keyframed 0->360 deg over 60f reads as
-    // 12.0/frame); the matrix math needs radians, so the bound value
-    // converts deg->rad here.
-    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv * (std.math.pi / 180.0) else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o, 15, frame)) else propF(o.props, 15, 0);
+    var rot = if (boundStaticProp(r, oi, 15, frame)) |bv| bv else if (hasKeyframed(r, o.slot, 15)) @as(f32, keyframedValue(r, o, 15, frame)) else propF(o.props, 15, 0);
     // IKConstraint(81) solved rotation overrides the authored/keyed bone
     // rotation — the inline solve wrote it into this instance's slab cell
     // (constrainRotation rewrites bone->transform() in the reference).
@@ -2445,11 +2441,13 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
         {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) return null;
@@ -2469,13 +2467,24 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                     @intCast(g_instObj)
                 else blk: {
                     var wantOrd: i64 = -1;
+                    var haveScope = false;
                     if (g_rowInstOrd >= 0) {
+                        haveScope = true;
                         if (g_rowVmid == @as(i64, @intCast(vmId))) wantOrd = g_rowInstOrd;
                     } else if (r.vm_bound) {
+                        haveScope = true;
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else return null;
-                    break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    }
+                    if (wantOrd >= 0) break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    if (haveScope) return null;
+                    const abIdx = owningArtboard(r, targetIdx);
+                    if (abIdx < r.objects.len and r.objects[abIdx].type_key == 1 and
+                        propU(r.objects[abIdx].props, 583, -1) >= 0 and artboardIsMountTarget(r, abIdx))
+                    {
+                        break :blk findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                    }
+                    return null;
                 };
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
@@ -2486,6 +2495,9 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (envOn("RIVE_TRACE_BSP")) std.debug.print("  bsp match obj={d} type={d} pobj={d} slot={d} pk554={d}\n", .{ j, vo.type_key, vo.parent_obj, vo.slot, propU(vo.props, 554, -1) });
+                    g_vmConvActive = conv >= 0;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, 0);
                     // Keyframed VM value: the value-type's propertyValue key
                     // (442 Number=575, 449 Boolean=593, 433 String=561,
                     // 432 Enum=560, 426 Color=555) — Timeline-1 animates
@@ -2511,11 +2523,25 @@ fn boundStaticProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?f
                         const vpid = vmValuePathId(r, j);
                         if (writeStoreLookup(vpid, @intCast(j), vk)) |sv| {
                             if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore HIT  bsp obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid, frame, sv, g_instPathLen, g_nestedTicks });
+                            if (conv >= 0) {
+                                const cv = vmScalarToNumberOwned(r, conv, .{ .num = @as(f64, @floatCast(sv)) }, hotHeap, 0) orelse return null;
+                                return switch (cv) {
+                                    .num => |x| @as(f32, @floatCast(x)),
+                                    else => null,
+                                };
+                            }
                             return sv;
                         }
                         if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore MISS bsp obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
+                    if (conv >= 0) {
+                        const cv = vmScalarToNumberOwned(r, conv, scalar, hotHeap, 0) orelse return null;
+                        return switch (cv) {
+                            .num => |x| @as(f32, @floatCast(x)),
+                            else => null,
+                        };
+                    }
                     return switch (scalar) {
                         .num => |x| @as(f32, @floatCast(x)),
                         .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
@@ -2544,11 +2570,13 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
             if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) { if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval-fail tgt={d} pk={d} stage=flags16\n", .{ targetIdx, propKey }); return null; }
@@ -2626,6 +2654,9 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                     // instead (keyboard_listener: values parent to the
                     // artboard, not the instance).
                     if (!vmValueInScope(r, j, ii, instOrd, abIdx)) continue;
+                    g_vmConvActive = conv >= 0;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, @as(u64, @intCast(abIdx)));
                     const vk: u16 = switch (vo.type_key) {
                         442 => 575, 433 => 561, 449 => 593, 432 => 560, 426 => 555, 565, 566 => 814,
                         else => 575,
@@ -2641,13 +2672,19 @@ fn smCondVmScalar(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64, abI
                         if (writeStoreLookup(vpid2, @intCast(j), vk)) |kv| {
                             if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore HIT  cond obj={d} key={d} path={d} frame={d} val={d:.4} pathDepth={d} nt={d:.2}\n", .{ j, vk, vpid2, frame, kv, g_instPathLen, g_nestedTicks });
                             if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} kf val={d:.3}\n", .{ targetIdx, propKey, vmId, propId, ii, kv });
-                            return .{ .num = @floatCast(kv) };
+                            const kvScalar: VmScalar = .{ .num = @floatCast(kv) };
+                            if (conv >= 0) return vmScalarConvertOwned(r, conv, kvScalar, hotHeap, 0);
+                            return kvScalar;
                         }
                         if (envOn("RIVE_TRACE_VMSTORE")) std.debug.print("vmstore MISS cond obj={d} key={d} path={d} frame={d} pathDepth={d} nt={d:.2} caller={d}\n", .{ j, vk, vpid2, frame, g_instPathLen, g_nestedTicks, g_smCaller });
                     }
                     const scalar = vmScalarOf(vo) orelse return null;
-                    if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, scalar });
-                    return scalar;
+                    const out: VmScalar = if (conv >= 0)
+                        vmScalarConvertOwned(r, conv, scalar, hotHeap, 0) orelse return null
+                    else
+                        scalar;
+                    if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval tgt={d} pk={d} vmId={d} propId={d} inst={d} scalar={any}\n", .{ targetIdx, propKey, vmId, propId, ii, out });
+                    return out;
                 }
                 if (envOn("RIVE_TRACE_COND")) std.debug.print("vmval-fail tgt={d} pk={d} vmId={d} propId={d} inst={d} stage=no-value-obj\n", .{ targetIdx, propKey, vmId, propId, ii });
                 return null;
@@ -2803,18 +2840,20 @@ fn smCondCompare(op: i64, l: SmCondVal, r: SmCondVal) bool {
 // selection, but reads the VM color value's carrier (prop555 on
 // ViewModelInstanceColor, type 426) as u32. Used for binds like
 // SolidColor.colorValue(37) — csvmi_2 obj60/61.
-fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
+fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?u32 {
     var lastBindable: i64 = -1;
     for (r.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
             if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) return null;
@@ -2838,8 +2877,23 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
                     } else if (r.vm_bound) {
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else return null;
-                    break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    }
+                    if (wantOrd >= 0) break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    // Standalone VM-bound artboard: ref auto-binds the file's
+                    // default ViewModelInstance for Artboard.viewModelId(583)
+                    // (csvmi2 Component uses VM0 ord0 -> ff06ff00; the
+                    // mount-local ord1 instance ff00ff12 only applies while
+                    // nested under ParentArtboard via g_instObj). Mount
+                    // targets only — unmounted viewModelId artboards stay
+                    // unbound fail-closed like smCondVmScalar.
+                    const targetAb = owningArtboard(r, targetIdx);
+                    if (targetAb < r.objects.len and r.objects[targetAb].type_key == 1 and
+                        propU(r.objects[targetAb].props, 583, -1) == @as(i64, @intCast(vmId)) and
+                        artboardIsMountTarget(r, targetAb))
+                    {
+                        break :blk findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                    }
+                    return null;
                 };
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
@@ -2850,7 +2904,16 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16) ?u32 {
                     }
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     if (propByKey(vo.props, 555) == null) return null;
-                    return propColor(vo.props, 555);
+                    const raw = propColor(vo.props, 555);
+                    if (conv < 0) return raw;
+                    g_vmConvActive = true;
+                    g_vmConvFrame = frame;
+                    g_vmConvTag = vmConvTagVal(@intCast(targetIdx), propKey, propId, j, 0);
+                    const cv = vmScalarConvertOwned(r, conv, .{ .color = raw }, hotHeap, 0) orelse return null;
+                    return switch (cv) {
+                        .color => |c| c,
+                        else => null,
+                    };
                 }
                 return null;
             }
@@ -3271,10 +3334,10 @@ fn propColorAnimOr(r: *const Riv, v: *const RivObj, key: u16, frame: i64, dflt: 
         for (g_activeAnims.items) |aa| std.debug.print("{d} ", .{aa});
         std.debug.print("] scopeAb={d} val={x}\n", .{ g_kfScopeAb, propColorAnim(r, v, key, frame) });
     }
-    if (!(frame >= 0 and hasKeyframed(r, v.slot, key)) and propByKey(v.props, key) == null) {
-        const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
-        if (boundColorProp(r, vidx, key)) |bc| return bc;
-        return dflt;
+    const vidx: usize = @intCast(@divExact(@as(usize, @intCast(@intFromPtr(v) - @intFromPtr(r.objects.ptr))), @sizeOf(RivObj)));
+    if (!(frame >= 0 and hasKeyframedColor(r, v.slot, key))) {
+        if (boundColorProp(r, vidx, key, frame)) |bc| return bc;
+        if (propByKey(v.props, key) == null) return dflt;
     }
     return propColorAnim(r, v, key, frame);
 }
@@ -4697,6 +4760,15 @@ fn artboardSmAt(r: *const Riv, abIdx: usize, smId: i64) i64 {
     return -1;
 }
 
+// Artboard.defaultStateMachineId(236) indexes the artboard's own SM list
+// (artboard.cpp:5042 defaultStateMachineIndex -> stateMachineAt); an
+// out-of-range id falls back to stateMachineAt(0) via defaultScene.
+fn artboardDefaultSmIdx(r: *const Riv, abIdx: usize) i64 {
+    const want = @max(@as(i64, 0), propU(r.objects[abIdx].props, 236, 0));
+    if (artboardSmAt(r, abIdx, want) >= 0) return artboardSmAt(r, abIdx, want);
+    return artboardSmAt(r, abIdx, 0);
+}
+
 fn posModF(x: f32, m: f32) f32 {
     if (m <= 0) return x;
     const r0 = @mod(x, m);
@@ -5466,11 +5538,13 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
             {
                 var pk: u64 = 0;
                 var flags: u64 = 0;
+                var conv: i64 = -1;
                 var pb: ?[]const u8 = null;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) conv = if (p.value == .uint) @intCast(p.value.uint) else -1;
                 }
                 if (pk != 70) return null;
                 if (flags & 16 != 0) return null; // NameBased: manifest resolver absent
@@ -5503,7 +5577,14 @@ fn boundKfValue(r: *const Riv, kfIdx: usize) ?f32 {
                     if (!isVmInstanceValueType(vo.type_key)) break;
                     if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
                     const scalar = vmScalarOf(vo) orelse return null;
-                    const rv = switch (scalar) {
+                    g_vmConvActive = false;
+                    g_vmConvFrame = -1;
+                    g_vmConvTag = 0;
+                    const cv = if (conv >= 0)
+                        vmScalarToNumberOwned(r, conv, scalar, hotHeap, 0) orelse return null
+                    else
+                        scalar;
+                    const rv = switch (cv) {
                         .num => |x| @as(f32, @floatCast(x)),
                         .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
                         .enumv => |v| @as(f32, @floatFromInt(v)),
@@ -5939,6 +6020,26 @@ fn kfColorTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfCtr))
     return &g_kfColorTracks;
 }
 
+// Color-plane twin of hasKeyframed: KeyFrameColor carriers may omit the
+// frame/interpolation props kfTracksFor requires (frame defaults to 0), so
+// the generic index reports them absent and bound/static colour wins over a
+// real keyframed track (quiet_interpolator_rows Gated Row High).
+fn hasKeyframedColor(r: *const Riv, objSlot: i64, propKey: u16) bool {
+    for (g_scrubOverrides.items) |ov| {
+        if (ov.slot == objSlot and ov.key == propKey) return true;
+    }
+    const cand = kfColorTracksFor(r).get(.{ .slot = objSlot, .key = propKey }) orelse return false;
+    for (cand.items) |tr| {
+        if (!kfOwnerOk(r, tr.hdr)) continue;
+        if (g_kfScopeAb >= 0) {
+            const kfOwn0 = animOwnerOf(r, @as(usize, @intCast(tr.hdr)));
+            if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Ambient color-track evaluation — pre-store body (see keyframedValueAmbient).
 fn keyframedColorAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64) u32 {
     var kf = std.ArrayList(struct { f: f32, v: u32, own: i64, itp: i64, iid: i64 }).empty;
@@ -6049,7 +6150,7 @@ fn lerpColor(c0: u32, c1: u32, t: f32) u32 {
 // propColorAnim wrapper below reads the WP_COLOR plane first; this body
 // evaluates tracks directly (used by the write pass and store misses).
 fn propColorAnimAmbientRaw(r: *const Riv, v: *const RivObj, key: u16, frame: i64) u32 {
-    if (frame >= 0 and hasKeyframed(r, v.slot, key)) {
+    if (frame >= 0 and hasKeyframedColor(r, v.slot, key)) {
         // Blend-from-static sentinel (-2): the SM transitioned from a
         // non-anim source (Entry/AnyState) — sweep the serialized value
         // to the keyframed target over the transition duration. t=0
@@ -6208,6 +6309,7 @@ fn defSlotObjFor(r: *const Riv) *std.AutoHashMap(DefSlotKey, i64) {
 // writes nothing — those paths evaluate ambient exactly as before.
 fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) void {
     if (frame < 0) return;
+    const kfFrame = if (frame > 0) frame - 1 else frame;
     if (envOn("RIVE_TRACE_KFBLEND") and g_blendT > 0 and g_blendT < 1) {
         std.debug.print("KFBLEND-SCOPE def={d} path={d} frame={d} blendT={d:.3} from={d} static={}\n", .{ defIdx, pathId, frame, g_blendT, g_blendFrom, g_blendStaticFrom });
     }
@@ -6251,10 +6353,10 @@ fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) 
             if (scrubV) |sv| {
                 writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, sv, 0, 1.0, WW_ANIM);
             } else if (!blending) {
-                const v = keyframedValueAmbient(r, slot, key, frame);
+                const v = keyframedValueAmbient(r, slot, key, kfFrame);
                 writeStoreWriteExP(pathId, @intCast(j), key, WP_SCALAR, WK_NUMBER, v, 0, 1.0, WW_ANIM);
             } else {
-                const tIn = @as(f32, @floatFromInt(frame));
+                const tIn = @as(f32, @floatFromInt(kfFrame));
                 const base = propF(r.objects[j].props, key, 0);
                 writeStoreReseed(pathId, @intCast(j), key, base);
                 var fromV: ?f32 = null;
@@ -6277,11 +6379,11 @@ fn writeActiveKeyedProps(r: *const Riv, defIdx: usize, pathId: u32, frame: i64) 
             }
         }
         if (c88) {
-            const c = propColorAnimAmbient(r, &r.objects[j], key, frame);
+            const c = propColorAnimAmbient(r, &r.objects[j], key, kfFrame);
             writeStoreWriteExP(pathId, @intCast(j), key, WP_COLOR, WK_DISCRETE, 0, @as(u64, @intCast(c)), 1.0, WW_ANIM);
         }
         if (c122) {
-            const idv = keyframedIdValueAmbient(r, slot, key, frame, propU(r.objects[j].props, key, -1));
+            const idv = keyframedIdValueAmbient(r, slot, key, kfFrame, propU(r.objects[j].props, key, -1));
             writeStoreWriteExP(pathId, @intCast(j), key, WP_ID, WK_DISCRETE, 0, @as(u64, @bitCast(idv)), 1.0, WW_ANIM);
         }
     }
@@ -9141,10 +9243,10 @@ var g_instObj: i64 = -1;
 // The old fallback to "first instance of this ViewModel" was wrong for
 // cl1_item (template "text" rendered as the first row's "THREE").
 
-// Color keyframes keep animating inside row artboards even though their
-// transforms render at base pose (frame=-1): cl2's item fill 0xffcccccc
-// keyframes to black while geometry stays put. cf = frame>=0 ? frame :
-// g_cframe, set to the host frame for the duration of row emission.
+// Driven component-list rows evaluate at their own SM tick (host frame+1):
+// cl2's item fill 0xffcccccc keyframes to black and dsm's Row width keys
+// 100->150. g_cframe carries that same row tick for the color-only paths
+// that still see frame=-1 (static probe / emitOps row dump).
 var g_cframe: i64 = -1;
 
 fn isVmInstanceValueType(key: u64) bool {
@@ -9389,42 +9491,511 @@ fn vmScalarOf(o: *const RivObj) ?VmScalar {
     };
 }
 
-// nth object whose type name starts with "DataConverter" (stream order =
-// file m_DataConverters order).
-fn dataConverterAt(r: *const Riv, n: i64) ?*const RivObj {
+const data_converter_type_keys = [_]u64{ 177, 489, 490, 499, 500, 504, 514, 515, 516, 517, 519, 530, 531, 532, 534, 535, 536, 568, 591, 617, 629 };
+
+fn isDataConverterTypeKey(key: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = data_converter_type_keys.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (data_converter_type_keys[mid] < key) lo = mid + 1 else hi = mid;
+    }
+    return lo < data_converter_type_keys.len and data_converter_type_keys[lo] == key;
+}
+
+fn dataConverterObjIndex(r: *const Riv, n: i64) ?usize {
     var seen: i64 = 0;
-    for (r.objects) |*o| {
-        const tn = o.type_name orelse continue;
-        if (!std.mem.startsWith(u8, tn, "DataConverter")) continue;
-        if (seen == n) return o;
+    for (r.objects, 0..) |o, i| {
+        if (!isDataConverterTypeKey(o.type_key)) continue;
+        if (seen == n) return i;
         seen += 1;
     }
     return null;
 }
 
-fn vmScalarToString(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
-    const conv = if (convIdx >= 0) dataConverterAt(r, convIdx) else null;
-    const ckey = if (conv) |c| c.type_key else 0;
-    switch (ckey) {
-        490 => { // DataConverterToString — every arm must return OWNED:
-            // boundRunText callers free() unconditionally, and "1"/"0"
-            // literals + borrowed .str slices are not heap allocations
-            // (incorrect-alignment panic on str/bool-resolving bound text).
-            return switch (s) {
-                .symbol => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
-                .enumv => |v| std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
-                .boolean => |b| alloc.dupe(u8, if (b) "1" else "0") catch null,
-                .str => |b| alloc.dupe(u8, b) catch null,
-                .num => |x| std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch null,
-                .color => null, // colorFormat() empty -> "" in rive-cpp; unhandled
-            };
+fn dataConverterAt(r: *const Riv, n: i64) ?*const RivObj {
+    const idx = dataConverterObjIndex(r, n) orelse return null;
+    return &r.objects[idx];
+}
+
+// DataConverterGroupItem(498) attaches to the most recent group importer in
+// stream order (ImportStack.latest<DataConverterGroupImporter>(499)); it is
+// not itself a m_DataConverters entry. converterId(679) indexes
+// m_DataConverters, same as DataBind.converterId(660).
+fn dataConverterGroupItemConverter(r: *const Riv, groupSlot: usize, itemSlot: usize) i64 {
+    var seenGroups: usize = 0;
+    var seenItems: usize = 0;
+    var haveGroup = false;
+    for (r.objects) |o| {
+        if (o.type_key == 499) {
+            seenGroups += 1;
+            seenItems = 0;
+            haveGroup = true;
+            continue;
+        }
+        if (o.type_key != 498 or !haveGroup) continue;
+        if (seenGroups - 1 != groupSlot) continue;
+        if (seenItems == itemSlot) return propU(o.props, 679, -1);
+        seenItems += 1;
+    }
+    return -1;
+}
+
+fn dataConverterGroupItemCount(r: *const Riv, groupObjIdx: usize) usize {
+    var groupSlot: usize = 0;
+    var found = false;
+    for (r.objects, 0..) |o, i| {
+        if (i == groupObjIdx) { found = o.type_key == 499; break; }
+        if (o.type_key == 499) groupSlot += 1;
+    }
+    if (!found) return 0;
+    var n: usize = 0;
+    var slot: usize = 0;
+    var inGroup = false;
+    for (r.objects) |o| {
+        if (o.type_key == 499) {
+            if (inGroup) break;
+            inGroup = slot == groupSlot;
+            slot += 1;
+            continue;
+        }
+        if (inGroup and o.type_key == 498) n += 1;
+    }
+    return n;
+}
+
+fn vmScalarToF64(s: VmScalar) f64 {
+    return switch (s) {
+        .num => |x| x,
+        .str => |b| vmStrToF64(b),
+        .boolean => |b| if (b) 1.0 else 0.0,
+        .enumv => |v| @as(f64, @floatFromInt(v)),
+        .color => |c| @as(f64, @floatFromInt(c)),
+        .symbol => |v| @as(f64, @floatFromInt(v)),
+    };
+}
+
+fn dataConverterGroupSlot(r: *const Riv, groupObjIdx: usize) ?usize {
+    var slot: usize = 0;
+    for (r.objects, 0..) |o, i| {
+        if (i == groupObjIdx) return if (o.type_key == 499) slot else null;
+        if (o.type_key == 499) slot += 1;
+    }
+    return null;
+}
+
+fn vmOperationInput(s: VmScalar) ?f64 {
+    return switch (s) {
+        .num => |v| v,
+        .symbol => |v| @as(f64, @floatFromInt(v)),
+        else => null,
+    };
+}
+
+fn vmOperationApply(op: i64, x: f64, value: f64) f64 {
+    var resultValue = value;
+    switch (op) {
+        0 => resultValue = x + resultValue,
+        1 => resultValue = x - resultValue,
+        2 => resultValue = x * resultValue,
+        3 => resultValue = x / resultValue,
+        4 => {
+            const range = @abs(resultValue);
+            if (range == 0) return 0.0;
+            var v = x - range * @floor(x / range);
+            if (v < 0) v += range;
+            resultValue = v;
         },
-        0 => return switch (s) { // no converter: only a string source can land on text
+        5 => resultValue = @sqrt(x),
+        6 => resultValue = std.math.pow(f64, x, resultValue),
+        7 => resultValue = @exp(x),
+        8 => resultValue = @log(x),
+        9 => resultValue = @cos(x),
+        10 => resultValue = @sin(x),
+        11 => resultValue = @tan(x),
+        12 => resultValue = std.math.acos(x),
+        13 => resultValue = std.math.asin(x),
+        14 => resultValue = std.math.atan(x),
+        15 => resultValue = std.math.atan2(x, resultValue),
+        16 => resultValue = @round(x),
+        17 => resultValue = @floor(x),
+        18 => resultValue = @ceil(x),
+        else => {},
+    }
+    return resultValue;
+}
+
+const VmInterpKind = enum { none, num, color };
+
+const VmInterpState = struct {
+    kind: VmInterpKind = .none,
+    lastFrame: i64 = -1,
+    advanceCount: u8 = 0,
+    elapsed: f64 = 0,
+    duration: f64 = 1,
+    fromNum: f64 = 0,
+    toNum: f64 = 0,
+    curNum: f64 = 0,
+    fromCol: u32 = 0,
+    toCol: u32 = 0,
+    curCol: u32 = 0,
+};
+
+var g_vmInterpStates: std.AutoHashMap(u64, VmInterpState) = undefined;
+var g_vmInterpReady = false;
+var g_vmConvActive = false;
+var g_vmConvFrame: i64 = -1;
+var g_vmConvTag: u64 = 0;
+const VM_CONV_DT: f64 = 1.0 / 30.0;
+
+fn vmInterpMap() *std.AutoHashMap(u64, VmInterpState) {
+    if (!g_vmInterpReady) {
+        g_vmInterpStates = std.AutoHashMap(u64, VmInterpState).init(hotHeap);
+        g_vmInterpReady = true;
+    }
+    return &g_vmInterpStates;
+}
+
+fn vmMixU64(h: *u64, v: u64) void {
+    h.* ^= v;
+    h.* *%= 1099511628211;
+}
+
+fn vmConvTagVal(targetIdx: i64, propKey: u16, propId: u64, voIdx: usize, extra: u64) u64 {
+    var h: u64 = 1469598103934665603;
+    vmMixU64(&h, @bitCast(targetIdx));
+    vmMixU64(&h, @as(u64, propKey));
+    vmMixU64(&h, propId);
+    vmMixU64(&h, @as(u64, @intCast(voIdx)));
+    vmMixU64(&h, extra);
+    return h;
+}
+
+fn vmInterpKey(r: *const Riv, convObjIdx: usize) u64 {
+    var h: u64 = 1469598103934665603;
+    vmMixU64(&h, @as(u64, @intCast(convObjIdx)));
+    vmMixU64(&h, g_vmConvTag);
+    vmMixU64(&h, @bitCast(g_instObj));
+    vmMixU64(&h, @bitCast(g_rowInstOrd));
+    vmMixU64(&h, @bitCast(g_rowVmid));
+    vmMixU64(&h, @bitCast(g_instVmid));
+    vmMixU64(&h, @as(u64, g_instPathLen));
+    vmMixU64(&h, @bitCast(r.vm_vmid));
+    vmMixU64(&h, @bitCast(r.vm_inst));
+    return h;
+}
+
+fn vmLerpByte(a: u32, b: u32, f: f64) u32 {
+    const x = @as(f64, @floatFromInt(a));
+    const y = @as(f64, @floatFromInt(b));
+    const v = @round(x + (y - x) * f);
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return @as(u32, @intFromFloat(v));
+}
+
+fn vmColorLerp(a: u32, b: u32, f: f64) u32 {
+    const t = @min(@max(f, 0.0), 1.0);
+    const aa = vmLerpByte((a >> 24) & 0xff, (b >> 24) & 0xff, t);
+    const rr = vmLerpByte((a >> 16) & 0xff, (b >> 16) & 0xff, t);
+    const gg = vmLerpByte((a >> 8) & 0xff, (b >> 8) & 0xff, t);
+    const bb = vmLerpByte(a & 0xff, b & 0xff, t);
+    return (aa << 24) | (rr << 16) | (gg << 8) | bb;
+}
+
+fn vmInterpF(st: *const VmInterpState) f64 {
+    if (st.duration <= 0) return 1.0;
+    return @min(@max(st.elapsed / st.duration, 0.0), 1.0);
+}
+
+fn vmInterpApply(st: *VmInterpState) void {
+    const f = vmInterpF(st);
+    switch (st.kind) {
+        .num => st.curNum = st.fromNum + (st.toNum - st.fromNum) * f,
+        .color => st.curCol = vmColorLerp(st.fromCol, st.toCol, f),
+        .none => {},
+    }
+}
+
+fn vmInterpAdvance(st: *VmInterpState, step: f64) void {
+    if (st.duration <= 0) {
+        st.elapsed = 0;
+        vmInterpApply(st);
+        return;
+    }
+    if (st.elapsed >= st.duration) return;
+    st.elapsed += step;
+    if (st.elapsed > st.duration) st.elapsed = st.duration;
+    vmInterpApply(st);
+}
+
+fn vmInterpReset(st: *VmInterpState, kind: VmInterpKind, s: VmScalar) void {
+    st.kind = kind;
+    st.elapsed = 0;
+    st.advanceCount = 0;
+    st.lastFrame = g_vmConvFrame;
+    switch (s) {
+        .num => |v| {
+            st.fromNum = v;
+            st.toNum = v;
+            st.curNum = v;
+        },
+        .color => |c| {
+            st.fromCol = c;
+            st.toCol = c;
+            st.curCol = c;
+        },
+        else => {},
+    }
+}
+
+fn vmInterpRetarget(st: *VmInterpState, s: VmScalar) void {
+    st.elapsed = 0;
+    switch (s) {
+        .num => |v| {
+            st.fromNum = st.curNum;
+            st.toNum = v;
+        },
+        .color => |c| {
+            st.fromCol = st.curCol;
+            st.toCol = c;
+        },
+        else => {},
+    }
+}
+
+fn vmInterpCurrentScalar(st: *const VmInterpState) VmScalar {
+    return switch (st.kind) {
+        .num => .{ .num = st.curNum },
+        .color => .{ .color = st.curCol },
+        .none => .{ .num = 0.0 },
+    };
+}
+
+fn vmInterpInputEq(st: *const VmInterpState, s: VmScalar) bool {
+    return switch (s) {
+        .num => |v| v == st.toNum,
+        .color => |c| c == st.toCol,
+        else => false,
+    };
+}
+
+fn vmScalarConvertOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?VmScalar {
+    if (convIdx < 0) return s;
+    if (depth > 32) return null;
+    const convObjIdx = dataConverterObjIndex(r, convIdx) orelse return null;
+    const conv = &r.objects[convObjIdx];
+    if (conv.type_key == 499) {
+        const groupSlot = dataConverterGroupSlot(r, convObjIdx) orelse return null;
+        const n = dataConverterGroupItemCount(r, convObjIdx);
+        var cur = s;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const cid = dataConverterGroupItemConverter(r, groupSlot, i);
+            if (cid < 0) return null;
+            cur = vmScalarConvertOwned(r, cid, cur, alloc, depth + 1) orelse return null;
+        }
+        return cur;
+    }
+    switch (conv.type_key) {
+        617 => return .{ .num = vmScalarToF64(s) },
+        490 => {
+            const t = vmToStringConverter(conv, s, alloc) orelse return null;
+            return .{ .str = t };
+        },
+        489 => {
+            const x: f64 = switch (s) {
+                .num => |v| v,
+                else => 0.0,
+            };
+            const places = @max(@as(i64, 0), @min(propU(conv.props, 669, 0), 308));
+            var rounder: f64 = 1.0;
+            for (0..@as(usize, @intCast(places))) |_| rounder *= 10.0;
+            return .{ .num = @round(x * rounder) / rounder };
+        },
+        500, 514, 515 => {
+            const op = propU(conv.props, 682, 0);
+            const value = @as(f64, @floatCast(propF(conv.props, 681, 1.0)));
+            const x = vmOperationInput(s) orelse return .{ .num = 0.0 };
+            return .{ .num = vmOperationApply(op, x, value) };
+        },
+        534 => {
+            const duration = @as(f64, @floatCast(propF(conv.props, 756, 1.0)));
+            const kind: VmInterpKind = switch (s) {
+                .num => .num,
+                .color => .color,
+                else => return s,
+            };
+            if (!g_vmConvActive or g_vmConvFrame < 0 or duration <= 0) return s;
+            const map = vmInterpMap();
+            const key = vmInterpKey(r, convObjIdx);
+            const entry = map.getOrPut(key) catch return s;
+            const st = entry.value_ptr;
+            if (!entry.found_existing) st.* = .{};
+            if (st.kind == .none or st.kind != kind) {
+                vmInterpReset(st, kind, s);
+                st.duration = duration;
+                return s;
+            }
+            st.duration = duration;
+            if (g_vmConvFrame != st.lastFrame) {
+                const diff = g_vmConvFrame - st.lastFrame;
+                if (diff > 0) {
+                    if (st.advanceCount < 2) st.advanceCount += 1;
+                    vmInterpAdvance(st, VM_CONV_DT * @as(f64, @floatFromInt(diff)));
+                }
+                st.lastFrame = g_vmConvFrame;
+            }
+            if (st.advanceCount < 2) {
+                vmInterpReset(st, kind, s);
+                return s;
+            }
+            if (!vmInterpInputEq(st, s)) {
+                vmInterpRetarget(st, s);
+                return vmInterpCurrentScalar(st);
+            }
+            return vmInterpCurrentScalar(st);
+        },
+        else => return null,
+    }
+}
+
+fn vmScalarToNumberOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?VmScalar {
+    const v = vmScalarConvertOwned(r, convIdx, s, alloc, depth) orelse return null;
+    return switch (v) {
+        .num => v,
+        else => null,
+    };
+}
+
+fn vmScalarToTextOwned(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator, depth: usize) ?[]const u8 {
+    g_vmConvActive = false;
+    g_vmConvFrame = -1;
+    g_vmConvTag = 0;
+    if (convIdx < 0) {
+        return switch (s) {
             .str => |b| alloc.dupe(u8, b) catch null,
             else => null,
-        },
-        else => return null, // other converters unimplemented — named gap
+        };
     }
+    const v = vmScalarConvertOwned(r, convIdx, s, alloc, depth) orelse return null;
+    return switch (v) {
+        .str => |b| alloc.dupe(u8, b) catch null,
+        else => null,
+    };
+}
+
+fn vmStrToF64(b: []const u8) f64 {
+    var pos: usize = 0;
+    while (pos < b.len and (b[pos] == ' ' or b[pos] == '\t' or b[pos] == '\n' or b[pos] == '\r')) pos += 1;
+    var end = b.len;
+    while (end > pos and (b[end - 1] == ' ' or b[end - 1] == '\t' or b[end - 1] == '\n' or b[end - 1] == '\r')) end -= 1;
+    const s = b[pos..end];
+    if (s.len == 0) return 0.0;
+    var i: usize = 0;
+    var neg = false;
+    if (s[0] == '-') { neg = true; i = 1; } else if (s[0] == '+') i = 1;
+    var mant: f64 = 0.0;
+    var any = false;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        mant = mant * 10.0 + @as(f64, @floatFromInt(s[i] - '0'));
+        any = true;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        var scale: f64 = 0.1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+            mant += @as(f64, @floatFromInt(s[i] - '0')) * scale;
+            scale *= 0.1;
+            any = true;
+        }
+    }
+    if (!any) return 0.0;
+    var exp: i32 = 0;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        var eneg = false;
+        if (i < s.len and s[i] == '-') { eneg = true; i += 1; } else if (i < s.len and s[i] == '+') i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) exp = exp * 10 + @as(i32, @intCast(s[i] - '0'));
+        if (eneg) exp = -exp;
+    }
+    var v = mant;
+    if (exp > 0) {
+        var k: i32 = 0;
+        while (k < exp) : (k += 1) v *= 10.0;
+    } else if (exp < 0) {
+        var k: i32 = 0;
+        while (k > exp) : (k -= 1) v /= 10.0;
+    }
+    return if (neg) -v else v;
+}
+
+fn formatFixedF64(alloc: std.mem.Allocator, x: f64, decimals: i64) ?[]const u8 {
+    return switch (decimals) {
+        0 => std.fmt.allocPrint(alloc, "{d:.0}", .{x}) catch null,
+        1 => std.fmt.allocPrint(alloc, "{d:.1}", .{x}) catch null,
+        2 => std.fmt.allocPrint(alloc, "{d:.2}", .{x}) catch null,
+        3 => std.fmt.allocPrint(alloc, "{d:.3}", .{x}) catch null,
+        4 => std.fmt.allocPrint(alloc, "{d:.4}", .{x}) catch null,
+        5 => std.fmt.allocPrint(alloc, "{d:.5}", .{x}) catch null,
+        6 => std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch null,
+        7 => std.fmt.allocPrint(alloc, "{d:.7}", .{x}) catch null,
+        8 => std.fmt.allocPrint(alloc, "{d:.8}", .{x}) catch null,
+        9 => std.fmt.allocPrint(alloc, "{d:.9}", .{x}) catch null,
+        10 => std.fmt.allocPrint(alloc, "{d:.10}", .{x}) catch null,
+        11 => std.fmt.allocPrint(alloc, "{d:.11}", .{x}) catch null,
+        12 => std.fmt.allocPrint(alloc, "{d:.12}", .{x}) catch null,
+        13 => std.fmt.allocPrint(alloc, "{d:.13}", .{x}) catch null,
+        14 => std.fmt.allocPrint(alloc, "{d:.14}", .{x}) catch null,
+        15 => std.fmt.allocPrint(alloc, "{d:.15}", .{x}) catch null,
+        16 => std.fmt.allocPrint(alloc, "{d:.16}", .{x}) catch null,
+        17 => std.fmt.allocPrint(alloc, "{d:.17}", .{x}) catch null,
+        18 => std.fmt.allocPrint(alloc, "{d:.18}", .{x}) catch null,
+        else => null,
+    };
+}
+
+fn vmToStringConverter(conv: *const RivObj, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
+    const flags = propU(conv.props, 764, 0);
+    const decimals = propU(conv.props, 765, 0);
+    switch (s) {
+        .num => |x| {
+            var base: []const u8 = if (flags & 1 != 0)
+                formatFixedF64(alloc, x, decimals) orelse return null
+            else
+                std.fmt.allocPrint(alloc, "{d:.6}", .{x}) catch return null;
+            if (flags & 2 != 0) {
+                var dot: ?usize = null;
+                for (base, 0..) |ch, i| {
+                    if (ch == '.') {
+                        dot = i;
+                        break;
+                    }
+                }
+                if (dot) |d| {
+                    var end = base.len;
+                    while (end > d + 1 and base[end - 1] == '0') end -= 1;
+                    if (end == d + 1) end = d;
+                    const trimmed = base[0..end];
+                    if (trimmed.len != base.len) {
+                        const owned = alloc.dupe(u8, trimmed) catch return null;
+                        alloc.free(base);
+                        base = owned;
+                    }
+                }
+            }
+            return base;
+        },
+        .boolean => |b| return alloc.dupe(u8, if (b) "1" else "0") catch null,
+        .str => |b| return alloc.dupe(u8, b) catch null,
+        .enumv => |v| return std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
+        .symbol => |v| return std.fmt.allocPrint(alloc, "{d}", .{v}) catch null,
+        .color => |c| return std.fmt.allocPrint(alloc, "{d}", .{c}) catch null,
+    }
+}
+
+fn vmScalarToString(r: *const Riv, convIdx: i64, s: VmScalar, alloc: std.mem.Allocator) ?[]const u8 {
+    return vmScalarToTextOwned(r, convIdx, s, alloc, 0);
 }
 
 // Resolve the DataBindContext targeting targetIdx with propertyKey==268
@@ -9472,25 +10043,38 @@ fn boundRunText(r: *const Riv, targetIdx: usize, alloc: std.mem.Allocator) ?[]co
                     haveInst = true;
                 } else {
                     var wantOrd: i64 = -1;
+                    var haveWant = false;
                     if (g_rowInstOrd >= 0) {
+                        haveWant = true;
                         if (g_rowVmid == @as(i64, @intCast(vmId))) wantOrd = g_rowInstOrd;
                     } else if (r.vm_bound) {
+                        haveWant = true;
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else {
-                        // No row scope, no explicit binding: the run keeps the
-                        // template text (cl1_item's reference "text").
-                        return null;
                     }
-                    var seen: i64 = 0;
-                    for (r.objects, 0..) |cand, ci| {
-                        if (cand.type_key == 437 and propU(cand.props, 566, -1) == @as(i64, @intCast(vmId))) {
-                            if (wantOrd < 0 or seen == wantOrd) {
-                                instIdx = ci;
-                                haveInst = true;
-                                break;
+                    if (haveWant) {
+                        var seen: i64 = 0;
+                        for (r.objects, 0..) |cand, ci| {
+                            if (cand.type_key == 437 and propU(cand.props, 566, -1) == @as(i64, @intCast(vmId))) {
+                                if (wantOrd < 0 or seen == wantOrd) {
+                                    instIdx = ci;
+                                    haveInst = true;
+                                    break;
+                                }
+                                seen += 1;
                             }
-                            seen += 1;
+                        }
+                    } else {
+                        const abIdx = owningArtboard(r, targetIdx);
+                        if (abIdx < r.objects.len and r.objects[abIdx].type_key == 1 and
+                            propU(r.objects[abIdx].props, 583, -1) >= 0 and artboardIsMountTarget(r, abIdx))
+                        {
+                            instIdx = findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                            haveInst = true;
+                        } else {
+                            // No row scope, no explicit binding: the run keeps the
+                            // template text (cl1_item's reference "text").
+                            return null;
                         }
                     }
                 }
@@ -13345,6 +13929,22 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             }
         }
         }
+        // Paint-only layouts still get a DrawableProxy: cl2 Item obj46 has
+        // Fill54/SolidColor48 but no drawable descendant, so the ancestor
+        // scan above never claims it and the row loses its ffcccccc box.
+        // Self-trigger at the layout's own slot only when no descendant did.
+        for (proxyOwned) |l32| {
+            const lci: usize = @as(usize, l32);
+            if (r.objects[lci].type_key != 409) continue;
+            if (owningArtboard(r, lci) != abIdx) continue;
+            if (proxyTrig.get(lci) != null) continue;
+            var hasPaint = false;
+            for (childrenOf(r, @as(i64, @intCast(lci)))) |pc32| {
+                const pct = r.objects[@intCast(pc32)].type_key;
+                if (pct == 20 or pct == 24) { hasPaint = true; break; }
+            }
+            if (hasPaint) proxyTrig.put(lci, lci) catch {};
+        }
         var tit = proxyTrig.iterator();
         while (tit.next()) |e| {
             const gop = proxyAt.getOrPut(e.value_ptr.*) catch continue;
@@ -13926,6 +14526,19 @@ fn advanceInstanceTree(r: *Riv, rootPath: u32, tick: i64) void {
     }
 }
 
+// Component-list rows are skipped by advanceInstanceTree (instPathUnderRow)
+// because their clock is driven from the emit-side row loop, not the root
+// driver. artboard_component_list.cpp advances each realized row's
+// StateMachineInstance inside advanceComponent before the row artboard draws;
+// mirror that here by replaying the row instance's own ticks to feval.
+fn advanceRowState(r: *Riv, st: *InstanceState, feval: i64) void {
+    if (feval < 0 or st.epoch != r.epoch) return;
+    while (st.aux.tick < feval) {
+        st.aux.tick += 1;
+        advanceApplyInstance(r, st, st.path_id);
+    }
+}
+
 // §4.3 backward access: reset this root's instance subtree to the load
 // state, then the driver replays forward. Slab cells are per-frame
 // scratch (refilled by the shadow fill) and path interning is
@@ -14314,14 +14927,14 @@ fn smTransDurMs(t: SmPlanTrans) i64 {
 // condition, then the VM edge gate (482 conditions fire on false->true
 // edges; smVmEdgeStep owns that history and must see every tick's result
 // for eligible transitions).
-fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64) bool {
+fn smTransPassAt(r: *const Riv, plan: *const SmPlan, st: *InstanceState, rt: *const SmRt, t: SmPlanTrans, tick: i64, vmEdge: bool) bool {
     var pass = t.structOk;
     if (pass) {
         for (t.conds) |c| {
             if (!smCondPassAt(r, plan, st, rt, c, tick)) { pass = false; break; }
         }
     }
-    if (t.hasVm) {
+    if (t.hasVm and vmEdge) {
         const vfire = smVmEdgeStep(st.def_idx, @intCast(plan.smi), t.id, pass);
         return pass and vfire;
     }
@@ -14405,7 +15018,7 @@ fn smEnsureRt(r: *Riv, st: *InstanceState) void {
     } else if (nKind == 96 or nKind == 97 or nKind == 98) {
         return; // simple-animation mount: no SM instance advances
     } else {
-        smi = artboardSmAt(r, def, 0);
+        smi = artboardDefaultSmIdx(r, def);
     }
     if (smi < 0) return;
     const plan = smPlanFor(r, @intCast(smi)) orelse return;
@@ -14439,6 +15052,10 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
         if (rt.smStart < 0) rt.smStart = tick;
         for (rt.layers, 0..) |*lr, li| {
             const base = plan.layerBases[li];
+            var entryIdx: i64 = -1;
+            for (plan.entryIdxs) |e| {
+                if (e.base == base) { entryIdx = e.idx; break; }
+            }
             // EnableEarlyExit: ref's isTransitioning() blocks updateState
             // while a nonzero-duration mix is in flight unless the ACTIVE
             // transition carries the flag (state_machine_instance.cpp:640).
@@ -14452,7 +15069,8 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
                 // re-fires to its own target every time the early-exit
                 // gate opens, restarting the blend (hit_test_solos flicker).
                 if (t.to >= 0 and @as(i64, @intCast(t.base)) + t.to == lr.cur) continue;
-                if (!smTransPassAt(r, plan, st, rt, t, tick)) continue;
+                const vmEdge = t.from < 0 or t.from == entryIdx;
+                if (!smTransPassAt(r, plan, st, rt, t, tick, vmEdge)) continue;
                 // Exit-time gate runs AFTER conditions (ref allowed()
                 // order): a waitingForExit transition still evaluated
                 // its conditions this tick.
@@ -14638,7 +15256,7 @@ fn rowSmCacheClear(alloc: std.mem.Allocator) void {
 // animation index; on a hit the SM output globals (g_smAnimList,
 // g_blendFrom/g_blendT/g_blendStaticFrom) are restored and syncActiveAnims
 // re-run so g_activeAnims/g_activeAnimTicks match a fresh eval exactly.
-fn rowSmActiveAnimIdx(r: *Riv, ai2: usize, feval: i64) i64 {
+fn rowSmActiveAnimIdx(r: *Riv, st: ?*InstanceState, ai2: usize, feval: i64) i64 {
     const alloc = hotHeap;
     const nestH = rowSmKeyHash();
     const trigH = nestH; // nestInOvr+nestTrig folded into one signature
@@ -14659,7 +15277,11 @@ fn rowSmActiveAnimIdx(r: *Riv, ai2: usize, feval: i64) i64 {
         }
     }
     g_smCaller = 5;
-    const ret = smActiveAnimIdx(r, ai2, feval, -1);
+    const ret = if (feval >= 0 and st != null) blk: {
+        break :blk smResolveEmit(r, st.?, ai2, feval, -1);
+    } else blk: {
+        break :blk smActiveAnimIdx(r, ai2, feval, -1);
+    };
     g_smCaller = -1;
     syncActiveAnims();
     const sl = alloc.dupe(i64, g_smAnimList.items) catch &.{};
@@ -14743,9 +15365,20 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     // Component-list rows: ArtboardComponentList(559) items(427) with a
     // ViewModel id -> embedded artboard (prop 583) renders at its own
     // layout transform — same composed pass as emitOps rows mode.
+    var listOrder = std.ArrayList(usize).empty;
+    defer listOrder.deinit(alloc);
     for (r.objects, 0..) |lo, li| {
         if (lo.type_key != 559) continue;
         if (owningArtboard(r, li) != abIdx) continue;
+        listOrder.append(alloc, li) catch {};
+    }
+    // Drawable draw order is reverse of the artboard's object order:
+    // m_FirstDrawable walks prev from the last pushed drawable, so host
+    // component lists emit later-object-first — quiet_interpolator_rows Main
+    // draws Gates(obj40) before Rows(obj38).
+    std.mem.reverse(usize, listOrder.items);
+    for (listOrder.items) |li| {
+        const lo = r.objects[li];
         if (listHostCollapsed(r, li, frame)) continue;
         const items = listRowItems(r, li, alloc);
         defer if (items.len > 0) alloc.free(items);
@@ -14807,17 +15440,20 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // is resolved above (findArtboard), stored on the
                     // record, never in the key.
                     const rowPath = r.inst_paths.intern(currentInstancePath(r, abIdx), ROW_KEY_BASE + itemKeyIdFor(r, row.vmId, row.instOrd));
-                    _ = ensureInstanceState(r, rowPath, ai2);
+                    var rowSt: ?*InstanceState = null;
+                    if (ensureInstanceState(r, rowPath, ai2)) |s| {
+                        rowSt = s;
+                        advanceRowState(r, s, frame + 1);
+                    }
                     if (pOn) g_prof.rowFind +%= @as(u64, @intCast(profNow() - ptRF));
                     const ptRS = if (pOn) profNow() else 0;
-                    // Rows render at their BASE pose: a component list lays its
-                    // items out but does not advance each item artboard's own
-                    // LinearAnimation. Measured on
-                    // component_list_default_state_machine (Row rect: base
-                    // width 100, keyframed to 150): Rive draws 100x40 in the
-                    // list, while passing the host frame through drew 150x40.
-                    // Static (-1) reproduces the observed 100x40 exactly.
-                    // Colors still animate via g_cframe (cl2 item fill).
+                    // advanceComponent advances each realized row's SM then
+                    // its artboard (artboard_component_list.cpp:1623-1718),
+                    // and createStateMachineInstance picks defaultStateMachine
+                    // Index (634-645). The row therefore draws at its own SM
+                    // tick (frame+1), not the host frame and not static -1 —
+                    // dsm's Row rect keyframes width 100->150 under SM1.
+                    const rowEvalFrame: i64 = if (frame >= 0) frame + 1 else -1;
                     var slot = listRowSlot(r, li, ai2, rowIdx, rowCountOf(items), frame);
                     // ListFollowPathConstraint (625): rive spaces rows between
                     // distance and distanceEnd along the target's path
@@ -14878,7 +15514,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     // at b5b5b5 (fr1) when the host is at fr0. Memoised per
                     // (artboard def, eval frame, row scope) — rows sharing
                     // the Item def skip the identical re-resolve.
-                    g_activeAnim = rowSmActiveAnimIdx(r, ai2, frame + 1);
+                    g_activeAnim = rowSmActiveAnimIdx(r, rowSt, ai2, frame + 1);
                     if (pOn) g_prof.rowSm +%= @as(u64, @intCast(profNow() - ptRM));
                     // Component-list rows are instance-expanded too: the
                     // embedded artboard inherits every CS covering the
@@ -14900,7 +15536,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const rowInstLenSave = g_instPathLen;
                     // BISECT: push disabled
                     const ptRC = if (pOn) profNow() else 0;
-                    collectArtboardOps(r, ai2, -1, alloc, &out);
+                    collectArtboardOps(r, ai2, rowEvalFrame, alloc, &out);
                     if (pOn) g_prof.rowscao +%= @as(u64, @intCast(profNow() - ptRC));
                     g_instPathLen = rowInstLenSave;
                     g_clipHostStack.items.len = rowCsBase;
