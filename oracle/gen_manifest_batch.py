@@ -33,12 +33,22 @@ EXCLUDE_SUBSTR = [
     "nested_", "artboardclipping", "animated_clipping", "circle_clips",
     "svg_clip", "custom_image", "in_band", "hosted_", "drawable_custom",
 ]
-# interactive/SM-ish names — not "static" for cheap-first scoring
+# interactive/SM-ish names — not "static" for cheap-first scoring.
+# Batch-1/2 evidence: condition/transition/bind/host families score
+# measurement-hole far more often than they score real divergence, so they
+# demote below plain shape fixtures (demotion only — still scored eventually).
 INTERACTIVE_SUBSTR = [
     "input", "listener", "event", "pointer", "touch", "gamepad", "focus",
     "scroll", "joystick", "trigger", "click", "hover", "solo", "blend",
     "script", "anim", "constraint", "ik_", "bone", "elastic", "follow_path",
+    "condition", "transition", "state", "bind", "formula", "interpolat",
+    "host", "map", "rule", "quiet", "frozen", "stacked", "hidden", "hit",
+    "list", "draw", "entry", "settler", "deterministic",
 ]
+# <600B fixtures are likely-vacuous stubs more often than not — demote them
+# below larger fixtures of the same interactive class (batch-1/2: size alone
+# is a weak vacuous predictor, so demote, don't exclude).
+SMALL_BYTES = 600
 
 
 def probe_abnames(binary, riv):
@@ -89,11 +99,12 @@ def main():
         interactive = any(x in low for x in INTERACTIVE_SUBSTR)
         rows.append({
             "riv": fn, "bytes": size, "interactive_name": interactive,
+            "small": size < SMALL_BYTES,
             "artboards": abs_, "probe_error": err,
         })
 
-    # rank: non-interactive names first, then byte size ascending
-    rows.sort(key=lambda r: (r["interactive_name"], r["bytes"]))
+    # rank: non-interactive, non-small first; then byte size ascending
+    rows.sort(key=lambda r: (r["interactive_name"], r["small"], r["bytes"]))
     plan = rows[:top]
     for i, r in enumerate(plan):
         r["rank"] = i + 1
@@ -111,8 +122,8 @@ def main():
         k = int(emit)
         added = 0
         for r in plan[:k]:
-            if not r["pick"]:
-                continue
+            if not r["pick"] or r["probe_error"]:
+                continue  # undecodable fixtures can't be scored — skip, don't waste a gate
             gate = os.path.splitext(r["riv"])[0]
             gate = re.sub(r"[^A-Za-z0-9_]+", "_", gate)
             if gate in covered_gates:
