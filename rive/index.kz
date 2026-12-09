@@ -4750,6 +4750,15 @@ fn artboardSmAt(r: *const Riv, abIdx: usize, smId: i64) i64 {
     return -1;
 }
 
+// Artboard.defaultStateMachineId(236) indexes the artboard's own SM list
+// (artboard.cpp:5042 defaultStateMachineIndex -> stateMachineAt); an
+// out-of-range id falls back to stateMachineAt(0) via defaultScene.
+fn artboardDefaultSmIdx(r: *const Riv, abIdx: usize) i64 {
+    const want = @max(@as(i64, 0), propU(r.objects[abIdx].props, 236, 0));
+    if (artboardSmAt(r, abIdx, want) >= 0) return artboardSmAt(r, abIdx, want);
+    return artboardSmAt(r, abIdx, 0);
+}
+
 fn posModF(x: f32, m: f32) f32 {
     if (m <= 0) return x;
     const r0 = @mod(x, m);
@@ -9115,10 +9124,10 @@ var g_instObj: i64 = -1;
 // The old fallback to "first instance of this ViewModel" was wrong for
 // cl1_item (template "text" rendered as the first row's "THREE").
 
-// Color keyframes keep animating inside row artboards even though their
-// transforms render at base pose (frame=-1): cl2's item fill 0xffcccccc
-// keyframes to black while geometry stays put. cf = frame>=0 ? frame :
-// g_cframe, set to the host frame for the duration of row emission.
+// Driven component-list rows evaluate at their own SM tick (host frame+1):
+// cl2's item fill 0xffcccccc keyframes to black and dsm's Row width keys
+// 100->150. g_cframe carries that same row tick for the color-only paths
+// that still see frame=-1 (static probe / emitOps row dump).
 var g_cframe: i64 = -1;
 
 fn isVmInstanceValueType(key: u64) bool {
@@ -14849,7 +14858,7 @@ fn smEnsureRt(r: *Riv, st: *InstanceState) void {
     } else if (nKind == 96 or nKind == 97 or nKind == 98) {
         return; // simple-animation mount: no SM instance advances
     } else {
-        smi = artboardSmAt(r, def, 0);
+        smi = artboardDefaultSmIdx(r, def);
     }
     if (smi < 0) return;
     const plan = smPlanFor(r, @intCast(smi)) orelse return;
@@ -15258,14 +15267,13 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     }
                     if (pOn) g_prof.rowFind +%= @as(u64, @intCast(profNow() - ptRF));
                     const ptRS = if (pOn) profNow() else 0;
-                    // Rows render at their BASE pose: a component list lays its
-                    // items out but does not advance each item artboard's own
-                    // LinearAnimation. Measured on
-                    // component_list_default_state_machine (Row rect: base
-                    // width 100, keyframed to 150): Rive draws 100x40 in the
-                    // list, while passing the host frame through drew 150x40.
-                    // Static (-1) reproduces the observed 100x40 exactly.
-                    // Colors still animate via g_cframe (cl2 item fill).
+                    // advanceComponent advances each realized row's SM then
+                    // its artboard (artboard_component_list.cpp:1623-1718),
+                    // and createStateMachineInstance picks defaultStateMachine
+                    // Index (634-645). The row therefore draws at its own SM
+                    // tick (frame+1), not the host frame and not static -1 —
+                    // dsm's Row rect keyframes width 100->150 under SM1.
+                    const rowEvalFrame: i64 = if (frame >= 0) frame + 1 else -1;
                     var slot = listRowSlot(r, li, ai2, rowIdx, rowCountOf(items), frame);
                     // ListFollowPathConstraint (625): rive spaces rows between
                     // distance and distanceEnd along the target's path
@@ -15348,7 +15356,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const rowInstLenSave = g_instPathLen;
                     // BISECT: push disabled
                     const ptRC = if (pOn) profNow() else 0;
-                    collectArtboardOps(r, ai2, -1, alloc, &out);
+                    collectArtboardOps(r, ai2, rowEvalFrame, alloc, &out);
                     if (pOn) g_prof.rowscao +%= @as(u64, @intCast(profNow() - ptRC));
                     g_instPathLen = rowInstLenSave;
                     g_clipHostStack.items.len = rowCsBase;
