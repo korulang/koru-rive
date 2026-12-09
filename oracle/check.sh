@@ -33,7 +33,17 @@ if echo "$gates" | grep -q "leaf self-test: PASS"; then note "leaf self-test" "o
 ig=$($PY oracle/input_gates.py --regen 2>&1 | tail -1)
 case "$ig" in *"ALL HOLD"*) note "input gates (SM inputs)" "ok";; *) bad "input gates ($ig)"; echo "$ig" | tail -4;; esac
 
-# 5. Optional: the full scoreboard, for comparing against parity_baseline.json.
+# 5. wasm oracle drift gate: default re-renders one deterministic reference;
+#    --full re-renders the whole manifest. WASM_ORACLE_BRIDGE overrides the
+#    reference dir for forced-failure drills.
+if [ "${1:-}" = "--full" ]; then
+  if [ -n "${WASM_ORACLE_BRIDGE:-}" ]; then wo=$($PY oracle/webgl_bridge/check.py --bridge "$WASM_ORACLE_BRIDGE" 2>&1 | tail -1); else wo=$($PY oracle/webgl_bridge/check.py 2>&1 | tail -1); fi
+else
+  if [ -n "${WASM_ORACLE_BRIDGE:-}" ]; then wo=$($PY oracle/webgl_bridge/check.py --bridge "$WASM_ORACLE_BRIDGE" --fixture gradients --backend canvas 2>&1 | tail -1); else wo=$($PY oracle/webgl_bridge/check.py --fixture gradients --backend canvas 2>&1 | tail -1); fi
+fi
+case "$wo" in *"PASS"*) note "wasm oracle drift" "ok";; *) bad "wasm oracle drift"; echo "$wo";; esac
+
+# 6. Optional: the full scoreboard, for comparing against parity_baseline.json.
 if [ "${1:-}" = "--full" ]; then
   echo
   echo "== all-artboards verdicts (compare with oracle/parity_baseline.json) =="
