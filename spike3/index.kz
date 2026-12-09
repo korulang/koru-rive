@@ -584,6 +584,33 @@ fn resolveNestedArtboard(dec: *const core.Decoded, naIdx: usize) ?usize {
     if (aid < dec.artboards.len) return dec.artboards[@intCast(aid)];
     return null;
 }
+// NestedNumber(124) children of a NestedStateMachine initialize the child
+// SM's number input (rive-cpp NestedStateMachine::initialize ->
+// NestedNumber::applyValue). inputId(237) is the child input ordinal;
+// nestedValue(239) is its initial value.
+fn applyNestedNumberDefaults(dec: *const core.Decoded, childAb: usize, inputs: []core.SmInput) void {
+    for (dec.objects) |*o| {
+        if (o.type_key != 124) continue;
+        var p = o.parent_obj;
+        var nestedSm: i64 = -1;
+        var hops: usize = 0;
+        while (p >= 0 and hops < 16) : (hops += 1) {
+            const po = &dec.objects[@intCast(p)];
+            if (po.type_key == 95) { nestedSm = p; break; }
+            p = po.parent_obj;
+        }
+        if (nestedSm < 0) continue;
+        const so = &dec.objects[@intCast(nestedSm)];
+        if (so.parent_obj < 0) continue;
+        const child = resolveNestedArtboard(dec, @intCast(so.parent_obj)) orelse continue;
+        if (child != childAb) continue;
+        const inputId = propU(o.props, 237, std.math.maxInt(u64));
+        if (inputId >= inputs.len) continue;
+        if (inputs[@intCast(inputId)].kind == 1) inputs[@intCast(inputId)].value = propF(o.props, 239, @floatCast(inputs[@intCast(inputId)].value));
+    }
+}
+
+
 // DrawRules retarget resolution (artboard.cpp:653-731,807-895): walk the
 // drawable's ancestor chain; the nearest ancestor that directly parents a
 // type-49 DrawRules governs it (componentDrawRules/flattenedDrawRules). The
@@ -3384,6 +3411,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // extraction, namespaced sm_state_{k}[]/sm_anim_{k}[]/sm_state_time_{k}[]/
     // sm_anim_mask_{k} fields, ticked per-layer inside __advanceSm (the
     // spike3 port of rive/index.kz's per-target smActiveAnimIdx resolution).
+
     const ChildSm = struct { abObj: usize, graph: core.SmGraph, inputs: []core.SmInput };
     var childSms = std.ArrayList(ChildSm).empty;
     {
@@ -3415,7 +3443,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const already = for (childSms.items) |cs| { if (cs.abObj == cand) break true; } else false;
             if (already) continue;
             if (core.extractSm(allocator, &dec, smObj)) |g| {
-                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, smObj) }) catch {};
+                const inputs = core.extractSmInputs(allocator, &dec, smObj);
+                applyNestedNumberDefaults(&dec, cand, inputs);
+                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = inputs }) catch {};
             }
         }
     }
