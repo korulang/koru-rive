@@ -273,6 +273,50 @@ const COL_R: u16 = 0x8000 | (0 << 8) | 37;
 const COL_G: u16 = 0x8000 | (1 << 8) | 37;
 const COL_B: u16 = 0x8000 | (2 << 8) | 37;
 const COL_A: u16 = 0x8000 | (3 << 8) | 37;
+
+const BlendContrib = struct { aid: i64, source: u8, mix: f64, inputId: i64, vmKey: u64 };
+fn blendContribs(alloc: std.mem.Allocator, dec: *const core.Decoded, ab: i64) []BlendContrib {
+    var out = std.ArrayList(BlendContrib).empty;
+    var curAb: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        if (o.type_key != 77 or curAb != ab) continue;
+        var vmKey: u64 = std.math.maxInt(u64);
+        if (propU(o.props, 298, 0) == 2) {
+            var j = i;
+            var ctx: usize = 0;
+            var haveCtx = false;
+            var haveBind = false;
+            while (j > 0) {
+                j -= 1;
+                const bt = dec.objects[j].type_key;
+                if (!haveCtx and bt == 447) { ctx = j; haveCtx = true; continue; }
+                if (haveCtx and bt == 473) { haveBind = true; break; }
+                if (bt == 77 or bt == 73) break;
+            }
+            if (haveCtx and haveBind) {
+                if (propByKey(dec.objects[ctx].props, 588)) |pv| switch (pv) {
+                    .bytes => |bb| {
+                        var pos: usize = 0;
+                        const p0 = readVarU64Spike(bb, &pos) orelse std.math.maxInt(u64);
+                        const p1 = readVarU64Spike(bb, &pos) orelse std.math.maxInt(u64);
+                        if (p0 != std.math.maxInt(u64) and p1 != std.math.maxInt(u64)) vmKey = (p0 << 32) | p1;
+                    },
+                    else => {},
+                };
+            }
+        }
+        out.append(alloc, .{
+            .aid = @intCast(propU(o.props, 165, 0)),
+            .source = @intCast(propU(o.props, 298, 0)),
+            .mix = propF(o.props, 297, 100.0) / 100.0,
+            .inputId = @intCast(propU(o.props, 168, 0)),
+            .vmKey = vmKey,
+        }) catch {};
+    }
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
 fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core.KfTrack {
     const n = dec.objects.len;
     var artboard = alloc.alloc(i64, n) catch return &.{};
@@ -3436,6 +3480,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         smK: i64,
         smL: i64,
         blendMix: f64,
+        constVal: f64,
+        ab: i64,
     };
     const WExprs = struct { f: []const u8, fw: []const u8, ft: []const u8, a: []const u8, w: []const u8 };
     var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
@@ -3626,7 +3672,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
             }
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix }) catch unreachable;
+        g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         trackCount += 1;
     }
 
@@ -3708,7 +3754,28 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             .w = std.fmt.allocPrint(allocator, "s.sm_mixw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
                         };
                         if (te.blendMix < 1.0) {
-                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) {{ const __target = __core.evalKf(&__kf_{d}, {s}); const __n = @round({s}) + 1.0; const __m = {s} * {s}; __v = __target + (__v - __target) * std.math.pow(f64, 1.0 - __m, __n); }}\n", .{ te.gateId, wex.a, te.gateId, te.trackIdx, te.timeExpr, te.timeExpr, ff(allocator, te.blendMix), wex.w }) catch unreachable) catch unreachable;
+                            var bx = std.ArrayList(u8).empty;
+                            bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) {{\n        var __q: f64 = 1.0;\n        var __c: f64 = 0.0;\n", .{ te.gateId, wex.a, te.gateId }) catch unreachable) catch unreachable;
+                            for (blendContribs(allocator, &dec, te.ab)) |bc| {
+                                var target: ?f64 = null;
+                                for (list) |tt| {
+                                    if (tt.gateId == bc.aid) { target = tt.constVal; break; }
+                                }
+                                if (target == null) continue;
+                                const mex = switch (bc.source) {
+                                    1 => ff(allocator, bc.mix),
+                                    0 => if (te.smK < 0) std.fmt.allocPrint(allocator, "(__sm_input_get(s, {d}) / 100.0)", .{bc.inputId}) catch "0.0" else std.fmt.allocPrint(allocator, "(__sm{d}_input_get(s, {d}) / 100.0)", .{ te.smK, bc.inputId }) catch "0.0",
+                                    2 => blk: {
+                                        if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk "0.0";
+                                        const vi = vmKeyToVi.get(bc.vmKey) orelse break :blk "0.0";
+                                        break :blk std.fmt.allocPrint(allocator, "(s.sm_vm[{d}] / 100.0)", .{vi}) catch "0.0";
+                                    },
+                                    else => "0.0",
+                                };
+                                bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {{ const __m = ({s}) * {s}; const __a = 1.0 - __m; __q *= __a; __c = __c * __a + __m * {s}; }}\n", .{ mex, wex.w, ff(allocator, target.?) }) catch unreachable) catch unreachable;
+                            }
+                            bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (__q < 0.999999) {{ const __fixed = __c / (1.0 - __q); const __n = @round({s}) + 1.0; __v = __fixed + (__v - __fixed) * std.math.pow(f64, __q, __n); }}\n    }}\n", .{te.timeExpr}) catch unreachable) catch unreachable;
+                            body.appendSlice(allocator, bx.toOwnedSlice(allocator) catch unreachable) catch unreachable;
                         } else {
                             body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
                         }
