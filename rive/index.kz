@@ -2870,8 +2870,23 @@ fn boundColorProp(r: *const Riv, targetIdx: usize, propKey: u16, frame: i64) ?u3
                     } else if (r.vm_bound) {
                         if (r.vm_vmid != @as(i64, @intCast(vmId))) return null;
                         wantOrd = r.vm_inst;
-                    } else return null;
-                    break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    }
+                    if (wantOrd >= 0) break :blk findVmInstance(r, @intCast(vmId), wantOrd) orelse return null;
+                    // Standalone VM-bound artboard: ref auto-binds the file's
+                    // default ViewModelInstance for Artboard.viewModelId(583)
+                    // (csvmi2 Component uses VM0 ord0 -> ff06ff00; the
+                    // mount-local ord1 instance ff00ff12 only applies while
+                    // nested under ParentArtboard via g_instObj). Mount
+                    // targets only — unmounted viewModelId artboards stay
+                    // unbound fail-closed like smCondVmScalar.
+                    const targetAb = owningArtboard(r, targetIdx);
+                    if (targetAb < r.objects.len and r.objects[targetAb].type_key == 1 and
+                        propU(r.objects[targetAb].props, 583, -1) == @as(i64, @intCast(vmId)) and
+                        artboardIsMountTarget(r, targetAb))
+                    {
+                        break :blk findVmInstance(r, @intCast(vmId), 0) orelse return null;
+                    }
+                    return null;
                 };
                 var j = ii + 1;
                 while (j < r.objects.len) : (j += 1) {
