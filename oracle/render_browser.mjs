@@ -263,6 +263,11 @@ try {
   process.exit(5);
 }
 if (stats.maxA === 0 || stats.nonEmpty === 0) {
+  // blank-aware scoring (t10f): write the blank frame BEFORE refusing so the
+  // scoreboard can measure blank-vs-blank parity and blank-vs-ink divergence
+  // instead of treating every blank reference as an oracle failure. Exit 3
+  // remains the blank signal; the png on disk is the legitimate reference.
+  fs.writeFileSync(out, buf);
   console.error(`BLANK RENDER: ${mod} tick=${tick} size=${W}x${H} ab=${AB} sm=${SM} alphaMax=${stats.maxA}`);
   await browser.close(); server.close();
   process.exit(3);

@@ -201,6 +201,12 @@ def render_ref(spec, tag):
                  f"{w}x{h}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
         if r.returncode == 0 and os.path.exists(ref_png) and _png_ok(ref_png):
             return ref_png, None
+        # blank-aware scoring (t10f): exit 3 is the blank-render signal and the
+        # harness writes the blank frame before refusing — a blank reference is
+        # legitimate content for clip-test fixtures, so accept it and let
+        # dist_terms measure blank-vs-blank parity / blank-vs-ink divergence.
+        if r.returncode == 3 and os.path.exists(ref_png) and _png_ok(ref_png):
+            return ref_png, "blank-ref"
         last = (r.stderr or r.stdout)[-300:]
         time.sleep(2)
     return None, "ref: " + last
@@ -577,7 +583,7 @@ def main():
             row.update(dist=1.0, status="fail", error=err)
         else:
             ref_png, err = render_ref(spec, tag)
-            if err:
+            if err and err != "blank-ref":
                 row.update(dist=1.0, status="fail", error=err,
                            ours_png=ours_png)
             else:
