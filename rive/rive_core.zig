@@ -1443,12 +1443,13 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
             curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
             continue;
         }
-        if (propByKeyK(o.props, 67) == null and propByKeyK(o.props, 70) == null and propByKeyK(o.props, 88) == null) continue;
+        const is_value_kf = switch (o.type_key) { 29, 30, 37, 50, 84, 142, 450, 1067 => true, else => false };
+        if (!is_value_kf) continue;
         const frame = propUK(o.props, 67, 0);
         const interp: u8 = @intCast(propUK(o.props, 68, 0));
         const has_iid = propByKeyK(o.props, 69) != null;
         const iid = propUK(o.props, 69, 0);
-        const value: f64 = if (propByKeyK(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
+        const value: f64 = if (propByKeyK(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else if (propByKeyK(o.props, 122)) |v| switch (v) { .uint => |x| @floatFromInt(x), .dbl => |x| x, else => 0 } else 0;
         const fps: f64 = if (curOwner >= 0 and curOwner < n) blk: {
             const ao = &dec.objects[@intCast(curOwner)];
             break :blk if (propByKeyK(ao.props, 56)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
@@ -1493,7 +1494,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         if (animIdx >= 0 and animIdx < n) {
             const ao = &dec.objects[@intCast(animIdx)];
             speed = propFK(ao.props, 58, 1.0);
-            loop = @intCast(propUK(ao.props, 59, 1));
+            loop = @intCast(propUK(ao.props, 59, 0));
             // rive-cpp LinearAnimationInstance: m_time starts at
             // startTime()=workStart/fps (enableWorkArea) else 0 and loops
             // wrap frames into [workStart,workEnd] (or [0,duration]).
@@ -1614,6 +1615,7 @@ pub const SmInput = struct {
     sm_idx: i64, // owning StateMachine object index
     name: []const u8,
     kind: u8, // 0 = bool(59), 1 = number(56), 2 = trigger(58)
+    value: f64, // authored default: bool as 0/1, number as scalar, trigger 0
 };
 
 // The first StateMachine belonging to an artboard: each parentless SM comes
@@ -1647,7 +1649,11 @@ pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx
         const kind: u8 = if (o.type_key == 59) 0 else if (o.type_key == 56) 1 else if (o.type_key == 58) 2 else continue;
         const nm = if (propByKeyK(o.props, 138)) |v| switch (v) { .bytes => |s| s, else => "" } else if (propByKeyK(o.props, 4)) |v| switch (v) { .bytes => |s| s, else => "" } else "";
         if (nm.len == 0) continue;
-        out.append(allocator, .{ .sm_idx = @intCast(sm_idx), .name = nm, .kind = kind }) catch {};
+        const val: f64 = if (kind == 1) propFK(o.props, 140, 0.0) else if (kind == 0) blk: {
+            if (propByKeyK(o.props, 141)) |v| break :blk switch (v) { .boolean => |b| if (b) 1.0 else 0.0, .uint => |u| @floatFromInt(u), else => 0.0 };
+            break :blk 0.0;
+        } else 0.0;
+        out.append(allocator, .{ .sm_idx = @intCast(sm_idx), .name = nm, .kind = kind, .value = val }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
 }
