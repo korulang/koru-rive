@@ -557,13 +557,23 @@ fn resolveDrawAnchor(dec: *const core.Decoded, aid: u64) ?usize {
     return null;
 }
 fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize) ?DrawRun {
-    var p = dec.objects[i].parent_obj;
+    var p: i64 = @intCast(i);
     var d: usize = 0;
     while (p >= 0 and d < 60) : (d += 1) {
         const pi = @as(usize, @intCast(p));
         var rulesIdx: ?usize = null;
-        for (cidx.get(@intCast(pi))) |ci| {
-            if (dec.objects[ci].type_key == 49) rulesIdx = ci;
+        for (dec.objects, 0..) |*ro, ri2| {
+            if (ro.type_key != 49) continue;
+            const pid = propU(ro.props, 5, std.math.maxInt(u64));
+            var owner: ?usize = null;
+            const rab = owningArtboard(dec, ri2);
+            for (dec.objects, 0..) |*oo, oi| {
+                if (oo.slot != @as(i64, @intCast(pid))) continue;
+                const oab = owningArtboard(dec, oi);
+                if (rab != null and oab != null and oab.? == rab.?) owner = oi;
+            }
+            if (owner == null and pid < dec.objects.len) owner = @intCast(pid);
+            if (owner != null and owner.? == pi) rulesIdx = ri2;
         }
         if (rulesIdx) |ri| {
             const idv = propByKey(dec.objects[ri].props, 121) orelse return null;
@@ -3705,7 +3715,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
-            const dflt = if (inp.kind == 1) "0.0" else "false";
+            const dflt = if (inp.kind == 1) ff(allocator, inp.value) else if (inp.value != 0.0) "true" else "false";
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
         }
         for (childSms.items, 0..) |cs, k| {
@@ -3714,7 +3724,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             for (cs.inputs) |inp| {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 const ty = if (inp.kind == 1) "f64" else "bool";
-                const dflt = if (inp.kind == 1) "0.0" else "false";
+                const dflt = if (inp.kind == 1) ff(allocator, inp.value) else if (inp.value != 0.0) "true" else "false";
                 sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ cnm, ty, dflt }) catch unreachable) catch unreachable;
             }
         }
@@ -4585,6 +4595,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 for (tr2.keys) |k| vals.append(allocator, @as(u64, @intFromFloat(k.value))) catch unreachable;
             }
             var emitted = false;
+            var validVals = std.ArrayList(u64).empty;
             var seen = std.AutoHashMap(u64, void).init(allocator);
             defer seen.deinit();
             for (vals.items) |V| {
@@ -4599,7 +4610,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const didv = propByKey(dec.objects[tvi].props, 119) orelse continue;
                 const aidv: u64 = switch (didv) { .uint => |u| u, else => continue };
                 const anch = resolveDrawAnchor(&dec, aidv) orelse continue;
-                const gate = std.fmt.allocPrint(allocator, "if ({s} == {d}.0) 1.0 else 0.0", .{ evalE, V }) catch continue;
+                validVals.append(allocator, V) catch unreachable;
+                const gate = std.fmt.allocPrint(allocator, "if ({s} == {d}.0) @as(f64, 1.0) else @as(f64, 0.0)", .{ evalE, V }) catch continue;
                 var cp = dc;
                 cp.opq = if (dc.opq) |old| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ old, gate }) catch gate else gate;
                 cp.run = .{ .target = tvi, .anchor = anch, .after = propU(dec.objects[tvi].props, 120, 0) == 1, .rules = r.rules };
@@ -4607,7 +4619,22 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 emitted = true;
             }
             vals.deinit(allocator);
-            if (!emitted) expanded.append(allocator, dc) catch unreachable;
+            if (emitted) {
+                var inv = std.ArrayList(u8).empty;
+                inv.appendSlice(allocator, "if ((") catch unreachable;
+                for (validVals.items, 0..) |vv, vi| {
+                    if (vi > 0) inv.appendSlice(allocator, ") or (") catch unreachable;
+                    inv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s} == {d}.0", .{ evalE, vv }) catch unreachable) catch unreachable;
+                }
+                inv.appendSlice(allocator, ")) @as(f64, 0.0) else @as(f64, 1.0)") catch unreachable;
+                const invGate = inv.toOwnedSlice(allocator) catch unreachable;
+                var fb = dc;
+                fb.opq = if (dc.opq) |old| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ old, invGate }) catch invGate else invGate;
+                fb.run = null;
+                expanded.append(allocator, fb) catch unreachable;
+            } else {
+                expanded.append(allocator, dc) catch unreachable;
+            }
         }
         for (expanded.items) |dc| {
             const r = dc.run orelse {
