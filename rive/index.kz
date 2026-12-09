@@ -4505,7 +4505,7 @@ fn smBlendTFor(abIdx: usize, smi: usize, tid: i64, dur: i64, trigFrame: i64, fra
     } else {
         return null;
     }
-    const el = @as(f32, @floatFromInt(@max(0, frame - fire))) * (1000.0 / 30.0);
+    const el = @as(f32, @floatFromInt(@max(0, frame - fire))) * (g_frameDtSec * 1000.0);
     return @min(@max(el / @as(f32, @floatFromInt(dur)), 0), 1);
 }
 // Nested-animation playback (NestedArtboard::advanceComponent): product of
@@ -5252,7 +5252,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         // to keyframed black over ~9 frames, exactly gold's ramp).
         if (haveWin and winDur > 0) {
             const trigBase = if (winTrig >= 0) winTrig else 0;
-            const elapsedMs = @as(f32, @floatFromInt(frame - trigBase)) * (1000.0 / 30.0);
+            const elapsedMs = @as(f32, @floatFromInt(frame - trigBase)) * (g_frameDtSec * 1000.0);
             blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(winDur)), 0), 1);
             // Blend source: the transition's FROM state. An anim source
             // blends anim->anim; AnyState/Entry/non-anim sources blend
@@ -9189,6 +9189,11 @@ var g_instObj: i64 = -1;
 // 100->150. g_cframe carries that same row tick for the color-only paths
 // that still see frame=-1 (static probe / emitOps row dump).
 var g_cframe: i64 = -1;
+// Seconds per driven collectOps step. Golden/opsdump cadence is 1/30; the
+// VM-bound oracle probe passes its dump dt so SM mixes/blends interpolate
+// in elapsed seconds like StateMachineLayerInstance::updateMix instead of
+// quantizing to 30fps ticks (state_machine_instance.cpp:229-262,585-607).
+var g_frameDtSec: f32 = 1.0 / 30.0;
 
 fn isVmInstanceValueType(key: u64) bool {
     return switch (key) {
@@ -11626,6 +11631,31 @@ fn dumpGraph(r: *Riv) void {
     }
     // Post-advance alignment: golden frame N draws at t=(N+1)/30.
     const recs = $mod.collectOps(r, @intCast(ab), frame + 1, hotHeap);
+    defer if (recs.len > 0) hotHeap.free(recs);
+    for (recs) |rec| {
+        std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1} slot={d}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff, rec.slot });
+    }
+    std.debug.print("OPSDUMP total={d}\n", .{recs.len});
+}
+
+// VM-bound oracle variant: same op stream as opsdump, but the driven step is
+// `dt` seconds so SM transition mixes interpolate in elapsed seconds.
+~pub tor opsdumpdt { r: *Riv<loaded>, ab: i64, frame: i64, dt: f64 }
+~proc opsdumpdt|zig {
+    const dtSec: f32 = @as(f32, @floatCast(dt));
+    if (frame < 0) {
+        var fr: i64 = 0;
+        while (fr < 60) : (fr += 1) {
+            std.debug.print("=== frame {d} ===\n", .{fr});
+            const recs = $mod.collectOpsDt(r, @intCast(ab), fr + 1, dtSec, hotHeap);
+            for (recs) |rec| {
+                std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1} slot={d}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff, rec.slot });
+            }
+            if (recs.len > 0) hotHeap.free(recs);
+        }
+        return;
+    }
+    const recs = $mod.collectOpsDt(r, @intCast(ab), frame + 1, dtSec, hotHeap);
     defer if (recs.len > 0) hotHeap.free(recs);
     for (recs) |rec| {
         std.debug.print("OP k={d} x1={d:.1} y1={d:.1} x2={d:.2} y2={d:.1} x3={d:.1} y3={d:.1} style={d} color={x:0>8} thick={d:.1} eo={d} a={d:.3} b={d:.3} c={d:.3} d={d:.3} e={d:.1} g={d:.1} dash={d:.1} dashOff={d:.1} slot={d}\n", .{ rec.kind, rec.x1, rec.y1, rec.x2, rec.y2, rec.x3, rec.y3, rec.style, rec.color, rec.thick, rec.eo, rec.a, rec.b, rec.c, rec.d, rec.e, rec.g, rec.dash, rec.dashOff, rec.slot });
@@ -14872,7 +14902,7 @@ fn smExitTimeOk(lr: *const SmLayerRt, t: SmPlanTrans, tick: i64, smStart: i64) b
     if (t.fromAnim < 0) return true;     // from-state has no animation instance -> ref skips the check
     const entry = if (lr.hasTr) lr.trFire else smStart;
     const elapsed = @max(@as(i64, 0), tick - entry);
-    const rate = t.exitRate / 30.0;
+    const rate = t.exitRate * g_frameDtSec;
     const total = @as(f32, @floatFromInt(elapsed)) * rate;
     var exitT = t.exitTimeSec;
     if (t.fromLoopAdj and t.fromDurSec > 0 and exitT <= t.fromDurSec) {
@@ -15067,7 +15097,7 @@ fn smLayerBlendT(lr: SmLayerRt, tick: i64) f32 {
     if (!lr.hasTr or lr.trDur <= 0) return 1;
     const base = if (lr.trEvent >= 0) lr.trEvent else lr.trFire;
     if (base < 0) return 1;
-    const el = @as(f32, @floatFromInt(tick - base)) * (1000.0 / 30.0);
+    const el = @as(f32, @floatFromInt(tick - base)) * (g_frameDtSec * 1000.0);
     return @min(@max(el / @as(f32, @floatFromInt(lr.trDur)), 0), 1);
 }
 
@@ -15119,7 +15149,7 @@ fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i
         g_blendHoldT = wlr.holdT;
         if (wlr.hasTr and wlr.trDur > 0) {
             const base = if (wlr.trEvent >= 0) wlr.trEvent else wlr.trFire;
-            const elapsedMs = @as(f32, @floatFromInt(tick - base)) * (1000.0 / 30.0);
+            const elapsedMs = @as(f32, @floatFromInt(tick - base)) * (g_frameDtSec * 1000.0);
             blendT = @min(@max(elapsedMs / @as(f32, @floatFromInt(wlr.trDur)), 0), 1);
             if (wlr.trFrom >= 0 and wlr.trFrom < @as(i64, @intCast(plan.stateIsAnim.len)) and plan.stateIsAnim[@intCast(wlr.trFrom)]) {
                 blendFromAnim = artboardAnimAt(r, abIdx, plan.stateAnimId[@intCast(wlr.trFrom)]);
@@ -15524,6 +15554,16 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     if (pOn) g_prof.tail +%= @as(u64, @intCast(profNow() - ptT));
     return res;
 }
+
+fn collectOpsDt(r: *Riv, abIdx: usize, frame: i64, dtSec: f32, alloc: std.mem.Allocator) []OpRec {
+    const saveDt = g_frameDtSec;
+    g_frameDtSec = dtSec;
+    defer {
+        g_frameDtSec = saveDt;
+    }
+    return collectOps(r, abIdx, frame, alloc);
+}
+
 ~pub tor ops { r: *Riv<loaded>, ab: i64, frame: i64 }
 ! op OpRec
 | done usize
