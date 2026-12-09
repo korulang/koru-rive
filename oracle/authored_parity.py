@@ -323,6 +323,17 @@ kr/rive:open(path: "{path}")
 | failed e |> std/io:print.ln("OPENFAIL {{ e:s }}")
 """
 
+BOUND_OPS_PROBE = """import kr/rive
+import std/io
+kr/rive:open(path: "{path}")
+| loaded r
+    |> kr/rive:abnames(r)
+    |> kr/rive:vm.bindab(r, ab: {ab})
+    |> kr/rive:opsdumpdt(r, ab: {ab}, frame: {frame}, dt: {dt})
+    |> kr/rive:free(r)
+| failed e |> std/io:print.ln("OPENFAIL {{ e:s }}")
+"""
+
 
 def run_probe(koruc, root, body, timeout, trace_env=()):
     """Build the probe to a UNIQUE path and run that binary.
@@ -374,8 +385,9 @@ def ours_abnames(path, koruc, root, timeout):
     return arts, None
 
 
-def ours_digest(path, ab, frame, koruc, root, timeout):
-    text, code = run_probe(koruc, root, OPS_PROBE.format(path=path, ab=ab, frame=frame), timeout)
+def ours_digest(path, ab, frame, koruc, root, timeout, bind_ab=False, dt="0.033333"):
+    probe = BOUND_OPS_PROBE if bind_ab else OPS_PROBE
+    text, code = run_probe(koruc, root, probe.format(path=path, ab=ab, frame=frame, dt=dt), timeout)
     if "OPENFAIL" in text:
         return None, text.strip().splitlines()[-1]
     # A probe that fails to build prints no op stream. An empty digest is NOT
@@ -631,6 +643,7 @@ def main():
     for path in files:
         name = os.path.basename(path)
         rec = {"file": name, "path": path}
+        ours_bind = False
 
         if args.golden:
             gb = golden_block(path)
@@ -649,6 +662,8 @@ def main():
             vmbound = os.environ.get("KORU_DUMP_VMBOUND", os.path.join(HERE, "dump_vmbound"))
             if os.path.basename(path)[:-4] in VM_BOUND and os.path.exists(vmbound):
                 dump_bin = vmbound
+            ours_bind = (os.path.basename(path)[:-4] in VM_BOUND and
+                         "vmbound" in os.path.basename(dump_bin))
             blocks, artboards, ref_err = ref_blocks(path, args.frames, args.dt, dump_bin, args.timeout)
         if ref_err:
             rec.update(status="ref-unavailable", detail=ref_err)
@@ -701,7 +716,7 @@ def main():
                                "detail": "artboard name not decoded", "ref_draw": r_dig["draw"]})
                 continue
             ab_idx, ab_name = match[0]
-            o_dig, o_err = ours_digest(path, ab_idx, args.frame, args.koruc, ROOT, args.timeout)
+            o_dig, o_err = ours_digest(path, ab_idx, args.frame, args.koruc, ROOT, args.timeout, bind_ab=ours_bind, dt=args.dt)
             if o_err:
                 per_ab.append({"artboard": want, "status": "ours-unavailable", "detail": o_err,
                                "ref_draw": r_dig["draw"]})
