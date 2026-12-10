@@ -552,12 +552,11 @@ fn gradientStops(dec: *const core.Decoded, gradIdx: usize, alloc: std.mem.Alloca
         }
     }
     const items = stops.items;
-    for (items, 0..) |*a, ai| {
-        var j = ai;
-        while (j > 0 and items[j - 1].pos > a.pos) : (j -= 1) {
-            const t = items[j - 1]; items[j - 1] = items[j]; items[j] = t;
+    std.sort.insertion(GradStop, items, {}, struct {
+        fn lt(_: void, a: GradStop, b: GradStop) bool {
+            return a.pos < b.pos;
         }
-    }
+    }.lt);
     return stops.toOwnedSlice(alloc) catch stops.items;
 }
 
@@ -1928,6 +1927,22 @@ fn computePaintRanks(dec: *const core.Decoded, cidx: *const ChildIndex, rootAb: 
 
 fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64)) void {
     if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
+    if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
+        for (dec.objects, 0..) |mo, mi| {
+            if (mo.type_key == 109) {
+                const mow = owningArtboard(dec, mi);
+                std.debug.print("MESHINV ab={d} idx={d} owner={d} hidden={d} solo={} par={d}\n", .{ abIdx, mi, if (mow) |x| @as(i64, @intCast(x)) else -1, propU(mo.props, 129, 0) & 1, soloCollapsed(dec, mi), mo.parent_obj });
+                if (mow == null) {
+                    var cp = mo.parent_obj; var cd: usize = 0;
+                    while (cp >= 0 and cd < 10) : (cd += 1) {
+                        const co = &dec.objects[@intCast(cp)];
+                        std.debug.print("  MCHAIN idx={d} t{d} par={d}\n", .{ cp, co.type_key, co.parent_obj });
+                        cp = co.parent_obj;
+                    }
+                }
+            }
+        }
+    }
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -2484,8 +2499,24 @@ fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: 
     const rot = if (kr == null) boundPropF(dec, idx, 15, propF(o.props, 15, 0)) else propF(o.props, 15, 0);
     const sx = if (ksx == null) boundPropF(dec, idx, 16, propF(o.props, 16, 1)) else propF(o.props, 16, 1);
     const sy = if (ksy == null) boundPropF(dec, idx, 17, propF(o.props, 17, 1)) else propF(o.props, 17, 1);
-    const lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
-    const ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
+    var lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
+    var ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
+    // Bone::x() = parent bone's length, y() = 0 (rive-cpp bone.cpp:28-30);
+    // RootBone::x()/y() are real props 90/91 (root_bone_base.hpp:17-18) and
+    // may parent to any TransformComponent. Bones carry no x/y props —
+    // without this every bone collapses to its parent origin.
+    if (o.type_key == 40) {
+        ly = 0;
+        lx = blk: {
+            const par = o.parent_obj;
+            if (par < 0) break :blk 0;
+            const po = &dec.objects[@intCast(par)];
+            break :blk if (po.type_key == 40 or po.type_key == 41) propF(po.props, 89, 0) else 0;
+        };
+    } else if (o.type_key == 41) {
+        lx = boundPropF(dec, idx, 90, propF(o.props, 90, 0));
+        ly = boundPropF(dec, idx, 91, propF(o.props, 91, 0));
+    }
     if (kx == null and ky == null and kr == null and ksx == null and ksy == null) {
         const c = @cos(rot);
         const s = @sin(rot);
@@ -3423,6 +3454,33 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // __eval_N fns can be emitted with the sm_anim gate arity up front.
     const smIdx = core.smForArtboard(&dec, ab);
     const smGraph = if (smIdx) |si| core.extractSm(allocator, &dec, si) else null;
+    if (std.posix.getenv("SPIKE3_DEBUG_SMNAMES") != null) {
+        for (dec.objects, 0..) |*so, si2| {
+            if (so.type_key == 108 or so.type_key == 111) {
+                var pk = std.ArrayList(u8).empty;
+                for (so.props) |pr| {
+                    const vs = switch (pr.value) {
+                        .uint => |u| std.fmt.allocPrint(allocator, "{d}=u{d} ", .{ pr.key, u }) catch continue,
+                        .dbl => |f| std.fmt.allocPrint(allocator, "{d}=f{d:.4} ", .{ pr.key, f }) catch continue,
+                        .boolean => |bb| std.fmt.allocPrint(allocator, "{d}=b{} ", .{ pr.key, bb }) catch continue,
+                        .color => |c| std.fmt.allocPrint(allocator, "{d}=c{x} ", .{ pr.key, c }) catch continue,
+                        .bytes => |b| blk: {
+                            var hx = std.ArrayList(u8).empty;
+                            for (b) |bb| hx.appendSlice(allocator, std.fmt.allocPrint(allocator, "{x:0>2}", .{bb}) catch unreachable) catch {};
+                            break :blk std.fmt.allocPrint(allocator, "{d}=by:{s} ", .{ pr.key, hx.items }) catch continue;
+                        },
+                    };
+                    pk.appendSlice(allocator, vs) catch {};
+                }
+                std.debug.print("MVERT idx={d} tk={d} par={d} props={s}\n", .{ si2, so.type_key, so.parent_obj, pk.items });
+            }
+            if (so.type_key == 57 or so.type_key == 61 or so.type_key == 62 or so.type_key == 63 or so.type_key == 64 or so.type_key == 65) {
+                var nm: []const u8 = "";
+                for (so.props) |pr| if (pr.key == 4) switch (pr.value) { .bytes => |bv| nm = bv, else => {} };
+                std.debug.print("SMNAME idx={d} tk={d} slot={d} par={d} name={s}\n", .{ si2, so.type_key, so.slot, so.parent_obj, nm });
+            }
+        }
+    }
     const vmTab = core.vmValueTable(allocator, &dec);
     var vmKeyToVi = std.AutoHashMapUnmanaged(u64, i64){};
     if (vmTab) |vt| {
@@ -5117,7 +5175,34 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         if (dc.is_image) {
             const ib = resolveImageBytes(&dec, i).?;
             const wm = dc.wm;
-            {
+            // Quad suppression (golden drawImageMesh semantics): when this
+            // image has a Mesh child that takes the textured path (skin +
+            // tendons + vertex children — mirrors the skinned-branch gate in
+            // the mesh emit), the texturedMesh draw replaces the quad. Only
+            // suppress when the mesh will actually emit draw.texturedMesh.
+            var hasTexMesh = false;
+            for (cidx.get(@intCast(i))) |mcix| {
+                const mo = &dec.objects[mcix];
+                if (mo.type_key != 109) continue;
+                var hasSkin = false;
+                var hasTendon = false;
+                var hasVerts = false;
+                for (cidx.get(@intCast(mcix))) |vcix| {
+                    const vo = &dec.objects[vcix];
+                    if (vo.type_key == 108 or vo.type_key == 111) hasVerts = true;
+                    if (vo.type_key == 43) {
+                        hasSkin = true;
+                        for (cidx.get(@intCast(vcix))) |tcix| {
+                            if (dec.objects[tcix].type_key == 44) { hasTendon = true; break; }
+                        }
+                    }
+                }
+                if (hasSkin and hasTendon and hasVerts) { hasTexMesh = true; break; }
+            }
+            if (hasTexMesh) {
+                if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP quad img={d} (texturedMesh child)\n", .{i});
+            } else {
+                {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 const mComp0 = ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg);
@@ -5137,7 +5222,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
                 }
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
-            }
+                }
             {
                 const b64len = std.base64.standard.Encoder.calcSize(ib.bytes.len);
                 const b64 = allocator.alloc(u8, b64len) catch unreachable;
@@ -5176,6 +5261,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 args[0] = mkArg.f(allocator, "f", frame);
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
             }
+            }
             continue;
         }
 
@@ -5185,6 +5271,24 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // fallback paint until the shader carrier is resolved. Bone/weight
         // deformation is phase 2 — vertices emit at bind pose for now.
         if (dc.is_mesh) {
+            const ownOp = opacityProduct(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
+            const opExpr: []const u8 = if (ownOp) |oo| blk: {
+                if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
+                break :blk oo;
+            } else if (dc.opq) |pre| pre else "1.0";
+            if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
+                std.debug.print("MESHOP idx={d} anim={} opq={} op={?s}", .{ i, dc.anim != null, dc.opq != null, ownOp });
+                var ap: i64 = @intCast(dec.objects[i].parent_obj);
+                var ad: usize = 0;
+                while (ap >= 0 and ad < 6) : (ad += 1) {
+                    const ao = &dec.objects[@intCast(ap)];
+                    std.debug.print(" | anc{d}=t{d}[", .{ ap, ao.type_key });
+                    for (ao.props) |pr| std.debug.print("k{d}", .{pr.key});
+                    std.debug.print("]", .{});
+                    ap = ao.parent_obj;
+                }
+                std.debug.print("\n", .{});
+            }
             if (std.posix.getenv("SPIKE3_DEBUG_SKIN") != null) {
                 std.debug.print("MESH idx={d} children:", .{i});
                 for (cidx.get(@intCast(i))) |cix| {
@@ -5217,17 +5321,36 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             defer vobj.deinit(allocator);
             var uverts = std.ArrayList(V2).empty;
             defer uverts.deinit(allocator);
+            var uvs = std.ArrayList(V2).empty;
+            defer uvs.deinit(allocator);
             var uvobj = std.ArrayList(usize).empty;
             defer uvobj.deinit(allocator);
             var tris: []const u8 = &.{};
             for (dec.objects[i].props) |p| {
                 if (p.key == 223) switch (p.value) { .bytes => |b| tris = b, else => {} };
             }
+            // triangleIndexBytes is a varuint (LEB128) stream — rive-cpp
+            // Mesh::onTriangleIndexBytesChanged decodes via
+            // BinaryReader::readVarUintAs<uint16_t>, NOT raw u8. Indices
+            // >=128 take 2 bytes; byte-per-index decode corrupts exactly the
+            // meshes with >127 verts (skm_761: 859 bogus idx vs golden 783).
+            var triIdx = std.ArrayList(usize).empty;
+            defer triIdx.deinit(allocator);
+            {
+                var tpos: usize = 0;
+                while (tpos < tris.len) {
+                    const tv = readVarU64Spike(tris, &tpos) orelse break;
+                    triIdx.append(allocator, @intCast(tv)) catch unreachable;
+                }
+            }
             for (cidx.get(@intCast(i))) |cix| {
                 const c = &dec.objects[cix];
                 if (c.type_key == 108 or c.type_key == 111) {
                     const pt: V2 = .{ .x = @floatCast(propF(c.props, 24, 0)), .y = @floatCast(propF(c.props, 25, 0)) };
                     uverts.append(allocator, pt) catch unreachable;
+                    // UVs (props 215/216) ride the same vertex order as uverts —
+                    // appended in the same branch so tris/widx/wval alignment holds.
+                    uvs.append(allocator, .{ .x = @floatCast(propF(c.props, 215, 0)), .y = @floatCast(propF(c.props, 216, 0)) }) catch unreachable;
                     uvobj.append(allocator, cix) catch unreachable;
                     if (c.type_key == 108) {
                         mvs.append(allocator, pt) catch unreachable;
@@ -5238,6 +5361,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // Skinned mesh (Skin 43 child): port of rive-cpp Skin::deform +
             // Weight::deform. boneDelta_t = boneWorld_t * inverseBind_t as a
             // runtime expr; deformed vert = (Sum w*boneDelta) * (skinWorld*bind).
+            if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
+                std.debug.print("MESHCEN idx={d} uverts={d} mvs={d} cmvs={d} tris={d}\n", .{ i, uverts.items.len, mvs.items.len, cmvs.items.len, tris.len });
+            }
             var skinIdx: ?usize = null;
             for (cidx.get(@intCast(i))) |cix2| {
                 if (dec.objects[cix2].type_key == 43) { skinIdx = cix2; break; }
@@ -5253,6 +5379,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
                 const nt = tendons.items.len;
                 if (std.posix.getenv("SPIKE3_DEBUG_SKIN") != null) std.debug.print("SKINFOUND idx={d} si2={d} nt={d}\n", .{ i, si2, nt });
+                if (std.posix.getenv("SPIKE3_DEBUG_BONEP") != null) {
+                    for (tendons.items, 0..) |tidx2, ti2| {
+                        const to2 = &dec.objects[tidx2];
+                        const boneId2 = propU(to2.props, 95, 0);
+                        for (dec.objects, 0..) |*bo2, bi3| {
+                            if ((bo2.type_key == 40 or bo2.type_key == 41) and bo2.slot == @as(i64, @intCast(boneId2))) {
+                                std.debug.print("BONEP idx={d} ti={d} bi={d} tk={d} p13={d} p14={d} p15={d} p16={d} p17={d} p89={d} nprops={d}\n", .{ i, ti2, bi3, bo2.type_key, propF(bo2.props, 13, -999), propF(bo2.props, 14, -999), propF(bo2.props, 15, -999), propF(bo2.props, 16, -999), propF(bo2.props, 17, -999), propF(bo2.props, 89, -999), bo2.props.len });
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (nt > 0 and uvobj.items.len > 0) {
                     const tag = std.fmt.allocPrint(allocator, "__skm_{d}", .{i}) catch unreachable;
                     // boneMats runtime fn: slot0 identity + per-tendon deltas.
@@ -5343,6 +5481,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                     scode.appendSlice(allocator, " };\nvar ") catch unreachable;
                     scode.appendSlice(allocator, tag) catch unreachable;
+                    // UVs are NOT skinned (rive-cpp mesh.cpp:139 — uvTransform
+                    // applies to raw u/v, positions deform through boneDeltas).
+                    scode.appendSlice(allocator, "_uvs = [_]f64{") catch unreachable;
+                    for (uvs.items) |p| {
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, p.x), ff(allocator, p.y) }) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                    scode.appendSlice(allocator, tag) catch unreachable;
                     scode.appendSlice(allocator, "_widx = [_]i64{") catch unreachable;
                     for (uvobj.items) |vi| {
                         var wi: u32 = 1; var wv: u32 = 255; var hasW = false;
@@ -5382,12 +5528,38 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     scode.appendSlice(allocator, " };\nvar ") catch unreachable;
                     scode.appendSlice(allocator, tag) catch unreachable;
                     scode.appendSlice(allocator, "_tris = [_]i64{") catch unreachable;
-                    for (tris) |tb| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{tb}) catch unreachable) catch unreachable;
+                    for (triIdx.items) |tb| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{tb}) catch unreachable) catch unreachable;
                     scode.appendSlice(allocator, " };\n") catch unreachable;
                     const sItem = allocator.create(ast.Item) catch unreachable;
                     sItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = scode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
                     appended.append(allocator, sItem.*) catch unreachable;
-                    // invocations: identity push, skinnedMesh, fill, pop
+                    // invocations: identity push, mesh draw, pop.
+                    // Textured path (golden drawImageMesh): when the mesh's
+                    // ancestor Image resolves, emit ONE draw.texturedMesh with
+                    // the image bytes + static UVs (props 215/216 — verified
+                    // identical to golden uvCoords buffer, identity uvTransform)
+                    // instead of skinnedMesh + gray fill. Positions still deform
+                    // through boneMats; UVs ride unskinned.
+                    const texUri: ?[]const u8 = blk: {
+                        var pn: i64 = dec.objects[i].parent_obj;
+                        var pimg: ?usize = null;
+                        var pdepth: usize = 0;
+                        while (pn >= 0 and pdepth < 16) : (pdepth += 1) {
+                            const pnu: usize = @intCast(pn);
+                            const po = &dec.objects[pnu];
+                            if (po.type_key == 100) { pimg = pnu; break; }
+                            if (po.type_key == 1) break;
+                            pn = po.parent_obj;
+                        }
+                        const pi2 = pimg orelse break :blk null;
+                        const tib = resolveImageBytes(&dec, pi2) orelse break :blk null;
+                        if (uvs.items.len == 0) break :blk null;
+                        const tb64len = std.base64.standard.Encoder.calcSize(tib.bytes.len);
+                        const tb64 = allocator.alloc(u8, tb64len) catch unreachable;
+                        _ = std.base64.standard.Encoder.encode(tb64, tib.bytes);
+                        const tpng = tib.bytes.len >= 4 and tib.bytes[0] == 0x89 and tib.bytes[1] == 0x50 and tib.bytes[2] == 0x4E and tib.bytes[3] == 0x47;
+                        break :blk std.fmt.allocPrint(allocator, "data:image/{s};base64,{s}", .{ if (tpng) "png" else "jpeg", tb64 }) catch null;
+                    };
                     {
                         const t2 = allocator.alloc(ast.Arg, 7) catch unreachable;
                         t2[0] = mkArg.f(allocator, "f", frame);
@@ -5396,7 +5568,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         t2[5] = mkArg.f(allocator, "e", "0.0"); t2[6] = mkArg.f(allocator, "g", "0.0");
                         invs.append(allocator, mkInv.f(allocator, home, "transform.push", t2)) catch unreachable;
                     }
-                    {
+                    if (texUri) |turi| {
+                        const dargs = allocator.alloc(ast.Arg, 9) catch unreachable;
+                        dargs[0] = mkArg.f(allocator, "f", frame);
+                        dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
+                        dargs[2] = mkArg.f(allocator, "verts", std.fmt.allocPrint(allocator, "&{s}_verts", .{tag}) catch unreachable);
+                        dargs[3] = mkArg.f(allocator, "widx", std.fmt.allocPrint(allocator, "&{s}_widx", .{tag}) catch unreachable);
+                        dargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{tag}) catch unreachable);
+                        dargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{tag}) catch unreachable);
+                        dargs[6] = mkArg.f(allocator, "uvs", std.fmt.allocPrint(allocator, "&{s}_uvs", .{tag}) catch unreachable);
+                        dargs[7] = mkArg.f(allocator, "bytes", std.fmt.allocPrint(allocator, "\"{s}\"", .{turi}) catch unreachable);
+                        dargs[8] = mkArg.f(allocator, "o", opExpr);
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.texturedMesh", dargs)) catch unreachable;
+                    } else {
                         const dargs = allocator.alloc(ast.Arg, 6) catch unreachable;
                         dargs[0] = mkArg.f(allocator, "f", frame);
                         dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
@@ -5405,12 +5589,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{tag}) catch unreachable);
                         dargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{tag}) catch unreachable);
                         invs.append(allocator, mkInv.f(allocator, home, "draw.skinnedMesh", dargs)) catch unreachable;
-                    }
-                    {
                         const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
                         fargs[0] = mkArg.f(allocator, "f", frame);
                         fargs[1] = mkArg.f(allocator, "r", "0.6"); fargs[2] = mkArg.f(allocator, "g", "0.6");
-                        fargs[3] = mkArg.f(allocator, "b", "0.6"); fargs[4] = mkArg.f(allocator, "a", "1.0");
+                        fargs[3] = mkArg.f(allocator, "b", "0.6"); fargs[4] = mkArg.f(allocator, "a", opExpr);
                         invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
                     }
                     {
@@ -5444,11 +5626,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             defer mverbs.deinit(allocator);
             var mpts = std.ArrayList(V2).empty;
             defer mpts.deinit(allocator);
-            const ntri = tris.len / 3;
+            const ntri = triIdx.items.len / 3;
             for (0..ntri) |t| {
-                const ia: usize = tris[t * 3];
-                const ib: usize = tris[t * 3 + 1];
-                const ic: usize = tris[t * 3 + 2];
+                const ia: usize = triIdx.items[t * 3];
+                const ib: usize = triIdx.items[t * 3 + 1];
+                const ic: usize = triIdx.items[t * 3 + 2];
                 if (ia >= mvs.items.len or ib >= mvs.items.len or ic >= mvs.items.len) continue;
                 mverbs.clearRetainingCapacity();
                 mpts.clearRetainingCapacity();
@@ -5477,7 +5659,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 fargs[1] = mkArg.f(allocator, "r", "0.6");
                 fargs[2] = mkArg.f(allocator, "g", "0.6");
                 fargs[3] = mkArg.f(allocator, "b", "0.6");
-                fargs[4] = mkArg.f(allocator, "a", "1.0");
+                fargs[4] = mkArg.f(allocator, "a", opExpr);
                 invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
             }
             {
