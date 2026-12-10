@@ -171,9 +171,55 @@ public:
   void additiveness(float value) override { rec.additiveness = value; }
 };
 
+// Storing RenderBuffer: NoOpFactory::makeRenderBuffer returns nullptr, which
+// leaves Mesh::draw's vertex/index buffers empty — the golden stream is blind
+// to mesh geometry. This buffer keeps the bytes so drawImageMesh can record
+// real vertex positions and triangle indices.
+class HeapRenderBuffer : public rive::RenderBuffer
+{
+public:
+  HeapRenderBuffer(rive::RenderBufferType t, rive::RenderBufferFlags f, size_t n)
+      : rive::RenderBuffer(t, f, n), data(new uint8_t[n]())
+  {
+  }
+  ~HeapRenderBuffer() override { delete[] data; }
+
+protected:
+  void* onMap() override { return data; }
+  void onUnmap() override {}
+
+public:
+  // Read path that bypasses RenderBuffer::map(): mesh buffers are created with
+  // mappedOnceAtInitialization and map() asserts on a second call. The bytes
+  // persist after unmap(), so the stored array is always current.
+  const uint8_t* bytes() const { return data; }
+
+private:
+  uint8_t* data;
+};
+
+// Non-null image stub: NoOpFactory::decodeImage returns nullptr, which culls
+// every image-dependent draw (sprites AND image-filled meshes) before it can
+// reach the renderer. Width/height stay 0 — geometry recording does not need
+// texel data, only a live RenderImage for the draw call to survive.
+class StubRenderImage : public rive::RenderImage
+{
+};
+
 class RecordingFactory : public rive::NoOpFactory
 {
 public:
+  rive::rcp<rive::RenderImage> decodeImage(rive::Span<const uint8_t>) override
+  {
+    return rive::rcp<StubRenderImage>(new StubRenderImage());
+  }
+  rive::rcp<rive::RenderBuffer> makeRenderBuffer(
+      rive::RenderBufferType type,
+      rive::RenderBufferFlags flags,
+      size_t sizeInBytes) override
+  {
+    return rive::rcp<HeapRenderBuffer>(new HeapRenderBuffer(type, flags, sizeInBytes));
+  }
   rive::rcp<rive::RenderPath> makeRenderPath(rive::RawPath& raw, rive::FillRule rule) override
   {
     auto p = rive::rcp<RecordingPath>(new RecordingPath());
@@ -309,6 +355,67 @@ public:
         (int)bm,
         opacity);
     line(buf);
+  }
+  // Mesh::draw routes here (never drawPath): skinned verts arrive in world
+  // space, unskinned in bind pose under the preceding transform() op.
+  void drawImageMesh(
+      const rive::RenderImage* img,
+      rive::ImageSampler,
+      rive::rcp<rive::RenderBuffer> vertices_f32,
+      rive::rcp<rive::RenderBuffer> uvCoords_f32,
+      rive::rcp<rive::RenderBuffer> indices_u16,
+      uint32_t vertexCount,
+      uint32_t indexCount,
+      rive::BlendMode bm,
+      float opacity) override
+  {
+    char buf[224];
+    snprintf(
+        buf,
+        sizeof(buf),
+        "drawImageMesh img=%p verts=%u idx=%u blend=%d opacity=%.3f uvbuf=%p",
+        (const void*)img,
+        vertexCount,
+        indexCount,
+        (int)bm,
+        opacity,
+        (const void*)uvCoords_f32.get());
+    line(buf);
+    const HeapRenderBuffer* vb = static_cast<const HeapRenderBuffer*>(vertices_f32.get());
+    if (vb != nullptr)
+    {
+      const float* v = reinterpret_cast<const float*>(vb->bytes());
+      for (uint32_t i = 0; i < vertexCount; i++)
+      {
+        char nb[96];
+        snprintf(nb, sizeof(nb), "MV %.4f %.4f", v[i * 2], v[i * 2 + 1]);
+        line(nb);
+      }
+    }
+    const HeapRenderBuffer* ub = static_cast<const HeapRenderBuffer*>(uvCoords_f32.get());
+    if (ub != nullptr)
+    {
+      const float* u = reinterpret_cast<const float*>(ub->bytes());
+      for (uint32_t i = 0; i < vertexCount; i++)
+      {
+        char nb[96];
+        snprintf(nb, sizeof(nb), "UV %.6f %.6f", u[i * 2], u[i * 2 + 1]);
+        line(nb);
+      }
+    }
+    const HeapRenderBuffer* ib = static_cast<const HeapRenderBuffer*>(indices_u16.get());
+    if (ib != nullptr)
+    {
+      const uint16_t* ix = reinterpret_cast<const uint16_t*>(ib->bytes());
+      std::string s = "MI";
+      for (uint32_t i = 0; i < indexCount; i++)
+      {
+        char nb[16];
+        snprintf(nb, sizeof(nb), " %u", (unsigned)ix[i]);
+        s += nb;
+      }
+      line(s);
+    }
   }
   void modulateOpacity(float o) override
   {
