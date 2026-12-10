@@ -338,6 +338,11 @@ def ref_series(spec, tag, have_tick1, rep=0):
             if r.returncode == 0 and os.path.exists(p) and _png_ok(p):
                 ok = True
                 break
+            # blank-aware: exit 3 still writes the blank frame — a blank tick
+            # is legitimate series content, not a render failure.
+            if r.returncode == 3 and os.path.exists(p) and _png_ok(p):
+                ok = True
+                break
             time.sleep(2)
         if not ok:
             return None, f"ref tick{t}: " + (r.stderr or r.stdout)[-200:]
@@ -617,6 +622,7 @@ def main():
                     row["dist_basis"] = "raster+semantic-sm"
                     row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
+                               blank_ref=(err == "blank-ref"),
                                ours_png=ours_png, ref_png=ref_png)
                 except Exception as e:
                     row.update(dist=1.0, status="fail", error=f"diff: {e}")
