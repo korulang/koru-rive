@@ -183,6 +183,14 @@ def build_ours(spec, tag):
         run_env["SPIKE3_LIST_ROWS"] = "1"
     r = run([exe], env=run_env, timeout=300)
     if r.returncode != 0 or not os.path.exists(bmp):
+        # Self-heal: a stamped exe that can't run (flaky-emission bad binary,
+        # env drift) is dropped so the next call rebuilds — same treatment as
+        # build_frames' missing-frame path.
+        for f in (exe, stamp):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
         return None, "run: " + (r.stderr or r.stdout)[-300:]
     im = Image.open(bmp).convert("RGB")
     if im.size != (w, h):
