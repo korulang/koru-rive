@@ -1195,18 +1195,6 @@ const prop_entries = [_]PropEntry{
 };
 
 
-const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,113,121,122,123,124,127,128,129,130,131,134,135,136,137,144,147,148,154,158,159,160,161,162,163,164,165,167,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
-
-fn isComponentType(key: u64) bool {
-    var lo: usize = 0;
-    var hi: usize = comp_type_keys.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
-    }
-    return lo < comp_type_keys.len and comp_type_keys[lo] == key;
-}
-
 fn typeName(key: u64) ?[:0]const u8 {
     const e = zsearch(TypeKeyEntry, key, &type_keys, struct {
         fn f(t: TypeKeyEntry) u64 { return t.key; }
@@ -1454,74 +1442,60 @@ fn decodeImpl(path: []const u8) ?*Riv {
         objects.append(hotHeap, .{ .type_key = typeKey, .type_name = tn, .parent = parent, .parent_obj = -1, .style_obj = style_id, .slot = -1, .props = powned }) catch { ok = false; break; };
         obj_i += 1;
     }
-    // ---- component-slot resolution (post-pass: forward refs exist —
+    // ---- object-id resolution (post-pass: forward refs exist —
     // SolidColor obj[6] parentIds Fill obj[9] which streams LATER) ----
-    // Slot space resets per Artboard; artboard itself = slot 0; each
-    // isComponentType object claims the next slot in stream order.
+    // Object ids — parentId, KeyedObject.objectId, styleId, and the
+    // keyframe-owner slot — number the objects in each artboard's
+    // component tree in stream order: artboard = id 0, then each
+    // parented object (parentId >= 0) claims the next id. Flat
+    // metadata — DataBind(446/447), animations, keyframes, unparented
+    // ViewModels — has parentId=-1 and claims NO id position.
+    // focus_collapsing proves the exclusion: SolidColor obj[24]
+    // parentId=32 must land on Fill obj[56]; only works when
+    // DataBindContext obj[36] (parentId=-1) doesn't consume a slot.
+    // Pure stream-offset (i - owner) lands it on LayoutComponentStyle
+    // obj[55] — off by one. fix_rectangle proves parented
+    // non-components (BindableProperty) DO claim ids.
     {
         var slot_of = hotHeap.alloc(i64, objects.items.len) catch unreachable;
         defer hotHeap.free(slot_of);
         @memset(slot_of, -1);
-        var cur = std.ArrayList(usize).empty;
-        defer cur.deinit(hotHeap);
         var artboards = std.ArrayList(usize).empty;
         defer artboards.deinit(hotHeap);
-        var slot_maps = std.ArrayList(std.ArrayList(usize)).empty;
+        var member_maps = std.ArrayList(std.ArrayList(usize)).empty;
         defer {
-            for (slot_maps.items) |*m| m.deinit(hotHeap);
-            slot_maps.deinit(hotHeap);
+            for (member_maps.items) |*m| m.deinit(hotHeap);
+            member_maps.deinit(hotHeap);
         }
-        for (objects.items, 0..) |*o, i| {
-            if (o.type_key == 1) { // Artboard — new slot space, self = slot 0
-                cur.clearRetainingCapacity();
-                cur.append(hotHeap, i) catch {};
+        for (objects.items, 0..) |o, i| {
+            if (o.type_key == 1) {
                 artboards.append(hotHeap, i) catch {};
                 var m = std.ArrayList(usize).empty;
                 m.append(hotHeap, i) catch {};
-                slot_maps.append(hotHeap, m) catch {};
+                member_maps.append(hotHeap, m) catch {};
                 slot_of[i] = 0;
-            } else if (isComponentType(o.type_key)) {
-                const li = artboards.items.len -| 1;
-                if (li < slot_maps.items.len) {
-                    slot_maps.items[li].append(hotHeap, i) catch {};
-                    slot_of[i] = @intCast(slot_maps.items[li].items.len - 1);
-                }
+            } else if (o.parent >= 0 and member_maps.items.len > 0) {
+                const k: i64 = @intCast(member_maps.items[member_maps.items.len - 1].items.len);
+                member_maps.items[member_maps.items.len - 1].append(hotHeap, i) catch {};
+                slot_of[i] = k;
             }
         }
         for (objects.items, 0..) |*o, i| {
             o.slot = slot_of[i];
         }
-        // resolve parentId/styleId → object index via owning artboard's map
         for (objects.items, 0..) |*o, i| {
-            // owning artboard = last artboard obj index <= i
-            var owner: usize = 0;
-            for (artboards.items) |ab| {
-                if (ab <= i) owner = ab else break;
-            }
-            // find slot_maps index for that artboard
+            if (artboards.items.len == 0 or i < artboards.items[0]) continue; // before first artboard: no id space
             var mi: usize = 0;
             for (artboards.items, 0..) |ab, j| {
-                if (ab == owner) { mi = j; break; }
+                if (ab <= i) mi = j else break;
             }
-            const smap = slot_maps.items[mi].items;
-            if (o.parent >= 0 and o.parent < @as(i64, @intCast(smap.len))) {
-                o.parent_obj = @intCast(smap[@intCast(o.parent)]);
+            const members = member_maps.items[mi].items;
+            if (o.parent >= 0 and o.parent < @as(i64, @intCast(members.len))) {
+                o.parent_obj = @intCast(members[@intCast(o.parent)]);
             }
-            if (o.style_obj >= 0 and o.style_obj < @as(i64, @intCast(smap.len))) {
-                // style_obj holds the raw slot; resolve in place below
+            if (o.style_obj >= 0 and o.style_obj < @as(i64, @intCast(members.len))) {
+                o.style_obj = @intCast(members[@intCast(o.style_obj)]);
             }
-        }
-        // style resolution second loop (kept separate: style_obj stores slot)
-        for (objects.items, 0..) |*o, i| {
-            if (o.style_obj < 0) continue;
-            var owner: usize = 0;
-            for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
-            var mi: usize = 0;
-            for (artboards.items, 0..) |ab, j| { if (ab == owner) { mi = j; break; } }
-            const smap = slot_maps.items[mi].items;
-            if (o.style_obj < @as(i64, @intCast(smap.len))) {
-                o.style_obj = @intCast(smap[@intCast(o.style_obj)]);
-            } else o.style_obj = -1;
         }
     }
 
@@ -7922,7 +7896,7 @@ const LayoutBox = struct { x: f32 = 0, y: f32 = 0, w: f32 = 0, h: f32 = 0, valid
 const ContentSize = struct { w: f32 = 0, h: f32 = 0, valid: bool = false };
 
 fn layoutPadOf(r: *const Riv, idx: usize, key: u16) f32 {
-    if (layoutStyleOf(r, idx)) |si| return propF(r.objects[si].props, key, 0);
+    if (layoutStyleOf(r, idx)) |si| return layoutPropF(r, si, key, 0);
     return 0;
 }
 
@@ -7970,9 +7944,72 @@ fn layoutScaleTypesOf(r: *const Riv, idx: usize) struct { sx: u8, sy: u8 } {
 
 // Stored size for a fixed axis; units 1=point, 2=percent of the parent's
 // content box, 3=auto (no contribution).
+// Bound-aware float read for layout props: same 447-walk as
+// boundStaticProp plus the auto-bind instance-local fallback — ref's
+// bindViewModelInstances binds the file's first instance even without
+// an explicit vm.bind, so corpusdump resolves binds the same way SM
+// conditions do (smCondVmValue). Layout props are static: no keyframe
+// consult. Returns null when no bind resolves; caller falls back to
+// the authored prop.
+fn boundLayoutF(r: *const Riv, targetIdx: usize, propKey: u16) ?f32 {
+    if (boundStaticProp(r, targetIdx, propKey, -1)) |v| return v;
+    var lastBindable: i64 = -1;
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key == 446 or o.type_key == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and o.type_key == 447) {
+                var pk: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                const bytes = pb orelse continue;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                const vmId = path.items[0];
+                const propId = path.items[1];
+                const abIdx = owningArtboard(r, targetIdx);
+                const ii: usize = if (findVmInstanceLocal(r, @intCast(vmId), abIdx)) |fi| fi else return null;
+                var j = ii + 1;
+                while (j < r.objects.len) : (j += 1) {
+                    const vo = &r.objects[j];
+                    if (!isVmInstanceValueType(vo.type_key)) {
+                        if (vo.type_key == 446 or vo.type_key == 447) continue;
+                        break;
+                    }
+                    if (propU(vo.props, 554, -1) != @as(i64, @intCast(propId))) continue;
+                    if (vo.parent_obj != @as(i64, @intCast(ii)) and vo.parent_obj != r.objects[ii].parent_obj) continue;
+                    const scalar = vmScalarOf(vo) orelse return null;
+                    return switch (scalar) {
+                        .num => |x| @as(f32, @floatCast(x)),
+                        .boolean => |b| @as(f32, if (b) 1.0 else 0.0),
+                        .enumv => |v| @as(f32, @floatFromInt(v)),
+                        else => null,
+                    };
+                }
+                return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+fn layoutPropF(r: *const Riv, objIdx: usize, key: u16, dflt: f32) f32 {
+    if (boundLayoutF(r, objIdx, key)) |v| return v;
+    return propF(r.objects[objIdx].props, key, dflt);
+}
+
 fn layoutFixedAxis(r: *const Riv, idx: usize, axis: u8, parentContent: f32) f32 {
-    const node = &r.objects[idx];
-    const val = propF(node.props, if (axis == 0) 7 else 8, 0);
+    const val = layoutPropF(r, idx, if (axis == 0) 7 else 8, 0);
     var units: i64 = 1;
     if (layoutStyleOf(r, idx)) |si| units = propU(r.objects[si].props, if (axis == 0) 607 else 608, 1);
     return switch (units) {
@@ -8040,9 +8077,9 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         if (envOn("RIVE_TRACE_PAD")) std.debug.print("PAD p={d} si={d} pad={d},{d},{d},{d} u={d},{d},{d},{d}\n", .{ p, si, propF(st.props,512,0), propF(st.props,513,0), propF(st.props,514,0), propF(st.props,515,0), propF(st.props,617,0), propF(st.props,618,0), propF(st.props,619,0), propF(st.props,620,0) });
         dir = propU(st.props, 598, 2);
         alignment = propU(st.props, 632, 0);
-        padL = propF(st.props, 512, 0); padR = propF(st.props, 513, 0);
-        padT = propF(st.props, 514, 0); padB = propF(st.props, 515, 0);
-        gapH = propF(st.props, 498, 0); gapV = propF(st.props, 499, 0);
+        padL = layoutPropF(r, si, 512, 0); padR = layoutPropF(r, si, 513, 0);
+        padT = layoutPropF(r, si, 514, 0); padB = layoutPropF(r, si, 515, 0);
+        gapH = layoutPropF(r, si, 498, 0); gapV = layoutPropF(r, si, 499, 0);
     }
     const cw = @max(0, pb.w - padL - padR);
     const ch = @max(0, pb.h - padT - padB);
@@ -8074,17 +8111,17 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         var w = layoutFixedAxis(r, i, 0, cw);
         var h = layoutFixedAxis(r, i, 1, ch);
         if (hasL and hasR) {
-            w = @max(0, pb.w - propF(st.props, 516, 0) - propF(st.props, 517, 0));
+            w = @max(0, pb.w - layoutPropF(r, sti, 516, 0) - layoutPropF(r, sti, 517, 0));
         } else if (ast.sx == 2) {
             w = layoutHugAxis(r, i, 0);
         }
         if (hasT and hasB) {
-            h = @max(0, pb.h - propF(st.props, 518, 0) - propF(st.props, 519, 0));
+            h = @max(0, pb.h - layoutPropF(r, sti, 518, 0) - layoutPropF(r, sti, 519, 0));
         } else if (ast.sy == 2) {
             h = layoutHugAxis(r, i, 1);
         }
-        const x = if (hasL) propF(st.props, 516, 0) else if (hasR) pb.w - propF(st.props, 517, 0) - w else 0;
-        const y = if (hasT) propF(st.props, 518, 0) else if (hasB) pb.h - propF(st.props, 519, 0) - h else 0;
+        const x = if (hasL) layoutPropF(r, sti, 516, 0) else if (hasR) pb.w - layoutPropF(r, sti, 517, 0) - w else 0;
+        const y = if (hasT) layoutPropF(r, sti, 518, 0) else if (hasB) pb.h - layoutPropF(r, sti, 519, 0) - h else 0;
         layoutBoxSet(r, i, x, y, w, h);
         solveLayoutChildren(r, i);
     }
@@ -8111,7 +8148,7 @@ fn solveLayoutChildren(r: *Riv, p: usize) void {
         else if (st.sy == 2 and horiz) c = layoutHugAxis(r, i, 1)
         else if (st.sx == 2 and !horiz) c = layoutHugAxis(r, i, 0);
         var wgt: f32 = 1;
-        if (layoutStyleOf(r, i)) |si| wgt = propF(r.objects[si].props, 1057, 1);
+        if (layoutStyleOf(r, i)) |si| wgt = layoutPropF(r, si, 1057, 1);
         if (wgt <= 0) wgt = 1;
         var mg: [4]f32 = .{ 0, 0, 0, 0 };
         if (layoutStyleOf(r, i)) |msi| {
@@ -9249,7 +9286,9 @@ fn kernAtRaw(b: []const u8, left: u32, right: u32) f32 {
                 const r = be16(b, e + 2);
                 if (l == left and r == right) {
                     const raw: u16 = @intCast(be16(b, e + 4));
-                    return @floatFromInt(@as(i16, @bitCast(raw)));
+                    const kv: i16 = @bitCast(raw);
+                    if (std.posix.getenv("RIVE_TRACE_KERN_PAIRS") != null) std.debug.print("KERNPAIR {d}->{d} = {d}\n", .{ left, right, kv });
+                    return @floatFromInt(kv);
                 }
                 if (l < left or (l == left and r < right)) lo = mid + 1 else hi = mid;
             }
@@ -9263,7 +9302,11 @@ fn hmtxAdvanceRaw(b: []const u8, gid: u32) f32 {
     const hm = sfntFind(b, tag4("hmtx")) orelse return 0;
     const hh = sfntFind(b, tag4("hhea")) orelse return 0;
     const nmetrics: u32 = be16(b, @as(usize, @intCast(hh.off)) + 34);
-    const go: usize = if (gid < nmetrics) @as(usize, @intCast(hm.off)) + 4 * @as(usize, gid) else @as(usize, @intCast(hm.off)) + 4 * @as(usize, nmetrics - 1) + 2 * (@as(usize, gid) - @as(usize, nmetrics - 1));
+    // gid >= nmetrics shares the LAST long metric's advanceWidth — the
+    // lsb-only tail carries no advance field. Reading into it returned
+    // side-bearing values and drifted text pen positions (hello_world).
+    const go: usize = if (gid < nmetrics) @as(usize, @intCast(hm.off)) + 4 * @as(usize, gid) else @as(usize, @intCast(hm.off)) + 4 * @as(usize, nmetrics - 1);
+    if (gid >= nmetrics and std.posix.getenv("RIVE_TRACE_HMTX") != null) std.debug.print("HMTX gid={d} nmetrics={d} adv={d}\n", .{ gid, nmetrics, @as(f32, @floatFromInt(be16(b, go))) });
     return @as(f32, @floatFromInt(be16(b, go)));
 }
 
@@ -10867,7 +10910,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             if (advK != 1.0) a *= advK;
             // shaping precedes line breaking in Rive, so kern applies
             // across what becomes a break — charge it to this char.
-            if (prevGidW) |pg| a += @as(f64, kernAt(font, pg, gid) + gposPairAdvance(font, pg, gid)) * scale;
+            // Legacy `kern` table pairs are NOT applied: ref's HarfBuzz
+            // path produces no pair adjustment for these fonts (hello_world
+            // golden matches only with kernAt removed — measured).
+            if (prevGidW) |pg| a += @as(f64, gposPairAdvance(font, pg, gid)) * scale;
             prevGidW = gid;
             if (envOn("RIVE_TRACE_TV")) std.debug.print("ADVX ti={d} i={d} ch={d} gid={d} a={d:.4}\n", .{ textIdx, chars.items.len, b, gid, a });
             chars.append(alloc, b) catch {};
@@ -11123,7 +11169,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 g_gposPairs += 1;
                 std.debug.print("PAIR {d}->{d} adj={d:.2} scale={d:.5}\n", .{ pg, gid, adj, scale });
             }
-            pen += @as(f64, (kernAt(font, pg, gid) + adj)) * scale;
+            // Legacy `kern` table pairs are NOT applied — ref's HarfBuzz
+            // path produces no pair adjustment (hello_world golden matches
+            // only with kernAt removed — measured 30/30).
+            pen += @as(f64, adj) * scale;
         }
         prevGid = gid;
         // glyfGlyphView: cache-aliased read — no per-glyph alloc/copy (the
@@ -12863,14 +12912,35 @@ fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) 
     return want;
 }
 
+// Depth of a clip's parent_obj chain — outer clips (container Nodes
+// covering larger subtrees) have shallower parents and must lead the
+// clip stack so shared clips persist via prefix-match.
+fn clipParentDepth(r: *const Riv, ccIdx: usize) usize {
+    var d: usize = 0;
+    var cur = r.objects[ccIdx].parent_obj;
+    var hops: usize = 0;
+    while (cur >= 0 and hops < 64) : (hops += 1) {
+        d += 1;
+        cur = r.objects[@intCast(cur)].parent_obj;
+    }
+    return d;
+}
+
 // Emit one CS's clip block: open/path/matrix/clippush/popmat. Returns false
 // when the source yields no contour verbs (matches shape pass's skip).
 fn emitCsClip(r: *Riv, ccIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Allocator, out: *std.ArrayList(OpRec)) bool {
+    _ = abIdx; // src resolves in the cc's own artboard, not the dump ab
     const cc = &r.objects[ccIdx];
     const srcId = propU(cc.props, 92, -1);
     var srcIdx: usize = r.objects.len;
+    // Resolve the source in the CS's OWN artboard — same scope wantCs
+    // uses (index.kz:8195). For nested-mounted content the dump abIdx
+    // differs from the cc's owning artboard; resolving in abIdx finds
+    // the wrong/no source and emits a divergent contour (spotify_kids
+    // clip-pair 108v109).
+    const ccAb = owningArtboard(r, ccIdx);
     for (r.objects, 0..) |*so2, sj| {
-        if (so2.slot == srcId and owningArtboard(r, sj) == abIdx) { srcIdx = sj; break; }
+        if (so2.slot == srcId and owningArtboard(r, sj) == ccAb) { srcIdx = sj; break; }
     }
     if (srcIdx == r.objects.len) return false;
     const ff = if (frame >= 0) frame else -1;
@@ -14254,6 +14324,31 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var dup = false;
             for (wantCs.items) |w2| { if (w2 == hci) { dup = true; break; } }
             if (!dup) wantCs.append(alloc, hci) catch {};
+        }
+        // Order clips outermost-first (stable insertion sort by parent
+        // depth): shared container clips lead so they persist via
+        // prefix-match; per-shape self-clips trail and transition alone.
+        // spotify_kids had want=[selfCC, sharedCC] — head changed per
+        // shape, forcing pop+repush of the unchanged shared tail.
+        var ws: usize = 1;
+        while (ws < wantCs.items.len) : (ws += 1) {
+            const key = wantCs.items[ws];
+            const kd = clipParentDepth(r, key);
+            var j = ws;
+            while (j > 0) {
+                const pj = wantCs.items[j - 1];
+                if (clipParentDepth(r, pj) <= kd) break;
+                wantCs.items[j] = pj;
+                j -= 1;
+            }
+            wantCs.items[j] = key;
+        }
+        if (std.posix.getenv("RIVE_TRACE_CS") != null) {
+            std.debug.print("wantCs si={d} stack=[", .{si});
+            for (clipStack.items) |s| std.debug.print("{d},", .{s});
+            std.debug.print("] want=[", .{});
+            for (wantCs.items) |wv| std.debug.print("{d},", .{wv});
+            std.debug.print("]\n", .{});
         }
         const csMark = out.items.len;
         var savedCs = std.ArrayList(usize).empty;
