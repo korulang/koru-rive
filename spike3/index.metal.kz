@@ -1664,6 +1664,92 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) voi
     }
 }
 
+// draw.texturedMesh: golden drawImageMesh port — CPU bone deform (same as
+// draw.skinnedMesh) then textured triangle fill. verts/widx/wval/tris carry
+// geometry; uvs = static texture coords per vertex (NOT skinned — rive-cpp
+// mesh.cpp:139); bytes = parent Image's PNG data URI. Renders through
+// mtl_pipe_tex (mtlFragT) exactly like drawImageQuad but for arbitrary tris.
+~pub tor draw.texturedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, bytes: string, o: f64 }
+~proc draw.texturedMesh|zig {
+    _ = f;
+    const img = decodeImage(bytes) orelse return;
+    const nv = verts.len / 2;
+    const ntri = tris.len / 3;
+    if (ntri == 0 or uvs.len < nv * 2) return;
+    var dv = std.heap.page_allocator.alloc(f64, nv * 2) catch @panic("spike3 metal: OOM skinned verts");
+    defer std.heap.page_allocator.free(dv);
+    for (0..nv) |v| {
+        var m = [6]f64{ 0, 0, 0, 0, 0, 0 };
+        for (0..4) |sl| {
+            const w = wval[v * 4 + sl];
+            if (w == 0) continue;
+            const b = @as(usize, @intCast(widx[v * 4 + sl]));
+            const bo = b * 6;
+            const nw = w / 255.0;
+            for (0..6) |j| m[j] += boneMats[bo + j] * nw;
+        }
+        const qx = verts[v * 2];
+        const qy = verts[v * 2 + 1];
+        dv[v * 2] = m[0] * qx + m[2] * qy + m[4];
+        dv[v * 2 + 1] = m[1] * qx + m[3] * qy + m[5];
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_TEXVERT") != null) {
+        const cm = currentCtm();
+        for (0..nv) |v| {
+            const lx = dv[v * 2];
+            const ly = dv[v * 2 + 1];
+            const px = cm[0] * lx + cm[2] * ly + cm[4];
+            const py = cm[1] * lx + cm[3] * ly + cm[5];
+            std.debug.print("TVERT {d} {d:.2} {d:.2}\n", .{ v, px, py });
+        }
+    }
+    const tv = std.heap.page_allocator.alloc(TVtx, ntri * 3) catch @panic("spike3 metal: OOM texmesh verts");
+    defer std.heap.page_allocator.free(tv);
+    const m = currentCtm();
+    var k: usize = 0;
+    for (0..ntri) |t| {
+        const ia: usize = @intCast(tris[t * 3]);
+        const ib: usize = @intCast(tris[t * 3 + 1]);
+        const ic: usize = @intCast(tris[t * 3 + 2]);
+        if (ia >= nv or ib >= nv or ic >= nv) continue;
+        const corners = [_]usize{ ia, ib, ic };
+        for (corners) |v| {
+            const lx = dv[v * 2];
+            const ly = dv[v * 2 + 1];
+            const px = m[0] * lx + m[2] * ly + m[4];
+            const py = m[1] * lx + m[3] * ly + m[5];
+            tv[k] = .{
+                .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
+                .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
+                .u = @floatCast(uvs[v * 2]),
+                .v = @floatCast(uvs[v * 2 + 1]),
+            };
+            k += 1;
+        }
+    }
+    if (k == 0) return;
+    if (std.posix.getenv("SPIKE3_DEBUG_TEXMESH") != null) {
+        var x0: f64 = 1e30; var x1: f64 = -1e30; var y0: f64 = 1e30; var y1: f64 = -1e30;
+        for (0..k) |ki| {
+            const vx = @as(f64, tv[ki].x); const vy = @as(f64, tv[ki].y);
+            if (vx < x0) x0 = vx; if (vx > x1) x1 = vx;
+            if (vy < y0) y0 = vy; if (vy > y1) y1 = vy;
+        }
+        std.debug.print("TEXMESH nv={d} ntri={d} k={d} ndc_bbox=({d:.3},{d:.3})-({d:.3},{d:.3}) img={d}x{d} o={d:.3}\n", .{ nv, ntri, k, x0, y0, x1, y1, img.w, img.h, o });
+    }
+    const enc = getFbEnc();
+    setEncPipe(enc, mtl_pipe_tex);
+    setEncDs(enc, mtl_ds_always);
+    bindVertices(enc, @ptrCast(tv.ptr), k * @sizeOf(TVtx));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
+    cur_enc_clip = null;
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
+    var opf: f32 = @floatCast(o);
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, k));
+}
+
 ~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64 }
 ~proc draw.image|zig {
     _ = f;
