@@ -19,7 +19,7 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
-import hashlib, json, os, re, subprocess, sys, time
+import glob, hashlib, json, os, re, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -151,8 +151,12 @@ def build_ours(spec, tag):
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
     ours_png = f"{CACHE}/{tag}_ours.png"
+    stamp = exe + ".spec.json"
+    spec_id = {"key": key}
 
-    if not os.path.exists(exe):
+    if not (os.path.exists(exe) and (_json_read(stamp) or {}).get("spec") == spec_id):
+        if os.path.exists(exe):
+            os.unlink(exe)
         # Gate source must live at repo root for `kr/`+`rive/` resolution.
         kz = os.path.join(ROOT, f".gate_{key}.kz")
         dt = tick / 30.0
@@ -167,7 +171,13 @@ def build_ours(spec, tag):
         os.unlink(kz)
         if r.returncode != 0:
             return None, "build: " + (r.stderr or r.stdout)[-300:]
+        _json_write(stamp, {"spec": spec_id})
     bmp = f"{CACHE}/{tag}_ours.bmp"
+    # Freshness: a stub/foreign exe must not inherit a previous run's BMP.
+    try:
+        os.unlink(bmp)
+    except OSError:
+        pass
     run_env = dict(os.environ, SPIKE3_OUT_BMP=bmp)
     if _lr(spec):
         run_env["SPIKE3_LIST_ROWS"] = "1"
@@ -242,6 +252,22 @@ def _compile_time(key, secs):
     return ct[key]["seconds"]
 
 
+def _json_write(path, payload):
+    try:
+        with open(path, "w") as f:
+            json.dump(payload, f)
+    except OSError:
+        pass
+
+
+def _json_read(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
 def build_frames(spec, tag):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
@@ -249,10 +275,19 @@ def build_frames(spec, tag):
     novmc = not spec.get("bind_vm")
     key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|in{spec.get("inputs","")}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
-    fdir = f"{CACHE}/frames_{tag}"
+    # Frame dir keyed by spec+source hash: the old per-tag dir was shared
+    # across worktrees, so stale/foreign BMPs could be scored as this spec's
+    # frames (observed 2026-12-10: selftest-stub exe + leftover BMPs produced
+    # a false dist delta and a false "no comparable SM frames").
+    fdir = f"{CACHE}/frames_{tag}_{key}"
+    spec_id = {"key": key}
+    stamp = exe + ".spec.json"
     os.makedirs(fdir, exist_ok=True)
     compile_s = None
-    if not os.path.exists(exe):
+    if not (os.path.exists(exe) and (_json_read(stamp) or {}).get("spec") == spec_id):
+        if os.path.exists(exe):
+            os.unlink(exe)
+        # Gate source must live at repo root for `kr/`+`rive/` resolution.
         kz = os.path.join(ROOT, "bench-frames.kz")
         if not os.path.exists(kz):
             open(kz, "w").write(FRAMES_KZ)
@@ -266,6 +301,7 @@ def build_frames(spec, tag):
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:
             return None, {"error": "frames build: " + (r.stderr or r.stdout)[-300:]}
+        _json_write(stamp, {"spec": spec_id})
         compile_s = _compile_time(f"frames_{key}", time.time() - t0)
     else:
         try:
@@ -280,14 +316,23 @@ def build_frames(spec, tag):
     if spec.get("inputs"):
         env["SPIKE3_INPUTS"] = spec["inputs"]
     t0 = time.time()
-    r = run([exe], env=env, timeout=300)
+    # Freshness: only frames THIS run writes may score — clear stale BMPs so
+    # a stub/foreign exe fails loud instead of inheriting last run's output.
+    for stale in glob.glob(f"{fdir}/spike3-frame-*.bmp"):
+        os.unlink(stale)
+    try:
+        r = run([exe], env=env, timeout=300)
+    except OSError:
+        r = None
     run_s = time.time() - t0
     ms_per_frame = round(run_s * 1000.0 / 10.0, 2)
     paths = []
+    missing = None
     for i, _ in MOTION_PAIRS:
         bmp = f"{fdir}/spike3-frame-{i}.bmp"
         if not os.path.exists(bmp):
-            return None, {"error": f"frames run: missing {bmp}"}
+            missing = bmp
+            break
         png = f"{CACHE}/{tag}_f{i}.png"
         try:
             Image.open(bmp).convert("RGB").save(png)
@@ -296,9 +341,18 @@ def build_frames(spec, tag):
         if not _png_ok(png):
             return None, {"error": f"frames png corrupt: {png}"}
         paths.append(png)
+    if missing is not None:
+        # Self-heal: drop the untrusted exe+stamp so the next call rebuilds.
+        for f in (exe, stamp):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        detail = "" if r is None else (r.stderr or "")[-200:]
+        return None, {"error": f"frames run: missing {missing} {detail}".rstrip()}
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
                    "frames_run_seconds": round(run_s, 2),
-                   "_sm_sig": parse_ours_sm(r.stderr or "")}
+                   "_sm_sig": parse_ours_sm(r.stderr or "") if r else {}}
 
 
 def _png_ok(p):
