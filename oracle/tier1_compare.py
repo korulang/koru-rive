@@ -130,31 +130,38 @@ def events_match(g,o):
             if ge[2] != (oe[1] if len(oe)>1 else None): return False
     return True
 
-def golden_artboards(path):
-    txt=open(path,errors='replace').read()
-    names=[l.split('name=',1)[1].strip() for l in txt.split('\n') if 'ARTBOARD' in l and 'name=' in l]
-    parts=txt.split('--- frame 0 t=0.0333 ---')
-    return names,parts
-
 def compare_fixture(n, gdir='oracle/goldens/corpus', odir=None):
     gpath=f'{gdir}/{n}.txt'
     opath=f'{odir or os.environ.get("OPS_DIR","/tmp/corpus_ops")}/{n}.txt'
     if not (os.path.exists(gpath) and os.path.exists(opath)): return None
-    names,parts=golden_artboards(gpath)
+    gtxt=open(gpath,errors='replace').read()
+    names=[l.split('name=',1)[1].strip() for l in gtxt.split('\n') if 'ARTBOARD' in l and 'name=' in l]
+    parts=gtxt.split('--- frame 0 t=0.0333 ---')
+    static_only='--- frame 0 t=0.0333 ---' not in gtxt
     abs_,frames=parse_ops(opath)
     if not abs_: return [('-', 'NO-OPS', [])]
     results=[]
+    marks=[m for m in re.finditer(r'ARTBOARD \d+ name=[^\n]*',gtxt)] if static_only else []
     for ai,gname in enumerate(names):
         ab=abs_.get(gname)
         if ab is None: results.append((gname,'NO-AB',[])); continue
-        body=parts[ai+1] if ai+1<len(parts) else ''
-        secs=re.split(r'--- frame (\d+) t=[\d.]+ ---',body)
-        gframes={'0':secs[0]}
-        for i in range(1,len(secs)-1,2): gframes[secs[i]]=secs[i+1]
-        # last frame's body bleeds the NEXT artboard's '--- static/sm0 ---'
-        # prefix (parts[] ends at the next frame-0 marker, not section end).
-        # Truncate every frame body at the first '---' marker line.
-        for k in gframes: gframes[k]=gframes[k].split('---',1)[0]
+        if static_only and ai < len(marks):
+            # Static-only golden: no '--- frame N ---' markers exist, so the
+            # frame-join below sees an empty body and reports 0/0 — never a
+            # pass, never a diff (HANDOFF §3.8). Compare the '--- static
+            # t=0 ---' section as frame 0 instead.
+            seg=gtxt[marks[ai].end():marks[ai+1].start() if ai+1<len(marks) else len(gtxt)]
+            sm=re.search(r'--- static t=0 ---\s*\n(.*?)(?=\n--- |\Z)',seg,re.S)
+            gframes={'0':sm.group(1) if sm else ''}
+        else:
+            body=parts[ai+1] if ai+1<len(parts) else ''
+            secs=re.split(r'--- frame (\d+) t=[\d.]+ ---',body)
+            gframes={'0':secs[0]}
+            for i in range(1,len(secs)-1,2): gframes[secs[i]]=secs[i+1]
+            # last frame's body bleeds the NEXT artboard's '--- static/sm0 ---'
+            # prefix (parts[] ends at the next frame-0 marker, not section end).
+            # Truncate every frame body at the first '---' marker line.
+            for k in gframes: gframes[k]=gframes[k].split('---',1)[0]
         eq=tot=0; diffs=[]; ndbl=nreo=0
         for gn,gb in gframes.items():
             ge=gold_events(gb)
