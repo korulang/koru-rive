@@ -3734,7 +3734,35 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         };
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
         // P1: bake the per-state time expr for this track's owning SM layer.
+        // Joystick-scrub override: tracks owned by joystick-referenced
+        // animations (xId/yId) evaluate at fractional normalized time —
+        // ((joy+1)/2)*duration — per rive-cpp joystick.cpp apply(). The anim
+        // bit is force-activated in advanceSm so the render eval path reads
+        // them unchanged.
+        const joyAxis = blk2: {
+            var m = std.AutoHashMap(i64, u8).init(allocator);
+            for (dec.objects) |*jo| {
+                if (jo.type_key != 148) continue;
+                const xid = propU(jo.props, 301, 0);
+                const yid = propU(jo.props, 302, 0);
+                if (xid != 0) m.put(@intCast(xid), 'x') catch {};
+                if (yid != 0) m.put(@intCast(yid), 'y') catch {};
+            }
+            break :blk2 m;
+        };
         const timeExpr = blk: {
+            // joystick override keys on the owning animation's ORDINAL —
+            // computable regardless of SM-reference membership, unlike gateId
+            // which is structurally -1 for scrub animations.
+            if (tr.owner >= 0) {
+                if (animLink.ids.get(tr.owner)) |ord| {
+                    if (ord >= 0) {
+                        if (joyAxis.get(@intCast(ord))) |ax| {
+                            break :blk std.fmt.allocPrint(allocator, "(s.joy_{c} + 1.0) / 2.0 * __kf_{d}.duration", .{ ax, trackCount }) catch "s.clock";
+                        }
+                    }
+                }
+            }
             if (gateId < 0) break :blk "s.clock";
             if (tr.ab == @as(i64, @intCast(ab))) {
                 if (animLayerMaps.root) |*rm| {
@@ -3987,6 +4015,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             sc.appendSlice(allocator, " };\n") catch unreachable;
         }
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const Scene = struct {{ clock: f64, f: i64, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_early: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
+        // pointer transport state — latest scheduled positional event at or
+        // before the current advance; ptr_tick = -1 means no event yet.
+        sc.appendSlice(allocator, ", ptr_x: f64 = -1.0, ptr_y: f64 = -1.0, ptr_tick: i64 = -1, hit_in: [16]u8 = @splat(0), joy_x: f64 = 0.0, joy_y: f64 = 0.0") catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
@@ -4311,14 +4342,181 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // and Scene slices. Emits once; each child gets a call site.
             scode.appendSlice(allocator, "fn __tickSmChild(s: *Scene, dt: f64, entry: []const i64, anims: []const i64, t_layer: []const i64, t_from: []const i64, t_to: []const i64, t_input: []const i64, t_op: []const u8, t_flags: []const u8, t_exit: []const f64, t_dur: []const f64, t_vmc: []const i64, vmc: []const __SmVmc, listen: []const __SmListen, tfire: []const i64, vm: []f64, state_dur: []const f64, states: []i64, out_anims: []i64, state_times: []f64, mix_left: []f64, mix_early: []u8, fanim: []i64, fanmw: []f64, mixw: []f64, mixt: []f64, fanimt: []f64, mask: *u64, iget: *const fn (*Scene, i64) f64) void {\n    _ = t_vmc;\n    var li: usize = 0;\n    while (li < entry.len) : (li += 1) {\n        if (states[li] < 0 and entry[li] >= 0) states[li] = entry[li];\n        if (states[li] < 0) continue;\n        state_times[li] += dt * 30.0;\n        var canChange = true;\n        if (mix_left[li] > 0.0) {\n            mix_left[li] -= dt * 30.0;\n            if (mix_left[li] < 0.0) mix_left[li] = 0.0;\n            canChange = mix_left[li] <= 0.0 or mix_early[li] != 0;\n        }\n        if (mix_left[li] <= 0.0) { mixw[li] = 1.0; fanim[li] = -1; fanmw[li] = 1.0; }\n        else if (mixt[li] > 0.0) { const __p = 1.0 - mix_left[li] / mixt[li]; mixw[li] = if (__p < 0.0) 0.0 else if (__p > 1.0) 1.0 else __p; fanimt[li] += dt * 30.0; }\n        else mixw[li] = 1.0;\n        if (canChange) {\n        var iter: usize = 0;\n        while (iter < 100) : (iter += 1) {\n        var fired = false;\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var i: usize = 0;\n            while (i < t_from.len) : (i += 1) {\n                if (t_layer[i] != @as(i64, @intCast(li))) continue;\n                const isAny = t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and t_from[i] != states[li]) continue;\n                if (t_to[i] == states[li]) continue;\n                const ii = t_input[i];\n                const condOk = __vmcOk(vm, vmc, @as(i64, @intCast(i))) and (if (ii < 0) true else if (t_op[i] == 0) iget(s, ii) != 0.0 else iget(s, ii) == 0.0);\n                var exitOk = true;\n                if ((t_flags[i] & 4) != 0) {\n                    const sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0;\n                    const ex = if ((t_flags[i] & 8) != 0) t_exit[i] / 100.0 * sd else t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or state_times[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((t_flags[i] & 2) != 0) { const __sd = if (states[li] >= 0 and states[li] < state_dur.len) state_dur[@intCast(states[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } fanim[li] = if (states[li] >= 0 and states[li] < anims.len) anims[@intCast(states[li])] else -1; fanmw[li] = if (mix_left[li] > 0.0) 0.0 else 1.0; fanimt[li] = state_times[li]; states[li] = t_to[i]; state_times[li] = 0.0; mix_left[li] = __mf; mixt[li] = __mf; mixw[li] = if (__mf > 0.0) 0.0 else 1.0; mix_early[li] = if ((t_flags[i] & 32) != 0) 1 else 0; { const ev = tfire[i]; if (ev >= 0) for (listen) |L| { if (L.event == ev) vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        if (!fired) break;\n        }\n        }\n        if (states[li] >= 0 and states[li] < anims.len) out_anims[li] = anims[@intCast(states[li])];\n    }\n    mask.* = 0;\n    li = 0;\n    while (li < out_anims.len) : (li += 1) {\n        if (out_anims[li] >= 0) mask.* |= @as(u64, 1) << @intCast(out_anims[li]);\n        if (mix_left[li] > 0.0 and fanim[li] >= 0) mask.* |= @as(u64, 1) << @intCast(fanim[li]);\n    }\n}\n") catch unreachable;
         }
+        // ---- hit-dispatch bake: listener target polygons + edge detection ----
+        // Per input_listener: resolve targetId (= artboard-child slot) to its
+        // object, collect descendant Shape paths, bake world-transformed
+        // flattened polygons (cubics chord-flattened — exact for straight
+        // edges, named tolerance on curves; hit targets in the proving gates
+        // are rect-ish). Static-geometry hole named in INPUT_STACK: targets
+        // that move under animation don't re-hit-test (hts group is static).
+        var hitArrays = std.ArrayList(u8).empty;
+        var hitDispatch = std.ArrayList(u8).empty;
+        var hitCount: usize = 0;
+        if (smGraph) |g| {
+            for (g.input_listeners, 0..) |il, li| {
+                // resolve target object by slot within this artboard — the SM's
+                // artboard is the nearest preceding type-1 (SM objects are
+                // parentless, artboardOfSpike can't see their owner).
+                var smAb: i64 = -1;
+                {
+                    var bs: i64 = @as(i64, @intCast(smIdx.?)) - 1;
+                    while (bs >= 0) : (bs -= 1) {
+                        if (dec.objects[@intCast(bs)].type_key == 1) { smAb = bs; break; }
+                    }
+                }
+                var targetObj: i64 = -1;
+                for (dec.objects, 0..) |*o, oi| {
+                    if (o.slot == il.target and @as(i64, @intCast(artboardOfSpike(&dec, oi))) == smAb) { targetObj = @intCast(oi); break; }
+                }
+                if (targetObj < 0) continue;
+                // descendant PATH objects of the target subtree — scanned
+                // directly (types 4/7/8/16/51/52) because solos interpose:
+                // hit_test_solos' rectangles parent to a Solo (147) under the
+                // Shape, invisible to buildShapePath's single-child scan. Each
+                // path's PVs are world-transformed through its own worldMat.
+                var polys = std.ArrayList(f64).empty;
+                var lens = std.ArrayList(i64).empty;
+                for (dec.objects, 0..) |*o, oi| {
+                    if (!(o.type_key == 4 or o.type_key == 7 or o.type_key == 8 or o.type_key == 16 or o.type_key == 51 or o.type_key == 52)) continue;
+                    var anc: i64 = o.parent_obj;
+                    var under = false;
+                    var dd: usize = 0;
+                    while (anc >= 0 and dd < 32) : (dd += 1) {
+                        if (anc == targetObj) { under = true; break; }
+                        anc = dec.objects[@intCast(anc)].parent_obj;
+                    }
+                    if (!under) continue;
+                    if ((propU(o.props, 128, 0) & 1) != 0) continue; // hidden contour
+                    var pvs = std.ArrayList(PV).empty;
+                    if (o.type_key == 16) {
+                        for (dec.objects, 0..) |*c, ci| {
+                            if (c.parent_obj == @as(i64, @intCast(oi)) and isVertexType(c.type_key)) {
+                                pvs.append(allocator, fileVert(c, ci)) catch unreachable;
+                            }
+                        }
+                    } else {
+                        if (!synthParametric(o, &pvs, allocator)) continue;
+                    }
+                    if (pvs.items.len < 3) continue;
+                    const wm = worldMat(&dec, oi);
+                    var cnt: i64 = 0;
+                    for (pvs.items) |pv| {
+                        const wp = xformV(pv.pos, wm);
+                        polys.append(allocator, wp.x) catch {};
+                        polys.append(allocator, wp.y) catch {};
+                        cnt += 1;
+                    }
+                    if (cnt > 2) lens.append(allocator, cnt) catch {};
+                }
+                if (lens.items.len == 0) continue;
+                hitArrays.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __hitl{d}_pts = [_]f64{{", .{li}) catch unreachable) catch unreachable;
+                for (polys.items) |v| hitArrays.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
+                hitArrays.appendSlice(allocator, " };\n") catch unreachable;
+                hitArrays.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __hitl{d}_lens = [_]i64{{", .{li}) catch unreachable) catch unreachable;
+                for (lens.items) |v| hitArrays.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
+                hitArrays.appendSlice(allocator, " };\n") catch unreachable;
+                // dispatch: edge-detect inside/outside, write input field.
+                // input index -> field name resolution through smInputs ordering.
+                if (il.input >= 0 and il.input < @as(i64, @intCast(smInputs.len))) {
+                    const inp = smInputs[@intCast(il.input)];
+                    const nm = sanitize.f(allocator, inp.name);
+                    const truthy = if (il.val != 0.0) "true" else "false";
+                    // kind 0 = enter (write on not-inside->inside), 1 = exit (inside->not)
+                    if (il.kind == 0) {
+                        hitDispatch.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {{ const __ins = __hitTest(s.ptr_x, s.ptr_y, __hitl{d}_pts[0..], __hitl{d}_lens[0..]); if (__ins and s.hit_in[{d}] == 0) s.input_{s} = {s}; if (__ins) s.hit_in[{d}] = 1 else s.hit_in[{d}] = 0; }}\n", .{ li, li, hitCount, nm, truthy, hitCount, hitCount }) catch unreachable) catch unreachable;
+                    } else if (il.kind == 1) {
+                        hitDispatch.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {{ const __ins = __hitTest(s.ptr_x, s.ptr_y, __hitl{d}_pts[0..], __hitl{d}_lens[0..]); if (!__ins and s.hit_in[{d}] == 1) s.input_{s} = {s}; if (__ins) s.hit_in[{d}] = 1 else s.hit_in[{d}] = 0; }}\n", .{ li, li, hitCount, nm, truthy, hitCount, hitCount }) catch unreachable) catch unreachable;
+                    }
+                    hitCount += 1;
+                }
+            }
+        }
+        // ---- joystick normalization bake (INPUT_STACK slice 3) ----
+        // type148 Joysticks: pointer position normalized through the
+        // joystick's bounds into x/y in [-1,1] (factorFrom semantics per
+        // rive-cpp joystick.cpp:96-104, aabb.hpp:245). Bounds from
+        // posX/posY/width/height (303-306), origin 307/308 default 0.5;
+        // missing dims default to the artboard's own extent.
+        var joyNorm = std.ArrayList(u8).empty;
+        var joyCount: usize = 0;
+        for (dec.objects) |*o| {
+            if (o.type_key != 148) continue;
+            const px = propF(o.props, 303, 0);
+            const py = propF(o.props, 304, 0);
+            const pw = propF(o.props, 305, propF(dec.objects[ab].props, 7, 100));
+            const ph = propF(o.props, 306, propF(dec.objects[ab].props, 8, 100));
+            const isX = propU(o.props, 301, 0) != 0;
+            const isY = propU(o.props, 302, 0) != 0;
+            const dst = if (isX) "joy_x" else if (isY) "joy_y" else continue;
+            // factorFrom: normalized = (pos - posMin) / size mapped to [-1,1]
+            // as (local - left)*2/size - 1; x uses posX/width, y posY/height.
+            const axisPos = if (isX) px else py;
+            const axisSize = if (isX) pw else ph;
+            const axisPtr = if (isX) "s.ptr_x" else "s.ptr_y";
+            const axisOrg = propF(o.props, if (isX) 307 else 308, 0.5);
+            const left = -axisSize * axisOrg;
+            joyNorm.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (s.ptr_tick >= 0) {{ const __jl = {s} - ({s}); var __jn = (__jl - ({s})) * 2.0 / ({s}) - 1.0; if (__jn < -1.0) __jn = -1.0 else if (__jn > 1.0) __jn = 1.0; s.{s} = __jn; }}\n", .{ axisPtr, ff(allocator, axisPos), ff(allocator, left), ff(allocator, axisSize), dst }) catch unreachable) catch unreachable;
+            joyCount += 1;
+        }
+        if (hitCount > 0) {
+            // ray-cast helper emitted once
+            scode.appendSlice(allocator, "fn __hitTest(px: f64, py: f64, pts: []const f64, lens: []const i64) bool {\n    if (px < 0) return false;\n    var inside = false;\n    var base: usize = 0;\n    for (lens) |ln| {\n        const n: usize = @intCast(ln);\n        var i: usize = 0;\n        var j: usize = n - 1;\n        while (i < n) : (i += 1) {\n            const xi = pts[(base + i) * 2];\n            const yi = pts[(base + i) * 2 + 1];\n            const xj = pts[(base + j) * 2];\n            const yj = pts[(base + j) * 2 + 1];\n            if ((yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / (yj - yi) + xi) inside = !inside;\n            j = i;\n        }\n        base += n;\n    }\n    return inside;\n}\n") catch unreachable;
+            scode.appendSlice(allocator, hitArrays.items) catch unreachable;
+        }
         scode.appendSlice(allocator, "fn __advanceSm(s: *Scene, dt: f64) void {\n") catch unreachable;
         scode.appendSlice(allocator, "    if (std.posix.getenv(\"SPIKE3_FORCE_VM4\") != null and s.sm_vm.len > 4) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4\").?) catch 1.0;\n") catch unreachable;
+        // RIVE_INPUTS schedule application — baked prologue. Entries
+        // name:val@tick / name@tick(trigger) / pointermove:x,y@tick; a
+        // bool/number write at tick <= current advance applies (latest wins,
+        // matching both the depdump harness and render_browser ordering),
+        // triggers on their exact tick only. idx = advances so far + 1
+        // (clock starts at 0 and increments once per call).
+        scode.appendSlice(allocator, "    { const __idx: i64 = @as(i64, @intFromFloat(@round(s.clock))) + 1; if (std.posix.getenv(\"RIVE_INPUTS\")) |__sched| { var __it = std.mem.splitScalar(u8, __sched, ';'); while (__it.next()) |__ent| { const __e = std.mem.trim(u8, __ent, \" \"); if (__e.len == 0) continue; const __at = std.mem.indexOfScalar(u8, __e, '@') orelse continue; const __tk = std.fmt.parseInt(i64, __e[__at + 1 ..], 10) catch continue; if (__tk >= __idx) continue;\n") catch unreachable;
+        for (smInputs) |inp| {
+            const nm = sanitize.f(allocator, inp.name);
+            if (inp.kind == 2) {
+                // trigger: fire on exact tick only (bare name@tick entries)
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (__tk + 1 == __idx and std.mem.eql(u8, __e[0..__at], \"{s}\")) s.input_{s} = true;\n", .{ inp.name, nm }) catch unreachable) catch unreachable;
+            } else {
+                const prefix = std.fmt.allocPrint(allocator, "{s}:", .{inp.name}) catch unreachable;
+                if (inp.kind == 1) {
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (std.mem.startsWith(u8, __e, \"{s}\")) s.input_{s} = std.fmt.parseFloat(f64, __e[{d}..__at]) catch s.input_{s};\n", .{ prefix, nm, prefix.len, nm }) catch unreachable) catch unreachable;
+                } else {
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        if (std.mem.startsWith(u8, __e, \"{s}\")) s.input_{s} = std.mem.eql(u8, __e[{d}..__at], \"true\") or std.mem.eql(u8, __e[{d}..__at], \"1\");\n", .{ prefix, nm, prefix.len, prefix.len }) catch unreachable) catch unreachable;
+                }
+            }
+        }
+        scode.appendSlice(allocator, "        if (std.mem.startsWith(u8, __e, \"pointermove:\")) { const __vs = __e[12..__at]; const __cm = std.mem.indexOfScalar(u8, __vs, ',') orelse continue; s.ptr_x = std.fmt.parseFloat(f64, __vs[0..__cm]) catch s.ptr_x; s.ptr_y = std.fmt.parseFloat(f64, __vs[__cm + 1 ..]) catch s.ptr_y; s.ptr_tick = __tk; }\n") catch unreachable;
+        scode.appendSlice(allocator, "    } } }\n") catch unreachable;
         if (smIdx != null) {
+            if (hitCount > 0) {
+                scode.appendSlice(allocator, hitDispatch.items) catch unreachable;
+            }
+            if (joyCount > 0) {
+                scode.appendSlice(allocator, joyNorm.items) catch unreachable;
+            }
             // Per-layer advance (rive-cpp updateState): each StateMachineLayer
             // owns an independent current state; AnyState transitions of the
             // layer are tried before the current state's own; exit-time gates
             // on EnableExitTime; one transition max per layer per advance.
             scode.appendSlice(allocator, "    var li: usize = 0;\n    while (li < __sm_entry.len) : (li += 1) {\n        const li64 = @as(i64, @intCast(li));\n        if (s.sm_state[li] < 0 and __sm_entry[li] >= 0) s.sm_state[li] = __sm_entry[li];\n        if (s.sm_state[li] < 0) continue;\n        s.sm_state_time[li] += dt * 30.0;\n        var canChange = true;\n        if (s.sm_mix[li] > 0.0) {\n            s.sm_mix[li] -= dt * 30.0;\n            if (s.sm_mix[li] < 0.0) s.sm_mix[li] = 0.0;\n            canChange = s.sm_mix[li] <= 0.0 or s.sm_mix_early[li] != 0;\n        }\n        if (s.sm_mix[li] <= 0.0) { s.sm_mixw[li] = 1.0; s.sm_fanim[li] = -1; s.sm_fanmw[li] = 1.0; }\n        else if (s.sm_mixt[li] > 0.0) { const __p = 1.0 - s.sm_mix[li] / s.sm_mixt[li]; s.sm_mixw[li] = if (__p < 0.0) 0.0 else if (__p > 1.0) 1.0 else __p; s.sm_fanimt[li] += dt * 30.0; }\n        else s.sm_mixw[li] = 1.0;\n        if (canChange) {\n        var iter: usize = 0;\n        while (iter < 100) : (iter += 1) {\n        var fired = false;\n        var pass: usize = 0;\n        while (pass < 2) : (pass += 1) {\n            var i: usize = 0;\n            while (i < __sm_t_from.len) : (i += 1) {\n                if (__sm_t_layer[i] != li64) continue;\n                const isAny = __sm_t_from[i] == -1;\n                if ((pass == 0) != isAny) continue;\n                if (!isAny and __sm_t_from[i] != s.sm_state[li]) continue;\n                if (__sm_t_to[i] == s.sm_state[li]) continue;\n                const ii = __sm_t_input[i];\n                const condOk = __vmcOk(s.sm_vm[0..], __sm_vmc[0..], @as(i64, @intCast(i))) and (if (ii < 0) true else if (__sm_t_op[i] == 0) __sm_input_get(s, ii) != 0.0 else __sm_input_get(s, ii) == 0.0);\n                var exitOk = true;\n                if ((__sm_t_flags[i] & 4) != 0) {\n                    const sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0;\n                    const ex = if ((__sm_t_flags[i] & 8) != 0) __sm_t_exit[i] / 100.0 * sd else __sm_t_exit[i] / 1000.0 * 30.0;\n                    exitOk = sd <= 0.0 or s.sm_state_time[li] >= ex;\n                }\n                if (condOk and exitOk) { const __md = __sm_t_dur[i]; var __mf: f64 = 0.0; if (__md > 0.0) { if ((__sm_t_flags[i] & 2) != 0) { const __sd = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_state_dur.len) __sm_state_dur[@intCast(s.sm_state[li])] else 0.0; __mf = __md / 100.0 * __sd; } else __mf = __md / 1000.0 * 30.0; } s.sm_fanim[li] = if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_anims.len) __sm_anims[@intCast(s.sm_state[li])] else -1; s.sm_fanmw[li] = if (s.sm_mix[li] > 0.0) 0.0 else 1.0; s.sm_fanimt[li] = s.sm_state_time[li]; s.sm_state[li] = __sm_t_to[i]; s.sm_state_time[li] = 0.0; s.sm_mix[li] = __mf; s.sm_mixt[li] = __mf; s.sm_mixw[li] = if (__mf > 0.0) 0.0 else 1.0; s.sm_mix_early[li] = if ((__sm_t_flags[i] & 32) != 0) 1 else 0; { const ev = __sm_t_fire[i]; if (ev >= 0) for (__sm_listen) |L| { if (L.event == ev and L.vi >= 0) s.sm_vm[@intCast(L.vi)] = L.val; }; } fired = true; break; }\n            }\n            if (fired) break;\n        }\n        if (!fired) break;\n        }\n        }\n        if (s.sm_state[li] >= 0 and s.sm_state[li] < __sm_anims.len) s.sm_anim[li] = __sm_anims[@intCast(s.sm_state[li])];\n    }\n    s.sm_anim_mask = 0;\n    li = 0;\n    while (li < s.sm_anim.len) : (li += 1) {\n        if (s.sm_anim[li] >= 0) s.sm_anim_mask |= @as(u64, 1) << @intCast(s.sm_anim[li]);\n        if (s.sm_mix[li] > 0.0 and s.sm_fanim[li] >= 0) s.sm_anim_mask |= @as(u64, 1) << @intCast(s.sm_fanim[li]);\n    }\n") catch unreachable;
+            // force joystick-referenced animation bits active — scrub
+            // animations are never state-driven but must evaluate every frame.
+            {
+                var forceBits = std.ArrayList(u8).empty;
+                var bitCount: usize = 0;
+                for (dec.objects) |*jo2| {
+                    if (jo2.type_key != 148) continue;
+                    for ([2]u16{ 301, 302 }) |jp| {
+                        const aid = propU(jo2.props, jp, 0);
+                        if (aid != 0) {
+                            forceBits.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask |= @as(u64, 1) << @intCast({d});\n", .{aid}) catch unreachable) catch unreachable;
+                            bitCount += 1;
+                        }
+                    }
+                }
+                if (bitCount > 0) scode.appendSlice(allocator, forceBits.items) catch unreachable;
+            }
             // Triggers are one-shot: fire.<name> latches the field true, the
             // transition eval above consumes it this advance, then reset so
             // it cannot fire again until re-fired (Rive semantics).

@@ -1670,6 +1670,16 @@ pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx
 // and the active animation advances the clock.
 pub const SmListener = struct { event: i64, key: u64, val: f64 };
 
+// Listener-dispatched input write: pointer enter/exit/down/up over the
+// target shape writes inputId — hit_test_solos 'hovered' exactly. targetId
+// is the component id (k224) resolved to an object slot by the bake.
+pub const SmInputListener = struct {
+    target: i64, // targetId k224 (-1 unresolved)
+    kind: i64, // listenerTypeValue k225: 0 enter, 1 exit, 2 down, 3 up, 4 move
+    input: i64, // inputId k227 — index into the SM's input list
+    val: f64, // bool write value k228 (1/0); number k229 for type115
+};
+
 pub const SmGraph = struct {
     anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
     state_direct: []u8, // 1 when the state slot is BlendStateDirect
@@ -1693,6 +1703,7 @@ pub const SmGraph = struct {
     // evaluate LIVE against sm_vm, not baked constants.
     t_fire: []i64, // per-transition fired eventId (-1 = none)
     listeners: []SmListener, // eventId -> VM value write
+    input_listeners: []SmInputListener, // hit-dispatched input writes
     // Per-condition VM specs (AND-ed per transition in stream order):
     // key = vmId<<32|propId (or ~0 sentinel = unevaluable -> always false),
     // cmp = comparator literal as f64, op = 482 opValue.
@@ -2156,6 +2167,31 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_dur = t_dur.toOwnedSlice(allocator) catch return null,
         .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
         .t_fire = t_fire.toOwnedSlice(allocator) catch return null,
+        .input_listeners = blk: {
+            var ils = std.ArrayList(SmInputListener).empty;
+            var curT: i64 = -1;
+            var curK: i64 = 0;
+            for (dec.objects) |*lo| {
+                if (lo.type_key == 114) {
+                    curT = @intCast(propUK(lo.props, 224, @bitCast(@as(i64, -1))));
+                    curK = @intCast(propUK(lo.props, 225, 0));
+                    continue;
+                }
+                if (lo.type_key == 117 and curT != -1) {
+                    const iv = propByKeyK(lo.props, 228);
+                    const bv: f64 = if (iv) |v| switch (v) { .uint => |u| if (u != 0) @as(f64, 1) else 0, .boolean => |b| if (b) @as(f64, 1) else 0, else => 1 } else 1;
+                    ils.append(allocator, .{ .target = curT, .kind = curK, .input = @intCast(propUK(lo.props, 227, 0)), .val = bv }) catch {};
+                    continue;
+                }
+                if (lo.type_key == 115 and curT != -1) {
+                    const nv = propByKeyK(lo.props, 229);
+                    ils.append(allocator, .{ .target = curT, .kind = curK, .input = @intCast(propUK(lo.props, 227, 0)), .val = if (nv) |v| switch (v) { .dbl => |d| d, .uint => |u| @floatFromInt(u), else => 0 } else 0 }) catch {};
+                    continue;
+                }
+                if (lo.type_key == 114 or (lo.type_key != 117 and lo.type_key != 115 and lo.type_key != 116 and lo.type_key != 118)) curT = -1;
+            }
+            break :blk ils.toOwnedSlice(allocator) catch &.{};
+        },
         .listeners = listeners.toOwnedSlice(allocator) catch return null,
         .vmc_ti = vmcTi,
         .vmc_key = vmcKey,
