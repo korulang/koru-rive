@@ -240,29 +240,30 @@ def main():
     infos = [r for r in rows if r["verdict"] in ("no_sm", "unclaimed_sm")]
     oks = [r for r in rows if r["verdict"] == "ok"]
 
+    report_out = sys.stderr if emit == "-" else sys.stdout
     if as_json:
         print(json.dumps({
             "manifest": manifest_path, "probe": probe_arg,
             "entries": len(rows), "ok": len(oks), "fail": len(fails),
             "info": len(infos), "rows": rows, "patch_candidates": patches,
-        }, indent=1))
+        }, indent=1), file=report_out)
     else:
-        print(f"sm_audit — {manifest_path}")
+        print(f"sm_audit — {manifest_path}", file=report_out)
         print(f"probe: {probe_arg}  entries: {len(rows)}  "
-              f"ok={len(oks)} fail={len(fails)} info={len(infos)}")
+              f"ok={len(oks)} fail={len(fails)} info={len(infos)}",
+              file=report_out)
         for r in rows:
             if r["verdict"] == "ok":
                 continue
             print(f"  {r['verdict'].upper():<14} gate={r['gate']} "
                   f"riv={r['riv']} ab={r['ab']} sm={r['sm']!r} "
-                  f"actual={r.get('actual')!r}  {r.get('detail') or ''}")
-        for r in oks:
-            pass
+                  f"actual={r.get('actual')!r}  {r.get('detail') or ''}",
+                  file=report_out)
         print(f"summary: ok={len(oks)} mismatch+fails={len(fails)} "
-              f"info={len(infos)}")
+              f"info={len(infos)}", file=report_out)
         if patches:
             print(f"patch candidates: {len(patches)} "
-                  f"(use --emit-patch to write)")
+                  f"(use --emit-patch to write)", file=report_out)
 
     if emit:
         text = json.dumps(patches, indent=1) + "\n"
