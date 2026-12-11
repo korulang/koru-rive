@@ -127,17 +127,25 @@ def main():
         return 2
 
     t0 = time.time()
-    done = unmeasured = 0
+    done = unmeasured = skipped = 0
     for g in gates:
         spec = by_gate[g]
-        e = measure(spec)
         key = f"{spec['riv']}|{spec['ab']}"
+        old = cons.get(key, {})
+        if old.get("frac_gt16") is not None:
+            # already witnessed — possibly at a richer tick set than this
+            # spec carries. Coverage extension fills gaps; it does not
+            # re-measure (drift is webgl_bridge/check.py's job). Merge the
+            # gate name so _unmeasured_gates sees the row as covered.
+            old["gates"] = sorted(set(old.get("gates", []) + [spec["gate"]]))
+            cons[key] = old
+            skipped += 1
+            continue
+        e = measure(spec)
         if e is None:
             unmeasured += 1
             print(f"{g:34s} UNMEASURED (render failed)")
             continue
-        # merge gates list if the riv|ab key already carries other gates
-        old = cons.get(key, {})
         merged_gates = sorted(set(old.get("gates", []) + e["gates"]))
         e["gates"] = merged_gates
         cons[key] = e
