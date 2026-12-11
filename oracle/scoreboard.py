@@ -216,7 +216,7 @@ def render_ref(spec, tag):
     last = ""
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
-                 f"{w}x{h}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
+                 f"{w}x{h}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
         if r.returncode == 0 and os.path.exists(ref_png) and _png_ok(ref_png):
             return ref_png, None
         # blank-aware scoring (t10f): exit 3 is the blank-render signal and the
@@ -396,7 +396,7 @@ def ref_series(spec, tag, have_tick1, rep=0):
         ok = False
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
-                     f"{spec['w']}x{spec['h']}", spec["ab"]], cwd=ORACLE, env=env, timeout=300)
+                     f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
             if r.returncode == 0 and os.path.exists(p) and _png_ok(p):
                 ok = True
                 break
