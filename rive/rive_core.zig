@@ -1711,6 +1711,16 @@ pub const SmGraph = struct {
     vmc_key: []u64,
     vmc_cmp: []f64,
     vmc_op: []u8,
+    // Per-condition artboard-property specs (497 TransitionArtboardCondition
+    // clusters: 497 op + 496 propertyType + 484 number value), AND-ed per
+    // transition in stream order. prop = ArtboardProperty (0 width,
+    // 1 height, 2 ratio; 0xFF = unevaluable -> never fires), op =
+    // TransitionConditionOp, val = comparator literal. Evaluated against
+    // the SM's artboard layoutWidth/layoutHeight at emission.
+    abc_ti: []i64,
+    abc_prop: []u8,
+    abc_op: []u8,
+    abc_val: []f64,
     // Layered SMs (echo: 12 StateMachineLayers run concurrently — rive-cpp
     // keeps per-layer current state). state_layer/t_layer tag each slot;
     // entry_layers/entry_slots give each layer's entry state slot.
@@ -1824,6 +1834,7 @@ fn evalVmCondition(vm: *const std.AutoHashMap(u64, VmInstVal), bindT: i64, pathV
 }
 
 const VmcSpec = struct { ti: i64, key: u64, cmp: f64, op: u8 };
+const AbcSpec = struct { ti: i64, prop: u8, op: u8, val: f64 };
 
 // File-wide VM value table for runtime sm_vm: sorted (vmId<<32|propId) keys
 // + initial values as f64 (bool/enum as their int value, number as fval).
@@ -1880,6 +1891,14 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var vmcCmpF: f64 = 0.0;
     var vmcPath = std.ArrayList(u32).empty;
     var vmcSpecs = std.ArrayList(VmcSpec).empty;
+    // Artboard-condition cluster state (497 + 496 property comparator + 484 value)
+    var abcSpecs = std.ArrayList(AbcSpec).empty;
+    var abcActive = false;
+    var abcProp: u64 = 0;
+    var abcPropSet = false;
+    var abcOp: u64 = 0;
+    var abcVal: f64 = 0;
+    var abcValSet = false;
     // listener cluster state: 114 (event listener) -> 474 (value) -> 447 (flags&1 path)
     var lisPending = false;
     var lisEvent: i64 = -1;
@@ -1926,6 +1945,21 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
             }
             vmcActive = false; vmcBindT = -1; vmcCmpT = -1;
             vmcPath.clearRetainingCapacity();
+        }
+        // Same structural end for an artboard-condition cluster: resolve into
+        // the last transition's spec list (AND semantics across clusters).
+        // Incomplete cluster -> prop 0xFF sentinel -> never fires (fail-closed,
+        // matching the vmc rule).
+        if (abcActive and (tk == 57 or tk == 61 or tk == 62 or tk == 63 or tk == 64 or tk == 65)) {
+            const ti = @as(i64, @intCast(t_to.items.len)) - 1;
+            if (ti >= 0) {
+                if (abcPropSet and abcValSet) {
+                    abcSpecs.append(allocator, .{ .ti = ti, .prop = @intCast(abcProp), .op = @intCast(abcOp), .val = abcVal }) catch {};
+                } else {
+                    abcSpecs.append(allocator, .{ .ti = ti, .prop = 0xFF, .op = 0, .val = 0 }) catch {};
+                }
+            }
+            abcActive = false; abcPropSet = false; abcValSet = false;
         }
         switch (tk) {
             57 => { curLayer += 1; curIsAny = false; curStateSlot = -1; continue; }, // StateMachineLayer
@@ -2009,6 +2043,28 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 vmcCmpT = -1; vmcCmpI = 0; vmcCmpF = 0; vmcPath.clearRetainingCapacity();
                 continue;
             },
+            497 => { // TransitionArtboardCondition — start a cluster
+                if (curLayer < 0) continue;
+                // A second 497 before the first resolved: flush the pending
+                // one (complete -> spec, incomplete -> never-fire sentinel).
+                if (abcActive) {
+                    const ti = @as(i64, @intCast(t_to.items.len)) - 1;
+                    if (ti >= 0) {
+                        if (abcPropSet and abcValSet) {
+                            abcSpecs.append(allocator, .{ .ti = ti, .prop = @intCast(abcProp), .op = @intCast(abcOp), .val = abcVal }) catch {};
+                        } else {
+                            abcSpecs.append(allocator, .{ .ti = ti, .prop = 0xFF, .op = 0, .val = 0 }) catch {};
+                        }
+                    }
+                }
+                abcActive = true; abcOp = propUK(o.props, 650, 0);
+                abcProp = 0; abcPropSet = false; abcVal = 0; abcValSet = false;
+                continue;
+            },
+            496 => { // TransitionPropertyArtboardComparator — propertyType prop677
+                if (abcActive and !abcPropSet) { abcProp = propUK(o.props, 677, 0); abcPropSet = true; }
+                continue;
+            },
             472, 473, 474 => {
                 if (vmcActive and vmcBindT < 0) vmcBindT = @intCast(tk);
                 if (lisPending and !vmcActive and tk == 474) {
@@ -2077,6 +2133,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
             },
             479 => { continue; }, // property-VM comparator (left side) — identity only
             481, 484, 485 => { // value comparators
+                if (abcActive and !abcValSet and tk == 484) { abcVal = propFK(o.props, 652, 0.0); abcValSet = true; }
                 if (vmcActive and vmcCmpT < 0) {
                     vmcCmpT = @intCast(tk);
                     switch (tk) {
@@ -2129,6 +2186,22 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
             t_vmc.items[@intCast(ti)] = 0;
             recordSpec(ti, std.math.maxInt(u64), 0, 0, &vmcSpecs, allocator);
         }
+    }
+    // finalize a trailing artboard-condition cluster
+    if (abcActive and t_to.items.len > 0) {
+        const ti = @as(i64, @intCast(t_to.items.len)) - 1;
+        if (abcPropSet and abcValSet) {
+            abcSpecs.append(allocator, .{ .ti = ti, .prop = @intCast(abcProp), .op = @intCast(abcOp), .val = abcVal }) catch {};
+        } else {
+            abcSpecs.append(allocator, .{ .ti = ti, .prop = 0xFF, .op = 0, .val = 0 }) catch {};
+        }
+    }
+    var abcTi = allocator.alloc(i64, abcSpecs.items.len) catch return null;
+    var abcPropA = allocator.alloc(u8, abcSpecs.items.len) catch return null;
+    var abcOpA = allocator.alloc(u8, abcSpecs.items.len) catch return null;
+    var abcValA = allocator.alloc(f64, abcSpecs.items.len) catch return null;
+    for (abcSpecs.items, 0..) |sp, si| {
+        abcTi[si] = sp.ti; abcPropA[si] = sp.prop; abcOpA[si] = sp.op; abcValA[si] = sp.val;
     }
     var vmcTi = allocator.alloc(i64, vmcSpecs.items.len) catch return null;
     var vmcKey = allocator.alloc(u64, vmcSpecs.items.len) catch return null;
@@ -2197,5 +2270,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .vmc_key = vmcKey,
         .vmc_cmp = vmcCmp,
         .vmc_op = vmcOpA,
+        .abc_ti = abcTi,
+        .abc_prop = abcPropA,
+        .abc_op = abcOpA,
+        .abc_val = abcValA,
     };
 }
