@@ -12222,6 +12222,57 @@ fn materializeGraph(spec: []const u8) ?*Riv {
     }
 }
 
+// First .bytes prop among `keys` — component/animation display names.
+fn nameFromKeys(props: []const Prop, keys: []const u16) []const u8 {
+    for (keys) |k| {
+        if (propByKey(props, k)) |v| switch (v) {
+            .bytes => |b| return b,
+            else => {},
+        };
+    }
+    return "?";
+}
+
+~pub tor smaudit { r: *Riv<loaded> }
+
+// Oracle-hygiene census: per state machine its resolved artboard
+// (smArtboard — the same stream-order rule the renderer mounts by), then
+// per artboard its SM count, raw defaultStateMachineId(236), and the
+// default SM the renderer would mount (artboardDefaultSmIdx). Machine-
+// readable lines for oracle/sm_audit.py.
+~proc smaudit|zig {
+    const alloc = hotHeap;
+    const n = r.objects.len;
+    const smAb = alloc.alloc(i64, n) catch return;
+    defer alloc.free(smAb);
+    const smCnt = alloc.alloc(i64, n) catch return;
+    defer alloc.free(smCnt);
+    if (n > 0) {
+        @memset(smAb, -1);
+        @memset(smCnt, 0);
+    }
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 53) continue;
+        const ab = smArtboard(r, i);
+        smAb[i] = ab;
+        if (ab >= 0 and @as(usize, @intCast(ab)) < n) smCnt[@intCast(ab)] += 1;
+        const nm = nameFromKeys(o.props, &.{ 55, 4 });
+        std.debug.print("SMSM obj={d} ab={d} name='{s}'\n", .{ i, ab, nm });
+    }
+    for (r.objects, 0..) |o, i| {
+        if (o.type_key != 1) continue;
+        const nm = nameFromKeys(o.props, &.{ 4 });
+        const dsm = artboardDefaultSmIdx(r, i);
+        var dnm: []const u8 = "-";
+        if (dsm >= 0 and @as(usize, @intCast(dsm)) < n) {
+            dnm = nameFromKeys(r.objects[@intCast(dsm)].props, &.{ 55, 4 });
+        }
+        const cnt: i64 = if (smCnt.len == n) smCnt[i] else -1;
+        const dsmi = propU(o.props, 236, -1);
+        std.debug.print("SMAB obj={d} name='{s}' sms={d} dsmi={d} dsm_obj={d} dsm='{s}'\n", .{ i, nm, cnt, dsmi, dsm, dnm });
+    }
+}
+
 // ---- draws: structured draw records for canvas replay ----
 const DrawRec = struct { style: i64, color: u32, thick: f64, join: i64, cap: i64, eo: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64, nv: usize, verbs: []u8, pts: []f64 };
 fn collectDraws(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []DrawRec {
