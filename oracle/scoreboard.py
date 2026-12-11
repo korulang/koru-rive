@@ -84,6 +84,17 @@ def backdrop_of(png):
     return tuple(int(x) for x in cols[counts.argmax()])
 
 
+UNIFORM_MIN_FRAC = 0.999  # >=99.9% of px on the modal color => flat frame
+
+
+def flat_color(rgb):
+    """(modal_color, frac_of_frame) for an RGB array — frac 1.0 is perfectly flat."""
+    a = rgb.reshape(-1, 3)
+    cols, counts = np.unique(a, axis=0, return_counts=True)
+    i = int(counts.argmax())
+    return tuple(int(x) for x in cols[i]), float(counts[i]) / len(a)
+
+
 def dist_terms(ours_png, ref_png):
     """Five GAUNTLET terms on RGB arrays already sized WxH."""
     o = np.asarray(ours_png.convert("RGB")).astype(np.int16)
@@ -123,6 +134,20 @@ def dist_terms(ours_png, ref_png):
             / (2.0 * (w + h)), 0, 1))
 
     vacuous = ref_n < 100 and our_n < 100
+    uniform_fill = False
+    uniform_ref = uniform_our = None
+    if vacuous:
+        # A flat full-frame fill has zero ink-vs-backdrop BY CONSTRUCTION —
+        # backdrop_of() IS the fill (frozen_pose: solid 255,0,0 both sides).
+        # That is not an empty hole: frame_diff still measures color agreement
+        # and a mismatched flat color never reaches here (our_n would be ~W*H).
+        # Only when BOTH sides are flat is the row reclassified, not scored.
+        rc, rf = flat_color(r)
+        oc, of = flat_color(o)
+        if rf >= UNIFORM_MIN_FRAC and of >= UNIFORM_MIN_FRAC:
+            vacuous = False
+            uniform_fill = True
+            uniform_ref, uniform_our = rc, oc
     return {
         "frame_diff_frac": round(frame_diff, 5),
         "ref_gap": round(ref_gap, 5),
@@ -130,6 +155,9 @@ def dist_terms(ours_png, ref_png):
         "bbox_err": round(bbox_err, 5),
         "motion_ratio_err": 0.0,
         "vacuous": vacuous,
+        "uniform_fill": uniform_fill,
+        "uniform_ref": uniform_ref,
+        "uniform_our": uniform_our,
         "ref_ink": ref_n,
         "our_ink": our_n,
         "dist": round(float(np.mean([frame_diff, ref_gap, mass_err, bbox_err, 0.0])), 5),
@@ -755,6 +783,16 @@ def normalize_row(row, spec):
         err = row.get("error", "")
         row["status"] = "compile-fail" if err.startswith(("build:", "run:")) else "oracle-fail"
         return row
+    if row.get("uniform_fill"):
+        # Both sides emitted a flat single-color frame: color agreement is
+        # measured (dist/terms above) but there is no structural coverage —
+        # explicitly NOT parity credit and NOT an empty hole.
+        row["status"] = "uniform-fill"
+        row["reason"] = (f"both sides flat single-color "
+                         f"(ref={row.get('uniform_ref')} ours={row.get('uniform_our')}); "
+                         "color-agreement canary only, no pose/geometry coverage")
+        row["vacuous"] = False
+        return row
     if row.get("vacuous"):
         row["status"] = "measurement-hole"
         row["reason"] = spec.get("vacuous_probe", "both sides inkless at scored tick")
@@ -786,13 +824,15 @@ def consensus_for(spec):
 
 def summarize(rows):
     c = {"scored_green": 0, "scored_red": 0, "measurement_holes": 0,
-         "refused": 0, "compile_fail": 0, "oracle_fail": 0}
+         "uniform_fill": 0, "refused": 0, "compile_fail": 0, "oracle_fail": 0}
     for g in rows:
         st = g.get("status")
         if st == "scored":
             c["scored_green" if g.get("dist", 1) < GREEN_DIST else "scored_red"] += 1
         elif st == "measurement-hole":
             c["measurement_holes"] += 1
+        elif st == "uniform-fill":
+            c["uniform_fill"] += 1
         elif st in c or st.replace("-", "_") in c:
             c[st.replace("-", "_")] += 1
     c["parity_credit"] = f"{c['scored_green']}/{len(rows)}"
@@ -856,6 +896,7 @@ def main():
                 try:
                     terms = dist_terms(Image.open(ours_png), Image.open(ref_png))
                     vac = terms.pop("vacuous"); ri = terms.pop("ref_ink"); oi = terms.pop("our_ink")
+                    uf = terms.pop("uniform_fill"); urc = terms.pop("uniform_ref"); uoc = terms.pop("uniform_our")
                     d_static = terms.pop("dist")
                     # motion term (w5): ours frame series vs ref tick series
                     m_err, m_det = motion_term(spec, tag, ours_png)
@@ -883,6 +924,7 @@ def main():
                     row["dist_basis"] = "raster+semantic-sm"
                     row.update(dist=dist, terms=terms, status="ok",
                                vacuous=vac, ref_ink=ri, our_ink=oi,
+                               uniform_fill=uf, uniform_ref=urc, uniform_our=uoc,
                                blank_ref=(err == "blank-ref"),
                                ours_png=ours_png, ref_png=ref_png)
                 except Exception as e:
@@ -925,7 +967,7 @@ def main():
             for row in rows:
                 if row["gate"] in by_gate:
                     by_gate[row["gate"]].update(row)
-                    if row.get("status") in ("ok", "scored", "measurement-hole"):
+                    if row.get("status") in ("ok", "scored", "measurement-hole", "uniform-fill"):
                         by_gate[row["gate"]].pop("error", None)
                 else:
                     sb["gates"].append(row)
