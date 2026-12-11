@@ -317,6 +317,55 @@ fn blendContribs(alloc: std.mem.Allocator, dec: *const core.Decoded, ab: i64) []
     return out.toOwnedSlice(alloc) catch &.{};
 }
 
+// Flattened BlendState1DInput (type76) contributions. The SM runtime's
+// state ids count every layer-state object in stream order; extractSm's
+// direct-animation arrays intentionally leave these states anim=-1, so the
+// evaluator keys the write off (layer,state) rather than the animation mask.
+const Blend1DContrib = struct { state: i64, layer: i64, inputId: i64, aid: i64, value: f64 };
+fn blend1DContribs(alloc: std.mem.Allocator, dec: *const core.Decoded, sm_idx: usize) []Blend1DContrib {
+    var out = std.ArrayList(Blend1DContrib).empty;
+    var slot: i64 = -1;
+    var layer: i64 = -1;
+    var curState: i64 = -1;
+    var curLayer: i64 = -1;
+    var curInput: i64 = -1;
+    for (dec.objects[sm_idx + 1 ..]) |*o| {
+        const tk = o.type_key;
+        if (tk == 1 or tk == 53) break;
+        if (tk == 57) {
+            layer += 1;
+            curState = -1;
+            continue;
+        }
+        const isState = switch (tk) { 61, 62, 63, 64, 72, 73, 76, 527, 528 => true, else => false };
+        if (isState) {
+            slot += 1;
+            if (tk == 76) {
+                curState = slot;
+                curLayer = layer;
+                curInput = @intCast(propU(o.props, 167, 0));
+            } else {
+                curState = -1;
+            }
+            continue;
+        }
+        if (tk == 65 or tk == 78) {
+            curState = -1;
+            continue;
+        }
+        if (tk == 75 and curState >= 0) {
+            out.append(alloc, .{
+                .state = curState,
+                .layer = curLayer,
+                .inputId = curInput,
+                .aid = @intCast(propU(o.props, 165, 0)),
+                .value = propF(o.props, 166, 0.0),
+            }) catch {};
+        }
+    }
+    return out.toOwnedSlice(alloc) catch &.{};
+}
+
 fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core.KfTrack {
     const n = dec.objects.len;
     var artboard = alloc.alloc(i64, n) catch return &.{};
@@ -3506,6 +3555,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
     const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
+    const blend1ds = if (smIdx) |si| blend1DContribs(allocator, &dec, si) else &.{};
+    var blend1dByAid = std.AutoHashMap(i64, usize).init(allocator);
+    defer blend1dByAid.deinit();
+    for (blend1ds, 0..) |bc, bi| {
+        var first = bi;
+        var back = bi;
+        while (back > 0) {
+            back -= 1;
+            if (blend1ds[back].state == bc.state and blend1ds[back].layer == bc.layer) first = back;
+        }
+        blend1dByAid.put(bc.aid, first) catch {};
+    }
 
     // Nested-artboard SMs: every type-92-reachable child artboard with its
     // own state machine gets a per-child layered SM slot — same SmGraph
@@ -3877,19 +3938,52 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     break;
                 }
             }
-            var li = list.len;
             var hasUngated = false;
             var usedAnim = false;
+            // Upstream layers apply in ascending layer order and later writes
+            // compose over earlier ones. Sort same-property tracks by owning
+            // layer while preserving stream order inside one layer; unordered
+            // file order is not write semantics.
+            var ordered = allocator.alloc(TrkEntry, list.len) catch unreachable;
+            var orderedLen: usize = 0;
+            for (list) |te0| {
+                var ordLayer0 = te0.smL;
+                var hasBlend0 = false;
+                if (te0.smK == -2) {
+                    if (blend1dByAid.get(te0.gateId)) |bi0| {
+                        ordLayer0 = blend1ds[bi0].layer;
+                        hasBlend0 = true;
+                    }
+                }
+                const key0: i64 = if (te0.smK == -2 and !hasBlend0) 100000 else ordLayer0 * 1000 + (if (te0.smK >= 0) te0.smK + 100 else te0.smK);
+                var pos: usize = orderedLen;
+                var oi0: usize = 0;
+                while (oi0 < orderedLen) : (oi0 += 1) {
+                    const oe0 = ordered[oi0];
+                    var ordLayer1 = oe0.smL;
+                    var hasBlend1 = false;
+                    if (oe0.smK == -2) {
+                        if (blend1dByAid.get(oe0.gateId)) |bi1| {
+                            ordLayer1 = blend1ds[bi1].layer;
+                            hasBlend1 = true;
+                        }
+                    }
+                    const key1: i64 = if (oe0.smK == -2 and !hasBlend1) 100000 else ordLayer1 * 1000 + (if (oe0.smK >= 0) oe0.smK + 100 else oe0.smK);
+                    if (key0 < key1) { pos = oi0; break; }
+                }
+                var mv0 = orderedLen;
+                while (mv0 > pos) : (mv0 -= 1) ordered[mv0] = ordered[mv0 - 1];
+                ordered[pos] = te0;
+                orderedLen += 1;
+            }
+            const orderedList = ordered[0..orderedLen];
             if (hasLayered) {
                 // Mix-aware eval (rive-cpp state_machine_instance.cpp): during
                 // a transition the FROM state's animation holds fanmw weight
                 // and the TO state's lerps in by mixw progress; settled w=1.0
                 // reduces to the old bit-gated full value.
                 body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var __v: f64 = {s};\n", .{list[0].baseLit}) catch unreachable) catch unreachable;
-                li = list.len;
-                while (li > 0) {
-                    li -= 1;
-                    const te = list[li];
+                for (orderedList) |te| {
                     if (te.gateId < 0 or te.smK == -2) continue;
                     usedAnim = true;
                     const wex = if (te.smK < 0) WExprs{
@@ -3908,12 +4002,40 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.f, te.gateId, wex.fw, te.trackIdx, wex.ft, te.trackIdx, wex.ft, wex.fw }) catch unreachable) catch unreachable;
                 }
             }
-            li = list.len;
-            while (li > 0) {
-                li -= 1;
-                const te = list[li];
+            for (orderedList) |te| {
                 if (te.gateId >= 0) {
-                    if (hasLayered and te.smK != -2) {
+                    if (blend1dByAid.get(te.gateId)) |bci| {
+                        const firstBc = blend1ds[bci];
+                        // Emit the whole 1D blend once, at the stream position of
+                        // its first contributing animation; sibling contribution
+                        // tracks are consumed by that block rather than writing
+                        // independently through the animation mask.
+                        if (te.gateId == firstBc.aid) {
+                            var bx = std.ArrayList(u8).empty;
+                            bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (s.sm_state[{d}] == {d}) {{\n        const __binput = __sm_input_get(s, {d});\n        const __bvals = [_]f64{{ ", .{ firstBc.layer, firstBc.state, firstBc.inputId }) catch unreachable) catch unreachable;
+                            var bcount: usize = 0;
+                            for (blend1ds) |bcn| {
+                                if (bcn.state != firstBc.state or bcn.layer != firstBc.layer) continue;
+                                if (bcount > 0) bx.appendSlice(allocator, ", ") catch unreachable;
+                                bx.appendSlice(allocator, ff(allocator, bcn.value)) catch unreachable;
+                                bcount += 1;
+                            }
+                            bx.appendSlice(allocator, " };\n        var __bs: isize = 0;\n        var __be: isize = @intCast(__bvals.len - 1);\n        var __bidx: isize = 0;\n        while (__bs <= __be) {\n            const __bm = @divTrunc(__bs + __be, 2);\n            const __bcv = __bvals[@intCast(__bm)];\n            if (__bcv < __binput) {\n                __bs = __bm + 1;\n            } else if (__bcv > __binput) {\n                __be = __bm - 1;\n            } else {\n                __bidx = __bm;\n                break;\n            }\n            __bidx = __bs;\n        }\n        const __blen: isize = @intCast(__bvals.len);\n        const __bhasTo = __bidx >= 0 and __bidx < __blen;\n        const __bfrom = __bidx - 1;\n        const __bhasFrom = __bfrom >= 0 and __bfrom < __blen;\n        const __btoValue = if (__bhasTo) __bvals[@intCast(__bidx)] else 0.0;\n        const __bfromValue = if (__bhasFrom) __bvals[@intCast(__bfrom)] else 0.0;\n        var __bmixTo: f64 = 1.0;\n        var __bmixFrom: f64 = 1.0;\n        if (__bhasTo and __bhasFrom and __btoValue != __bfromValue) {\n            __bmixTo = (__binput - __bfromValue) / (__btoValue - __bfromValue);\n            __bmixFrom = 1.0 - __bmixTo;\n        }\n") catch unreachable;
+                            var ci: usize = 0;
+                            for (blend1ds) |bcn| {
+                                if (bcn.state != firstBc.state or bcn.layer != firstBc.layer) continue;
+                                var targetTrack: ?usize = null;
+                                for (list) |tt| {
+                                    if (tt.gateId == bcn.aid) { targetTrack = tt.trackIdx; break; }
+                                }
+                                if (targetTrack == null) continue;
+                                bx.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {{\n            var __m: f64 = 0.0;\n            if (__bhasTo and __bvals[{d}] == __btoValue) __m = __bmixTo else if (__bhasFrom and __bvals[{d}] == __bfromValue) __m = __bmixFrom;\n            __m *= s.sm_mixw[{d}];\n            if (__m != 0.0) {{\n                const __target = __core.evalKf(&__kf_{d}, s.sm_state_time[{d}]);\n                __v = if (__m >= 1.0) __target else __v + (__target - __v) * __m;\n            }}\n        }}\n", .{ ci, ci, firstBc.layer, targetTrack.?, firstBc.layer }) catch unreachable) catch unreachable;
+                                ci += 1;
+                            }
+                            bx.appendSlice(allocator, "    }\n") catch unreachable;
+                            body.appendSlice(allocator, bx.toOwnedSlice(allocator) catch unreachable) catch unreachable;
+                        }
+                    } else if (hasLayered and te.smK != -2) {
                         const wex = if (te.smK < 0) WExprs{
                             .f = "",
                             .fw = "",
