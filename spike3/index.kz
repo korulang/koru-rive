@@ -5588,7 +5588,20 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 const mComp0 = ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg);
-                const mComp: ?[]const u8 = if (mComp0) |e0| (if (consByNode.count() > 0) consAdjExpr(allocator, &dec, &trackEvals, &consByNode, &bindMap, i, e0, clock, smAnimArg) else e0) else null;
+                // ancestorMatExpr returns null when only the draw node ITSELF
+                // carries transform keys (its contract excludes self). Shape
+                // draws recover via the linKeys branch; images had no fallback,
+                // so self-keyframed props (e.g. Image scale 16/17) emitted a
+                // static literal. Compose pre = wm x localStatic^-1 (base +
+                // ancestors, still static) with the runtime self level —
+                // same math as the shape linKeys path.
+                const mSelf0: ?[]const u8 = if (mComp0 == null and hasTKeys(&trackEvals, i)) blk: {
+                    const locI = matInverse(localMat(&dec.objects[i])) orelse break :blk null;
+                    const pre = matMul(wm, locI);
+                    const lvl = levelMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg);
+                    break :blk std.fmt.allocPrint(allocator, "__mm6({s}, {s})", .{ worldLitExpr(allocator, pre), lvl }) catch null;
+                } else mComp0;
+                const mComp: ?[]const u8 = if (mSelf0) |e0| (if (consByNode.count() > 0) consAdjExpr(allocator, &dec, &trackEvals, &consByNode, &bindMap, i, e0, clock, smAnimArg) else e0) else null;
                 if (mComp) |comp| {
                     const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
                     var k: usize = 0;
