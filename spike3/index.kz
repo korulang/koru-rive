@@ -4484,8 +4484,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // posX/posY/width/height (303-306), origin 307/308 default 0.5;
         // missing dims default to the artboard's own extent.
         var joyNorm = std.ArrayList(u8).empty;
+        var joyAnim = std.ArrayList(u8).empty;
         var joyCount: usize = 0;
-        for (dec.objects) |*o| {
+        for (dec.objects, 0..) |*o, ji| {
             if (o.type_key != 148) continue;
             const px = propF(o.props, 303, 0);
             const py = propF(o.props, 304, 0);
@@ -4494,6 +4495,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const isX = propU(o.props, 301, 0) != 0;
             const isY = propU(o.props, 302, 0) != 0;
             const dst = if (isX) "joy_x" else if (isY) "joy_y" else continue;
+            if (kfExpr(&trackEvals, allocator, ji, if (isX) 299 else 300, "s", smAnimArg)) |je| {
+                joyAnim.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.{s} = {s};\n", .{ dst, je }) catch unreachable) catch unreachable;
+            }
             // factorFrom: normalized = (pos - posMin) / size mapped to [-1,1]
             // as (local - left)*2/size - 1; x uses posX/width, y posY/height.
             const axisPos = if (isX) px else py;
@@ -4538,9 +4542,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             if (hitCount > 0) {
                 scode.appendSlice(allocator, hitDispatch.items) catch unreachable;
             }
-            if (joyCount > 0) {
-                scode.appendSlice(allocator, joyNorm.items) catch unreachable;
-            }
             // Per-layer advance (rive-cpp updateState): each StateMachineLayer
             // owns an independent current state; AnyState transitions of the
             // layer are tried before the current state's own; exit-time gates
@@ -4562,6 +4563,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                 }
                 if (bitCount > 0) scode.appendSlice(allocator, forceBits.items) catch unreachable;
+            }
+            if (joyCount > 0) {
+                scode.appendSlice(allocator, joyAnim.items) catch unreachable;
+                scode.appendSlice(allocator, joyNorm.items) catch unreachable;
             }
             // Triggers are one-shot: fire.<name> latches the field true, the
             // transition eval above consumes it this advance, then reset so
