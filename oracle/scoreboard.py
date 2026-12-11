@@ -19,7 +19,7 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
-import glob, hashlib, json, os, re, subprocess, sys, time
+import glob, hashlib, json, math, os, re, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -146,7 +146,12 @@ def build_ours(spec, tag):
     # view model only when BIND_VM=1, so unbound rows bake all vmc conditions
     # dead (vi=-1). Bake-time env, so it joins the exe cache key.
     novmc = not spec.get("bind_vm")
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|{src_hash()}".encode()).hexdigest()[:12]
+    # input_events join the key (lane-7 step 1) even though the single-frame
+    # GATE_KZ path applies no schedule env today — the binary is schedule-
+    # agnostic, but keying on the transcript keeps future baked schedules
+    # honest and satisfies the both-ours-keys requirement. Legacy `inputs`
+    # stays out of this key exactly as before.
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -211,13 +216,19 @@ def render_ref(spec, tag):
         env["RIVE_VM"] = spec["vm_name"]
     if spec.get("vm_inst") is not None:
         env["RIVE_VM_INST"] = str(spec["vm_inst"])
-    if spec.get("inputs"):
-        env["RIVE_INPUTS"] = spec["inputs"]
+    ref_sched = schedule_envs(spec)["ref"]
+    if ref_sched:
+        env["RIVE_INPUTS"] = ref_sched
     last = ""
     for attempt in range(3):
         r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
                  f"{w}x{h}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
         if r.returncode == 0 and os.path.exists(ref_png) and _png_ok(ref_png):
+            # Hard-error unknown SM input names: the harness logs MISSING:/ERR:
+            # into smLog instead of failing — surface it as a gate failure.
+            missing = _ref_input_errors(r.stdout)
+            if missing:
+                return None, "input_events: " + "; ".join(missing[:3])
             return ref_png, None
         # blank-aware scoring (t10f): exit 3 is the blank-render signal and the
         # harness writes the blank frame before refusing — a blank reference is
@@ -244,6 +255,174 @@ def _lr(spec):
     """LIST_ROWS gate: explicit manifest list_rows flag, or implied by bind_vm
     (VM-bound fixtures need populated rows to test anything)."""
     return bool(spec.get("list_rows") or spec.get("bind_vm"))
+
+
+# ---- input_events: canonical scheduled-input transcript -------------------
+# Lane-7 schema step 1 (see /tmp/rive-swarm-input-transcripts.report.md).
+# Manifest gates may carry EITHER legacy `inputs` (env-string, unchanged)
+# OR `input_events` (structured list). input_events entries:
+#   {"t": int>=0, "kind": "sm.set",  "input": name, "value": bool|number}
+#   {"t": int>=0, "kind": "sm.fire", "input": name}
+#   {"t": int>=0, "kind": "pointer.move|down|up", "x": f, "y": f, "id"?: int>=0}
+#   {"t": int>=0, "kind": "pointer.scroll", "dx": f, "dy": f, "id"?: int>=0}
+# Semantics: `t` = advance index after which the event applies (all three
+# backend env channels agree: @N lands post-advance-N, first visible to
+# advance N+1). t=0 means pre-advance/initial-conditions — NOT uniformly
+# expressible today (ref @0 degrades to post-advance-1; SPIKE3_INPUTS is
+# 1-based and drops it); translation warns rather than silently skewing.
+INPUT_EVENT_KINDS = frozenset({
+    "sm.set", "sm.fire",
+    "pointer.move", "pointer.down", "pointer.up", "pointer.scroll",
+})
+_INPUT_NAME_BAD = set(";@:")  # would corrupt the env-string grammar
+
+
+class InputEventsError(ValueError):
+    pass
+
+
+def _ie_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _ie_name(ev):
+    n = ev.get("input")
+    if not isinstance(n, str) or not n.strip():
+        raise InputEventsError(f"event {ev.get('t')}/{ev.get('kind')}: 'input' must be a non-empty string")
+    bad = _INPUT_NAME_BAD & set(n)
+    if bad:
+        raise InputEventsError(f"event t={ev.get('t')}: input name {n!r} contains {sorted(bad)} — breaks env grammar")
+    return n
+
+
+def parse_input_events(spec):
+    """-> (canonical sorted event list | None, warnings). Raises InputEventsError.
+    Pure validation + canonicalization; no backend translation."""
+    raw = spec.get("input_events")
+    if raw is None:
+        return None, []
+    if spec.get("inputs"):
+        raise InputEventsError("both 'inputs' and 'input_events' present — pick one schedule")
+    if not isinstance(raw, list):
+        raise InputEventsError("input_events must be a list")
+    canon = []
+    for i, ev in enumerate(raw):
+        if not isinstance(ev, dict):
+            raise InputEventsError(f"input_events[{i}] must be an object")
+        kind = ev.get("kind")
+        if kind not in INPUT_EVENT_KINDS:
+            raise InputEventsError(f"input_events[{i}]: unknown kind {kind!r} (known: {sorted(INPUT_EVENT_KINDS)})")
+        t = ev.get("t")
+        if not isinstance(t, int) or isinstance(t, bool) or t < 0:
+            raise InputEventsError(f"input_events[{i}] ({kind}): 't' must be an int >= 0")
+        allowed = {"t", "kind"}
+        out = {"t": t, "kind": kind}
+        if kind in ("sm.set", "sm.fire"):
+            allowed.add("input")
+            out["input"] = _ie_name(ev)
+            if kind == "sm.set":
+                allowed.add("value")
+                v = ev.get("value")
+                if not (isinstance(v, bool) or _ie_num(v)):
+                    raise InputEventsError(f"input_events[{i}] sm.set {out['input']!r}: 'value' must be bool or finite number")
+                out["value"] = v
+            elif "value" in ev:
+                raise InputEventsError(f"input_events[{i}] sm.fire {out['input']!r}: 'value' not allowed on fire")
+        else:
+            keys = ("x", "y") if kind != "pointer.scroll" else ("dx", "dy")
+            for k in keys:
+                if not _ie_num(ev.get(k)):
+                    raise InputEventsError(f"input_events[{i}] {kind}: '{k}' must be a finite number")
+                out[k] = ev[k]
+                allowed.add(k)
+            if "id" in ev:
+                vid = ev["id"]
+                if not isinstance(vid, int) or isinstance(vid, bool) or vid < 0:
+                    raise InputEventsError(f"input_events[{i}] {kind}: 'id' must be an int >= 0")
+                out["id"] = vid
+                allowed.add("id")
+        extra = set(ev) - allowed
+        if extra:
+            raise InputEventsError(f"input_events[{i}] {kind}: unknown field(s) {sorted(extra)}")
+        canon.append(out)
+    canon.sort(key=lambda e: e["t"])  # stable: same-t keeps manifest order
+    return canon, []
+
+
+def _ie_numstr(v):
+    return json.dumps(v)
+
+
+def schedule_envs(spec):
+    """-> {"ref": str|None, "ours": str|None, "canon": list|None, "warnings": [str]}
+    Translates canonical input_events to today's backend env grammars:
+      ref  -> RIVE_INPUTS  (render_browser.mjs name:val@t / name@t)
+      ours -> SPIKE3_INPUTS (spike3 frames proc; number-valued sm.set only,
+             t>=1 — bools/triggers/pointer have no channel there yet)
+    Legacy `inputs` passes through verbatim to both (status quo)."""
+    if "_sched" in spec:
+        return spec["_sched"]
+    canon, _ = parse_input_events(spec)
+    if canon is None:
+        legacy = spec.get("inputs") or None
+        sched = {"ref": legacy, "ours": legacy, "canon": None, "warnings": []}
+        spec["_sched"] = sched
+        return sched
+    ref_parts, ours_parts, warnings = [], [], []
+    for ev in canon:
+        k, t = ev["kind"], ev["t"]
+        pre = f"t={t} {k}"
+        if t == 0:
+            warnings.append(f"{pre}: t=0 (pre-advance) not uniformly expressible — "
+                            "ref @0 lands post-advance-1, SPIKE3_INPUTS drops it")
+        if k == "sm.set":
+            v = ev["value"]
+            lit = ("true" if v is True else "false" if v is False else _ie_numstr(v))
+            ref_parts.append(f"{ev['input']}:{lit}@{t}")
+            if isinstance(v, bool):
+                warnings.append(f"{pre} {ev['input']}: bool value not expressible via SPIKE3_INPUTS (number-only channel)")
+            elif t == 0:
+                warnings.append(f"{pre} {ev['input']}: t=0 dropped from SPIKE3_INPUTS (1-based frames)")
+            else:
+                ours_parts.append(f"{ev['input']}:{_ie_numstr(v)}@{t}")
+        elif k == "sm.fire":
+            ref_parts.append(f"{ev['input']}@{t}")
+            warnings.append(f"{pre} {ev['input']}: triggers not expressible via SPIKE3_INPUTS")
+        else:
+            warnings.append(f"{pre}: pointer events have no backend channel yet "
+                            "(render_browser listeners disabled); dropped from env schedules")
+    sched = {"ref": ";".join(ref_parts) or None,
+             "ours": ";".join(ours_parts) or None,
+             "canon": canon, "warnings": warnings}
+    spec["_sched"] = sched
+    return sched
+
+
+def _ie_key(spec):
+    """Short hash of the canonical transcript for ours-side cache keys."""
+    canon = schedule_envs(spec)["canon"]
+    if canon is None:
+        return ""
+    return hashlib.sha1(json.dumps(canon, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _ref_input_errors(stdout):
+    """Parse render_browser.mjs trailing JSON; return MISSING:/ERR: smLog
+    entries (unknown SM input names applied by the schedule), or None when
+    no JSON was emitted (blank-ref exit 3 path writes no summary)."""
+    for line in reversed((stdout or "").strip().splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            j = json.loads(line)
+        except Exception:
+            continue
+        if "smLog" not in j:
+            continue
+        return [s for s in (j.get("smLog") or [])
+                if s.startswith("MISSING:") or s.startswith("ERR:")]
+    return None
 
 
 COMPILE_TIMES = f"{CACHE}/compile_times.json"
@@ -281,7 +460,11 @@ def build_frames(spec, tag):
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
     novmc = not spec.get("bind_vm")
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|in{spec.get("inputs","")}|{src_hash()}".encode()).hexdigest()[:12]
+    # ours schedule env: legacy `inputs` verbatim, or the SPIKE3_INPUTS-
+    # expressible subset of input_events (number sm.set, t>=1). Keyed on the
+    # emitted string — events with no ours channel don't change ours output.
+    ours_sched = schedule_envs(spec)["ours"] or ""
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -321,8 +504,8 @@ def build_frames(spec, tag):
                SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
     if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
-    if spec.get("inputs"):
-        env["SPIKE3_INPUTS"] = spec["inputs"]
+    if ours_sched:
+        env["SPIKE3_INPUTS"] = ours_sched
     t0 = time.time()
     # Freshness: only frames THIS run writes may score — clear stale BMPs so
     # a stub/foreign exe fails loud instead of inheriting last run's output.
@@ -391,13 +574,17 @@ def ref_series(spec, tag, have_tick1, rep=0):
             env["RIVE_VM"] = spec["vm_name"]
         if spec.get("vm_inst") is not None:
             env["RIVE_VM_INST"] = str(spec["vm_inst"])
-        if spec.get("inputs"):
-            env["RIVE_INPUTS"] = spec["inputs"]
+        ref_sched = schedule_envs(spec)["ref"]
+        if ref_sched:
+            env["RIVE_INPUTS"] = ref_sched
         ok = False
         for _ in range(3):
             r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
                      f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
             if r.returncode == 0 and os.path.exists(p) and _png_ok(p):
+                missing = _ref_input_errors(r.stdout)
+                if missing:
+                    return None, "input_events: " + "; ".join(missing[:3])
                 ok = True
                 break
             # blank-aware: exit 3 still writes the blank frame — a blank tick
@@ -644,8 +831,20 @@ def main():
                "w": spec["w"], "h": spec["h"], "tick": spec.get("tick", 1)}
         if spec.get("note"):
             row["note"] = spec["note"]
+        try:
+            sched = schedule_envs(spec)
+            sched_err = None
+        except InputEventsError as e:
+            sched, sched_err = None, str(e)
+        if sched and sched["canon"] is not None:
+            row["input_events"] = sched["canon"]
+            if sched["warnings"]:
+                row["input_warnings"] = sched["warnings"]
         t0 = time.time()
-        ours_png, err = build_ours(spec, tag)
+        if sched_err:
+            ours_png, err = None, f"input_events: {sched_err}"
+        else:
+            ours_png, err = build_ours(spec, tag)
         if err:
             row.update(dist=1.0, status="fail", error=err)
         else:
