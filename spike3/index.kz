@@ -421,16 +421,23 @@ fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
 // SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
 // SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
 // SolidColor without a color prop uses it, not black. The oracle renders
-// solid fills opaque: the colorValue alpha byte is NOT applied as coverage
-// (clipping_and_draw_order's 0x80EB3500 ellipse composites to (235,54,0),
-// not 50% over black), so the alpha is masked to 0xFF here. Node/paint
-// opacity (prop 18/46) still multiplies on top downstream.
+// solid fills opaque except at zero alpha: partial colorValue alpha is NOT
+// applied as coverage (clipping_and_draw_order's 0x80EB3500 ellipse composites
+// to (235,54,0), not 50% over black), but rive-cpp culls a mutator whose
+// effective alpha is zero. Preserve zero for that visibility decision and mask
+// nonzero alpha to 0xFF here. Node/paint opacity (prop 18/46) still multiplies
+// on top downstream.
+fn solidPaintColor(c: u32) u32 {
+    if (((c >> 24) & 0xFF) == 0) return c;
+    return c | 0xFF000000;
+}
+
 fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
     // 1. SolidColor child of the paint (the common parent-child form).
     for (cidx.get(@intCast(paintIdx))) |oi| {
         const o = &dec.objects[oi];
         if (o.type_key == 18) {
-            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c | 0xFF000000, else => 0xFF747474 };
+            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| solidPaintColor(c), else => 0xFF747474 };
             return 0xFF747474;
         }
     }
@@ -440,7 +447,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
     while (j < dec.objects.len) : (j += 1) {
         const c = &dec.objects[j];
         if (c.type_key == 18) {
-            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
+            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
             return 0xFF747474;
         }
         if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
@@ -457,7 +464,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
             const c2 = &dec.objects[j2];
             if (c2.parent_obj == shapeIdx) continue; // shape's own geometry
             if (c2.type_key == 18) {
-                if (propByKey(c2.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
+                if (propByKey(c2.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
                 return 0xFF747474;
             }
             if (c2.type_key == 3 or c2.type_key == 2 or c2.type_key == 20 or c2.type_key == 24) break;
@@ -475,7 +482,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
             const c3 = &dec.objects[j3];
             if (c3.type_key == 20 or c3.type_key == 24) continue;
             if (c3.type_key == 18 and c3.parent_obj < 0) {
-                if (propByKey(c3.props, 37)) |v| return switch (v) { .color => |col| col | 0xFF000000, else => 0xFF747474 };
+                if (propByKey(c3.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
                 continue; // SC without k37: keep scanning for a colored one
             }
             break;
@@ -6084,6 +6091,31 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         if (!anyPath) continue;
 
+        var hasVisiblePaint = false;
+        for (dec.objects, 0..) |*paint0, paintIdx0| {
+            if (paint0.parent_obj != @as(i64, @intCast(i))) continue;
+            if (paint0.type_key != 20 and paint0.type_key != 24) continue;
+            var paintHidden = false;
+            if (propByKey(paint0.props, 41)) |v| switch (v) {
+                .boolean => |b| { if (!b) paintHidden = true; },
+                .dbl => |x| { if (x == 0) paintHidden = true; },
+                .uint => |u| { if (u == 0) paintHidden = true; },
+                else => {},
+            };
+            if (paintHidden) continue;
+            if (gradientOf(&dec, paintIdx0) == null) {
+                const color0 = paintColor(&dec, &cidx, paintIdx0);
+                if (((color0 >> 24) & 0xFF) == 0) {
+                    const solid0 = solidColorIdx(&dec, paintIdx0);
+                    const keyedA0 = if (solid0) |si0| kfExpr(&trackEvals, allocator, si0, COL_A, "s", dc.anim orelse smAnimArg) else null;
+                    if (keyedA0 == null) continue;
+                }
+            }
+            hasVisiblePaint = true;
+            break;
+        }
+        if (!hasVisiblePaint) continue;
+
         // Trace dump (SPIKE3_TRACE env): print the path in the oracle's V format
         // for diffing — shape index/slot, then verbs with their point counts.
         if (std.posix.getenv("SPIKE3_TRACE") != null) {
@@ -6560,17 +6592,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
             } else {
                 const color = paintColor(&dec, &cidx, paintIdx);
-                if ((color >> 24) & 0xFF != 0) {
+                const solidIdx = solidColorIdx(&dec, paintIdx);
+                const aX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", dc.anim orelse smAnimArg) else null;
+                const colorA0 = (color >> 24) & 0xFF;
+                if (colorA0 == 0 and aX == null) continue;
+                if (colorA0 != 0 or aX != null) {
                     const r = @as(f64, @floatFromInt((color >> 16) & 0xFF)) / 255.0;
                     const g = @as(f64, @floatFromInt((color >> 8) & 0xFF)) / 255.0;
                     const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
                     // Color-keyframed channels ride __eval_N like transforms;
                     // paint opacity (prop 46) composes into alpha when keyed.
-                    const solidIdx = solidColorIdx(&dec, paintIdx);
                     const rX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", dc.anim orelse smAnimArg) else null;
                     const gX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", dc.anim orelse smAnimArg) else null;
                     const bX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", dc.anim orelse smAnimArg) else null;
-                    const aX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", dc.anim orelse smAnimArg) else null;
                     const popX = kfExpr(&trackEvals, allocator, paintIdx, 46, "s", dc.anim orelse smAnimArg);
                     const chainOp = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
                     const aArg: []const u8 = blk: {
