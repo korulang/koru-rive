@@ -157,9 +157,16 @@ def audit_entry(entry, probe, cache):
     row["sms_count"] = ab["sms"]
     claimed = entry.get("sm")
     if ab["sms"] == 0:
+        orphans = [s["name"] for s in census["sms"] if s["ab"] == -1]
         row["verdict"] = "no_sm" if not claimed else "no_sm_claimed"
         row["detail"] = (f"artboard '{ab_name}' has no state machines"
                          + (f"; manifest claims sm='{claimed}'" if claimed else ""))
+        if orphans:
+            row["detail"] += (
+                f"; riv has SM(s) resolving ab=-1 under smArtboard "
+                f"({orphans}) — probable resolver gap for animation-less "
+                f"SM clusters, NOT proven manifest dirt; cross-check "
+                f"depdump before unsetting (see oracle/SM_AUDIT.md)")
     elif claimed is None:
         row["verdict"] = "unclaimed_sm"
         row["detail"] = (f"artboard has {ab['sms']} SM(s), default "
