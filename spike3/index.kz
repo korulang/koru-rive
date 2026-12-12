@@ -848,7 +848,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
         acc = segEnd;
     }
 }
-const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null };
+const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, solid: ?usize = null };
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
 // DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
@@ -2002,7 +2002,7 @@ fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?
             return .{ .w = w, .h = h, .color = color, .grad = gi };
         }
         if ((color >> 24) & 0xFF == 0) continue;
-        return .{ .w = w, .h = h, .color = color };
+        return .{ .w = w, .h = h, .color = color, .solid = solidColorIdx(dec, spi) };
     }
     return null;
 }
@@ -2286,11 +2286,19 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 const rowBase = matMul(baseMat, slot);
                 const rowStart = draws.items.len;
+                // Item-artboard SM mask: rows of a list whose item artboard
+                // carries its own SM (virtualize_blendmode's blend layers)
+                // gate on that child's sm_anim_mask_{k}, same as the
+                // NestedArtboard crossing resolves for `child`.
+                var rowAnim: ?[]const u8 = anim;
+                for (childAnims) |ca| {
+                    if (ca.abObj == itemAb) { rowAnim = ca.arg; break; }
+                }
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
-                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine, bindMap);
+                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opPrefix, childAnims, spine, bindMap);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 for (draws.items[rowStart..]) |*d| d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
@@ -2335,7 +2343,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const fr = flexWorldRect(dec, cidx, i);
                 if (fr[2] > 0 and fr[3] > 0) {
                     if (itemBgRect(dec, cidx, i)) |bg0| {
-                        const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad };
+                        const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0], fr[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                     }
@@ -2376,7 +2384,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (fillW) rw = pw;
                 if (fillH) rh = ph;
                 const org = layoutOriginSpike(dec, cidx, pob);
-                const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad };
+                const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
             }
@@ -4098,6 +4106,28 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const child = resolveNestedArtboard(&dec, i) orelse continue;
             edges.append(allocator, .{ .from = owner, .to = child }) catch {};
         }
+        // List-item edges: an ArtboardComponentList(559)'s rows are instances
+        // of the bound VM's item artboard — reachable only through the list,
+        // so the 92/451/452 walk above never sees them (virtualize_blendmode's
+        // child SM lives on the item artboard). Gate on SPIKE3_LIST_ROWS so
+        // non-list builds stay byte-identical.
+        if (std.posix.getenv("SPIKE3_LIST_ROWS") != null) {
+            for (dec.objects, 0..) |*o, i| {
+                if (o.type_key != 559) continue;
+                const owner = owningArtboard(&dec, i) orelse continue;
+                const rows = listRowsSpike(&dec, i, allocator);
+                defer if (rows.len > 0) allocator.free(rows);
+                for (rows) |row| {
+                    if (itemArtboardForVm(&dec, row.vmId)) |itemAb| {
+                        edges.append(allocator, .{ .from = owner, .to = itemAb }) catch {};
+                    }
+                }
+            }
+        }
+        if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) {
+            std.debug.print("CHILDEDGES n={d}\n", .{edges.items.len});
+            for (edges.items) |e| std.debug.print("  edge {d}->{d}\n", .{ e.from, e.to });
+        }
         var queue = std.ArrayList(usize).empty;
         queue.append(allocator, ab) catch {};
         var enqueued = std.AutoHashMap(usize, void).init(allocator);
@@ -4119,10 +4149,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const already = for (childSms.items) |cs| { if (cs.abObj == cand) break true; } else false;
             if (already) continue;
             if (core.extractSm(allocator, &dec, smObj)) |g| {
+                if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} ok\n", .{ cand, smObj });
                 const inputs = core.extractSmInputs(allocator, &dec, smObj);
                 applyNestedNumberDefaults(&dec, cand, inputs);
                 childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = inputs }) catch {};
-            }
+            } else if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} extract-fail\n", .{ cand, smObj });
         }
     }
     // Same-artboard additional SMs: smForArtboard returns only the first
@@ -6178,12 +6209,21 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
                 }
             } else {
+                // Keyframed SolidColor channels ride __eval_N like the Shape
+                // paint path — a list-item artboard's bg fill is exactly where
+                // virtualize_blendmode's red/green blend anims land.
+                const bAnimE = dc.anim orelse smAnimArg;
+                const brX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", bAnimE) else null;
+                if (std.posix.getenv("SPIKE3_DEBUG_BG") != null) std.debug.print("BGEMIT idx={d} solid={?d} rX={} gX={} bX={} aX={}\n", .{ dc.idx, bg.solid, brX != null, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) != null else false });
+                const bgX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) else null;
+                const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
+                const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
                 const args = allocator.alloc(ast.Arg, 5) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                args[1] = mkArg.f(allocator, "r", brX orelse ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", bgX orelse ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", bbX orelse ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", baX orelse ff(allocator, a));
                 invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
             }
             {
