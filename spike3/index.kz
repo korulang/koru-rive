@@ -3111,6 +3111,34 @@ fn artboardOriginOffsetSpike(dec: *const core.Decoded, cidx: *const ChildIndex, 
     return .{ sz[0] * propF(ao.props, 11, 0), sz[1] * propF(ao.props, 12, 0) };
 }
 
+// True when abObj serves as an ArtboardComponentList(559) item template:
+// the runtime draws such templates with frameOrigin=false — the origin
+// translate is suppressed even when the template itself is the top-level
+// artboard (b52da22, clfp_item). cpp sets the flag on per-row instances;
+// the wasm runtime marks the template itself.
+fn itemTemplateArtboardSpike(dec: *const core.Decoded, abObj: usize, alloc: std.mem.Allocator) bool {
+    for (dec.objects, 0..) |*lo, loi| {
+        if (lo.type_key != 559) continue;
+        const lrows = listRowsSpike(dec, loi, alloc);
+        defer if (lrows.len > 0) alloc.free(lrows);
+        for (lrows) |lr| {
+            if (itemArtboardForRowSpike(dec, loi, lr.vmId)) |ia| {
+                if (ia == abObj) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// artboardOriginOffsetSpike with the frameOrigin=false exception applied:
+// the suppression holds only for the render-ROOT artboard — mounted
+// instances (including the same template mounted as a child) keep their
+// per-instance origin term, so only abObj == rootAb can be zeroed.
+fn layoutOriginOffsetForSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abObj: usize, rootAb: usize, alloc: std.mem.Allocator) [2]f32 {
+    if (abObj == rootAb and itemTemplateArtboardSpike(dec, abObj, alloc)) return .{ @as(f32, 0), @as(f32, 0) };
+    return artboardOriginOffsetSpike(dec, cidx, abObj);
+}
+
 // Embedded font bytes for a fontAssetId — the same FontAsset(...) ->
 // stream-adjacent FileAssetContents(106, prop 212) resolution the text
 // emit path uses.
@@ -3450,7 +3478,7 @@ fn computePaintRanks(dec: *const core.Decoded, cidx: *const ChildIndex, rootAb: 
     return ranks;
 }
 
-fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64)) void {
+fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64)) void {
     if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
     if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
         for (dec.objects, 0..) |mo, mi| {
@@ -3472,7 +3500,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
     // rects (flexWorldRect/layoutWorldRect/layoutOriginSpike) are measured
     // from the layout box's top-left, while baseMat maps content-local
     // (origin-point) space. Subtracting the frame-origin offset converts.
-    const abOrgOff = artboardOriginOffsetSpike(dec, cidx, abIdx);
+    const abOrgOff = layoutOriginOffsetForSpike(dec, cidx, abIdx, rootAb, alloc);
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -3625,7 +3653,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, childAnims, spine, bindMap);
+                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, childAnims, spine, bindMap);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 for (draws.items[rowStart..]) |*d| d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
@@ -3764,7 +3792,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     while (abp >= 0 and dec.objects[@intCast(abp)].type_key != 1) {
                         abp = dec.objects[@intCast(abp)].parent_obj;
                     }
-                    const ooff = if (abp >= 0) artboardOriginOffsetSpike(dec, cidx, @intCast(abp)) else .{ @as(f32, 0), @as(f32, 0) };
+                    const ooff = if (abp >= 0) layoutOriginOffsetForSpike(dec, cidx, @intCast(abp), rootAb, alloc) else .{ @as(f32, 0), @as(f32, 0) };
                     if (fr[2] > 0 and fr[3] > 0) {
                         if (abp >= 0) {
                             flexBox = fr;
@@ -3846,7 +3874,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // parent LC's difference gradient painted over it.
                     draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .rankAnchor = i, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
+                collectArtboard(dec, cidx, child, rootAb, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
@@ -7466,18 +7494,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // (clfp_item: Item origin 0.5,0.5 renders content at canvas origin in
     // ref; applying cfOrg displaced it by half the fit). cpp sets the flag
     // on per-row instances; the wasm runtime marks the template itself.
-    var cfSkipOrigin = false;
-    for (dec.objects, 0..) |*lo, loi| {
-        if (lo.type_key != 559) continue;
-        const lrows = listRowsSpike(&dec, loi, allocator);
-        defer if (lrows.len > 0) allocator.free(lrows);
-        for (lrows) |lr| {
-            if (itemArtboardForRowSpike(&dec, loi, lr.vmId)) |ia| {
-                if (ia == ab) { cfSkipOrigin = true; break; }
-            }
-        }
-        if (cfSkipOrigin) break;
-    }
+    const cfSkipOrigin = itemTemplateArtboardSpike(&dec, ab, allocator);
     const cfOrg: Mat2 = if (cfSkipOrigin) .{ 1, 0, 0, 1, 0, 0 } else .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
     const cfRot = propF(dec.objects[ab].props, 15, 0);
     const cfSx = propF(dec.objects[ab].props, 16, 1);
@@ -7738,7 +7755,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     defer draws.deinit(allocator);
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
-    collectArtboard(&dec, &cidx, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{}, &bindMap);
+    collectArtboard(&dec, &cidx, ab, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{}, &bindMap);
     std.debug.print("spike3 load-scene: draws collected={d} (bindable-slot fix)\n", .{draws.items.len});
     if (std.posix.getenv("SPIKE3_DEBUG_SOLO") != null) {
         var nGate: usize = 0;
