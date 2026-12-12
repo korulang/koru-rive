@@ -1343,7 +1343,41 @@ fn propUK(props: []const Prop, key: u16, default: u64) u64 {
     return default;
 }
 
-pub const Ease = struct { x1: f32, y1: f32, x2: f32, y2: f32, itype: u8 };
+// Artboard object-list (m_Objects) membership — rive-cpp file.cpp numbers
+// interpolatorId/parentId-style ids by stream order over objects whose
+// claimsArtboardSlot() is true: every Component, the Artboard itself,
+// KeyFrameInterpolator subtypes, ScriptAsset, UserInput subtypes,
+// ScriptInput* and ScrollPhysics. Non-claimants (KeyedObject/KeyedProperty/
+// KeyFrame*, DataBind(Context), animations, SM states/transitions/listeners,
+// ViewModel internals, DataConverters) consume no id.
+const claimant_type_keys = [_]u64{
+    1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20, 22, 24, 28, 34, 35, 40, 41,
+    42, 43, 44, 45, 46, 47, 48, 49, 51, 81, 82, 83, 87, 88, 89, 92, 95, 96,
+    98, 100, 108, 109, 110, 111, 113, 122, 123, 124, 127, 128, 129, 130, 131,
+    134, 135, 136, 137, 138, 139, 144, 147, 148, 154, 158, 159, 162, 163, 164,
+    165, 174, 175, 407, 409, 420, 426, 428, 432, 433, 437, 441, 442, 444, 449,
+    451, 452, 491, 493, 494, 495, 501, 506, 507, 508, 513, 521, 522, 523, 524,
+    525, 529, 533, 547, 548, 559, 566, 569, 571, 572, 573, 574, 575, 586, 587,
+    592, 599, 603, 606, 611, 612, 613, 616, 618, 619, 621, 625, 626, 627, 631,
+    637, 640, 644, 645, 648, 653, 663, 664, 668, 670, 972, 974, 1035, 1039,
+    1044, 1057, 1058, 1066, 1068, 1069, 1089, 1101,
+};
+
+fn claimsArtboardSlot(type_key: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = claimant_type_keys.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (claimant_type_keys[mid] < type_key) lo = mid + 1 else hi = mid;
+    }
+    return lo < claimant_type_keys.len and claimant_type_keys[lo] == type_key;
+}
+
+pub const Ease = struct {
+    x1: f32, y1: f32, x2: f32, y2: f32, itype: u8,
+    // ElasticInterpolator(174) params — unused by cubic itypes.
+    amp: f32 = 1.0, period: f32 = 1.0, easing: u8 = 1,
+};
 pub const KfKey = struct {
     frame: f64,   // ticks = frame * 30 / fps
     value: f64,   // scalar value (KeyFrameDouble)
@@ -1363,12 +1397,169 @@ pub const KfTrack = struct {
     owner: i64 = -1, // LinearAnimation objidx that owns this track (-1 = none)
 };
 
+// ---- artboard m_Objects claim index --------------------------------------
+// Shared by extractTracks (keyframe interpolatorId, prop 69) and extractSm
+// (StateTransition.interpolatorId, prop 350): both resolve an id that indexes
+// the owning artboard's slot-claiming object list, not the file array.
+
+const ClaimKey = struct { ab: i64, slot: i64 };
+
+const ObjectClaims = struct {
+    artboard: []i64, // stream-attributed owning artboard objidx (-1 = none)
+    owner: []i64, // owning KeyframeAnimation/LinearAnimation objidx (-1 = none)
+    claimMap: std.AutoHashMap(ClaimKey, usize), // (artboard objidx, m_Objects idx) -> file objidx
+};
+
+fn emptyClaims(allocator: std.mem.Allocator) ObjectClaims {
+    return .{ .artboard = &.{}, .owner = &.{}, .claimMap = std.AutoHashMap(ClaimKey, usize).init(allocator) };
+}
+
+fn buildObjectClaims(allocator: std.mem.Allocator, dec: *const Decoded) ObjectClaims {
+    const n = dec.objects.len;
+    const empty = emptyClaims(allocator);
+    const artboard = allocator.alloc(i64, n) catch return empty;
+    const owner = allocator.alloc(i64, n) catch return empty;
+    var curAb: i64 = -1;
+    var curAnim: i64 = -1;
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key == 1) curAb = @intCast(i);
+        artboard[i] = curAb;
+        if ((o.type_key == 31 or o.type_key == 61)) { curAnim = @intCast(i); owner[i] = -1; continue; }
+        owner[i] = curAnim;
+        if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
+    }
+    // Unknown type keys (not in the rive registry — our type_name lookup
+    // misses the same set C++'s factory does) take a NULL slot via
+    // ArtboardImporter::readNullObject -> addComponent(nullptr), but only
+    // outside animation bodies, where the KeyedPropertyImporter stand-in
+    // swallows them first (approximated by owner[] == -1).
+    var curClaim: i64 = 0;
+    var claimAb: i64 = -1;
+    var claimMap = std.AutoHashMap(ClaimKey, usize).init(allocator);
+    for (dec.objects, 0..) |*o, i| {
+        const ab = artboard[i];
+        if (ab != claimAb) { curClaim = 0; claimAb = ab; }
+        if (ab < 0) continue;
+        if (claimsArtboardSlot(o.type_key)) {
+            claimMap.put(.{ .ab = ab, .slot = curClaim }, i) catch {};
+            curClaim += 1;
+        } else if (o.type_name == null and owner[i] < 0) {
+            curClaim += 1; // null slot: consumes an index, maps to nothing
+        }
+    }
+    return .{ .artboard = artboard, .owner = owner, .claimMap = claimMap };
+}
+
+// Ease params for an interpolator object; null for types we don't evaluate
+// (caller decides how loudly to surface that).
+fn easeFromInterpolatorObj(io: *const RivObj) ?Ease {
+    return switch (io.type_key) {
+        28, 138 => .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0), .itype = @intCast(io.type_key) },
+        174 => blk: {
+            const per0 = propFK(io.props, 407, 1.0);
+            break :blk .{ .x1 = 0, .y1 = 0, .x2 = 0, .y2 = 0, .itype = 174,
+                .amp = propFK(io.props, 406, 1.0),
+                .period = if (per0 == 0) 0.5 else per0,
+                .easing = @intCast(propUK(io.props, 405, 1)) };
+        },
+        else => null,
+    };
+}
+
+// Owning artboard object index via the parent_obj chain (SM graph objects
+// can precede their artboard in stream order, so stream attribution is
+// wrong for them — the parent chain is authoritative).
+fn owningArtboardIdx(dec: *const Decoded, idx: usize) i64 {
+    var p: i64 = @intCast(idx);
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        if (p < 0 or p >= dec.objects.len) return -1;
+        const o = &dec.objects[@intCast(p)];
+        if (o.type_key == 1) return p;
+        p = o.parent_obj;
+    }
+    return -1;
+}
+
+// Resolve an interpolatorId (prop 69/350-style m_Objects index) against the
+// artboard's claim list and return its ease params, or null when the slot is
+// empty or the type is unsupported.
+pub fn resolveInterpolatorEase(allocator: std.mem.Allocator, dec: *const Decoded, abIdx: i64, iid: u64) ?Ease {
+    if (abIdx < 0) return null;
+    const claims = buildObjectClaims(allocator, dec);
+    defer claims.claimMap.deinit();
+    const ioIdx = claims.claimMap.get(.{ .ab = abIdx, .slot = @intCast(iid) }) orelse return null;
+    return easeFromInterpolatorObj(&dec.objects[ioIdx]);
+}
+
 fn cubicBezierAt(t: f32, a1: f32, a2: f32) f32 {
     return (((1.0 - 3.0 * a2 + 3.0 * a1) * t + (3.0 * a2 - 6.0 * a1)) * t + (3.0 * a1)) * t;
 }
 fn cubicSlopeAt(t: f32, a1: f32, a2: f32) f32 {
     return 3.0 * (1.0 - 3.0 * a2 + 3.0 * a1) * t * t + 2.0 * (3.0 * a2 - 6.0 * a1) * t + (3.0 * a1);
 }
+// ElasticEase (rive-cpp animation/elastic_ease.cpp): amplitude/period with a
+// precomputed phase shift s; easing 0=easeIn 1=easeOut 2=easeInOut.
+fn elasticActualAmp(time: f64, amp: f64, s: f64) f64 {
+    if (amp < 1.0) {
+        const t = @abs(s);
+        const at = @abs(time);
+        if (at < t) {
+            const l = at / t;
+            return amp * l + (1.0 - l);
+        }
+    }
+    return amp;
+}
+
+fn elasticTransform(factor: f64, amp: f64, period: f64, easing: u8) f64 {
+    const s = if (amp < 1.0) period / 4.0 else period / (2.0 * std.math.pi) * std.math.asin(1.0 / amp);
+    switch (easing) {
+        0 => { // easeIn
+            const time = factor - 1.0;
+            const aa = elasticActualAmp(time, amp, s);
+            return -(aa * std.math.pow(f64, 2.0, 10.0 * time) *
+                std.math.sin((-time - s) * (2.0 * std.math.pi) / period));
+        },
+        2 => { // easeInOut
+            const time = factor * 2.0 - 1.0;
+            const aa = elasticActualAmp(time, amp, s);
+            if (time < 0.0) {
+                return -0.5 * aa * std.math.pow(f64, 2.0, 10.0 * time) *
+                    std.math.sin((-time - s) * (2.0 * std.math.pi) / period);
+            }
+            return 0.5 * (aa * std.math.pow(f64, 2.0, 10.0 * -time) *
+                std.math.sin((time - s) * (2.0 * std.math.pi) / period)) + 1.0;
+        },
+        1 => { // easeOut
+            const aa = elasticActualAmp(factor, amp, s);
+            return aa * std.math.pow(f64, 2.0, 10.0 * -factor) *
+                std.math.sin((factor - s) * (2.0 * std.math.pi) / period) + 1.0;
+        },
+        else => return factor, // out-of-range easing: C++ switch falls through to linear
+    }
+}
+
+// CubicEaseInterpolator::transform — calcBezier(solverT(factor), y1, y2),
+// the factor-space ease used by both keyframe eval and SM transitions.
+fn cubicEaseFactor(factor: f64, e: Ease) f64 {
+    const tt = cubicSolverT(e.x1, e.x2, @floatCast(factor));
+    const s = 1.0 - tt;
+    return 3.0 * s * s * tt * @as(f64, e.y1) + 3.0 * s * tt * tt * @as(f64, e.y2) + tt * tt * tt;
+}
+
+// KeyframeInterpolator::transform(factor) — the mix-weight path used by
+// StateTransition (state_machine_instance.cpp applies
+// interpolator->transform(m_mix)). CubicValueInterpolator(138) asserts in
+// C++ and returns factor; other unsupported types stay linear.
+pub fn easeTransformFactor(factor: f64, e: Ease) f64 {
+    return switch (e.itype) {
+        174 => elasticTransform(factor, @as(f64, e.amp), @as(f64, e.period), e.easing),
+        28 => cubicEaseFactor(factor, e),
+        else => factor,
+    };
+}
+
 fn cubicSolverT(x1: f32, x2: f32, x: f32) f32 {
     var vals: [11]f32 = undefined;
     for (0..11) |i| vals[i] = cubicBezierAt(@as(f32, @floatFromInt(i)) * 0.1, x1, x2);
@@ -1411,17 +1602,12 @@ fn isKfCluster(tk: u64, tn: ?[:0]const u8) bool {
 // self-contained data.
 pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrack {
     const n = dec.objects.len;
-    var artboard = allocator.alloc(i64, n) catch return &.{};
-    var owner = allocator.alloc(i64, n) catch return &.{};
-    var curAb: i64 = -1;
-    var curAnim: i64 = -1;
-    for (dec.objects, 0..) |*o, i| {
-        if (o.type_key == 1) curAb = @intCast(i);
-        artboard[i] = curAb;
-        if ((o.type_key == 31 or o.type_key == 61)) { curAnim = @intCast(i); owner[i] = -1; continue; }
-        owner[i] = curAnim;
-        if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
-    }
+    const claims = buildObjectClaims(allocator, dec);
+    if (claims.artboard.len == 0) return &.{};
+    const artboard = claims.artboard;
+    const owner = claims.owner;
+    var claimMap = claims.claimMap;
+    defer claimMap.deinit();
 
     const TrackKey = struct { ab: i64, slot: u64, key: u16, owner: i64 };
     var map = std.AutoHashMap(TrackKey, std.ArrayList(KfKey)).init(allocator);
@@ -1467,13 +1653,16 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         if (has_iid and curOwner >= 0) {
             const abIdx = artboard[@intCast(curOwner)];
             if (abIdx >= 0) {
-                const ioIdx = abIdx + @as(i64, @intCast(iid));
-                if (ioIdx >= 0 and ioIdx < n) {
-                    const io = &dec.objects[@intCast(ioIdx)];
-                    if (io.type_key == 28 or io.type_key == 138) {
-                        ease = .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0), .itype = @intCast(io.type_key) };
-                    }
-                }
+                // interpolatorId indexes the artboard's m_Objects (claimant
+                // stream order), NOT the file object array — abIdx+iid lands
+                // on unrelated objects whenever non-claimants interleave.
+                if (claimMap.get(.{ .ab = abIdx, .slot = @intCast(iid) })) |ioIdx| {
+                    const io = &dec.objects[ioIdx];
+                    ease = easeFromInterpolatorObj(io);
+                    const dbg = std.posix.getenv("SPIKE3_DEBUG_TRACKS") != null;
+                    if (dbg) std.debug.print("    IIDDBG frame={d} iid={d} ioIdx={d} iotype={d} interp={d}\n", .{ frame, iid, ioIdx, io.type_key, interp });
+                    if (ease == null) std.debug.print("rive_core: UNSUPPORTED interpolator itype={d} (obj {d}, interpolatorId {d}) — keyframe falls back to linear\n", .{ io.type_key, ioIdx, iid });
+                } else if (std.posix.getenv("SPIKE3_DEBUG_TRACKS") != null) std.debug.print("    IIDDBG frame={d} iid={d} ab={d} UNRESOLVED\n", .{ frame, iid, abIdx });
             }
         }
         const gop = map.getOrPut(.{ .ab = trkAb, .slot = curSlot, .key = curKey, .owner = curOwner }) catch continue;
@@ -1590,6 +1779,12 @@ pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
     if (t0.interp == 0) return t0.value; // hold
     const u = (t - t0.frame) / span;
     if (t0.ease) |e| {
+        if (e.itype == 174) {
+            // ElasticInterpolator: transform the linear factor directly
+            // (rive-cpp ElasticEase — no bezier solver).
+            const s = elasticTransform(u, @as(f64, e.amp), @as(f64, e.period), e.easing);
+            return t0.value + (t1.value - t0.value) * s;
+        }
         const tt = cubicSolverT(e.x1, e.x2, @floatCast(u));
         if (e.itype == 28) {
             // CubicEaseInterpolator: eased factor -> lerp values.
@@ -1741,6 +1936,11 @@ pub const SmGraph = struct {
     t_layer: []i64,
     entry_layers: []i64,
     entry_slots: []i64,
+    // Per-transition interpolator (StateTransition.interpolatorId, prop 350)
+    // resolved through the artboard's m_Objects claim list — same indexing
+    // as keyframe interpolatorId. null = linear mix (no interpolator set or
+    // unsupported type; unsupported prints a loud diagnostic at extraction).
+    t_ease: []?Ease,
 };
 
 
@@ -1896,6 +2096,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var t_flags = std.ArrayList(u8).empty;
     var t_exit = std.ArrayList(f64).empty;
     var t_dur = std.ArrayList(f64).empty;
+    var t_ease = std.ArrayList(?Ease).empty;
+    var claimsLazy: ?ObjectClaims = null;
+    defer if (claimsLazy) |*c| c.claimMap.deinit();
     var state_layer = std.ArrayList(i64).empty;
     var t_layer = std.ArrayList(i64).empty;
     var entry_layers = std.ArrayList(i64).empty;
@@ -1940,7 +2143,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var lastTo: i64 = -1;
     var curLayer: i64 = -1;
 
-    for (dec.objects[sm + 1 ..]) |*o| {
+    for (dec.objects[sm + 1 ..], sm + 1..) |*o, i| {
         const tk = o.type_key;
         if (tk == 53) break; // next SM — done
         // A structural SM object ends any pending VM-condition cluster:
@@ -2104,6 +2307,24 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_dur.append(allocator, @floatFromInt(propUK(o.props, 158, 0))) catch {};
                 t_vmc.append(allocator, -1) catch {};
                 t_fire.append(allocator, -1) catch {};
+                // StateTransition.interpolatorId (prop 350) indexes the SM's
+                // owning artboard m_Objects — resolve through the claim list,
+                // same as keyframe interpolatorId (prop 69).
+                var te: ?Ease = null;
+                if (propByKeyK(o.props, 350)) |pv| {
+                    const iid = switch (pv) { .uint => |u| u, else => 0 };
+                    const abIdx = owningArtboardIdx(dec, @intCast(i));
+                    if (abIdx >= 0) {
+                        if (claimsLazy == null) claimsLazy = buildObjectClaims(allocator, dec);
+                        const cl = claimsLazy.?;
+                        if (cl.claimMap.get(.{ .ab = abIdx, .slot = @intCast(iid) })) |ioIdx| {
+                            const io = &dec.objects[ioIdx];
+                            te = easeFromInterpolatorObj(io);
+                            if (te == null) std.debug.print("rive_core: UNSUPPORTED transition interpolator itype={d} (obj {d}, interpolatorId {d}) — SM mix falls back to linear\n", .{ io.type_key, ioIdx, iid });
+                        } else std.debug.print("rive_core: UNRESOLVED transition interpolatorId={d} ab={d}\n", .{ iid, abIdx });
+                    }
+                }
+                t_ease.append(allocator, te) catch {};
             },
             482 => { // TransitionViewModelCondition — start a cluster
                 if (curLayer < 0) continue;
@@ -2154,12 +2375,12 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                     if (propByKeyK(o.props, 588)) |pv| {
                         switch (pv) {
                             .bytes => |bb| {
-                                var i: usize = 0;
-                                while (i < bb.len and vmcPath.items.len < 8) {
+                                var bi: usize = 0;
+                                while (bi < bb.len and vmcPath.items.len < 8) {
                                     var sh: u6 = 0; var val: u32 = 0;
-                                    while (i < bb.len) {
-                                        const b = bb[i];
-                                        i += 1;
+                                    while (bi < bb.len) {
+                                        const b = bb[bi];
+                                        bi += 1;
                                         val |= @as(u32, b & 0x7f) << @intCast(sh);
                                         if (b & 0x80 == 0) break;
                                         sh += 7;
@@ -2327,6 +2548,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
         .t_dur = t_dur.toOwnedSlice(allocator) catch return null,
+        .t_ease = t_ease.toOwnedSlice(allocator) catch return null,
         .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
         .t_fire = t_fire.toOwnedSlice(allocator) catch return null,
         .input_listeners = blk: {
