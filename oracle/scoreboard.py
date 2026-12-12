@@ -187,6 +187,22 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
+    # advances=N: run N substeps of 1/30s instead of one compressed
+    # dt=tick/30 advance. Needed by input_events gates whose post-fire
+    # animation must accrue state_time like the ref harness's per-pump
+    # advances (rsf: vm.fire enters PanelShown mid-schedule; a single
+    # advance renders the new state at time 0 -> opacity 0 -> black).
+    # Ours-side only — ref always pumps `tick` advances of 1/30.
+    n_adv = spec.get("advances")
+    if n_adv is not None:
+        try:
+            n_adv = int(n_adv)
+        except (TypeError, ValueError):
+            return None, f"advances: not an int: {spec.get('advances')!r}"
+        if not 1 <= n_adv <= 600:
+            return None, f"advances: out of range 1..600: {n_adv}"
+    else:
+        n_adv = 0
     # SPIKE3_NOVMC mirrors oracle render_browser.mjs:145 — the harness binds a
     # view model only when BIND_VM=1, so unbound rows bake all vmc conditions
     # dead (vi=-1). Bake-time env, so it joins the exe cache key.
@@ -196,7 +212,7 @@ def build_ours(spec, tag):
     # agnostic, but keying on the transcript keeps future baked schedules
     # honest and satisfies the both-ours-keys requirement. Legacy `inputs`
     # stays out of this key exactly as before.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -209,8 +225,14 @@ def build_ours(spec, tag):
             os.unlink(exe)
         # Gate source must live at repo root for `kr/`+`rive/` resolution.
         kz = os.path.join(ROOT, f".gate_{key}.kz")
-        dt = tick / 30.0
-        open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
+        if n_adv:
+            chain = " |> ".join(
+                f"kr/spike3:advance(s, dt: {repr(1.0 / 30.0)})" for _ in range(n_adv))
+            open(kz, "w").write(
+                "~import kr/spike3\n\n"
+                f"~kr/spike3:create(): s |> {chain} |> kr/spike3:render(s) |> kr/spike3:free(s)\n")
+        else:
+            open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
         env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
         if _lr(spec):
