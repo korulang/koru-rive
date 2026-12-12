@@ -204,6 +204,37 @@ Corpus census of holders: ~10x 409+420+100 cells in image_fit_3
    HeightScaleType` (667/668), `NestedArtboardLeaf.fit`(538) and
    `fitToLayoutParent`(1098) are never read. Ref composes a scale
    into the instance rect.
+5. **Leg-1 measured correction — the oracle ignores Image.fit for
+   non-participants.** Pixel forensics on image_fit_alignment_3
+   (all 10 cells, every fit value 0-7) prove the oracle
+   (rive_canvas 2.37.0 wasm) stretches every control-sized image to
+   its parent border-box — non-uniform resize semantics, zero
+   alignment offset, Node.x/y still composes. No uniform fit box +
+   offset reproduces the pixels (cover/contain would bleed or
+   inset); only sx=boxW/imgW, sy=boxH/imgH does. `imageFitLocalMat`'s
+   `controlSized` branch encodes this; the participant path keeps
+   the rive-cpp fit semantics (no corpus fixture exercises it —
+   zero type-1066 objects in all 161 scored rivs).
+6. **Leg-1 measured correction — flex items are LayoutNodeProviders
+   only.** `LayoutNodeProvider::from` (layout_node_provider.cpp)
+   admits LayoutComponent(409), NestedArtboardLayout(452) and
+   ArtboardComponentList(559) directly; Shape(3)/Image(100)/Text(134)
+   participate ONLY through a LayoutParticipant(1066) child, and
+   plain NestedArtboard mounts (92/451) never join layout. The first
+   `isFlexItemSpike` whitelist counted every drawable type, which
+   squeezed cl2's Item-artboard card 409 into a 25px flex slice
+   (0.0 → 0.457); restricting to providers restored byte-identical
+   frames. ArtboardBase : LayoutComponent — type-1 parents are
+   containers natively.
+7. **Leg-1 measured correction — controlSize does not reach type-1
+   artboard parents in the oracle.** image_listener_targets' six
+   artboard-child images (style-bearing artboard, no 1066
+   participants, no fit props) render at Node size in ref (0.0697
+   baseline); stretching them to the 600×100 box scored 0.347. The
+   controlSized branch is gated to `parent.type_key == 409` —
+   consistent with `LayoutComponent::propagateSizeToChildren`
+   running on 409 containers but not propagating through the
+   artboard boundary in rive_canvas 2.37.0.
 
 ### Leg plan (bounded, merge-readiness per leg)
 
