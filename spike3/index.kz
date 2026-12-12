@@ -3947,11 +3947,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const forceEnv = std.fmt.allocPrint(allocator, "SPIKE3_FORCE_EVAL_{d}", .{grpIdx}) catch unreachable;
             body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (std.posix.getenv(\"{s}\") != null) return std.fmt.parseFloat(f64, std.posix.getenv(\"{s}\").?) catch 1.0;\n", .{ forceEnv, forceEnv }) catch unreachable) catch unreachable;
             var hasLayered = false;
+            var hasBlend1d = false;
             for (list) |te| {
-                if (te.gateId >= 0 and te.smK != -2) {
-                    hasLayered = true;
-                    break;
-                }
+                if (te.gateId >= 0 and te.smK != -2) hasLayered = true;
+                if (te.gateId >= 0 and blend1dByAid.contains(te.gateId)) hasBlend1d = true;
             }
             var hasUngated = false;
             var usedAnim = false;
@@ -3992,11 +3991,36 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 orderedLen += 1;
             }
             const orderedList = ordered[0..orderedLen];
-            if (hasLayered) {
+            // __v must be declared iff an emitted line will reference it.
+            // Layered writes need hasLayered; blend1d contrib blocks emit
+            // __v writes only at the representative aid when at least one
+            // contribution resolves a target track in this property list —
+            // sibling-only or targetless blends would leave __v dead.
+            var needsV = hasLayered;
+            if (!needsV and hasBlend1d) {
+                for (orderedList) |te| {
+                    if (te.gateId < 0) continue;
+                    const bci = blend1dByAid.get(te.gateId) orelse continue;
+                    const firstBc = blend1ds[bci];
+                    if (te.gateId != firstBc.aid) continue;
+                    var anyTarget = false;
+                    for (blend1ds) |bcn| {
+                        if (bcn.state != firstBc.state or bcn.layer != firstBc.layer) continue;
+                        for (list) |tt| {
+                            if (tt.gateId == bcn.aid) { anyTarget = true; break; }
+                        }
+                        if (anyTarget) break;
+                    }
+                    if (anyTarget) { needsV = true; break; }
+                }
+            }
+            if (needsV) {
                 // Mix-aware eval (rive-cpp state_machine_instance.cpp): during
                 // a transition the FROM state's animation holds fanmw weight
                 // and the TO state's lerps in by mixw progress; settled w=1.0
-                // reduces to the old bit-gated full value.
+                // reduces to the old bit-gated full value. hasBlend1d needs
+                // the same accumulator — its contrib blocks below read/write
+                // __v even when no layered (smK != -2) track exists.
                 body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var __v: f64 = {s};\n", .{list[0].baseLit}) catch unreachable) catch unreachable;
                 for (orderedList) |te| {
                     if (te.gateId < 0 or te.smK == -2) continue;
