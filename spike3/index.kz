@@ -6868,7 +6868,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     const cfScale: f32 = if (cfAbW > 0 and cfAbH > 0 and cfFbW > 0 and cfFbH > 0) @min(cfFbW / cfAbW, cfFbH / cfAbH) else 1.0;
     const cfTx = (cfFbW - cfAbW * cfScale) * 0.5;
     const cfTy = (cfFbH - cfAbH * cfScale) * 0.5;
-    const cfRoot: Mat2 = .{ cfScale, 0, 0, cfScale, cfTx, cfTy };
+    // Artboard::drawInternal frame origin + self transform (artboard.cpp
+    // ~3344-3360): translate(layoutW*originX, layoutH*originY) then the
+    // artboard's own rotation/scale pivoted at the content-local origin.
+    // Applies to top-level AND mounted artboards; the child path composes
+    // the same origin term per instance (collectArtboard tk92 branch).
+    const cfOrg: Mat2 = .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
+    const cfRot = propF(dec.objects[ab].props, 15, 0);
+    const cfSx = propF(dec.objects[ab].props, 16, 1);
+    const cfSy = propF(dec.objects[ab].props, 17, 1);
+    const cfC = @cos(cfRot);
+    const cfS = @sin(cfRot);
+    const cfSelf: Mat2 = .{ cfC * cfSx, cfS * cfSx, -cfS * cfSy, cfC * cfSy, 0, 0 };
+    const cfRoot: Mat2 = matMul(matMul(.{ cfScale, 0, 0, cfScale, cfTx, cfTy }, cfOrg), cfSelf);
     // frame.begin — genuinely first consumed verb: the renderer resizes its
     // target here, so NOTHING may draw before it (the artboard backdrop
     // below would otherwise paint into the default framebuffer and be
