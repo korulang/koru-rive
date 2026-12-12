@@ -1274,14 +1274,15 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
         }
     }
     endCurEnc();
-    const savedDepth = ctm_depth;
-    ctm_depth = 0;
     flattenCurrentPath();
-    ctm_depth = savedDepth;
     const tris = collectTris();
     defer std.heap.page_allocator.free(tris);
     resetPath();
     const nv = tris.len;
+    // Mask pts arrive in shape-local space like draw paths: fillVerts applies
+    // the live CTM so animated transforms track (baked world coords went
+    // stale the moment a shape's transform was keyframed — echo inner
+    // feathers ate 56k px of live-positioned ink).
     const vbuf = fillVerts(tris, 1, 1, 1, 1);
     defer std.heap.page_allocator.free(vbuf);
     const ctex = clipNewMask();
@@ -1309,10 +1310,15 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     return ctex;
 }
 
-fn clipPush(verbs: []f64, pts: []f64) void {
+fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool) void {
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
     const parent = clipBound();
+    if (std.posix.getenv("SPIKE3_NO_CLIP") != null) {
+        clip_stack[clip_depth] = parent;
+        clip_depth += 1;
+        return;
+    }
     resetPath();
     var pi: usize = 0;
     for (verbs) |vf| {
@@ -1335,15 +1341,21 @@ fn clipPush(verbs: []f64, pts: []f64) void {
         }
     }
     endCurEnc();
-    const savedDepth = ctm_depth;
-    ctm_depth = 0;
+    var savedDepth: usize = 0;
+    if (!useCtm) {
+        savedDepth = ctm_depth;
+        ctm_depth = 0;
+    }
     flattenCurrentPath();
-    ctm_depth = savedDepth;
     const tris = collectTris();
     defer std.heap.page_allocator.free(tris);
     resetPath();
     const nv = tris.len;
+    // useCtm=false: world-space pts (clip nodes, viewport) rasterize under an
+    // identity CTM. useCtm=true: shape-local pts (inner-feather clip) take the
+    // live transform like draw paths do.
     const vbuf = fillVerts(tris, 1, 1, 1, 1);
+    if (!useCtm) ctm_depth = savedDepth;
     defer std.heap.page_allocator.free(vbuf);
     const ctex = clipNewMask();
     if (ctex == null) return;
@@ -1369,10 +1381,25 @@ fn clipPush(verbs: []f64, pts: []f64) void {
     submit(cb);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
+    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
+}
+
+fn clipPush(verbs: []f64, pts: []f64) void {
+    clipPushImpl(verbs, pts, false);
+}
+
+fn clipPushLocal(verbs: []f64, pts: []f64) void {
+    if (std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") != null) {
+        clip_stack[clip_depth] = clipBound();
+        clip_depth += 1;
+        return;
+    }
+    clipPushImpl(verbs, pts, true);
 }
 
 fn clipPop() void {
     endCurEnc();
+    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
     clip_depth -= 1;
     if (clip_pool_n < clip_pool.len) {
@@ -1434,20 +1461,70 @@ fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId) MTLId {
 // feather.push: rasterize the feather path to a pure silhouette, gaussian-blur
 // it, intersect with the current clip, and push the result as the active mask.
 // Subsequent draw.* verbs then render the paint through the soft edge.
+// Feather blur parameters from rive-cpp paint_outset.hpp: an authored feather
+// of N reaches 1.5N (3 sigma) in every direction, so sigma = N/2 and the kernel
+// radius covers 3 sigma.
+fn featherSigma(strength: f32) f32 {
+    return @max(@as(f32, 0.35), strength * 0.5);
+}
+fn featherRadius(strength: f32) f32 {
+    return @min(@as(f32, 200), @max(@as(f32, 1), @ceil(strength * 1.5)));
+}
+
 fn featherPush(verbs: []f64, pts: []f64, strength: f32) void {
     if (clip_depth >= clip_stack.len) return;
     const parent = clipBound();
     const src = rasterizeMask(verbs, pts, clip_full_tex);
     if (src == null) return;
-    const sigma = strength;
-    const radius = @min(@as(f32, 24), @max(@as(f32, 1), sigma * 2.5));
-    const blurred = if (std.posix.getenv("SPIKE3_NO_BLUR") != null) src else blurTexture(src, sigma, radius, parent);
+    const blurred = if (std.posix.getenv("SPIKE3_NO_BLUR") != null) src else blurTexture(src, featherSigma(strength), featherRadius(strength), parent);
     if (blurred != src and clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = src;
         clip_pool_n += 1;
     }
     clip_stack[clip_depth] = blurred;
     clip_depth += 1;
+    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("FEATHERPUSH pre-post depth={d}\n", .{clip_depth});
+}
+
+// Inner feather (shape_paint.cpp:185-221): clip to the shape, then draw the
+// inner path with the feathered paint. The feathered coverage is a soft INNER
+// edge — alpha ~1 deep inside the shape fading to 0 at the boundary over
+// ~1.5*strength — so the mask is the blurred SHAPE silhouette (not the inner
+// path's rect+reversed-shape union, which blurs to ~1 everywhere inside and
+// paints the whole shape solid).
+fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f64, spaceWorld: bool) void {
+    if (clip_depth >= clip_stack.len) return;
+    const parent = clipBound();
+    // Feather offset (props 750/751) shifts the silhouette the blur sees —
+    // world-space offsets convert to path-local via the inverse CTM
+    // (feather.cpp rebuildInnerPath innerOffsetTransform).
+    var shifted = std.ArrayList(f64).empty;
+    defer shifted.deinit(std.heap.page_allocator);
+    const usePts = if (offX != 0 or offY != 0) blk: {
+        var sx = offX;
+        var sy = offY;
+        if (spaceWorld) {
+            if (metalMatInverse(currentCtm())) |inv| {
+                sx = inv[0] * offX + inv[2] * offY;
+                sy = inv[1] * offX + inv[3] * offY;
+            }
+        }
+        shifted.ensureTotalCapacity(std.heap.page_allocator, pts.len) catch return;
+        for (pts, 0..) |v, i| {
+            if (i % 2 == 0) shifted.appendAssumeCapacity(v + sx) else shifted.appendAssumeCapacity(v + sy);
+        }
+        break :blk shifted.items;
+    } else pts;
+    const src = rasterizeMask(verbs, usePts, clip_full_tex);
+    if (src == null) return;
+    const blurred = if (std.posix.getenv("SPIKE3_NO_BLUR") != null) src else blurTexture(src, featherSigma(strength), featherRadius(strength), parent);
+    if (blurred != src and clip_pool_n < clip_pool.len) {
+        clip_pool[clip_pool_n] = src;
+        clip_pool_n += 1;
+    }
+    clip_stack[clip_depth] = blurred;
+    clip_depth += 1;
+    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
 }
 
 fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
@@ -2333,6 +2410,16 @@ fn blendU8(blend: i64) u8 {
     clipPush(verbs, pts);
 }
 
+~pub tor clip.pushLocal { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushLocal|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len) }) catch {};
+        return;
+    }
+    clipPushLocal(verbs, pts);
+}
+
 ~pub tor clip.pop { f: i64 }
 ~proc clip.pop|zig {
     _ = f;
@@ -2362,101 +2449,6 @@ fn blendU8(blend: i64) u8 {
     }
     clipPop();
 }
-
-// Runtime inner-feather path for keyframed Feather props (749 strength,
-// 750/751 offset) — ports buildFeatherInnerPath (index.kz): innerPath =
-// addRect(bounds.pad(strength*1.5)) + addPathBackwards(path, offset) in
-// shape-local space. verbs/pts use the file encoding rasterizeMask consumes
-// (0 move, 1 line, 4 cubic, 5 close; pts = flat x,y pairs).
-const InnerPath = struct {
-    verbs: std.ArrayList(f64) = .empty,
-    pts: std.ArrayList(f64) = .empty,
-};
-
-fn innerPathOOM() noreturn {
-    @panic("spike3 metal: OOM inner path");
-}
-fn innerPathFree(p: *InnerPath) void {
-    p.verbs.deinit(std.heap.page_allocator);
-    p.pts.deinit(std.heap.page_allocator);
-    p.* = .{};
-}
-
-fn buildInnerPathRt(verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: bool, ctm: [6]f64) InnerPath {
-    const A = std.heap.page_allocator;
-    var out = InnerPath{};
-    const np = pts.len / 2;
-    if (np == 0) return out;
-    var minX = pts[0];
-    var maxX = pts[0];
-    var minY = pts[1];
-    var maxY = pts[1];
-    var pi: usize = 1;
-    while (pi < np) : (pi += 1) {
-        const x = pts[pi * 2];
-        const y = pts[pi * 2 + 1];
-        minX = @min(minX, x);
-        maxX = @max(maxX, x);
-        minY = @min(minY, y);
-        maxY = @max(maxY, y);
-    }
-    const pad = strength * 1.5;
-    const left = minX - pad;
-    const right = maxX + pad;
-    const top = minY - pad;
-    const bottom = maxY + pad;
-    var iox = offX;
-    var ioy = offY;
-    if (spaceWorld) {
-        if (metalMatInverse(ctm)) |inv| {
-            iox = inv[0] * offX + inv[2] * offY;
-            ioy = inv[1] * offX + inv[3] * offY;
-        }
-    }
-    const rectV = [_]f64{ 0, 1, 1, 1, 5 };
-    const rectP = [_]f64{ left, top, right, top, right, bottom, left, bottom };
-    out.verbs.appendSlice(A, &rectV) catch innerPathOOM();
-    out.pts.appendSlice(A, &rectP) catch innerPathOOM();
-    var ri = np;
-    while (ri > 0) {
-        ri -= 1;
-        out.pts.append(A, pts[ri * 2] + iox) catch innerPathOOM();
-        out.pts.append(A, pts[ri * 2 + 1] + ioy) catch innerPathOOM();
-    }
-    out.verbs.append(A, 0) catch innerPathOOM();
-    var closed = false;
-    var vi = verbs.len;
-    while (vi > 0) {
-        vi -= 1;
-        const v: u8 = @intFromFloat(verbs[vi]);
-        if (v == 5) {
-            closed = true;
-            continue;
-        }
-        if (v == 0 and closed) {
-            out.verbs.append(A, 5) catch innerPathOOM();
-            closed = false;
-        }
-        if (vi != 0) {
-            out.verbs.append(A, @floatFromInt(v)) catch innerPathOOM();
-        } else break;
-    }
-    return out;
-}
-
-fn innerPathWorld(p: *InnerPath, ctm: [6]f64) std.ArrayList(f64) {
-    const A = std.heap.page_allocator;
-    var w = std.ArrayList(f64).empty;
-    var i: usize = 0;
-    while (i + 1 < p.pts.items.len) : (i += 2) {
-        const x = p.pts.items[i];
-        const y = p.pts.items[i + 1];
-        w.append(A, ctm[0] * x + ctm[2] * y + ctm[4]) catch innerPathOOM();
-        w.append(A, ctm[1] * x + ctm[3] * y + ctm[5]) catch innerPathOOM();
-    }
-    return w;
-}
-
 ~pub tor feather.pushInner { f: i64, verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: i64 }
 ~proc feather.pushInner|zig {
     _ = f;
@@ -2464,48 +2456,13 @@ fn innerPathWorld(p: *InnerPath, ctm: [6]f64) std.ArrayList(f64) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 18, .a = strength, .b = offX, .c = offY }) catch {};
         return;
     }
-    const ctm = currentCtm();
-    var ip = buildInnerPathRt(verbs, pts, strength, offX, offY, spaceWorld != 0, ctm);
-    defer innerPathFree(&ip);
-    if (ip.verbs.items.len == 0) return;
-    var wp = innerPathWorld(&ip, ctm);
-    defer wp.deinit(std.heap.page_allocator);
-    featherPush(ip.verbs.items, wp.items, @floatCast(strength));
-}
-
-~pub tor path.innerFeather { f: i64, verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: i64 }
-~proc path.innerFeather|zig {
-    _ = f;
-    if (checkCpuRecord()) {
-        rec_ops.append(std.heap.page_allocator, .{ .kind = 19, .a = strength, .b = offX, .c = offY }) catch {};
+    if (pts.len < 4) return;
+    if (std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null) {
+        clip_stack[clip_depth] = clipBound();
+        clip_depth += 1;
         return;
     }
-    var ip = buildInnerPathRt(verbs, pts, strength, offX, offY, spaceWorld != 0, currentCtm());
-    defer innerPathFree(&ip);
-    if (path_painted) {
-        resetPath();
-        path_painted = false;
-    }
-    var pi: usize = 0;
-    for (ip.verbs.items) |vf| {
-        const code: u8 = @intFromFloat(vf);
-        switch (code) {
-            0, 1 => {
-                if (pi + 2 <= ip.pts.items.len) {
-                    pushSeg(code, ip.pts.items[pi .. pi + 2]);
-                    pi += 2;
-                }
-            },
-            4 => {
-                if (pi + 6 <= ip.pts.items.len) {
-                    pushSeg(3, ip.pts.items[pi .. pi + 6]);
-                    pi += 6;
-                }
-            },
-            5 => pushSeg(4, &.{}),
-            else => {},
-        }
-    }
+    featherPushInner(verbs, pts, @floatCast(strength), offX, offY, spaceWorld != 0);
 }
 
 ~pub tor frame.begin { f: i64, width: f64, height: f64 }
@@ -2526,6 +2483,7 @@ fn innerPathWorld(p: *InnerPath, ctm: [6]f64) std.ArrayList(f64) {
 ~proc frame.flush|zig {
     _ = f;
     if (checkCpuRecord()) return;
+    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null and clip_depth != 0) std.debug.print("CLIPIMBALANCE depth={d}\n", .{clip_depth});
     // Empty scene: no draw op ever reached getFbEnc, so fb_tex is still null
     // and OUT_BMP/FB_W/H still hold defaults. Force one encoder — its clear
     // load action lands the canonical transparent frame — so readback writes
