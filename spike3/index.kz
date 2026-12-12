@@ -540,6 +540,18 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
     return 0;
 }
 
+// Bound-color twin of paintColor: a DataBindContext(447) on the paint's
+// SolidColor (propertyKey 37 = SolidColor.colorValue) overrides the static
+// value — the unbound_stateful_component gap, where the nested component's
+// fill SolidColor carries no colorValue at all and only the VM bind paints.
+// Instance scope resolves against the SolidColor's owning artboard.
+fn paintColorBound(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
+    const sc = solidColorIdx(dec, paintIdx) orelse return paintColor(dec, cidx, paintIdx);
+    const ab = owningArtboard(dec, sc) orelse return paintColor(dec, cidx, paintIdx);
+    if (boundColorSpike(dec, sc, 37, -1, ab)) |bc| return solidPaintColor(bc);
+    return paintColor(dec, cidx, paintIdx);
+}
+
 // Gradient paint info: kind (22 linear / 17 radial / 1089 angular), opacity
 // (prop 46), and local-space start/end (LinearGradient props 42/33/34/35).
 const GradInfo = struct { kind: u64, opacity: f32, sx: f32, sy: f32, ex: f32, ey: f32, tx: f32, ty: f32, rot: f32, scx: f32, scy: f32, grad_idx: usize };
@@ -1960,7 +1972,7 @@ fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?
             .uint => |u| if (u == 0) continue,
             else => {},
         };
-        const color = paintColor(dec, cidx, spi);
+        const color = paintColorBound(dec, cidx, spi);
         // Shader paints (Linear/Radial/AngularGradient child) carry no usable
         // solid color — paintColor reads alpha-0 and the rect would be culled.
         // Carry the GradInfo so the emit site can draw the gradient fill.
@@ -5334,7 +5346,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             continue;
         }
-        const color = paintColor(&dec, &cidx, spi);
+        const color = paintColorBound(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
         {
@@ -6657,7 +6669,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             };
             if (paintHidden) continue;
             if (gradientOf(&dec, paintIdx0) == null) {
-                const color0 = paintColor(&dec, &cidx, paintIdx0);
+                const color0 = paintColorBound(&dec, &cidx, paintIdx0);
                 if (((color0 >> 24) & 0xFF) == 0) {
                     const solid0 = solidColorIdx(&dec, paintIdx0);
                     const keyedA0 = if (solid0) |si0| kfExpr(&trackEvals, allocator, si0, COL_A, "s", dc.anim orelse smAnimArg) else null;
@@ -7144,7 +7156,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
                 }
             } else {
-                const color = paintColor(&dec, &cidx, paintIdx);
+                const color = paintColorBound(&dec, &cidx, paintIdx);
                 const solidIdx = solidColorIdx(&dec, paintIdx);
                 const aX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", dc.anim orelse smAnimArg) else null;
                 const colorA0 = (color >> 24) & 0xFF;
