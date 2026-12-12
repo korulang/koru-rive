@@ -2715,6 +2715,64 @@ fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, id
     return null;
 }
 
+// ---- blend modes ----------------------------------------------------------
+// rive-cpp resolution (shape.cpp:342 syncShapePaintBlendModes,
+// shape_paint.cpp:109 ShapePaint::blendMode, blend_mode.hpp):
+//   ShapePaint.blendModeValue(747) == 127 inherits the drawable's
+//   Drawable.blendModeValue(23, default srcOver=3); any other value wins.
+//   additiveAmount (drawable 450 / paint 452, u8 0..255) only matters for
+//   additive(12): additiveness = amount/255, and amount 0 folds the render
+//   mode back to srcOver (renderBlendModeFor). Artboard background paints
+//   never receive a blendMode() push (artboard.cpp drawContent calls
+//   shapePaint->draw directly), so they stay srcOver and never route here.
+// `amt` is emitted as additiveness 0..1; only read by the renderer for
+// additive draws. mode/amt that resolve to plain srcOver return on=false so
+// the emit stays byte-identical to the pre-blend stream.
+const BlendEmit = struct { on: bool, mode: u8, amt: []const u8 };
+fn blendEmit(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), paintIdx: ?usize, drawableIdx: usize, clock: []const u8, anim: ?[]const u8) BlendEmit {
+    var mode: u64 = propU(dec.objects[drawableIdx].props, 23, 3);
+    var amtIdx: usize = drawableIdx;
+    var amtKey: u16 = 450;
+    var amtDflt: f64 = @floatFromInt(propU(dec.objects[drawableIdx].props, 450, 255));
+    if (paintIdx) |pi| {
+        const pb = propU(dec.objects[pi].props, 747, 127);
+        if (pb != 127) {
+            mode = pb;
+            amtIdx = pi;
+            amtKey = 452;
+            amtDflt = @floatFromInt(propU(dec.objects[pi].props, 452, 255));
+        }
+    }
+    if (mode == 3) return .{ .on = false, .mode = 3, .amt = "0" };
+    const amtKf = kfExpr(trackEvals, alloc, amtIdx, amtKey, clock, anim);
+    if (mode == 12) {
+        if (amtKf == null and boundPropF(dec, amtIdx, amtKey, amtDflt) <= 0) {
+            return .{ .on = false, .mode = 3, .amt = "0" };
+        }
+        const amt: []const u8 = if (amtKf) |e|
+            std.fmt.allocPrint(alloc, "(({s}) / 255.0)", .{e}) catch ff(alloc, 1.0)
+        else
+            ff(alloc, boundPropF(dec, amtIdx, amtKey, amtDflt) / 255.0);
+        return .{ .on = true, .mode = 12, .amt = amt };
+    }
+    return .{ .on = true, .mode = @intCast(@min(mode, 255)), .amt = "0" };
+}
+
+// First Fill(20)/Stroke(24) paint under a Text's TextStyleRun(137) children —
+// mirrors findTextColor's traversal so text blend resolution follows the same
+// paint the color came from.
+fn firstTextPaint(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usize) ?usize {
+    for (cidx.get(@intCast(textIdx))) |ci| {
+        const c = &dec.objects[ci];
+        if (c.type_key != 137) continue;
+        for (cidx.get(@intCast(ci))) |fi| {
+            const fl = &dec.objects[fi];
+            if (fl.type_key == 20 or fl.type_key == 24) return fi;
+        }
+    }
+    return null;
+}
+
 // ---- runtime transform exprs (keyframed rotation/scale) --------------------
 // transform.push args are Zig expr strings; each composite expr's clock=0
 // value is registered in bindVals so the SVG serializer can emit a literal.
@@ -3590,7 +3648,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var gradSeq: usize = 0;
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
-                const op = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                const opRaw = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                // *Blend draw twins share the base verb's SVG shape; the blend
+                // mode itself has no static-SVG equivalent here.
+                const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
                 if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "push")) {
                     const a = kf(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     const b = kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0");
@@ -6377,20 +6438,26 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (std.posix.getenv("SPIKE3_TRACE") != null) {
                     std.debug.print("  image obj={d} w={d} h={d} ox={d} oy={d}\n", .{ i, ib.w, ib.h, ox, oy });
                 }
-                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "bytes", quoted);
-                args[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
-                args[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
-                args[4] = mkArg.f(allocator, "ox", ff(allocator, ox));
-                args[5] = mkArg.f(allocator, "oy", ff(allocator, oy));
                 const ownOp = opacityProduct(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
                 const opExpr: []const u8 = if (ownOp) |oo| blk: {
                     if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
                     break :blk oo;
                 } else if (dc.opq) |pre| pre else "1.0";
-                args[6] = mkArg.f(allocator, "o", opExpr);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.image", args)) catch unreachable;
+                const be = blendEmit(allocator, &dec, &trackEvals, null, i, clock, dc.anim orelse smAnimArg);
+                const nExtra: usize = if (be.on) 2 else 0;
+                const iargs = allocator.alloc(ast.Arg, 7 + nExtra) catch unreachable;
+                iargs[0] = mkArg.f(allocator, "f", frame);
+                iargs[1] = mkArg.f(allocator, "bytes", quoted);
+                iargs[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
+                iargs[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
+                iargs[4] = mkArg.f(allocator, "ox", ff(allocator, ox));
+                iargs[5] = mkArg.f(allocator, "oy", ff(allocator, oy));
+                iargs[6] = mkArg.f(allocator, "o", opExpr);
+                if (be.on) {
+                    iargs[7] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                    iargs[8] = mkArg.f(allocator, "amt", be.amt);
+                }
+                invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.imageBlend" else "draw.image", iargs)) catch unreachable;
             }
             {
                 const args = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6412,6 +6479,23 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
                 break :blk oo;
             } else if (dc.opq) |pre| pre else "1.0";
+            // Mesh draws take the hosting Image drawable's blend — rive-cpp
+            // Image::draw passes renderBlendMode() into Mesh::draw. Walk to
+            // the ancestor Image(100); fall back to the mesh object itself.
+            var meshBlendIdx: usize = i;
+            {
+                var pn: i64 = dec.objects[i].parent_obj;
+                var pd: usize = 0;
+                while (pn >= 0 and pd < 16) : (pd += 1) {
+                    const pnu: usize = @intCast(pn);
+                    const po = &dec.objects[pnu];
+                    if (po.type_key == 100) { meshBlendIdx = pnu; break; }
+                    if (po.type_key == 1) break;
+                    pn = po.parent_obj;
+                }
+            }
+            const mbe = blendEmit(allocator, &dec, &trackEvals, null, meshBlendIdx, clock, dc.anim orelse smAnimArg);
+            const mExtra: usize = if (mbe.on) 2 else 0;
             if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
                 std.debug.print("MESHOP idx={d} anim={} opq={} op={?s}", .{ i, dc.anim != null, dc.opq != null, ownOp });
                 var ap: i64 = @intCast(dec.objects[i].parent_obj);
@@ -6702,7 +6786,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         invs.append(allocator, mkInv.f(allocator, home, "transform.push", t2)) catch unreachable;
                     }
                     if (texUri) |turi| {
-                        const dargs = allocator.alloc(ast.Arg, 9) catch unreachable;
+                        const dargs = allocator.alloc(ast.Arg, 9 + mExtra) catch unreachable;
                         dargs[0] = mkArg.f(allocator, "f", frame);
                         dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
                         dargs[2] = mkArg.f(allocator, "verts", std.fmt.allocPrint(allocator, "&{s}_verts", .{tag}) catch unreachable);
@@ -6712,8 +6796,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dargs[6] = mkArg.f(allocator, "uvs", std.fmt.allocPrint(allocator, "&{s}_uvs", .{tag}) catch unreachable);
                         dargs[7] = mkArg.f(allocator, "bytes", std.fmt.allocPrint(allocator, "\"{s}\"", .{turi}) catch unreachable);
                         dargs[8] = mkArg.f(allocator, "o", opExpr);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.texturedMesh", dargs)) catch unreachable;
+                        if (mbe.on) {
+                            dargs[9] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                            dargs[10] = mkArg.f(allocator, "amt", mbe.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.texturedMeshBlend" else "draw.texturedMesh", dargs)) catch unreachable;
                     } else {
+                        // skinnedMesh only pushes path segments — the blend
+                        // rides the paired gray draw.fillBlend below.
                         const dargs = allocator.alloc(ast.Arg, 6) catch unreachable;
                         dargs[0] = mkArg.f(allocator, "f", frame);
                         dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
@@ -6722,11 +6812,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{tag}) catch unreachable);
                         dargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{tag}) catch unreachable);
                         invs.append(allocator, mkInv.f(allocator, home, "draw.skinnedMesh", dargs)) catch unreachable;
-                        const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        const fargs = allocator.alloc(ast.Arg, 5 + mExtra) catch unreachable;
                         fargs[0] = mkArg.f(allocator, "f", frame);
                         fargs[1] = mkArg.f(allocator, "r", "0.6"); fargs[2] = mkArg.f(allocator, "g", "0.6");
                         fargs[3] = mkArg.f(allocator, "b", "0.6"); fargs[4] = mkArg.f(allocator, "a", opExpr);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+                        if (mbe.on) {
+                            fargs[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                            fargs[6] = mkArg.f(allocator, "amt", mbe.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.fillBlend" else "draw.fill", fargs)) catch unreachable;
                     }
                     {
                         const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6787,13 +6881,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items, &.{}, "", null);
             }
             {
-                const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                const fargs = allocator.alloc(ast.Arg, 5 + mExtra) catch unreachable;
                 fargs[0] = mkArg.f(allocator, "f", frame);
                 fargs[1] = mkArg.f(allocator, "r", "0.6");
                 fargs[2] = mkArg.f(allocator, "g", "0.6");
                 fargs[3] = mkArg.f(allocator, "b", "0.6");
                 fargs[4] = mkArg.f(allocator, "a", opExpr);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+                if (mbe.on) {
+                    fargs[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                    fargs[6] = mkArg.f(allocator, "amt", mbe.amt);
+                }
+                invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.fillBlend" else "draw.fill", fargs)) catch unreachable;
             }
             {
                 const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6917,13 +7015,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
                             const b = @as(f64, @floatFromInt(textColor & 0xFF)) / 255.0;
                             const a = @as(f64, @floatFromInt((textColor >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
-                            const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                            const be = blendEmit(allocator, &dec, &trackEvals, firstTextPaint(&dec, &cidx, i), i, clock, dc.anim orelse smAnimArg);
+                            const nExtra: usize = if (be.on) 2 else 0;
+                            const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
                             args[0] = mkArg.f(allocator, "f", frame);
                             args[1] = mkArg.f(allocator, "r", ff(allocator, r));
                             args[2] = mkArg.f(allocator, "g", ff(allocator, g));
                             args[3] = mkArg.f(allocator, "b", ff(allocator, b));
                             args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                            invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                            if (be.on) {
+                                args[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                                args[6] = mkArg.f(allocator, "amt", be.amt);
+                            }
+                            invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                         }
                         {
                             const args = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -7212,6 +7316,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 else => {},
             };
 
+            // Effective blend for this paint: paint.blendModeValue(747) wins
+            // unless 127-inherit, else the shape drawable's (23/450).
+            const be = blendEmit(allocator, &dec, &trackEvals, paintIdx, i, clock, dc.anim orelse smAnimArg);
+            const beExtra: usize = if (be.on) 2 else 0;
+
             // Inner Feather(533): clip to the shape's own path, draw the
             // feathered inner path, restore (feather.cpp:85,
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
@@ -7451,7 +7560,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         std.debug.print("  angular shape={d} paint={d} opacity={d} tx={d} ty={d} rot={d} scx={d} scy={d}\n", .{ i, paintIdx, gi.opacity, gi.tx, gi.ty, gi.rot, gi.scx, gi.scy });
                     }
                     if (isFill) {
-                        const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
@@ -7460,12 +7569,16 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
                         args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
                         args[7] = mkArg.f(allocator, "stops", stopsRef);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
+                        if (be.on) {
+                            args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[9] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillAngularGradientBlend" else "draw.fillAngularGradient", args)) catch unreachable;
                     } else {
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
-                        const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
@@ -7477,10 +7590,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                         args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
                         args[10] = mkArg.f(allocator, "stops", stopsRef);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.strokeAngularGradient", args)) catch unreachable;
+                        if (be.on) {
+                            args[11] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[12] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeAngularGradientBlend" else "draw.strokeAngularGradient", args)) catch unreachable;
                     }
                 } else if (isFill) {
-                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
                     args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
@@ -7489,12 +7606,16 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[5] = mkArg.f(allocator, "ex", exE);
                     args[6] = mkArg.f(allocator, "ey", eyE);
                     args[7] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
+                    if (be.on) {
+                        args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                        args[9] = mkArg.f(allocator, "amt", be.amt);
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillGradientBlend" else "draw.fillGradient", args)) catch unreachable;
                 } else {
                     const thick = @as(f64, propF(paint.props, 47, 1.0));
                     const join = propU(paint.props, 49, 0);
                     const cap = propU(paint.props, 48, 0);
-                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
                     args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
@@ -7506,7 +7627,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                     args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
                     args[10] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
+                    if (be.on) {
+                        args[11] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                        args[12] = mkArg.f(allocator, "amt", be.amt);
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeGradientBlend" else "draw.strokeGradient", args)) catch unreachable;
                 }
             } else {
                 const color = paintColorBound(&dec, &cidx, paintIdx);
@@ -7537,13 +7662,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const gA: []const u8 = gX orelse ff(allocator, g);
                     const bA: []const u8 = bX orelse ff(allocator, b);
                     if (isFill) {
-                        const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 5 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "r", rA);
                         args[2] = mkArg.f(allocator, "g", gA);
                         args[3] = mkArg.f(allocator, "b", bA);
                         args[4] = mkArg.f(allocator, "a", aArg);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                        if (be.on) {
+                            args[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[6] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                     } else {
                         // TrimPath: re-emit the trimmed path before the stroke.
                         if (trimForPaint(&dec, &cidx, paintIdx)) |tr| {
@@ -7557,7 +7686,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
-                        const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "r", rA);
                         args[2] = mkArg.f(allocator, "g", gA);
@@ -7566,7 +7695,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
                         args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                         args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+                        if (be.on) {
+                            args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[9] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeBlend" else "draw.stroke", args)) catch unreachable;
                     }
                 }
             }
