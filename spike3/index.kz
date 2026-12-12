@@ -1012,7 +1012,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -3636,7 +3636,15 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, childAnims, spine, bindMap);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
-                for (draws.items[rowStart..]) |*d| d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
+                // rankAnchor pins the whole row at the list's DFS z-slot:
+                // item-artboard objects sit outside the root rank walk, so
+                // unanchored row draws sorted maxInt-last (content) or stayed
+                // hoisted (bg) — virtualize_blendmode's root LC fill then
+                // painted over every row (uniform [204,204,204]).
+                for (draws.items[rowStart..]) |*d| {
+                    d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
+                    d.rankAnchor = i;
+                }
             }
             // Viewport clip: rows straddling the clip bounds must be masked, not
             // just culled — tag every draw this list emitted so the walk wraps
@@ -8033,6 +8041,34 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // blanked scroll_test's gradient content (our_ink=0).
     var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
     defer ranks.deinit();
+    // Template paint ranks: item-artboard objects sit outside the root DFS,
+    // so same-anchor draws (all rows of a list) need a second key — DFS rank
+    // within the owning artboard, owner blocks concatenated in
+    // first-appearance order so nested-list content sorts after its parent
+    // template. Neither raw idx (interleaves rows by template layer — cl2's
+    // LC fill covered every row's content) nor emission seq (collectArtboard's
+    // reverse walk emits reset_phase's LC fill after the shapes it must underlie)
+    // is the template's paint order; the DFS rank is.
+    var tranks = std.AutoHashMap(usize, usize).init(allocator);
+    defer tranks.deinit();
+    {
+        var seenOwners = std.AutoHashMap(usize, void).init(allocator);
+        defer seenOwners.deinit();
+        var tctr: usize = 0;
+        for (draws.items) |dc| {
+            const oab = owningArtboard(&dec, dc.idx) orelse continue;
+            if (seenOwners.contains(oab)) continue;
+            seenOwners.put(oab, {}) catch unreachable;
+            dfsRankNode(&dec, &cidx, oab, &tranks, &tctr, 0);
+        }
+    }
+    // Emission-order tiebreak: draws sharing a rank and template position
+    // (duplicate idx across row instances) keep collection order —
+    // row-major, bg-under-content.
+    for (draws.items, 0..) |*d, di| {
+        d.seq = @intCast(di);
+        d.trank = tranks.get(d.idx) orelse std.math.maxInt(usize);
+    }
     var orderedDraws = std.ArrayList(DrawCmd).empty;
     defer orderedDraws.deinit(allocator);
     for (draws.items) |dc| {
@@ -8064,7 +8100,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const ra = c.r.get(a.rankAnchor orelse a.idx) orelse std.math.maxInt(usize);
                 const rb = c.r.get(b.rankAnchor orelse b.idx) orelse std.math.maxInt(usize);
                 if (ra != rb) return ra < rb;
-                return a.idx < b.idx;
+                const ga = a.rankAnchor orelse a.idx;
+                const gb = b.rankAnchor orelse b.idx;
+                if (ga != gb) return ga < gb;
+                const ao = if (a.rowVm) |v| v.ord else 0;
+                const bo = if (b.rowVm) |v| v.ord else 0;
+                if (ao != bo) return ao < bo;
+                if (a.trank != b.trank) return a.trank < b.trank;
+                return a.seq < b.seq;
             }
         }.lt);
         for (content.items) |dc| orderedDraws.append(allocator, dc) catch unreachable;
