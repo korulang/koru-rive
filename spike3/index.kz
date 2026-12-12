@@ -2678,7 +2678,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: st
         if (gp >= 0) {
             for (cidx.get(@intCast(gp))) |gci| {
                 const gco = &dec.objects[gci];
-                if (!isFlexItemSpike(gco.type_key)) continue;
+                if (!isFlexItemSpike(dec, cidx, gci)) continue;
                 if ((propU(gco.props, 129, 0) & 1) != 0) continue;
                 gpKids += 1;
             }
@@ -2950,20 +2950,10 @@ fn lcPad4(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [4]f32 {
     return p;
 }
 
-// Flex-item predicate for the mounted-child layout-size pass: the cpp
-// provider set is LayoutComponent(409)/NestedArtboardLayout(452)/
-// ArtboardComponentList(559) plus anything carrying a LayoutParticipant(1066)
-// style child; isFlexItemSpike's whitelist covers the rest. Hidden items
-// (prop 129 bit 0) are excluded by the caller.
-fn isMountedFlexItemSpike(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) bool {
-    const t = dec.objects[idx].type_key;
-    if (t == 409 or t == 452 or t == 559) return true;
-    if (isFlexItemSpike(t)) return true;
-    for (cidx.get(@intCast(idx))) |g| {
-        if (dec.objects[g].type_key == 1066) return true;
-    }
-    return false;
-}
+// Flex-item predicate for the mounted-child layout-size pass: cpp
+// LayoutNodeProvider::from admits 409/452/559 directly and Shape/Image/Text
+// only through a LayoutParticipant(1066) child — isFlexItemSpike is that
+// port. Hidden items (prop 129 bit 0) are excluded by the caller.
 
 // Layout-resolved size of a NestedArtboardLayout(452)-mounted child artboard,
 // for TransitionArtboardCondition eval: cpp reads artboard->layoutWidth() /
@@ -2988,7 +2978,7 @@ fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abO
         for (cidx.get(@intCast(lp))) |ci| {
             const co = &dec.objects[ci];
             if ((propU(co.props, 129, 0) & 1) != 0) continue;
-            if (isMountedFlexItemSpike(dec, cidx, ci)) nItems += 1;
+            if (isFlexItemSpike(dec, cidx, ci)) nItems += 1;
         }
         if (nItems != 1) return null;
         const pad = lcPad4(dec, cidx, @intCast(lp));
