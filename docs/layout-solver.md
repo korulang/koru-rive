@@ -294,3 +294,38 @@ version (decode() reads the varu64s at rive_core.zig:1207-1210 but
 keeps only objects+artboards) — plumb major/minor through for leg 2;
 flexWrap interacts with alignment(632) packing — wrap lines align
 independently on cross axis.
+### Leg 4 — runtime layout-solve (landed bd23831)
+
+One engine serves legs 2+3: emitted `__lrect_<idx>` (flexWorldRect
+port), `__lrectL_<idx>` (layoutWorldRect port), `__las_<ab>`,
+`__flex_<container>`, `__lwm_<n>` (image-fit matrices),
+`__lmount_<idx>` + `__lval`/`__lprop` slot exprs — all evaluated
+per-frame against `s.sm_anim_mask`, so kfExpr-tracked layout inputs
+(width/height 7/8, style decls, instance 663/664, artboard 7/8)
+resolve at the current SM pose instead of the compile-time bake.
+
+- **Mark/ensure:** `lrtNeeded` walks ancestors requiring any
+  runtime-evaluated prop on the chain (type-409 containers or
+  kf-tracked decls); `lrtEnsure` propagates each variant bit
+  (1=`__lrect_`, 2=`__lrectL_`) up through 409 parents
+  unconditionally — an early-return-on-set bug stranded parent
+  `__lrect_` refs (`__lrect_5` undeclared on tac).
+- **Consumers:** participant/controlSized images get `.lwm`
+  matrices; LC bgs under 409/1 parents get `.lwm`; 452 mounts get
+  runtime `originRt` (`__lmount_`) replacing the static origin +
+  instance chain inside `__dmat_`; abc `{s}_abw/abh` and root
+  `__sm_abw/abh` read `__lval` slots when `lrtHas` marks them.
+- **Wrap containers are rejected** (`lrtStyleWraps` on any 409/1
+  ancestor → static path) — the port is packed-only, matching
+  flexChildRect's wrapV==1 branch being compile-time-only for now.
+- **Coarse-advance gap (manifest, not engine):** the gate exe's
+  single `advance(dt=tick/30)` fires SM transitions and resets
+  `state_time` to 0 in the same step, so layout kfs eval at t=0 and
+  the mount rect degenerates (tac rendered blank, dist 0.672).
+  `advances=10` in the manifest makes ours pump the same 10×1/30
+  substeps ref does — precedent: `reverse_state_freeze`. Result:
+  tac 0.6410→0.0255 (frame_diff/ink_mass/bbox all 0.0),
+  image_fit_alignment_updated 0.5554→0.0038.
+- **Version gate:** `Decoded.ver_major/minor` plumbed for
+  `layoutScaleSeparate` (file ≥7.2) — updated_test's Image.fit
+  semantics differ by file version.
