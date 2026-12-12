@@ -241,6 +241,18 @@ def build_ours(spec, tag):
             env["SPIKE3_NOVMC"] = "1"
         if spec.get("vm_name"):
             env["SPIKE3_VM_NAME"] = spec["vm_name"]  # ours-side bound-VM pick (koruc build time)
+        # SPIKE3_CLOCK (koruc build time): total advance ticks — lets the
+        # emitter bake quiescent-SM layout-prop tracks at their tick-time
+        # value (the compile-time layout solver can't consume kfExpr).
+        # Excluded for event/bound-VM specs whose SM state isn't rest-stable.
+        if (not spec.get("input_events") and not spec.get("inputs")
+                and not spec.get("bind_vm") and not spec.get("vm_name")):
+            env["SPIKE3_CLOCK"] = str(n_adv if n_adv else tick)
+            # Per-advance dt*30 — must reproduce the emitted advance's
+            # accumulation bit-for-bit: n_adv chains dt=repr(1/30), single
+            # advance uses the 6-decimal dt baked into GATE_KZ.
+            dt_str = repr(1.0 / 30.0) if n_adv else f"{tick / 30.0:.6f}"
+            env["SPIKE3_CLOCK_DT"] = repr(float(dt_str) * 30.0)
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         os.unlink(kz)
         if r.returncode != 0:
