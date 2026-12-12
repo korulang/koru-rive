@@ -1201,14 +1201,16 @@ fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
 pub const Decoded = struct {
     objects: []RivObj,
     artboards: []usize, // object indices of each Artboard, stream order
+    ver_major: u64 = 0,
+    ver_minor: u64 = 0,
 };
 
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     var pos: usize = 0;
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "RIVE")) return null;
     pos = 4;
-    _ = readVarU64(bytes, &pos) orelse return null;
-    _ = readVarU64(bytes, &pos) orelse return null;
+    const ver_major = readVarU64(bytes, &pos) orelse return null;
+    const ver_minor = readVarU64(bytes, &pos) orelse return null;
     _ = readVarU64(bytes, &pos) orelse return null;
 
     var toc_keys = std.ArrayList(u16).empty;
@@ -1317,6 +1319,8 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     return .{
         .objects = objects.toOwnedSlice(allocator) catch return null,
         .artboards = artboards.toOwnedSlice(allocator) catch return null,
+        .ver_major = ver_major,
+        .ver_minor = ver_minor,
     };
 }
 
