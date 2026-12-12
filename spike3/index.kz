@@ -241,11 +241,12 @@ fn opacityProduct(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Alloc
 }
 // Gradient opacity arg: base (static gradient opacity) times the runtime
 // ancestor-opacity product when any chain object is keyframed.
-fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
+fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, gradIdx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
+    const popX = kfExpr(evals, alloc, gradIdx, 46, clock, anim);
     const chain = chainOpacityExpr(evals, alloc, dec, idx, clock, anim);
-    if (chain != null or pre != null) {
+    if (chain != null or pre != null or popX != null) {
         var parts = std.ArrayList([]const u8).empty;
-        parts.append(alloc, ff(alloc, @as(f64, base))) catch {};
+        parts.append(alloc, popX orelse ff(alloc, @as(f64, base))) catch {};
         if (pre) |p| parts.append(alloc, p) catch {};
         if (chain) |c| parts.append(alloc, c) catch {} else parts.append(alloc, ff(alloc, @as(f64, worldOpacity(dec, idx)))) catch {};
         var out = std.ArrayList(u8).empty;
@@ -4690,6 +4691,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         trackCount += 1;
     }
 
+    if (std.posix.getenv("SPIKE3_TRACE_OPTRK") != null) {
+        var tit = propTracks.keyIterator();
+        while (tit.next()) |tk| {
+            const prop = @as(u16, @intCast(tk.* & 0xFFFF));
+            if (prop == 18 or prop == 46) {
+                const oi = @as(usize, @intCast(tk.* >> 16));
+                std.debug.print("OPTRK obj={d} t{d} prop={d} ntrk={d}\n", .{ oi, dec.objects[oi].type_key, prop, propTracks.get(tk.*).?.items.len });
+            }
+        }
+    }
+
     var grpIt = propTracks.iterator();
     var grpIdx: usize = 0;
     while (grpIt.next()) |entry| : (grpIdx += 1) {
@@ -5882,7 +5894,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
             }
             emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
-            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.opacity, clock, smAnimArg, null);
+            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.grad_idx, gi.opacity, clock, smAnimArg, null);
             if (gi.kind == 1089) {
                 if (isFill) {
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
@@ -6480,7 +6492,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
                 }
                 gradCount += 1;
-                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
+                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
                 if (gi.kind == 1089) {
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
@@ -7816,7 +7828,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     if (isFill) {
                         const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
@@ -7834,7 +7846,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         const cap = propU(paint.props, 48, 0);
                         const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
@@ -7854,7 +7866,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", sxE);
                     args[4] = mkArg.f(allocator, "sy", syE);
                     args[5] = mkArg.f(allocator, "ex", exE);
@@ -7872,7 +7884,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", sxE);
                     args[4] = mkArg.f(allocator, "sy", syE);
                     args[5] = mkArg.f(allocator, "ex", exE);
