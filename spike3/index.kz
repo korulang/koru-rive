@@ -1440,12 +1440,60 @@ fn boundColorSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, ins
                     }
                     if (!vmValueInScopeSpike(dec, j, iiu, instOrd, abIdx)) continue;
                     if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
-                    if (propByKey(vo.props, 555) == null) return null;
+                    if (propByKey(vo.props, 555) == null) return boundColorCustomFallbackSpike(dec, vmId, propId);
                     const rc = propColorSpike(vo.props, 555);
                     if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindColor tgt={d} pk={d} vm={d} prop={d} ii={d} vo={d} tk={d} c={x}\n", .{ targetIdx, propKey, vmId, propId, ii, j, vo.type_key, rc });
                     return rc;
                 }
-                return null;
+                return boundColorCustomFallbackSpike(dec, vmId, propId);
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// When a VM color prop is unset on the instance, Rive keeps the bound
+// ViewModelCustomPropertyColor's declared value (its own 836 prop) rather than
+// the SolidColorBase default — reset_phase's part circles render the custom
+// property's 0xffc54e81 mauve while the VM 'Color property' carries no
+// instance value. Find the 447 whose propKey==836 resolves to the same
+// (vmId, propId) path and return the preceding bindable's declared color.
+fn boundColorCustomFallbackSpike(dec: *const core.Decoded, vmId: i64, propId: i64) ?u32 {
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (lastBindable >= 0 and tk == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk == 836 and flags & 16 == 0) {
+                    const bytes = pb orelse continue;
+                    var pos: usize = 0;
+                    var path = std.ArrayList(u64).empty;
+                    defer path.deinit(std.heap.page_allocator);
+                    while (pos < bytes.len) {
+                        const v = readVarU64Spike(bytes, &pos) orelse break;
+                        path.append(std.heap.page_allocator, v) catch break;
+                    }
+                    if (path.items.len == 2 and
+                        @as(i64, @intCast(path.items[0])) == vmId and
+                        @as(i64, @intCast(path.items[1])) == propId)
+                    {
+                        const bo = &dec.objects[@intCast(lastBindable)];
+                        if (propByKey(bo.props, 836) != null) {
+                            if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindColorFallback vm={d} prop={d} bindable={d} c={x}\n", .{ vmId, propId, lastBindable, propColorSpike(bo.props, 836) });
+                            return propColorSpike(bo.props, 836);
+                        }
+                    }
+                }
             }
             continue;
         }
