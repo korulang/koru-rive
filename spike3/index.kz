@@ -7652,14 +7652,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             while (ki2.next()) |x| {
                 const xi: usize = x.*;
                 var usesAnim = false;
+                var mMut = false;
+                var init = std.ArrayList(u8).empty;
+                defer init.deinit(allocator);
                 var body = std.ArrayList(u8).empty;
                 defer body.deinit(allocator);
                 if (nodeXformAnim(&trackEvals, xi)) {
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __nmat_{d}(s, anim);\n", .{xi}) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "__nmat_{d}(s, anim)", .{xi}) catch unreachable) catch unreachable;
                     usesAnim = true;
                 } else {
                     const lm = localMat(&dec.objects[xi]);
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = [6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "[6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                 }
                 var p = dec.objects[xi].parent_obj;
                 var depth: usize = 0;
@@ -7667,6 +7670,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const po = &dec.objects[@intCast(p)];
                     if (po.type_key == 1) break;
                     const pi: usize = @intCast(p);
+                    mMut = true;
                     if (nodeXformAnim(&trackEvals, pi)) {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
                         usesAnim = true;
@@ -7681,6 +7685,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // only s/anim reference form in this body — so both params
                 // are dead and must be discarded for zig.
                 if (!usesAnim) dcode.appendSlice(allocator, "    _ = s; _ = anim;\n") catch unreachable;
+                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} m = {s};\n", .{ if (mMut) "var" else "const", init.items }) catch unreachable) catch unreachable;
                 dcode.appendSlice(allocator, body.items) catch unreachable;
                 dcode.appendSlice(allocator, "    return m;\n}\n") catch unreachable;
             }
