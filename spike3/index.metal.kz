@@ -110,6 +110,9 @@ var mtl_ds_always: MTLId = null;
 var mtl_fnV: MTLId = null;
 var mtl_fnF: MTLId = null;
 var mtl_pipe_tex: MTLId = null;
+var mtl_pipe_blend: MTLId = null;
+var mtl_pipe_blend_grad: MTLId = null;
+var mtl_pipe_blend_tex: MTLId = null;
 var mtl_pipe_blur: MTLId = null;
 var mtl_fnBlurV: MTLId = null;
 var mtl_fnBlurF: MTLId = null;
@@ -203,6 +206,117 @@ const MTL_SHADER =
     \\    float4 c = mix(c0, c1, u);
     \\    return float4(c.rgb, c.a * gp->misc.x * clip);
     \\}
+    \\
+    // ---- programmable blending (LEG 2) -------------------------------------
+    // W3C compositing-1: Cs' = (1-aB)Cs + aB*B(Cb,Cs) applied in place, then
+    // src-over. dst arrives premultiplied via [[color(0)]]; cs/aS are straight.
+    // mode = rive BlendMode (blend_mode.hpp): 12 additive (PLS semantics:
+    // srcOver whose dst attenuation uses aS*(1-amt) while src adds at full
+    // premul), 14..28 the W3C separable + HSL modes, anything else -> srcOver.
+    \\struct BlendParams { uint mode; float amt; };
+    \\static float blendLumC(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
+    \\static float3 blendClipC(float3 c) {
+    \\    float l = blendLumC(c);
+    \\    float n = min(c.r, min(c.g, c.b));
+    \\    float x = max(c.r, max(c.g, c.b));
+    \\    if (n < 0.0) c = l + (c - l) * (l / (l - n));
+    \\    if (x > 1.0) c = l + (c - l) * ((1.0 - l) / (x - l));
+    \\    return c;
+    \\}
+    \\static float3 blendSetLum(float3 c, float l) { return blendClipC(c + (l - blendLumC(c))); }
+    \\static float3 blendSetSat(float3 c, float s) {
+    \\    float mx = max(c.r, max(c.g, c.b));
+    \\    float mn = min(c.r, min(c.g, c.b));
+    \\    if (mx > mn) c = (c - mn) * (s / (mx - mn));
+    \\    return c;
+    \\}
+    \\static float blendSatC(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+    \\static float blendSoftD(float x) { return x <= 0.25 ? x * ((16.0 * x - 12.0) * x + 3.0) : sqrt(x); }
+    \\static float blendHardF(float cb, float cs) { return cs <= 0.5 ? 2.0 * cb * cs : cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0); }
+    \\static float blendOverF(float cb, float cs) { return cb <= 0.5 ? 2.0 * cb * cs : cs + (2.0 * cb - 1.0) - cs * (2.0 * cb - 1.0); }
+    \\static float blendDodgeF(float cb, float cs) {
+    \\    if (cb == 0.0) return 0.0;
+    \\    if (cs == 1.0) return 1.0;
+    \\    return min(1.0, cb / (1.0 - cs));
+    \\}
+    \\static float blendBurnF(float cb, float cs) {
+    \\    if (cb == 1.0) return 1.0;
+    \\    if (cs == 0.0) return 0.0;
+    \\    return 1.0 - min(1.0, (1.0 - cb) / cs);
+    \\}
+    \\static float blendSoftF(float cb, float cs) {
+    \\    if (cs <= 0.5) return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    \\    return cb + (2.0 * cs - 1.0) * (blendSoftD(cb) - cb);
+    \\}
+    \\static float3 blendB(uint mode, float3 cb, float3 cs) {
+    \\    float3 r = cs;
+    \\    if (mode == 14u) r = cb + cs - cb * cs;
+    \\    else if (mode == 15u) r = float3(blendOverF(cb.r, cs.r), blendOverF(cb.g, cs.g), blendOverF(cb.b, cs.b));
+    \\    else if (mode == 16u) r = min(cb, cs);
+    \\    else if (mode == 17u) r = max(cb, cs);
+    \\    else if (mode == 18u) r = float3(blendDodgeF(cb.r, cs.r), blendDodgeF(cb.g, cs.g), blendDodgeF(cb.b, cs.b));
+    \\    else if (mode == 19u) r = float3(blendBurnF(cb.r, cs.r), blendBurnF(cb.g, cs.g), blendBurnF(cb.b, cs.b));
+    \\    else if (mode == 20u) r = float3(blendHardF(cb.r, cs.r), blendHardF(cb.g, cs.g), blendHardF(cb.b, cs.b));
+    \\    else if (mode == 21u) r = float3(blendSoftF(cb.r, cs.r), blendSoftF(cb.g, cs.g), blendSoftF(cb.b, cs.b));
+    \\    else if (mode == 22u) r = abs(cb - cs);
+    \\    else if (mode == 23u) r = cb + cs - 2.0 * cb * cs;
+    \\    else if (mode == 24u) r = cb * cs;
+    \\    else if (mode == 25u) r = blendSetLum(blendSetSat(cs, blendSatC(cb)), blendLumC(cb));
+    \\    else if (mode == 26u) r = blendSetLum(blendSetSat(cb, blendSatC(cs)), blendLumC(cb));
+    \\    else if (mode == 27u) r = blendSetLum(cs, blendLumC(cb));
+    \\    else if (mode == 28u) r = blendSetLum(cb, blendLumC(cs));
+    \\    return r;
+    \\}
+    \\static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
+    \\    if (bp.mode == 12u) {
+    \\        float ae = aS * (1.0 - bp.amt);
+    \\        return float4(cs * aS + dst.rgb * (1.0 - ae), ae + dst.a * (1.0 - ae));
+    \\    }
+    \\    float aB = dst.a;
+    \\    float3 cb = aB > 0.000001 ? dst.rgb / aB : float3(0.0);
+    \\    float3 b = blendB(bp.mode, cb, cs);
+    \\    float3 co = aS * (1.0 - aB) * cs + aS * aB * b + (1.0 - aS) * aB * cb;
+    \\    return float4(co, aS + aB * (1.0 - aS));
+    \\}
+    \\fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant BlendParams* bp [[buffer(0)]], float4 dst [[color(0)]]) {
+    \\    float aS = in.col.a * clipCoverage(clipTex, in.pos.xy);
+    \\    return blendCompose(*bp, in.col.rgb, aS, dst);
+    \\}
+    \\fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+    \\    float clip = clipCoverage(clipTex, in.pos.xy);
+    \\    float2 f = in.pos.xy;
+    \\    float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
+    \\                      gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
+    \\    float t;
+    \\    if (gp->inv1.z < 0.5) {
+    \\        float2 d = gp->grad.zw - gp->grad.xy;
+    \\        float l2 = dot(d, d);
+    \\        t = l2 > 1e-12 ? dot(l - gp->grad.xy, d) / l2 : 0.0;
+    \\    } else if (gp->inv1.z < 1.5) {
+    \\        float r = length(gp->grad.zw - gp->grad.xy);
+    \\        t = r > 1e-9 ? length(l - gp->grad.xy) / r : 0.0;
+    \\    } else {
+    \\        t = atan2(l.y, l.x) / 6.28318530718;
+    \\        t -= floor(t);
+    \\    }
+    \\    t = clamp(t, 0.0, 1.0);
+    \\    int n = int(gp->inv1.w + 0.5);
+    \\    if (n <= 0) return dst;
+    \\    int i = 0;
+    \\    while (i + 1 < n && stops[(i + 1) * 5 + 4] < t) i += 1;
+    \\    float4 c0 = float4(stops[i * 5 + 0], stops[i * 5 + 1], stops[i * 5 + 2], stops[i * 5 + 3]);
+    \\    if (i + 1 >= n) {
+    \\        float4 c = float4(c0.rgb, c0.a * gp->misc.x * clip);
+    \\        return blendCompose(*bp, c.rgb, c.a, dst);
+    \\    }
+    \\    float4 c1 = float4(stops[(i + 1) * 5 + 0], stops[(i + 1) * 5 + 1], stops[(i + 1) * 5 + 2], stops[(i + 1) * 5 + 3]);
+    \\    float pi = stops[i * 5 + 4];
+    \\    float pj = stops[(i + 1) * 5 + 4];
+    \\    float u = pj > pi ? clamp((t - pi) / (pj - pi), 0.0, 1.0) : 0.0;
+    \\    float4 c = mix(c0, c1, u);
+    \\    float4 cs = float4(c.rgb, c.a * gp->misc.x * clip);
+    \\    return blendCompose(*bp, cs.rgb, cs.a, dst);
+    \\}
 ;
 
 const MTL_SHADER_TEX =
@@ -224,6 +338,80 @@ const MTL_SHADER_TEX =
     \\    float a = t.a * (*imgOp) * clipCoverage(clipTex, in.pos.xy);
     \\    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     \\    return float4(rgb, a);
+    \\}
+    \\
+    // Blend helpers duplicated from MTL_SHADER (separate library; same W3C
+    // compositing-1 math — see the comment block there).
+    \\struct BlendParams { uint mode; float amt; };
+    \\static float blendLumC(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
+    \\static float3 blendClipC(float3 c) {
+    \\    float l = blendLumC(c);
+    \\    float n = min(c.r, min(c.g, c.b));
+    \\    float x = max(c.r, max(c.g, c.b));
+    \\    if (n < 0.0) c = l + (c - l) * (l / (l - n));
+    \\    if (x > 1.0) c = l + (c - l) * ((1.0 - l) / (x - l));
+    \\    return c;
+    \\}
+    \\static float3 blendSetLum(float3 c, float l) { return blendClipC(c + (l - blendLumC(c))); }
+    \\static float3 blendSetSat(float3 c, float s) {
+    \\    float mx = max(c.r, max(c.g, c.b));
+    \\    float mn = min(c.r, min(c.g, c.b));
+    \\    if (mx > mn) c = (c - mn) * (s / (mx - mn));
+    \\    return c;
+    \\}
+    \\static float blendSatC(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+    \\static float blendSoftD(float x) { return x <= 0.25 ? x * ((16.0 * x - 12.0) * x + 3.0) : sqrt(x); }
+    \\static float blendHardF(float cb, float cs) { return cs <= 0.5 ? 2.0 * cb * cs : cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0); }
+    \\static float blendOverF(float cb, float cs) { return cb <= 0.5 ? 2.0 * cb * cs : cs + (2.0 * cb - 1.0) - cs * (2.0 * cb - 1.0); }
+    \\static float blendDodgeF(float cb, float cs) {
+    \\    if (cb == 0.0) return 0.0;
+    \\    if (cs == 1.0) return 1.0;
+    \\    return min(1.0, cb / (1.0 - cs));
+    \\}
+    \\static float blendBurnF(float cb, float cs) {
+    \\    if (cb == 1.0) return 1.0;
+    \\    if (cs == 0.0) return 0.0;
+    \\    return 1.0 - min(1.0, (1.0 - cb) / cs);
+    \\}
+    \\static float blendSoftF(float cb, float cs) {
+    \\    if (cs <= 0.5) return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    \\    return cb + (2.0 * cs - 1.0) * (blendSoftD(cb) - cb);
+    \\}
+    \\static float3 blendB(uint mode, float3 cb, float3 cs) {
+    \\    float3 r = cs;
+    \\    if (mode == 14u) r = cb + cs - cb * cs;
+    \\    else if (mode == 15u) r = float3(blendOverF(cb.r, cs.r), blendOverF(cb.g, cs.g), blendOverF(cb.b, cs.b));
+    \\    else if (mode == 16u) r = min(cb, cs);
+    \\    else if (mode == 17u) r = max(cb, cs);
+    \\    else if (mode == 18u) r = float3(blendDodgeF(cb.r, cs.r), blendDodgeF(cb.g, cs.g), blendDodgeF(cb.b, cs.b));
+    \\    else if (mode == 19u) r = float3(blendBurnF(cb.r, cs.r), blendBurnF(cb.g, cs.g), blendBurnF(cb.b, cs.b));
+    \\    else if (mode == 20u) r = float3(blendHardF(cb.r, cs.r), blendHardF(cb.g, cs.g), blendHardF(cb.b, cs.b));
+    \\    else if (mode == 21u) r = float3(blendSoftF(cb.r, cs.r), blendSoftF(cb.g, cs.g), blendSoftF(cb.b, cs.b));
+    \\    else if (mode == 22u) r = abs(cb - cs);
+    \\    else if (mode == 23u) r = cb + cs - 2.0 * cb * cs;
+    \\    else if (mode == 24u) r = cb * cs;
+    \\    else if (mode == 25u) r = blendSetLum(blendSetSat(cs, blendSatC(cb)), blendLumC(cb));
+    \\    else if (mode == 26u) r = blendSetLum(blendSetSat(cb, blendSatC(cs)), blendLumC(cb));
+    \\    else if (mode == 27u) r = blendSetLum(cs, blendLumC(cb));
+    \\    else if (mode == 28u) r = blendSetLum(cb, blendLumC(cs));
+    \\    return r;
+    \\}
+    \\static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
+    \\    if (bp.mode == 12u) {
+    \\        float ae = aS * (1.0 - bp.amt);
+    \\        return float4(cs * aS + dst.rgb * (1.0 - ae), ae + dst.a * (1.0 - ae));
+    \\    }
+    \\    float aB = dst.a;
+    \\    float3 cb = aB > 0.000001 ? dst.rgb / aB : float3(0.0);
+    \\    float3 b = blendB(bp.mode, cb, cs);
+    \\    float3 co = aS * (1.0 - aB) * cs + aS * aB * b + (1.0 - aS) * aB * cb;
+    \\    return float4(co, aS + aB * (1.0 - aS));
+    \\}
+    \\fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]]) {
+    \\    float4 t = tx.sample(smp, in.uv);
+    \\    float a = t.a * (*imgOp) * clipCoverage(clipTex, in.pos.xy);
+    \\    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
+    \\    return blendCompose(*bp, rgb, a, dst);
     \\}
 ;
 
@@ -269,8 +457,9 @@ const MTL_SHADER_BLUR =
     \\}
 ;
 
-fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
+fn makePipeEx(writeMask: u64, frag: MTLId, blending: bool, rasterSamples: u64) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+    if (rasterSamples > 0) mtlSend1(void, u64, pdesc, mtlSel("setRasterSampleCount:"), rasterSamples);
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnV);
     mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), frag);
     const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
@@ -305,6 +494,10 @@ fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
     return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
 }
 
+fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
+    return makePipeEx(writeMask, frag, blending, 0);
+}
+
 fn stencilDesc(compare: u64, passOp: u64, readMask: u64, writeMask: u64) MTLId {
     const sd = mtlSend(MTLId, mtlCls("MTLStencilDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, sd, mtlSel("setStencilCompareFunction:"), compare);
@@ -329,6 +522,9 @@ fn mtlEnsure() bool {
     if (mtl_ready) return true;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
+    // Blend pipelines fetch the destination via [[color(0)]] which requires
+    // rasterSampleCount == attachment samples, so resolve MSAA before pipes.
+    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
     mtl_dev = MTLCreateSystemDefaultDevice();
     if (mtl_dev == null) return false;
     mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
@@ -340,12 +536,16 @@ fn mtlEnsure() bool {
     mtl_fnF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFrag"));
     mtl_fnG = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlGradFrag"));
     mtl_fnClip = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlClipFrag"));
-    if (mtl_fnV == null or mtl_fnF == null or mtl_fnG == null or mtl_fnClip == null) return false;
+    const fnFB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFragBlend"));
+    const fnGB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlGradFragBlend"));
+    if (mtl_fnV == null or mtl_fnF == null or mtl_fnG == null or mtl_fnClip == null or fnFB == null or fnGB == null) return false;
     mtl_pipe = makePipe(0xf, mtl_fnF, true);
     mtl_pipe_nocolor = makePipe(0, mtl_fnF, true);
     mtl_pipe_grad = makePipe(0xf, mtl_fnG, true);
     mtl_pipe_clip = makePipe(0xf, mtl_fnClip, false);
-    if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null or mtl_pipe_clip == null) return false;
+    mtl_pipe_blend = makePipeEx(0xf, fnFB, false, MSAA_SAMPLES);
+    mtl_pipe_blend_grad = makePipeEx(0xf, fnGB, false, MSAA_SAMPLES);
+    if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null or mtl_pipe_clip == null or mtl_pipe_blend == null or mtl_pipe_blend_grad == null) return false;
     // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
     // fill quad then keeps only samples whose accumulated winding != 0, which
     // is exactly SVG's default fill-rule — glyph counters stay holes.
@@ -364,7 +564,8 @@ fn mtlEnsure() bool {
         if (lib2 == null) return false;
         const fnV2 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlVertT"));
         const fnF2 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlFragT"));
-        if (fnV2 == null or fnF2 == null) return false;
+        const fnTB = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlFragTBlend"));
+        if (fnV2 == null or fnF2 == null or fnTB == null) return false;
         const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
         mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), fnV2);
         mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnF2);
@@ -382,6 +583,19 @@ fn mtlEnsure() bool {
         var terr: MTLId = null;
         mtl_pipe_tex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &terr);
         if (mtl_pipe_tex == null) return false;
+        const bpdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+        mtlSend1(void, u64, bpdesc, mtlSel("setRasterSampleCount:"), MSAA_SAMPLES);
+        mtlSend1(void, MTLId, bpdesc, mtlSel("setVertexFunction:"), fnV2);
+        mtlSend1(void, MTLId, bpdesc, mtlSel("setFragmentFunction:"), fnTB);
+        const batts = mtlSend(MTLId, bpdesc, mtlSel("colorAttachments"));
+        const batt0 = mtlSend1(MTLId, u64, batts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+        mtlSend1(void, u64, batt0, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
+        mtlSend1(void, bool, batt0, mtlSel("setBlendingEnabled:"), false);
+        mtlSend1(void, u64, batt0, mtlSel("setWriteMask:"), @as(u64, 0xf));
+        mtlSend1(void, u64, bpdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
+        var bterr: MTLId = null;
+        mtl_pipe_blend_tex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), bpdesc, &bterr);
+        if (mtl_pipe_blend_tex == null) return false;
         const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
         mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), @as(u64, 2));
         mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), @as(u64, 2));
@@ -856,7 +1070,17 @@ fn submit(cb: MTLId) void {
     cb_count += 1;
 }
 
-const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0 };
+const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0, blend: u8 = 3, amt: f64 = 0 };
+
+// Mirrors MSL `struct BlendParams { uint mode; float amt; }` — bound via
+// setFragmentBytes; buffer index depends on the draw kind (solid 0, grad 2,
+// textured 1).
+const BlendParams = extern struct { mode: u32, amt: f32 };
+
+fn setBlendParams(enc: MTLId, blend: u8, amt: f64, idx: u64) void {
+    const bp = BlendParams{ .mode = blend, .amt = @floatCast(amt) };
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&bp), @sizeOf(BlendParams), idx);
+}
 
 fn gradParams(gd: GradDraw, nstops: usize) [16]f32 {
     var inv: [6]f64 = undefined;
@@ -1190,7 +1414,7 @@ fn featherPush(verbs: []f64, pts: []f64, strength: f32) void {
     clip_depth += 1;
 }
 
-fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
+fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
     flattenCurrentPath();
     path_painted = true;
     if (flat_pts.items.len < 6) return;
@@ -1223,7 +1447,12 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64) void {
         setEncDs(enc, mtl_ds_write);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
-    setEncPipe(enc, mtl_pipe);
+    if (blend == 3) {
+        setEncPipe(enc, mtl_pipe);
+    } else {
+        setEncPipe(enc, mtl_pipe_blend);
+        setBlendParams(enc, blend, amt, 0);
+    }
     setEncDs(enc, mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
@@ -1261,10 +1490,15 @@ fn drawGradientPath(gd: GradDraw) void {
         setEncDs(enc, mtl_ds_write);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
-    setEncPipe(enc, mtl_pipe_grad);
+    if (gd.blend == 3) {
+        setEncPipe(enc, mtl_pipe_grad);
+    } else {
+        setEncPipe(enc, mtl_pipe_blend_grad);
+    }
     setEncDs(enc, mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
     bindGradient(enc, gd);
+    if (gd.blend != 3) setBlendParams(enc, gd.blend, gd.amt, 2);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
 }
 
@@ -1295,7 +1529,7 @@ fn strokeDisc(cx: f64, cy: f64, radius: f64) void {
         strokeTri(cx, cy, cx + @cos(t0) * radius, cy + @sin(t0) * radius, cx + @cos(t1) * radius, cy + @sin(t1) * radius);
     }
 }
-fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
+fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw, blend: u8, amt: f64) void {
     if (stroke_xy.items.len < 6) return;
     ensureFrame();
     const nv = stroke_xy.items.len / 2;
@@ -1315,11 +1549,21 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw) void {
     bindVertices(enc, @ptrCast(vbuf.ptr), nv * @sizeOf(MVtx));
     setEncClip(enc, clipBound());
     if (grad) |gd| {
-        setEncPipe(enc, mtl_pipe_grad);
+        if (gd.blend == 3) {
+            setEncPipe(enc, mtl_pipe_grad);
+        } else {
+            setEncPipe(enc, mtl_pipe_blend_grad);
+        }
         setEncDs(enc, mtl_ds_always);
         bindGradient(enc, gd);
+        if (gd.blend != 3) setBlendParams(enc, gd.blend, gd.amt, 2);
     } else {
-        setEncPipe(enc, mtl_pipe);
+        if (blend == 3) {
+            setEncPipe(enc, mtl_pipe);
+        } else {
+            setEncPipe(enc, mtl_pipe_blend);
+            setBlendParams(enc, blend, amt, 0);
+        }
         setEncDs(enc, mtl_ds_always);
     }
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
@@ -1362,9 +1606,9 @@ fn buildStrokeGeometry(thickness: f64) bool {
     }
     return true;
 }
-fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64) void {
+fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, blend: u8, amt: f64) void {
     if (!buildStrokeGeometry(thickness)) return;
-    renderStrokeVertices(r, g, b, a, null);
+    renderStrokeVertices(r, g, b, a, null, blend, amt);
 }
 fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
     if (gd.stops.len < 5) {
@@ -1374,7 +1618,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
         return;
     }
     if (!buildStrokeGeometry(thickness)) return;
-    renderStrokeVertices(0, 0, 0, 0, gd);
+    renderStrokeVertices(0, 0, 0, 0, gd, gd.blend, gd.amt);
 }
 
 ~pub tor transform.push { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
@@ -1456,7 +1700,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 7, .a = r, .b = g, .c = b, .d = a }) catch {};
         return;
     }
-    drawSolidPath(r, g, b, a);
+    drawSolidPath(r, g, b, a, 3, 0);
 }
 
 ~pub tor draw.stroke { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64 }
@@ -1466,7 +1710,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness }) catch {};
         return;
     }
-    drawStrokePath(r, g, b, a, thickness);
+    drawStrokePath(r, g, b, a, thickness, 3, 0);
 }
 
 ~pub tor draw.fillGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64 }
@@ -1586,7 +1830,7 @@ fn decodeImage(bytes: []const u8) ?DecodedImg {
 
 const TVtx = extern struct { x: f32, y: f32, u: f32, v: f32 };
 
-fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) void {
+fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64, blend: u8, amt: f64) void {
     ensureFrame();
     const m = currentCtm();
     var verts = [_]TVtx{
@@ -1604,7 +1848,11 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) voi
         vx.y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0);
     }
     const enc = getFbEnc();
-    setEncPipe(enc, mtl_pipe_tex);
+    if (blend == 3) {
+        setEncPipe(enc, mtl_pipe_tex);
+    } else {
+        setEncPipe(enc, mtl_pipe_blend_tex);
+    }
     setEncDs(enc, mtl_ds_always);
     bindVertices(enc, @ptrCast(&verts), 6 * @sizeOf(TVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
@@ -1613,6 +1861,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) voi
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
     var opf: f32 = @floatCast(op);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
+    if (blend != 3) setBlendParams(enc, blend, amt, 1);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
 }
 
@@ -1671,8 +1920,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64) voi
 // mesh.cpp:139); bytes = parent Image's PNG data URI. Renders through
 // mtl_pipe_tex (mtlFragT) exactly like drawImageQuad but for arbitrary tris.
 // Shared by draw.texturedMesh (blend=srcOver) and draw.texturedMeshBlend.
-fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f32) void {
-    _ = blend; _ = amt; // LEG 2: route through the blend pipeline
+fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f64) void {
     const img = decodeImage(bytes) orelse return;
     const nv = verts.len / 2;
     const ntri = tris.len / 3;
@@ -1739,7 +1987,11 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
         std.debug.print("TEXMESH nv={d} ntri={d} k={d} ndc_bbox=({d:.3},{d:.3})-({d:.3},{d:.3}) img={d}x{d} o={d:.3}\n", .{ nv, ntri, k, x0, y0, x1, y1, img.w, img.h, o });
     }
     const enc = getFbEnc();
-    setEncPipe(enc, mtl_pipe_tex);
+    if (blend == 3) {
+        setEncPipe(enc, mtl_pipe_tex);
+    } else {
+        setEncPipe(enc, mtl_pipe_blend_tex);
+    }
     setEncDs(enc, mtl_ds_always);
     bindVertices(enc, @ptrCast(tv.ptr), k * @sizeOf(TVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
@@ -1748,6 +2000,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
     var opf: f32 = @floatCast(o);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
+    if (blend != 3) setBlendParams(enc, blend, amt, 1);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, k));
 }
 
@@ -1769,7 +2022,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
     const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
-    drawImageQuad(img, dw, dh, ox, oy, o);
+    drawImageQuad(img, dw, dh, ox, oy, o, 3, 0);
 }
 
 // ---- blend variants -------------------------------------------------------
@@ -1790,7 +2043,7 @@ fn blendU8(blend: i64) u8 {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 7, .a = r, .b = g, .c = b, .d = a, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawSolidPath(r, g, b, a);
+    drawSolidPath(r, g, b, a, blendU8(blend), amt);
 }
 
 ~pub tor draw.strokeBlend { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: i64, amt: f64 }
@@ -1800,7 +2053,7 @@ fn blendU8(blend: i64) u8 {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawStrokePath(r, g, b, a, thickness);
+    drawStrokePath(r, g, b, a, thickness, blendU8(blend), amt);
 }
 
 ~pub tor draw.fillGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64, blend: i64, amt: f64 }
@@ -1810,7 +2063,7 @@ fn blendU8(blend: i64) u8 {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 9, .a = @floatFromInt(kind), .b = opacity, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops });
+    drawGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt });
 }
 
 ~pub tor draw.strokeGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
@@ -1820,7 +2073,7 @@ fn blendU8(blend: i64) u8 {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 10, .a = @floatFromInt(kind), .b = opacity, .c = thickness, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness);
+    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness);
 }
 
 ~pub tor draw.fillAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64, blend: i64, amt: f64 }
@@ -1836,7 +2089,7 @@ fn blendU8(blend: i64) u8 {
         resetPath();
         return;
     }
-    drawGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops });
+    drawGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops, .blend = blendU8(blend), .amt = amt });
 }
 
 ~pub tor draw.strokeAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
@@ -1852,7 +2105,7 @@ fn blendU8(blend: i64) u8 {
         resetPath();
         return;
     }
-    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops }, thickness);
+    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness);
 }
 
 ~pub tor draw.imageBlend { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64, blend: i64, amt: f64 }
@@ -1866,13 +2119,13 @@ fn blendU8(blend: i64) u8 {
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
     const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
-    drawImageQuad(img, dw, dh, ox, oy, o);
+    drawImageQuad(img, dw, dh, ox, oy, o, blendU8(blend), amt);
 }
 
 ~pub tor draw.texturedMeshBlend { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, bytes: string, o: f64, blend: i64, amt: f64 }
 ~proc draw.texturedMeshBlend|zig {
     _ = f;
-    drawTexturedMeshImpl(bytes, boneMats, verts, widx, wval, tris, uvs, o, blendU8(blend), @floatCast(amt));
+    drawTexturedMeshImpl(bytes, boneMats, verts, widx, wval, tris, uvs, o, blendU8(blend), amt);
 }
 
 ~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
