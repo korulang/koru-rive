@@ -2012,7 +2012,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                     var j = oi + 1;
                     while (j < dec.objects.len) : (j += 1) {
                         const bt = dec.objects[j].type_key;
-                        if (bt == 53 or bt == 57 or bt == 61 or bt == 62 or bt == 63 or bt == 64 or bt == 65 or bt == 73) break;
+                        if (bt == 53 or bt == 57 or bt == 61 or bt == 62 or bt == 63 or bt == 64 or bt == 65 or bt == 72 or bt == 73 or bt == 76 or bt == 527 or bt == 528) break;
                         if (bt != 77) continue;
                         const ba: i64 = @intCast(propUK(dec.objects[j].props, 165, 0));
                         if (first < 0) first = ba;
@@ -2022,6 +2022,35 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 };
                 anims.append(allocator, aid) catch {};
                 state_direct.append(allocator, if (tk == 73) 1 else 0) catch {};
+            },
+            72, 76, 527, 528 => { // BlendState / BlendState1DInput / BlendState1D(+VM)
+                if (curLayer < 0) continue;
+                slot += 1;
+                curStateSlot = slot;
+                curIsAny = false;
+                state_layer.append(allocator, curLayer) catch {};
+                // BlendState1DInput's animations are the BlendAnimation1D(75)
+                // children that follow it in stream order (transitions and
+                // conditions may interleave); bind the first as the state's
+                // representative animation so sm_anim/mask reflect the bound
+                // set. The full weighted set is composed separately by
+                // blend1DContribs (spike3), which keys contributions off this
+                // same stream-order slot space — the two must agree or
+                // sm_state never matches the contrib's state id.
+                var aid: i64 = -1;
+                if (tk == 76) {
+                    const oi = (@intFromPtr(o) - @intFromPtr(dec.objects.ptr)) / @sizeOf(@TypeOf(dec.objects[0]));
+                    var j = oi + 1;
+                    while (j < dec.objects.len) : (j += 1) {
+                        const bt = dec.objects[j].type_key;
+                        if (bt == 53 or bt == 57 or bt == 61 or bt == 62 or bt == 63 or bt == 64 or bt == 72 or bt == 73 or bt == 74 or bt == 76 or bt == 77 or bt == 527 or bt == 528) break;
+                        if (bt != 75) continue;
+                        aid = @intCast(propUK(dec.objects[j].props, 165, 0));
+                        break;
+                    }
+                }
+                anims.append(allocator, aid) catch {};
+                state_direct.append(allocator, 0) catch {};
             },
             65, 78 => { // StateTransition / BlendStateTransition
                 if (curLayer < 0) continue;
