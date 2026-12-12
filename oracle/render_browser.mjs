@@ -50,16 +50,17 @@ const VMINST = process.env.RIVE_VM_INST || '';
 // SM input schedule: RIVE_INPUTS="Hover:true@5;Row@10;Speed:2.5@3"
 //   name:value@tick -> set input.value at pump step tick
 //   name@tick       -> fire() a trigger input at pump step tick
+//   vm:name@tick    -> fire a ViewModelInstanceTrigger on the bound VM
 const INPUTS = (process.env.RIVE_INPUTS || '').split(';').map(s => s.trim()).filter(Boolean).map(s => {
-  const m = s.match(/^([^:@]+)(?::([^@]*))?@(-?\d+)$/);
+  const m = s.match(/^(vm:)?([^:@]+)(?::([^@]*))?@(-?\d+)$/);
   if (!m) throw new Error(`RIVE_INPUTS bad entry: ${s}`);
-  const raw = m[2];
+  const raw = m[3];
   let value = raw;
   if (raw !== undefined) {
     if (raw === 'true') value = true; else if (raw === 'false') value = false;
     else if (raw !== '' && !isNaN(Number(raw))) value = Number(raw);
   }
-  return { name: m[1], value, fire: raw === undefined, tick: parseInt(m[3], 10) };
+  return { vm: !!m[1], name: m[2], value, fire: raw === undefined, tick: parseInt(m[4], 10) };
 }).sort((a, b) => a.tick - b.tick);
 const SMPROP = SM ? `stateMachines: ${JSON.stringify(SM)},` : '';
 const ABPROP = AB ? `artboard: ${JSON.stringify(AB)},` : '';
@@ -142,14 +143,30 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
               if (!inst) { try { inst = vm.defaultInstance ? vm.defaultInstance() : null; } catch (e) {} }
               if (!inst) { try { inst = vm.instance ? vm.instance() : null; } catch (e) {} }
             }
-            if (inst) { r.bindViewModelInstance(inst); window.__bound = true; }
+            if (inst) { r.bindViewModelInstance(inst); window.__bound = true; window.__boundInst = inst; }
             else window.__bound = 'no-instance(vm=' + !!vm + ')';
+            if (params.get('vmdbg') === '1') {
+              const d = [];
+              for (let i = 0; i < 8; i++) {
+                try {
+                  const v = r.viewModelByIndex ? r.viewModelByIndex(i) : null;
+                  if (!v) break;
+                  let inames = '?';
+                  try { inames = JSON.stringify(v.instanceNames); } catch (e) {}
+                  d.push('vm' + i + '=' + (v.name || '?') + ' insts=' + inames);
+                } catch (e) { d.push('vm' + i + '=ERR'); break; }
+              }
+              try { d.push('picked.viewModelName=' + inst.viewModelName); } catch (e) {}
+              try { d.push('picked.props=' + JSON.stringify((inst.properties || []).map(p => p && p.name))); } catch (e) { d.push('propsERR:' + e.message); }
+              window.__smLog = window.__smLog || [];
+              window.__smLog.push('VMDBG:' + d.join(' | '));
+            }
           } catch (e) { window.__bound = 'err:' + e.message; }
         }
         // Staged pump: apply SM inputs at their scheduled ticks so listener
         // -> boolean/trigger paths are exercised deterministically.
         const sched = ${JSON.stringify(INPUTS)};
-        window.__smLog = [];
+        window.__smLog = window.__smLog || [];
         const smInputs = () => {
           const out = [];
           try {
@@ -174,6 +191,28 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
         for (const ev of sched) {
           if (ev.tick > tick) break;
           if (ev.tick > cur) { window.__pump(ev.tick - cur); cur = ev.tick; }
+          if (ev.vm) {
+            // vm:name@tick — fire a ViewModelInstanceTrigger on the bound
+            // instance. The fire bumps the instance's change sequence; every
+            // state machine bound through it sees the pending change on its
+            // next advance (per-SMI consumption in rive-cpp).
+            try {
+              const bi = window.__boundInst;
+              const vt = bi && bi.trigger ? bi.trigger(ev.name) : null;
+              if (vt && vt.trigger) { vt.trigger(); window.__smLog.push('vm:' + ev.name + '@' + ev.tick + '=fire'); }
+              else {
+                let diag = '';
+                try {
+                  const ps = bi && bi.properties ? bi.properties : [];
+                  diag = 'props=' + ps.map(p => (p && (p.name || p.path || '?')) + ':' + (p && p.type)).join(',');
+                  const t2 = bi && bi.trigger ? bi.trigger('show') : 'noapi';
+                  diag += ' direct=' + JSON.stringify(t2 && t2.name !== undefined ? t2.name : (t2 ? 'obj' : t2));
+                } catch (e) { diag = 'diagerr:' + e.message; }
+                window.__smLog.push('MISSING-VM:' + ev.name + ' ' + diag);
+              }
+            } catch (e) { window.__smLog.push('ERR-VM:' + ev.name + ':' + e.message); }
+            continue;
+          }
           const inp = smInputs().find(i => i.name === ev.name);
           if (!inp) { window.__smLog.push('MISSING:' + ev.name + ' avail=' + smInputs().map(i => i.name).join(',')); continue; }
           try {
@@ -221,7 +260,7 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error' || process.env.RIVE_DEBUG) errors.push(m.type()+': '+m.text()); });
 
-await page.goto(`http://127.0.0.1:${port}/?tick=${tick}&w=${W}&h=${H}&bind=${process.env.BIND_VM === '1' ? 1 : 0}`, { waitUntil: 'load' });
+await page.goto(`http://127.0.0.1:${port}/?tick=${tick}&w=${W}&h=${H}&bind=${process.env.BIND_VM === '1' ? 1 : 0}${process.env.VMDBG === '1' ? '&vmdbg=1' : ''}`, { waitUntil: 'load' });
 let ready;
 try {
   ready = await page.evaluate(() => window.__ready, { timeout: 60000 });

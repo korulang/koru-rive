@@ -233,6 +233,13 @@ def build_ours(spec, tag):
     run_env = _env(SPIKE3_OUT_BMP=bmp)
     if _lr(spec):
         run_env["SPIKE3_LIST_ROWS"] = "1"
+    # RIVE_INPUTS reaches the emitted __advanceSm prologue — the shared
+    # schedule grammar (name:val@t / name@t / vm:name@t / pointermove:).
+    # Covers event kinds SPIKE3_INPUTS cannot express (vm.fire, sm.fire,
+    # bool sm.set); number sets are idempotent across both channels.
+    ref_sched = schedule_envs(spec)["ref"]
+    if ref_sched:
+        run_env["RIVE_INPUTS"] = ref_sched
     r = run([exe], env=run_env, timeout=300)
     if r.returncode != 0 or not os.path.exists(bmp):
         # Self-heal: a stamped exe that can't run (flaky-emission bad binary,
@@ -310,6 +317,7 @@ def _lr(spec):
 # OR `input_events` (structured list). input_events entries:
 #   {"t": int>=0, "kind": "sm.set",  "input": name, "value": bool|number}
 #   {"t": int>=0, "kind": "sm.fire", "input": name}
+#   {"t": int>=0, "kind": "vm.fire", "input": name}   # VM trigger on bound instance
 #   {"t": int>=0, "kind": "pointer.move|down|up", "x": f, "y": f, "id"?: int>=0}
 #   {"t": int>=0, "kind": "pointer.scroll", "dx": f, "dy": f, "id"?: int>=0}
 # Semantics: `t` = advance index after which the event applies (all three
@@ -318,7 +326,7 @@ def _lr(spec):
 # expressible today (ref @0 degrades to post-advance-1; SPIKE3_INPUTS is
 # 1-based and drops it); translation warns rather than silently skewing.
 INPUT_EVENT_KINDS = frozenset({
-    "sm.set", "sm.fire",
+    "sm.set", "sm.fire", "vm.fire",
     "pointer.move", "pointer.down", "pointer.up", "pointer.scroll",
 })
 _INPUT_NAME_BAD = set(";@:")  # would corrupt the env-string grammar
@@ -364,7 +372,7 @@ def parse_input_events(spec):
             raise InputEventsError(f"input_events[{i}] ({kind}): 't' must be an int >= 0")
         allowed = {"t", "kind"}
         out = {"t": t, "kind": kind}
-        if kind in ("sm.set", "sm.fire"):
+        if kind in ("sm.set", "sm.fire", "vm.fire"):
             allowed.add("input")
             out["input"] = _ie_name(ev)
             if kind == "sm.set":
@@ -374,7 +382,7 @@ def parse_input_events(spec):
                     raise InputEventsError(f"input_events[{i}] sm.set {out['input']!r}: 'value' must be bool or finite number")
                 out["value"] = v
             elif "value" in ev:
-                raise InputEventsError(f"input_events[{i}] sm.fire {out['input']!r}: 'value' not allowed on fire")
+                raise InputEventsError(f"input_events[{i}] {kind} {out['input']!r}: 'value' not allowed on fire")
         else:
             keys = ("x", "y") if kind != "pointer.scroll" else ("dx", "dy")
             for k in keys:
@@ -403,10 +411,12 @@ def _ie_numstr(v):
 def schedule_envs(spec):
     """-> {"ref": str|None, "ours": str|None, "canon": list|None, "warnings": [str]}
     Translates canonical input_events to today's backend env grammars:
-      ref  -> RIVE_INPUTS  (render_browser.mjs name:val@t / name@t)
+      ref  -> RIVE_INPUTS  (render_browser.mjs name:val@t / name@t / vm:name@t)
       ours -> SPIKE3_INPUTS (spike3 frames proc; number-valued sm.set only,
              t>=1 — bools/triggers/pointer have no channel there yet)
-    Legacy `inputs` passes through verbatim to both (status quo)."""
+    vm.fire has no SPIKE3_INPUTS form; ours receives the same RIVE_INPUTS
+    string via build_frames/build_ours run env instead. Legacy `inputs`
+    passes through verbatim to both (status quo)."""
     if "_sched" in spec:
         return spec["_sched"]
     canon, _ = parse_input_events(spec)
@@ -435,6 +445,13 @@ def schedule_envs(spec):
         elif k == "sm.fire":
             ref_parts.append(f"{ev['input']}@{t}")
             warnings.append(f"{pre} {ev['input']}: triggers not expressible via SPIKE3_INPUTS")
+        elif k == "vm.fire":
+            # ViewModelInstanceTrigger fire on the bound VM instance.
+            # vm:name@t is the shared RIVE_INPUTS token — ours consumes the
+            # same string via the __advanceSm prologue (build_frames passes
+            # the ref schedule through as RIVE_INPUTS), so no ours_parts
+            # entry and no expressibility warning.
+            ref_parts.append(f"vm:{ev['input']}@{t}")
         else:
             warnings.append(f"{pre}: pointer events have no backend channel yet "
                             "(render_browser listeners disabled); dropped from env schedules")
@@ -468,7 +485,8 @@ def _ref_input_errors(stdout):
         if "smLog" not in j:
             continue
         return [s for s in (j.get("smLog") or [])
-                if s.startswith("MISSING:") or s.startswith("ERR:")]
+                if s.startswith("MISSING:") or s.startswith("ERR:")
+                or s.startswith("MISSING-VM:") or s.startswith("ERR-VM:")]
     return None
 
 
@@ -511,7 +529,10 @@ def build_frames(spec, tag):
     # expressible subset of input_events (number sm.set, t>=1). Keyed on the
     # emitted string — events with no ours channel don't change ours output.
     ours_sched = schedule_envs(spec)["ours"] or ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
+    # Ours output now depends on the full canonical transcript (RIVE_INPUTS
+    # pass-through carries vm.fire/sm.fire/bool-set), not just the
+    # SPIKE3_INPUTS subset — key on the canonical hash.
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -555,6 +576,12 @@ def build_frames(spec, tag):
         env["SPIKE3_LIST_ROWS"] = "1"
     if ours_sched:
         env["SPIKE3_INPUTS"] = ours_sched
+    # Same RIVE_INPUTS pass-through as build_ours: the frames exe's
+    # __advanceSm prologue consumes the shared grammar (vm:name@t fires
+    # land here for real — SPIKE3_INPUTS cannot express them).
+    ref_sched = schedule_envs(spec)["ref"]
+    if ref_sched:
+        env["RIVE_INPUTS"] = ref_sched
     t0 = time.time()
     # Freshness: only frames THIS run writes may score — clear stale BMPs so
     # a stub/foreign exe fails loud instead of inheriting last run's output.
