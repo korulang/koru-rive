@@ -28,6 +28,14 @@ fn propF(props: []const core.Prop, key: u16, default: f32) f32 {
     if (propByKey(props, key)) |v| return switch (v) { .dbl => |f| f, else => default };
     return default;
 }
+// Numeric prop read for BIND values: .dbl and .uint both carry the authored
+// scalar (Solo.activeComponentId prop296 is .uint — propF alone reads it as
+// the default, which made every inactive-anim eval fallback 0.0 and gated
+// all hide_test draws to invisible).
+fn propNumF(props: []const core.Prop, key: u16, default: f32) f32 {
+    if (propByKey(props, key)) |v| return switch (v) { .dbl => |f| f, .uint => |x| @as(f32, @floatFromInt(x)), else => default };
+    return default;
+}
 fn propB(props: []const core.Prop, key: u16, default: bool) bool {
     if (propByKey(props, key)) |v| return switch (v) { .boolean => |b| b, .dbl => |f| f != 0, else => default };
     return default;
@@ -76,6 +84,21 @@ fn localMatB(dec: *const core.Decoded, idx: usize, bindMap: ?*const std.AutoHash
         if (bm.get(base | 13)) |v| x = @floatCast(v);
         if (bm.get(base | 14)) |v| y = @floatCast(v);
     }
+    // Bone-family x/y (levelMatExpr parity): type-40 Bone x = parent bone's
+    // length (prop 89), y = 0 (rive-cpp bone.cpp); type-41 RootBone x/y =
+    // props 90/91 (root_bone_base.hpp). Without this every bone collapses to
+    // its parent origin on the bind-pose path too.
+    if (o.type_key == 40) {
+        y = 0;
+        const par = o.parent_obj;
+        x = if (par >= 0) blk: {
+            const po = &dec.objects[@intCast(par)];
+            break :blk if (po.type_key == 40 or po.type_key == 41) propF(po.props, 89, 0) else 0;
+        } else 0;
+    } else if (o.type_key == 41) {
+        x = @floatCast(boundPropF(dec, idx, 90, propF(o.props, 90, 0)));
+        y = @floatCast(boundPropF(dec, idx, 91, propF(o.props, 91, 0)));
+    }
     const c = @cos(rot);
     const s = @sin(rot);
     return .{ c * sx, s * sx, -s * sy, c * sy, x, y };
@@ -83,12 +106,12 @@ fn localMatB(dec: *const core.Decoded, idx: usize, bindMap: ?*const std.AutoHash
 // World transform: local composed up the parent chain, artboard (typeKey 1)
 // excluded (its x/y is its placement in a parent artboard, not scene-local).
 fn worldMat(dec: *const core.Decoded, idx: usize) Mat2 {
-    var acc = localMat(&dec.objects[idx]);
+    var acc = localMatB(dec, idx, null);
     var p = dec.objects[idx].parent_obj;
     var depth: usize = 0;
     while (p >= 0 and depth < 32) : (depth += 1) {
         const po = &dec.objects[@intCast(p)];
-        if (po.type_key != 1) acc = matMul(localMat(po), acc);
+        if (po.type_key != 1) acc = matMul(localMatB(dec, @intCast(p), null), acc);
         p = po.parent_obj;
     }
     return acc;
@@ -160,13 +183,36 @@ fn nodeXformAnim(evals: *const std.AutoHashMap(u64, []const u8), idx: usize) boo
     }
     return false;
 }
+// Bone-family transform keys the __nmat_ path must eval: 89 = Bone/RootBone
+// length (a type-40 child's x reads its parent's prop 89), 90/91 = RootBone
+// x/y. A type-40 bone also needs __nmat_ when only its parent's length is
+// keyframed — its own x expr references that eval.
+fn nodeBoneXform(dec: *const core.Decoded, evals: *const std.AutoHashMap(u64, []const u8), idx: usize) bool {
+    const o = &dec.objects[idx];
+    if (o.type_key != 40 and o.type_key != 41) return false;
+    for ([_]u64{ 89, 90, 91 }) |bp| {
+        if (evals.contains((@as(u64, idx) << 16) | bp)) return true;
+    }
+    if (o.type_key == 40) {
+        const par = o.parent_obj;
+        if (par >= 0) {
+            const pi: usize = @intCast(par);
+            const po = &dec.objects[pi];
+            if ((po.type_key == 40 or po.type_key == 41) and evals.contains((@as(u64, pi) << 16) | 89)) return true;
+        }
+    }
+    return false;
+}
+fn nodeXformAnimB(dec: *const core.Decoded, evals: *const std.AutoHashMap(u64, []const u8), idx: usize) bool {
+    return nodeXformAnim(evals, idx) or nodeBoneXform(dec, evals, idx);
+}
 fn chainXformAnim(evals: *const std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize) bool {
     var p = dec.objects[idx].parent_obj;
     var depth: usize = 0;
     while (p >= 0 and depth < 32) : (depth += 1) {
         const o = &dec.objects[@intCast(p)];
         if (o.type_key == 1) break;
-        if (nodeXformAnim(evals, @intCast(p))) return true;
+        if (nodeXformAnimB(dec, evals, @intCast(p))) return true;
         p = o.parent_obj;
     }
     return false;
@@ -178,7 +224,7 @@ fn selfChainXformAnim(evals: *const std.AutoHashMap(u64, []const u8), dec: *cons
     while (p >= 0 and depth < 32) : (depth += 1) {
         const o = &dec.objects[@intCast(p)];
         if (o.type_key == 1) break;
-        if (nodeXformAnim(evals, @intCast(p))) return true;
+        if (nodeXformAnimB(dec, evals, @intCast(p))) return true;
         p = o.parent_obj;
     }
     return false;
@@ -772,7 +818,7 @@ fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize) ?Draw
 // TrimPath(47) modifier: start/end/offset re-parameterize a paint's path by
 // arc length. Resolve the trim attached to a specific Fill/Stroke (the trim is
 // a descendant of the paint in the parent chain).
-const TrimInfo = struct { start: f32, end: f32, offset: f32 };
+const TrimInfo = struct { start: f32, end: f32, offset: f32, mode: u32, idx: usize };
 fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?TrimInfo {
     // Descendants of the paint, breadth-first via the child index — the
     // trim is a descendant of the paint in the parent chain.
@@ -785,7 +831,13 @@ fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usi
     while (head < tail) : (head += 1) {
         const o = &dec.objects[queue[head]];
         if (o.type_key == 47) {
-            return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0) };
+            // modeValue(117): 1=sequential, 2=synchronized (TrimPathMode,
+            // trim_path.hpp). Ref rejects the effect for any other value
+            // (TrimPath::onAddedClean -> InvalidObject), so a mode-less or
+            // invalid trim applies nothing.
+            const mode = propU(o.props, 117, 0);
+            if (mode != 1 and mode != 2) return null;
+            return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0), .mode = @intCast(mode), .idx = queue[head] };
         }
         for (cidx.get(@intCast(queue[head]))) |ci| {
             if (tail < queue.len) { queue[tail] = ci; tail += 1; }
@@ -795,36 +847,115 @@ fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usi
 }
 // Re-parameterize a straight-line path to the [start,end] arc-length span.
 // Works on the flat line-segment list (move/line/close); cubics are passed
-// through untouched (a later refinement).
-fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
-    const Seg = struct { a: V2, b: V2 };
-    var segs = std.ArrayList(Seg).empty;
-    defer segs.deinit(alloc);
+// through untouched (a later refinement). mode 1 (sequential) windows the
+// concatenated contour lengths; mode 2 (synchronized) windows each contour
+// by its own length — ref trim_path.cpp TrimPathMode branches.
+const TrimSeg = struct { a: V2, b: V2 };
+fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, mode: u32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
+    const Seg = TrimSeg;
+    var contours = std.ArrayList(std.ArrayList(Seg)).empty;
+    defer {
+        for (contours.items) |*c| c.deinit(alloc);
+        contours.deinit(alloc);
+    }
+    var curC = std.ArrayList(Seg).empty;
+    defer curC.deinit(alloc);
     var cur: V2 = .{ .x = 0, .y = 0 };
     var subStart: V2 = .{ .x = 0, .y = 0 };
     var haveCur = false;
     var pp: usize = 0;
     for (vbs) |v| {
         switch (v) {
-            0 => { cur = pnts[pp]; subStart = cur; haveCur = true; pp += 1; },
-            1 => { if (haveCur) segs.append(alloc, .{ .a = cur, .b = pnts[pp] }) catch {}; cur = pnts[pp]; pp += 1; },
-            5 => { if (haveCur) segs.append(alloc, .{ .a = cur, .b = subStart }) catch {}; },
+            0 => {
+                if (haveCur and curC.items.len > 0) { contours.append(alloc, curC) catch {}; curC = std.ArrayList(Seg).empty; }
+                cur = pnts[pp]; subStart = cur; haveCur = true; pp += 1;
+            },
+            1 => { if (haveCur) curC.append(alloc, .{ .a = cur, .b = pnts[pp] }) catch {}; cur = pnts[pp]; pp += 1; },
+            5 => { if (haveCur) curC.append(alloc, .{ .a = cur, .b = subStart }) catch {}; },
             else => {},
         }
     }
-    var total: f32 = 0;
-    for (segs.items) |s| {
-        const dx = s.b.x - s.a.x;
-        const dy = s.b.y - s.a.y;
-        total += @sqrt(dx * dx + dy * dy);
+    if (haveCur and curC.items.len > 0) {
+        contours.append(alloc, curC) catch {};
+        curC = std.ArrayList(Seg).empty;
     }
-    if (total <= 0 or segs.items.len == 0) return;
+    if (mode == 2) {
+        // Synchronized: each contour trimmed by the same fractions of its
+        // own length (ref synchronized branch — swap, single-wrap subtract,
+        // repeat wraps emit extra pieces).
+        for (contours.items) |*c| {
+            var clen: f32 = 0;
+            for (c.items) |s| {
+                const dx = s.b.x - s.a.x;
+                const dy = s.b.y - s.a.y;
+                clen += @sqrt(dx * dx + dy * dy);
+            }
+            if (clen <= 0) continue;
+            var s0 = clen * start;
+            var e0 = clen * end;
+            if (e0 < s0) { const t = s0; s0 = e0; e0 = t; }
+            if (s0 >= clen) { s0 -= clen; e0 -= clen; }
+            var wraps: u32 = 0;
+            while (true) {
+                const hi = @min(e0, clen);
+                if (hi > s0) trimSegWindow(c.items, s0, hi, alloc, outV, outP);
+                if (e0 <= clen or wraps >= 8) break;
+                s0 = 0;
+                e0 -= clen;
+                wraps += 1;
+            }
+        }
+        return;
+    }
+    // Sequential: window over the concatenated contour lengths (existing
+    // behavior — contours contribute in order, no per-contour restart).
+    var total: f32 = 0;
+    for (contours.items) |*c| {
+        for (c.items) |s| {
+            const dx = s.b.x - s.a.x;
+            const dy = s.b.y - s.a.y;
+            total += @sqrt(dx * dx + dy * dy);
+        }
+    }
+    if (total <= 0) return;
     const s0 = @max(@min(total * start, total * end), 0.0);
     const e0 = @min(@max(total * start, total * end), total);
     if (e0 <= s0) return;
     var acc: f32 = 0;
     var started = false;
-    for (segs.items) |s| {
+    for (contours.items) |*c| {
+        for (c.items) |s| {
+            const dx = s.b.x - s.a.x;
+            const dy = s.b.y - s.a.y;
+            const len = @sqrt(dx * dx + dy * dy);
+            const segEnd = acc + len;
+            if (len <= 0) { acc = segEnd; continue; }
+            if (!started and s0 < segEnd and s0 >= acc) {
+                const u = (s0 - acc) / len;
+                outV.append(alloc, 0) catch {};
+                outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
+                started = true;
+            }
+            if (started and e0 <= segEnd) {
+                const u = (e0 - acc) / len;
+                outV.append(alloc, 1) catch {};
+                outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
+                return;
+            }
+            if (started and segEnd < e0) {
+                outV.append(alloc, 1) catch {};
+                outP.append(alloc, s.b) catch {};
+            }
+            acc = segEnd;
+        }
+    }
+}
+// Emit the [s0,e0] arc-length window of one contour's segment list as
+// move+line verbs (interpolated endpoints, interior vertices verbatim).
+fn trimSegWindow(segs: []const TrimSeg, s0: f32, e0: f32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
+    var acc: f32 = 0;
+    var started = false;
+    for (segs) |s| {
         const dx = s.b.x - s.a.x;
         const dy = s.b.y - s.a.y;
         const len = @sqrt(dx * dx + dy * dy);
@@ -3011,6 +3142,11 @@ fn hasTKeys(trackEvals: *const std.AutoHashMap(u64, []const u8), idx: usize) boo
     while (prop <= 17) : (prop += 1) {
         if (trackEvals.get((@as(u64, idx) << 16) | prop) != null) return true;
     }
+    // Bone-family transform props levelMatExpr consumes: 89 = Bone/RootBone
+    // length (read off the parent for type-40 x), 90/91 = RootBone x/y.
+    for ([_]u64{ 89, 90, 91 }) |bp| {
+        if (trackEvals.get((@as(u64, idx) << 16) | bp) != null) return true;
+    }
     return false;
 }
 
@@ -3038,6 +3174,11 @@ fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: 
     const sy = if (ksy == null) boundPropF(dec, idx, 17, propF(o.props, 17, 1)) else propF(o.props, 17, 1);
     var lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
     var ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
+    // Bone-family keyframe exprs layered over the static overrides below:
+    // type-40 x is the parent bone's length (prop 89 on the parent), type-41
+    // RootBone x/y are real props 90/91 — all three ride __eval_N like TRS.
+    var lxE: ?[]const u8 = null;
+    var lyE: ?[]const u8 = null;
     // Bone::x() = parent bone's length, y() = 0 (rive-cpp bone.cpp:28-30);
     // RootBone::x()/y() are real props 90/91 (root_bone_base.hpp:17-18) and
     // may parent to any TransformComponent. Bones carry no x/y props —
@@ -3050,11 +3191,19 @@ fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: 
             const po = &dec.objects[@intCast(par)];
             break :blk if (po.type_key == 40 or po.type_key == 41) propF(po.props, 89, 0) else 0;
         };
+        const par = o.parent_obj;
+        if (par >= 0) {
+            const pIdx: usize = @intCast(par);
+            const po = &dec.objects[pIdx];
+            if (po.type_key == 40 or po.type_key == 41) lxE = kfExpr(trackEvals, alloc, pIdx, 89, clock, anim);
+        }
     } else if (o.type_key == 41) {
         lx = boundPropF(dec, idx, 90, propF(o.props, 90, 0));
         ly = boundPropF(dec, idx, 91, propF(o.props, 91, 0));
+        lxE = kfExpr(trackEvals, alloc, idx, 90, clock, anim);
+        lyE = kfExpr(trackEvals, alloc, idx, 91, clock, anim);
     }
-    if (kx == null and ky == null and kr == null and ksx == null and ksy == null) {
+    if (kx == null and ky == null and kr == null and ksx == null and ksy == null and lxE == null and lyE == null) {
         const c = @cos(rot);
         const s = @sin(rot);
         const m: Mat2 = .{ @floatCast(c * sx), @floatCast(s * sx), @floatCast(-s * sy), @floatCast(c * sy), @floatCast(lx), @floatCast(ly) };
@@ -3066,8 +3215,8 @@ fn levelMatExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: 
     const l1 = xfMul(alloc, sinE, @floatCast(@sin(rot)), ksx, @floatCast(sx), false);
     const l2 = xfMul(alloc, sinE, @floatCast(@sin(rot)), ksy, @floatCast(sy), true);
     const l3 = xfMul(alloc, cosE, @floatCast(@cos(rot)), ksy, @floatCast(sy), false);
-    const tx = xfScalar(alloc, kx, lx);
-    const ty = xfScalar(alloc, ky, ly);
+    const tx = kx orelse lxE orelse ff(alloc, lx);
+    const ty = ky orelse lyE orelse ff(alloc, ly);
     return std.fmt.allocPrint(alloc, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ l0, l1, l2, l3, tx, ty }) catch unreachable;
 }
 
@@ -3167,6 +3316,8 @@ fn consLocalXY(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *
     const ky = kfExpr(trackEvals, alloc, idx, 14, clock, anim);
     var lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
     var ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
+    var lxE: ?[]const u8 = null;
+    var lyE: ?[]const u8 = null;
     if (o.type_key == 40) {
         ly = 0;
         lx = blk: {
@@ -3175,11 +3326,19 @@ fn consLocalXY(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *
             const po = &dec.objects[@intCast(par)];
             break :blk if (po.type_key == 40 or po.type_key == 41) propF(po.props, 89, 0) else 0;
         };
+        const par = o.parent_obj;
+        if (par >= 0) {
+            const pIdx: usize = @intCast(par);
+            const po = &dec.objects[pIdx];
+            if (po.type_key == 40 or po.type_key == 41) lxE = kfExpr(trackEvals, alloc, pIdx, 89, clock, anim);
+        }
     } else if (o.type_key == 41) {
         lx = boundPropF(dec, idx, 90, propF(o.props, 90, 0));
         ly = boundPropF(dec, idx, 91, propF(o.props, 91, 0));
+        lxE = kfExpr(trackEvals, alloc, idx, 90, clock, anim);
+        lyE = kfExpr(trackEvals, alloc, idx, 91, clock, anim);
     }
-    return .{ .x = xfScalar(alloc, kx, lx), .y = xfScalar(alloc, ky, ly) };
+    return .{ .x = kx orelse lxE orelse ff(alloc, lx), .y = ky orelse lyE orelse ff(alloc, ly) };
 }
 
 // Local scaleX()/scaleY() exprs for ScaleConstraint's offset branch.
@@ -4600,7 +4759,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 else => 0.0,
             };
             if (propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
-                break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
+                break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
             }
             break :blk ff(allocator, core.evalKf(tr, 0.0));
         };
@@ -4614,7 +4773,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 16, 17, 18, 46 => 1.0,
                 else => 0.0,
             };
-            break :blk ff(allocator, propF(dec.objects[objIdx].props, tr.prop_key, dflt));
+            break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
         };
         const tname = std.fmt.allocPrint(allocator, "__kf_{d}", .{trackCount}) catch unreachable;
         // P1: bake the per-state time expr for this track's owning SM layer.
@@ -7527,7 +7686,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 var cn = i;
                 var cdepth: usize = 0;
                 while (cdepth < 33) : (cdepth += 1) {
-                    if (nodeXformAnim(&trackEvals, cn)) {
+                    if (nodeXformAnimB(&dec, &trackEvals, cn)) {
                         var seen = false;
                         for (nmatIdxs.items) |x| {
                             if (x == cn) { seen = true; break; }
@@ -7544,7 +7703,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     var sn = se.instIdx;
                     var sdepth: usize = 0;
                     while (sdepth < 33) : (sdepth += 1) {
-                        if (nodeXformAnim(&trackEvals, sn)) {
+                        if (nodeXformAnimB(&dec, &trackEvals, sn)) {
                             var seen = false;
                             for (nmatIdxs.items) |x| {
                                 if (x == sn) { seen = true; break; }
@@ -7819,6 +7978,40 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
 
+            // TrimPath(47): re-parameterize this paint's path by arc length.
+            // Animated 114/115/116 tracks — and ALL fill trims (the
+            // compile-time trimStraightPath only ever ran on strokes) — go
+            // through the runtime path.trim op on a fresh path emit; static
+            // stroke trims keep the compile-time emit below (byte-identical
+            // when no tracks exist).
+            const trOpt = trimForPaint(&dec, &cidx, paintIdx);
+            var trAnimated = false;
+            if (trOpt) |tr| {
+                const tAnimE = dc.anim orelse smAnimArg;
+                const tsX = kfExpr(&trackEvals, allocator, tr.idx, 114, "s", tAnimE);
+                const teX = kfExpr(&trackEvals, allocator, tr.idx, 115, "s", tAnimE);
+                const toX = kfExpr(&trackEvals, allocator, tr.idx, 116, "s", tAnimE);
+                const tmX = kfExpr(&trackEvals, allocator, tr.idx, 117, "s", tAnimE);
+                if (tsX != null or teX != null or toX != null or tmX != null or !isStroke) {
+                    trAnimated = true;
+                    emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, tAnimE);
+                    // s/e carry start/end only; offset travels separately so
+                    // the runtime can wrap it into [0,1) like ref's
+                    // renderOffset before folding (trim_path.cpp).
+                    const sE = tsX orelse ff(allocator, tr.start);
+                    const eE = teX orelse ff(allocator, tr.end);
+                    const oE = toX orelse ff(allocator, tr.offset);
+                    const mE = tmX orelse std.fmt.allocPrint(allocator, "{d}", .{tr.mode}) catch unreachable;
+                    const targs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                    targs[0] = mkArg.f(allocator, "f", frame);
+                    targs[1] = mkArg.f(allocator, "s", sE);
+                    targs[2] = mkArg.f(allocator, "e", eE);
+                    targs[3] = mkArg.f(allocator, "off", oE);
+                    targs[4] = mkArg.f(allocator, "m", mE);
+                    invs.append(allocator, mkInv.f(allocator, home, "path.trim", targs)) catch unreachable;
+                }
+            }
+
             if (gradientOf(&dec, paintIdx)) |gi| {
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
                 // Gradient transform props (42 sx / 33 sy / 34 ex / 35 ey) eval
@@ -8031,13 +8224,20 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                     } else {
                         // TrimPath: re-emit the trimmed path before the stroke.
-                        if (trimForPaint(&dec, &cidx, paintIdx)) |tr| {
-                            var tV = std.ArrayList(u8).empty;
-                            defer tV.deinit(allocator);
-                            var tP = std.ArrayList(V2).empty;
-                            defer tP.deinit(allocator);
-                            trimStraightPath(verbs.items, pts.items, tr.start + tr.offset, tr.end + tr.offset, allocator, &tV, &tP);
-                            if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items, &.{}, "", null);
+                        // Animated trims already ran path.trim above.
+                        if (!trAnimated) {
+                            if (trOpt) |tr| {
+                                var tV = std.ArrayList(u8).empty;
+                                defer tV.deinit(allocator);
+                                var tP = std.ArrayList(V2).empty;
+                                defer tP.deinit(allocator);
+                                // ref wraps offset into [0,1) before folding
+                                // (renderOffset = fmod(fmod(offset,1)+1,1));
+                                // off - floor(off) is the same wrap for any off.
+                                const offW = tr.offset - @floor(tr.offset);
+                                trimStraightPath(verbs.items, pts.items, tr.start + offW, tr.end + offW, tr.mode, allocator, &tV, &tP);
+                                if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items, &.{}, "", null);
+                            }
                         }
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const thickE = kfExpr(&trackEvals, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg);
@@ -8121,7 +8321,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var ki = cworldNeed.keyIterator();
             while (ki.next()) |x| chainNodes(&dec, x.*, &cnodes, allocator);
             for (cnodes.items) |ni2| {
-                if (!nodeXformAnim(&trackEvals, ni2)) continue;
+                if (!nodeXformAnimB(&dec, &trackEvals, ni2)) continue;
                 var seen = false;
                 for (nmatIdxs.items) |x| {
                     if (x == ni2) { seen = true; break; }
@@ -8133,9 +8333,37 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const no = &dec.objects[ni];
             dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __nmat_{d}(s: *Scene, anim: u64) [6]f64 {{\n", .{ni}) catch unreachable) catch unreachable;
             if (nmatAnimStr == null) dcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            // Bone-family x/y (levelMatExpr parity): type-40 x = parent
+            // bone's length (prop 89, keyframable), y = 0; type-41 RootBone
+            // x/y = props 90/91. prop-13/14 keyframes still win when present.
+            var boneXE: ?[]const u8 = null;
+            var boneYE: ?[]const u8 = null;
+            var boneXS = propF(no.props, 13, 0);
+            var boneYS = propF(no.props, 14, 0);
+            if (no.type_key == 40) {
+                boneYS = 0;
+                const par = no.parent_obj;
+                if (par >= 0) {
+                    const pIdx: usize = @intCast(par);
+                    const po = &dec.objects[pIdx];
+                    if (po.type_key == 40 or po.type_key == 41) {
+                        boneXS = propF(po.props, 89, 0);
+                        boneXE = kfExpr(&trackEvals, allocator, pIdx, 89, "s", nmatAnimStr);
+                    }
+                }
+            } else if (no.type_key == 41) {
+                boneXS = propF(no.props, 90, 0);
+                boneYS = propF(no.props, 91, 0);
+                boneXE = kfExpr(&trackEvals, allocator, ni, 90, "s", nmatAnimStr);
+                boneYE = kfExpr(&trackEvals, allocator, ni, 91, "s", nmatAnimStr);
+            }
             for (xprops) |pr| {
-                const e = kfExpr(&trackEvals, allocator, ni, pr.key, "s", nmatAnimStr) orelse ff(allocator, propF(no.props, pr.key, pr.dflt));
-                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const {s} = {s};\n", .{ pr.nm, e }) catch unreachable) catch unreachable;
+                var e: ?[]const u8 = kfExpr(&trackEvals, allocator, ni, pr.key, "s", nmatAnimStr);
+                if (e == null and (pr.key == 13 or pr.key == 14)) {
+                    e = if (pr.key == 13) boneXE else boneYE;
+                }
+                const es = e orelse ff(allocator, if (pr.key == 13) boneXS else if (pr.key == 14) boneYS else propF(no.props, pr.key, pr.dflt));
+                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const {s} = {s};\n", .{ pr.nm, es }) catch unreachable) catch unreachable;
             }
             dcode.appendSlice(allocator, "    const c = @import(\"std\").math.cos(r);\n    const sn = @import(\"std\").math.sin(r);\n    return .{ c * sx, sn * sx, -sn * sy, c * sy, x, y };\n}\n") catch unreachable;
         }
@@ -8152,11 +8380,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 defer init.deinit(allocator);
                 var body = std.ArrayList(u8).empty;
                 defer body.deinit(allocator);
-                if (nodeXformAnim(&trackEvals, xi)) {
+                if (nodeXformAnimB(&dec, &trackEvals, xi)) {
                     init.appendSlice(allocator, std.fmt.allocPrint(allocator, "__nmat_{d}(s, anim)", .{xi}) catch unreachable) catch unreachable;
                     usesAnim = true;
                 } else {
-                    const lm = localMat(&dec.objects[xi]);
+                    const lm = localMatB(&dec, xi, null);
                     init.appendSlice(allocator, std.fmt.allocPrint(allocator, "[6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                 }
                 var p = dec.objects[xi].parent_obj;
@@ -8166,11 +8394,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     if (po.type_key == 1) break;
                     const pi: usize = @intCast(p);
                     mMut = true;
-                    if (nodeXformAnim(&trackEvals, pi)) {
+                    if (nodeXformAnimB(&dec, &trackEvals, pi)) {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
                         usesAnim = true;
                     } else {
-                        const lm = localMat(po);
+                        const lm = localMatB(&dec, @intCast(p), null);
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                     }
                     p = po.parent_obj;
@@ -8209,7 +8437,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     selfByCw = true;
                     anim0Used = true;
                 } else {
-                    if (nodeXformAnim(&trackEvals, sp.idx)) anim0Used = true;
+                    if (nodeXformAnimB(&dec, &trackEvals, sp.idx)) anim0Used = true;
                     var p0 = dec.objects[sp.idx].parent_obj;
                     var d0: usize = 0;
                     while (p0 >= 0 and d0 < 33) : (d0 += 1) {
@@ -8220,7 +8448,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             anim0Used = true;
                             break;
                         }
-                        if (nodeXformAnim(&trackEvals, pi0)) anim0Used = true;
+                        if (nodeXformAnimB(&dec, &trackEvals, pi0)) anim0Used = true;
                         p0 = po0.parent_obj;
                     }
                 }
@@ -8258,10 +8486,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             if (selfByCw) {
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __cw_{d}(s, anim0);\n", .{sp.idx}) catch unreachable) catch unreachable;
-            } else if (nodeXformAnim(&trackEvals, sp.idx)) {
+            } else if (nodeXformAnimB(&dec, &trackEvals, sp.idx)) {
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __nmat_{d}(s, anim0);\n", .{sp.idx}) catch unreachable) catch unreachable;
             } else {
-                const lm = localMat(&dec.objects[sp.idx]);
+                const lm = localMatB(&dec, sp.idx, null);
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = [6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
             }
             if (!selfByCw) {
@@ -8275,10 +8503,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__cw_{d}(s, anim0), m);\n", .{pi}) catch unreachable) catch unreachable;
                         break;
                     }
-                    if (nodeXformAnim(&trackEvals, pi)) {
+                    if (nodeXformAnimB(&dec, &trackEvals, pi)) {
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim0), m);\n", .{pi}) catch unreachable) catch unreachable;
                     } else {
-                        const lm = localMat(po);
+                        const lm = localMatB(&dec, @intCast(p), null);
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                     }
                     p = po.parent_obj;
@@ -8303,10 +8531,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__cw_{d}(s, {s}), m);\n", .{ si, an }) catch unreachable) catch unreachable;
                         break;
                     }
-                    if (nodeXformAnim(&trackEvals, si)) {
+                    if (nodeXformAnimB(&dec, &trackEvals, si)) {
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, {s}), m);\n", .{ si, an }) catch unreachable) catch unreachable;
                     } else {
-                        const lm = localMat(so);
+                        const lm = localMatB(&dec, @intCast(sn), null);
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                     }
                     sn = so.parent_obj;
