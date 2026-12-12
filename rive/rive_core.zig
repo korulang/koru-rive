@@ -1686,7 +1686,9 @@ pub const SmGraph = struct {
     t_from: []i64, // transition source slot (-1 = any-state)
     t_to: []i64, // transition target slot
     t_input: []i64, // condition input index (-1 = unconditional)
-    t_op: []u8, // condition op (0 = equal/true, 1 = notEqual/false)
+    t_op: []u8, // condition op (bool/trigger: 0 = equal/true, 1 = notEqual/false; number: TransitionConditionOp)
+    t_ckind: []u8, // condition kind: 0 = bool/trigger binary model, 1 = number (op vs t_cval)
+    t_cval: []f64, // TransitionNumberCondition.value (prop 157) when t_ckind == 1
     t_flags: []u8, // StateTransition.flags (bit1 DurationIsPercentage, bit2 EnableExitTime, bit5 EnableEarlyExit)
     t_exit: []f64, // StateTransition.exitTime (prop 160; % of anim dur or ms)
     t_dur: []f64, // StateTransition.duration/mixTime (prop 158; ms or % of anim dur)
@@ -1872,6 +1874,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var t_to = std.ArrayList(i64).empty;
     var t_input = std.ArrayList(i64).empty;
     var t_op = std.ArrayList(u8).empty;
+    var t_ckind = std.ArrayList(u8).empty;
+    var t_cval = std.ArrayList(f64).empty;
     var t_flags = std.ArrayList(u8).empty;
     var t_exit = std.ArrayList(f64).empty;
     var t_dur = std.ArrayList(f64).empty;
@@ -2060,6 +2064,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_layer.append(allocator, curLayer) catch {};
                 t_input.append(allocator, -1) catch {};
                 t_op.append(allocator, 0) catch {};
+                t_ckind.append(allocator, 0) catch {};
+                t_cval.append(allocator, 0.0) catch {};
                 t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
                 t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
                 t_dur.append(allocator, @floatFromInt(propUK(o.props, 158, 0))) catch {};
@@ -2189,8 +2195,12 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 if (curLayer < 0 or t_input.items.len == 0) continue;
                 const ci = t_input.items.len - 1;
                 t_input.items[ci] = @intCast(propUK(o.props, 155, 0));
-                // op 156: 0 = equal, 1 = notEqual (bool); value 157 for number
+                // op 156: bool 0 = equal/true, 1 = notEqual/false; number (70)
+                // uses the full TransitionConditionOp enum (equal=0, notEqual=1,
+                // <=2, >=3, <4, >5) against the prop157 comparison value.
                 t_op.items[ci] = @intCast(propUK(o.props, 156, 0));
+                t_ckind.items[ci] = if (tk == 70) 1 else 0;
+                t_cval.items[ci] = if (tk == 70) propFK(o.props, 157, 0.0) else 0.0;
             },
             else => {},
         }
@@ -2264,6 +2274,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .t_to = t_to.toOwnedSlice(allocator) catch return null,
         .t_input = t_input.toOwnedSlice(allocator) catch return null,
         .t_op = t_op.toOwnedSlice(allocator) catch return null,
+        .t_ckind = t_ckind.toOwnedSlice(allocator) catch return null,
+        .t_cval = t_cval.toOwnedSlice(allocator) catch return null,
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
         .t_dur = t_dur.toOwnedSlice(allocator) catch return null,
