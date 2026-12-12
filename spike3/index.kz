@@ -2301,6 +2301,21 @@ fn layoutOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, nodeIdx:
     }
     return .{ x, y };
 }
+// Main-axis extent of one list row's item artboard — declared w/h with a
+// content-bounds fallback, same rule listRowSlotSpike applies to the row
+// being placed. Rows whose VM resolves no artboard never reach this: the
+// caller's visAbs only holds resolved rows, matching rive-cpp where
+// findArtboard -> nullptr produces no layout child and the row collapses.
+fn rowMainSizeSpike(dec: *const core.Decoded, ab: usize, horiz: bool) f32 {
+    const ia = &dec.objects[ab];
+    const iw = propF(ia.props, 7, 0);
+    const ih = propF(ia.props, 8, 0);
+    const bounds = artboardContentBounds(dec, ab);
+    const w = if (iw > 0) iw else if (bounds) |b| b[2] - b[0] else 0;
+    const h = if (ih > 0) ih else if (bounds) |b| b[3] - b[1] else 0;
+    return if (horiz) w else h;
+}
+
 // Row slot transform: list world transform composed with the item's aligned
 // rect inside the list content box, translated so the item's content-bounds
 // minimum lands on that rect (sizeless artboards like reset_phase's 'part'
@@ -2310,8 +2325,10 @@ fn layoutOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, nodeIdx:
 // padding/alignment(632) come from the parent LayoutComponentStyle(420);
 // flexDirection(598) 2/3=horizontal. The list's translation is replaced by
 // the layout-resolved origin (layout-positioned ancestors are invisible to
-// worldMat).
-fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: usize, itemAb: usize, rowIdx: usize, rowCount: usize) Mat2 {
+// worldMat). visAbs/visIdx address the row among RESOLVED rows only —
+// artboard-less rows collapse in the reference, so main-axis offsets are
+// cumulative sums of preceding visible row extents, not rowIdx*pitch.
+fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: std.mem.Allocator, listIdx: usize, itemAb: usize, visAbs: []const usize, visIdx: usize) Mat2 {
     const lo = &dec.objects[listIdx];
     var dir: i64 = 2;
     var gapH: f32 = 0;
@@ -2324,6 +2341,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     var contW: f32 = 0;
     var contH: f32 = 0;
     var algn: u64 = 0;
+    var lcAbs = false;
     const p = lo.parent_obj;
     if (p >= 0) {
         contW = propF(dec.objects[@intCast(p)].props, 7, 0);
@@ -2340,6 +2358,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
                 padT = propF(st.props, 514, 0);
                 padB = propF(st.props, 515, 0);
                 algn = propU(st.props, 632, 0);
+                lcAbs = propU(st.props, 597, 0) == 2;
                 break;
             }
         }
@@ -2357,12 +2376,9 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     const bminX = if (bounds) |b| @min(b[0], 0) else 0;
     const bminY = if (bounds) |b| @min(b[1], 0) else 0;
     const horiz = dir == 2 or dir == 3;
-    const itemMain = if (horiz) itemW else itemH;
     const itemCross = if (horiz) itemH else itemW;
     const gapMain = if (horiz) gapH else gapV;
     const gapCross = if (horiz) gapV else gapH;
-    const pitch = itemMain + gapMain;
-    const crossPitch = itemCross + gapCross;
     const org = layoutOriginSpike(dec, cidx, listIdx);
     const base: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
     // List content box in list-local space: the 559's own flex rect within
@@ -2370,46 +2386,124 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     // parent content extent when unresolvable.
     var boxW = contW - padL - padR;
     var boxH = contH - padT - padB;
+    var boxResolved = false;
     if (p >= 0) {
-        const br = flexChildRect(dec, cidx, listIdx, @intCast(p), contW, contH);
-        if (br[2] > 0 and br[3] > 0) {
-            boxW = br[2];
-            boxH = br[3];
+        // The parent LC's solved extent can be share-driven, not its
+        // declared w/h: fill-scaleType children split the grandparent's
+        // content box (map_rules' two 500px LCs solve to ~250 each, which
+        // is what forces wrap to one row per line). Resolve the LC's own
+        // rect in its parent first, then the 559's rect inside that.
+        // Skipped for absolute-positioned LCs — flexChildRect has no
+        // absolute mode (named residual, same as before).
+        const gp = dec.objects[@intCast(p)].parent_obj;
+        // Share-splitting only applies when siblings compete: a lone
+        // flex child keeps its declared extent even when the parent's
+        // box is smaller (reset_phase's 109px LC inside a 62px artboard
+        // overflows by design — the reference keeps ~109). With 2+
+        // flex kids the fill shares genuinely divide the box.
+        var gpKids: usize = 0;
+        if (gp >= 0) {
+            for (cidx.get(@intCast(gp))) |gci| {
+                const gco = &dec.objects[gci];
+                if (!isFlexItemSpike(gco.type_key)) continue;
+                if ((propU(gco.props, 129, 0) & 1) != 0) continue;
+                gpKids += 1;
+            }
+        }
+        if (gp >= 0 and gpKids > 1 and !lcAbs) {
+            const gpo = &dec.objects[@intCast(gp)];
+            const lr = flexChildRect(dec, cidx, @intCast(p), @intCast(gp), propF(gpo.props, 7, 0), propF(gpo.props, 8, 0));
+            if (lr[2] > 0 and lr[3] > 0) {
+                boxW = lr[2] - padL - padR;
+                boxH = lr[3] - padT - padB;
+                const br = flexChildRect(dec, cidx, listIdx, @intCast(p), lr[2], lr[3]);
+                if (br[2] > 0 and br[3] > 0) {
+                    boxW = br[2];
+                    boxH = br[3];
+                }
+                boxResolved = true;
+            }
+        }
+        if (!boxResolved) {
+            const br = flexChildRect(dec, cidx, listIdx, @intCast(p), contW, contH);
+            if (br[2] > 0 and br[3] > 0) {
+                boxW = br[2];
+                boxH = br[3];
+            }
         }
     }
     if (boxW <= 0) boxW = contW;
     if (boxH <= 0) boxH = contH;
     const availMain = if (horiz) boxW else boxH;
     const availCross = if (horiz) boxH else boxW;
+    const n = visAbs.len;
+    // Per-visible-row extents. Rows are heterogeneous (map_rules mixes
+    // 84/110/115px artboards), so offsets are cumulative sums, never
+    // rowIdx*pitch — and only over resolved rows (visAbs), matching
+    // rive-cpp where an artboard-less row has no layout child.
+    const mains = alloc.alloc(f32, n) catch unreachable;
+    const crosses = alloc.alloc(f32, n) catch unreachable;
+    defer alloc.free(mains);
+    defer alloc.free(crosses);
+    for (visAbs, 0..) |pa, pi| {
+        mains[pi] = rowMainSizeSpike(dec, pa, horiz);
+        crosses[pi] = rowMainSizeSpike(dec, pa, !horiz);
+    }
+    // Greedy wrap: a row starts a new line when it doesn't fit the current
+    // line's remaining main extent. Non-wrap (or degenerate avail) is a
+    // single line — cumulative offsets reduce to the flat sum.
+    const lineOf = alloc.alloc(usize, n) catch unreachable;
+    const lineMainSum = alloc.alloc(f32, n) catch unreachable;
+    const lineCrossMax = alloc.alloc(f32, n) catch unreachable;
+    const lineCnt = alloc.alloc(usize, n) catch unreachable;
+    defer alloc.free(lineOf);
+    defer alloc.free(lineMainSum);
+    defer alloc.free(lineCrossMax);
+    defer alloc.free(lineCnt);
+    // alloc is uninitialized — the per-line accumulators start at zero.
+    for (lineMainSum) |*v| v.* = 0;
+    for (lineCrossMax) |*v| v.* = 0;
+    for (lineCnt) |*v| v.* = 0;
+    var nLines: usize = 1;
+    var curLineUsed: f32 = 0;
+    var curLineCnt: usize = 0;
+    for (mains, 0..) |ms, mi| {
+        if (wrap and availMain > 0 and curLineCnt > 0 and curLineUsed + gapMain + ms > availMain) {
+            nLines += 1;
+            curLineUsed = 0;
+            curLineCnt = 0;
+        }
+        const l = nLines - 1;
+        lineOf[mi] = l;
+        lineMainSum[l] += ms;
+        lineCrossMax[l] = @max(lineCrossMax[l], crosses[mi]);
+        lineCnt[l] += 1;
+        curLineUsed += ms + (if (curLineCnt == 0) 0 else gapMain);
+        curLineCnt += 1;
+    }
     // 632 9-way -> per-axis justify/align: 0 start, 1 center, 2 end
     // (spaceBetween* collapses to start — named residual).
     const xj: u64 = switch (algn) { 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 };
     const yj: u64 = switch (algn) { 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 };
     const mainAl = if (horiz) xj else yj;
     const crossAl = if (horiz) yj else xj;
+    const myLine = lineOf[visIdx];
+    // Within-line main offset: cumulative over preceding same-line rows.
     var mainOff: f32 = 0;
-    var crossOff: f32 = 0;
-    var groupMain = itemMain;
-    if (wrap and pitch > 0 and availMain > 0) {
-        // flexWrap(604)==1: items-per-line = floor((contentMain+gap)/pitch);
-        // slot decomposes into (index-in-line, line) — cl2's 12 items
-        // wrap 4x3.
-        const perLine = @max(@as(usize, 1), @as(usize, @intFromFloat(@floor((availMain + gapMain) / pitch))));
-        const idxIn = rowIdx % perLine;
-        const line = rowIdx / perLine;
-        mainOff = @as(f32, @floatFromInt(idxIn)) * pitch;
-        crossOff = @as(f32, @floatFromInt(line)) * crossPitch;
-        const lineCount = @min(perLine, rowCount -| line * perLine);
-        groupMain = @as(f32, @floatFromInt(lineCount)) * itemMain + @as(f32, @floatFromInt(lineCount -| 1)) * gapMain;
-    } else {
-        mainOff = @as(f32, @floatFromInt(rowIdx)) * pitch;
-        groupMain = @as(f32, @floatFromInt(rowCount)) * itemMain + @as(f32, @floatFromInt(rowCount -| 1)) * gapMain;
+    for (0..visIdx) |j| {
+        if (lineOf[j] == myLine) mainOff += mains[j] + gapMain;
     }
+    // Line's main extent for justify-content (per-line, like flex).
+    const groupMain = lineMainSum[myLine] + @as(f32, @floatFromInt(lineCnt[myLine] -| 1)) * gapMain;
     mainOff += switch (mainAl) {
         1 => (availMain - groupMain) / 2,
         2 => availMain - groupMain,
         else => 0,
     };
+    // Cross offset: lines stack cumulatively by each line's max cross
+    // extent (uniform rows reduce to line*crossPitch exactly).
+    var crossOff: f32 = 0;
+    for (0..myLine) |l| crossOff += lineCrossMax[l] + gapCross;
     crossOff += switch (crossAl) {
         1 => (availCross - itemCross) / 2,
         2 => availCross - itemCross,
@@ -2417,6 +2511,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     };
     const rx = if (horiz) mainOff else crossOff;
     const ry = if (horiz) crossOff else mainOff;
+    if (std.posix.getenv("SPIKE3_DEBUG_SLOT") != null) std.debug.print("SLOTDBG list={d} itemAb={d} dir={d} horiz={} wrap={} availM={d:.1} availC={d:.1} mainOff={d:.1} crossOff={d:.1} groupMain={d:.1} mains0={d:.1} crosses0={d:.1} boxW={d:.1} boxH={d:.1} n={d}\n", .{ listIdx, itemAb, dir, horiz, wrap, availMain, availCross, mainOff, crossOff, groupMain, if (n > 0) mains[0] else -1, if (n > 0) crosses[0] else -1, boxW, boxH, n });
     const local: Mat2 = .{ 1, 0, 0, 1, rx - bminX, ry - bminY };
     return matMul(base, local);
 }
@@ -3008,18 +3103,30 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             const vp = listViewportSpike(dec, cidx, i);
             const clipStart = draws.items.len;
             const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
+            // Resolved-row sequence: a row whose VM maps to no artboard
+            // (map_rules' vmId=0 'NoArtboard' item) produces no layout child
+            // in the reference — findArtboard returns nullptr and
+            // createArtboardAt no-ops — so it occupies zero extent and later
+            // rows pack up. visAbs carries each resolved row's item artboard
+            // in list order; slot positions are cumulative over it.
+            var visAbs = std.ArrayList(usize).empty;
+            defer visAbs.deinit(alloc);
+            for (rows) |vrow| {
+                if (itemArtboardForRowSpike(dec, i, vrow.vmId)) |vab| visAbs.append(alloc, vab) catch break;
+            }
             // Virtualized scroll: a ScrollConstraint sibling of this list with
             // a keyframed scrollPercent gives every row draw a runtime offset.
-            const scrollSpec = if (rows.len > 0) blk: {
-                const firstAb = itemArtboardForRowSpike(dec, i, rows[0].vmId) orelse break :blk null;
-                break :blk scrollSpecSpike(dec, cidx, alloc, i, rows.len, firstAb, baseMat, evals, anim);
+            const scrollSpec = if (visAbs.items.len > 0) blk: {
+                break :blk scrollSpecSpike(dec, cidx, alloc, i, visAbs.items.len, visAbs.items[0], baseMat, evals, anim);
             } else null;
+            var visIdx: usize = 0;
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForRowSpike(dec, i, row.vmId) orelse {
                     if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
                     continue;
                 };
-                const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx, rows.len);
+                const slot = listRowSlotSpike(dec, cidx, alloc, i, itemAb, visAbs.items, visIdx);
+                visIdx += 1;
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
                 const ih2 = propF(ia2.props, 8, 0);
