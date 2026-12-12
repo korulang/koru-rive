@@ -1012,7 +1012,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -2183,13 +2183,23 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
     const availMain = if (horiz) cw else ch;
     const crossExtent = if (horiz) ch else cw;
-    // Collect flex-flow children of pidx (whitelist + hidden).
+    // Collect flex-flow children of pidx (whitelist + hidden). Absolutely-
+    // positioned children (style positionType 597==2, e.g. bankcard's
+    // button bar obj21) are out of flow — they keep positionLeft/Top rects
+    // and must not consume flex space (rive-cpp layout: absolute items are
+    // excluded from the yoga flow).
     var kids = std.ArrayList(usize).empty;
     defer kids.deinit(std.heap.page_allocator);
     for (cidx.get(@intCast(pidx))) |ci| {
         const co = &dec.objects[ci];
         if (!isFlexItemSpike(dec, cidx, ci)) continue;
         if ((propU(co.props, 129, 0) & 1) != 0) continue;
+        var absolute = false;
+        for (cidx.get(@intCast(ci))) |sti| {
+            const st = &dec.objects[sti];
+            if (st.type_key == 420 and propU(st.props, 597, 0) == 2) { absolute = true; break; }
+        }
+        if (absolute) continue;
         kids.append(std.heap.page_allocator, ci) catch {};
     }
     const n = kids.items.len;
@@ -2453,6 +2463,45 @@ fn layoutParentWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, pidx
     }
     if (po.type_key != 409) return null;
     return layoutWorldRect(dec, cidx, pidx);
+}
+
+// LayoutComponent.propagateSizeToChildren → ParametricPath::controlSize
+// (rive-cpp layout_component.cpp ~1520 / parametric_path.cpp ~28): content-
+// sizing rewrites a parametric path's width/height to the owning Layout-
+// Component's solved border-box. Shape::controlSize reaches only the FIRST
+// parametric path child; Node(2) groups are barriers, Solo(147) and other
+// containers pass through, a nested 409 is its own authority. Returns the
+// {w,h} override for `pathIdx` or null. Size only — placement stays on the
+// transform chain (controlSize writes width()/height(), never position).
+fn layoutPathSizeOverride(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, pathIdx: usize) ?[2]f32 {
+    var firstParam: ?usize = null;
+    for (dec.objects, 0..) |*c, ci| {
+        if (c.parent_obj != @as(i64, @intCast(shapeIdx))) continue;
+        switch (c.type_key) {
+            4, 7, 8, 51, 52 => {
+                firstParam = ci;
+                break;
+            },
+            else => {},
+        }
+    }
+    if (firstParam == null or firstParam.? != pathIdx) return null;
+    var p = dec.objects[shapeIdx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        switch (po.type_key) {
+            409 => {
+                const r = layoutWorldRect(dec, cidx, @intCast(p)) orelse return null;
+                if (r[2] <= 0 or r[3] <= 0) return null;
+                return .{ r[2], r[3] };
+            },
+            1, 2 => return null,
+            else => {},
+        }
+        p = po.parent_obj;
+    }
+    return null;
 }
 
 // Image.fit(974)+alignmentX/Y(975/976) compose — port of Image::updateImageScale
@@ -3698,7 +3747,13 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 const childBase = matMul(matMul(baseMat, instWm), origin);
                 if (itemBgRect(dec, cidx, child)) |bg| {
-                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                    // The child artboard's ShapePaint bg draws inside its own
+                    // drawInternal — at THIS crossing's z-position, not
+                    // hoisted to the frame front. rankAnchor pins it just
+                    // under the mount's content (child ranks sit above the
+                    // crossing's); bankcard's card bg was darkened by the
+                    // parent LC's difference gradient painted over it.
+                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .rankAnchor = i, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
@@ -3741,7 +3796,7 @@ fn isAncestorOrSelf(dec: *const core.Decoded, idx: usize, anc: usize) bool {
 }
 // Build a shape's closed path into verbs+pts (LOCAL space). Reused by the
 // draw walk and clip-source building. Returns false if no path.
-fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
+fn buildShapePath(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
     var pathIdx: ?usize = null;
     for (dec.objects, 0..) |*c, ci| {
         if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
@@ -3765,7 +3820,7 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
             }
         }
     } else {
-        if (!synthParametric(pathObj, &pvs, alloc)) return false;
+        if (!synthParametric(pathObj, &pvs, alloc, layoutPathSizeOverride(dec, cidx, shapeIdx, pi))) return false;
     }
     // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
     // and fileVert emit vertices in the path object's own space, but the
@@ -4429,9 +4484,9 @@ const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 
 
 // synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
 // vertex ring; buildPath turns it into verbs. (Polygon/Star/Triangle later.)
-fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator) bool {
-    const w = propF(o.props, 20, 0);
-    const h = propF(o.props, 21, 0);
+fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator, sizeOv: ?[2]f32) bool {
+    const w = if (sizeOv) |sv| sv[0] else propF(o.props, 20, 0);
+    const h = if (sizeOv) |sv| sv[1] else propF(o.props, 21, 0);
     // originX/originY default to 0.5 (centered); the offset is the NEGATIVE
     // origin fraction scaled by the size (rive-cpp ParametricPath::update).
     const oxx = -propF(o.props, 123, 0.5) * w;
@@ -6925,7 +6980,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             }
                         }
                     } else {
-                        if (!synthParametric(o, &pvs, allocator)) continue;
+                        // Hit-test polys mirror draw geometry — the same
+                        // controlSize override applies when the path's owning
+                        // Shape resolves through a 409 (nearest type-3 ancestor;
+                        // non-direct children fail the first-param check inside).
+                        var shapeAnc: i64 = o.parent_obj;
+                        var shapeOwner: ?usize = null;
+                        var sd: usize = 0;
+                        while (shapeAnc >= 0 and sd < 32) : (sd += 1) {
+                            if (dec.objects[@intCast(shapeAnc)].type_key == 3) { shapeOwner = @intCast(shapeAnc); break; }
+                            shapeAnc = dec.objects[@intCast(shapeAnc)].parent_obj;
+                        }
+                        const szOv = if (shapeOwner) |so| layoutPathSizeOverride(&dec, &cidx, so, oi) else null;
+                        if (!synthParametric(o, &pvs, allocator, szOv)) continue;
                     }
                     if (pvs.items.len < 3) continue;
                     const wm = worldMat(&dec, oi);
@@ -7338,6 +7405,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // is the scene backdrop (e.g. 0xFF313131 for click_event).
     const bgW = propF(dec.objects[ab].props, 7, 0);
     const bgH = propF(dec.objects[ab].props, 8, 0);
+    // cpp updateRenderPath: the artboard-local paint path is the bounds rect
+    // OFFSET by -layoutW*originX,-layoutH*originY; the frame-origin translate
+    // inside cfRoot then lands it on (0,0,w,h). Emitting (0,0,w,h) here
+    // double-applies the origin — clip_abc's bg fills rendered shifted
+    // off-canvas (black).
+    const bgOx = propF(dec.objects[ab].props, 11, 0);
+    const bgOy = propF(dec.objects[ab].props, 12, 0);
+    const bgX0 = -bgW * bgOx;
+    const bgY0 = -bgH * bgOy;
+    const bgX1 = bgW - bgW * bgOx;
+    const bgY1 = bgH - bgH * bgOy;
+    const bgP = [_]V2{ .{ .x = bgX0, .y = bgY0 }, .{ .x = bgX1, .y = bgY0 }, .{ .x = bgX1, .y = bgY1 }, .{ .x = bgX0, .y = bgY1 } };
     const bgV = [_]u8{ 0, 1, 1, 1, 5 }; // move, line, line, line, close
     for (dec.objects, 0..) |*sp, spi| {
         if (sp.parent_obj != @as(i64, @intCast(ab))) continue;
@@ -7426,7 +7505,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
             }
             gradCount += 1;
-            const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
             {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
@@ -7511,7 +7589,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         const color = paintColorBound(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
-        const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
@@ -7715,10 +7792,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // nested expansions violate: the item artboard's own bg is appended
     // BEFORE its LCs' draws, so reversal put the panel bg on top and
     // blanked scroll_test's gradient content (our_ink=0).
+    var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
+    defer ranks.deinit();
     var orderedDraws = std.ArrayList(DrawCmd).empty;
     defer orderedDraws.deinit(allocator);
     for (draws.items) |dc| {
-        if (dc.bg != null) orderedDraws.append(allocator, dc) catch unreachable;
+        // Bg draws sort with content when their paint position is knowable:
+        // rankAnchor (nested-artboard mount crossing) or a ranked idx (LC
+        // fills — cpp draws the ShapePaint at the component's own z-slot).
+        // Bankcard's card panel is ab111's LC112 Fill: hoisted to the frame
+        // front it sat UNDER the parent LC's difference gradient and
+        // darkened ~3x. Only unrated bg (list-row/artboard bgs) keep the
+        // front-hoist.
+        if (dc.bg != null and dc.rankAnchor == null and ranks.get(dc.idx) == null) orderedDraws.append(allocator, dc) catch unreachable;
     }
     std.sort.insertion(DrawCmd, orderedDraws.items, {}, struct {
         fn lt(_: void, a: DrawCmd, b: DrawCmd) bool {
@@ -7731,15 +7817,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var content = std.ArrayList(DrawCmd).empty;
         defer content.deinit(allocator);
         for (draws.items) |dc| {
-            if (dc.bg == null) content.append(allocator, dc) catch unreachable;
+            if (dc.bg == null or dc.rankAnchor != null or ranks.get(dc.idx) != null) content.append(allocator, dc) catch unreachable;
         }
-        var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
-        defer ranks.deinit();
         const RCtx = struct { r: *const std.AutoHashMap(usize, usize) };
         std.sort.insertion(DrawCmd, content.items, RCtx{ .r = &ranks }, struct {
             fn lt(c: RCtx, a: DrawCmd, b: DrawCmd) bool {
-                const ra = c.r.get(a.idx) orelse std.math.maxInt(usize);
-                const rb = c.r.get(b.idx) orelse std.math.maxInt(usize);
+                const ra = c.r.get(a.rankAnchor orelse a.idx) orelse std.math.maxInt(usize);
+                const rb = c.r.get(b.rankAnchor orelse b.idx) orelse std.math.maxInt(usize);
                 if (ra != rb) return ra < rb;
                 return a.idx < b.idx;
             }
@@ -8172,7 +8256,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             defer cVerbs.deinit(allocator);
             var cPts = std.ArrayList(V2).empty;
             defer cPts.deinit(allocator);
-            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
+            if (!buildShapePath(&dec, &cidx, srcIdx, allocator, &cVerbs, &cPts)) continue;
             xformPts(&cPts, worldMatB(&dec, srcIdx, &bindMap));
             var ccode = std.ArrayList(u8).empty;
             ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
@@ -9038,7 +9122,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                 }
             } else {
-                if (!synthParametric(pc, &cpvs, allocator)) continue;
+                if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
             }
             var cverbs = std.ArrayList(u8).empty;
             defer cverbs.deinit(allocator);
