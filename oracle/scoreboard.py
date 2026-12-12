@@ -211,8 +211,10 @@ def build_ours(spec, tag):
     # GATE_KZ path applies no schedule env today — the binary is schedule-
     # agnostic, but keying on the transcript keeps future baked schedules
     # honest and satisfies the both-ours-keys requirement. Legacy `inputs`
-    # stays out of this key exactly as before.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
+    # stays out of this key exactly as before. `mesh` is a bake-time
+    # SPIKE3_MESH gate (type-109 Mesh draws are emission-gated) — it joins
+    # the key like novmc/vn.
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -241,6 +243,8 @@ def build_ours(spec, tag):
             env["SPIKE3_NOVMC"] = "1"
         if spec.get("vm_name"):
             env["SPIKE3_VM_NAME"] = spec["vm_name"]  # ours-side bound-VM pick (koruc build time)
+        if spec.get("mesh"):
+            env["SPIKE3_MESH"] = "1"  # type-109 Mesh draws (compile-time emission gate)
         # SPIKE3_CLOCK (koruc build time): total advance ticks — lets the
         # emitter bake quiescent-SM layout-prop tracks at their tick-time
         # value (the compile-time layout solver can't consume kfExpr).
@@ -569,7 +573,7 @@ def build_frames(spec, tag):
     # Ours output now depends on the full canonical transcript (RIVE_INPUTS
     # pass-through carries vm.fire/sm.fire/bool-set), not just the
     # SPIKE3_INPUTS subset — key on the canonical hash.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -602,6 +606,8 @@ def build_frames(spec, tag):
             env["SPIKE3_NOVMC"] = "1"
         if spec.get("vm_name"):
             env["SPIKE3_VM_NAME"] = spec["vm_name"]
+        if spec.get("mesh"):
+            env["SPIKE3_MESH"] = "1"
         t0 = time.time()
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:
