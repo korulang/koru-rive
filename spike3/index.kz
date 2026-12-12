@@ -2865,13 +2865,14 @@ fn buildFeatherInnerPath(
 // Feather(533) child of a Fill/Stroke. Only the INNER feather changes the
 // emitted structure (clip-to-shape + draw inner path); an outer feather is a
 // paint effect the render vocabulary applies without changing geometry.
-const FeatherInfo = struct { inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
+const FeatherInfo = struct { idx: usize, inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
 fn featherOf(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?FeatherInfo {
     for (cidx.get(@intCast(paintIdx))) |fii| {
         const f = &dec.objects[fii];
         if (f.type_key == 533) {
             const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
             return .{
+                .idx = fii,
                 .inner = inner,
                 .strength = propF(f.props, 749, 0),
                 .offX = propF(f.props, 750, 0),
@@ -7680,7 +7681,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
             // no emit-structure change.
             const feather = featherOf(&dec, &cidx, paintIdx);
-            const feathered = feather != null and feather.?.inner and verbs.items.len > 0;
+            // rive-cpp Feather::isInner() = inner && parent is Fill — an
+            // inner-flagged feather on a Stroke renders as an OUTER feather.
+            const innerEff = feather != null and feather.?.inner and isFill;
+            const feathered = innerEff and verbs.items.len > 0;
             if (feathered) {
                 const f = feather.?;
                 // clip.push (shape path in world space)
@@ -7723,6 +7727,67 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[2] = mkArg.f(allocator, "pts", fpref);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.push", args)) catch unreachable;
                 }
+                // Keyframed feather props (749 strength / 750-751 offset)
+                // rebuild the inner path per frame — route through the
+                // runtime builder (feather.pushInner + path.innerFeather)
+                // fed by shape-local path arrays instead of the
+                // compile-time-baked inner path below.
+                const fAnimE = dc.anim orelse smAnimArg;
+                const strE = kfExpr(&trackEvals, allocator, f.idx, 749, clock, fAnimE);
+                const offXE = kfExpr(&trackEvals, allocator, f.idx, 750, clock, fAnimE);
+                const offYE = kfExpr(&trackEvals, allocator, f.idx, 751, clock, fAnimE);
+                if (strE != null or offXE != null or offYE != null) {
+                    var lV = std.ArrayList(u8).empty;
+                    defer lV.deinit(allocator);
+                    var lP = std.ArrayList(V2).empty;
+                    defer lP.deinit(allocator);
+                    lV.appendSlice(allocator, verbs.items) catch unreachable;
+                    lP.appendSlice(allocator, pts.items) catch unreachable;
+                    var localIdx: usize = 0;
+                    {
+                        var h = std.hash.Wyhash.hash(0, lV.items);
+                        h = h *% 1099511628211 +% std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(lP.items));
+                        if (featherDedup.get(h)) |prev| {
+                            localIdx = prev;
+                        } else {
+                            localIdx = clipCount;
+                            var fcode4 = std.ArrayList(u8).empty;
+                            fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{localIdx}) catch unreachable) catch unreachable;
+                            for (lV.items) |v| fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+                            fcode4.appendSlice(allocator, " };\n") catch unreachable;
+                            fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{localIdx}) catch unreachable) catch unreachable;
+                            for (lP.items) |pt| fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+                            fcode4.appendSlice(allocator, " };\n") catch unreachable;
+                            const fItem4 = allocator.create(ast.Item) catch unreachable;
+                            featherLitBytes += fcode4.items.len;
+                            fItem4.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode4.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                            appended.append(allocator, fItem4.*) catch unreachable;
+                            featherDedup.put(h, localIdx) catch unreachable;
+                            clipCount += 1;
+                        }
+                    }
+                    const fvref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{localIdx}) catch unreachable;
+                    const fpref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{localIdx}) catch unreachable;
+                    const swArg = if (f.space_world) "1" else "0";
+                    const rtArgs = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    rtArgs[0] = mkArg.f(allocator, "f", frame);
+                    rtArgs[1] = mkArg.f(allocator, "verbs", fvref4);
+                    rtArgs[2] = mkArg.f(allocator, "pts", fpref4);
+                    rtArgs[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
+                    rtArgs[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
+                    rtArgs[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
+                    rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
+                    invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", rtArgs)) catch unreachable;
+                    const rtArgs2 = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    rtArgs2[0] = mkArg.f(allocator, "f", frame);
+                    rtArgs2[1] = mkArg.f(allocator, "verbs", fvref4);
+                    rtArgs2[2] = mkArg.f(allocator, "pts", fpref4);
+                    rtArgs2[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
+                    rtArgs2[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
+                    rtArgs2[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
+                    rtArgs2[6] = mkArg.f(allocator, "spaceWorld", swArg);
+                    invs.append(allocator, mkInv.f(allocator, home, "path.innerFeather", rtArgs2)) catch unreachable;
+                } else {
                 // inner path verbs (shape-local, under the active transform)
                 var iV = std.ArrayList(u8).empty;
                 defer iV.deinit(allocator);
@@ -7770,13 +7835,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, iV.items, iP.items, &.{}, "", null);
+                }
             }
 
             // Outer Feather(533): blur the shape's own coverage outward (halo).
             // feather.push rasterizes+blurs the shape path and pushes it as the
             // clip mask; rasterizeMask clears the draw path, so re-emit the
             // shape path before the fill draws it through the soft mask.
-            const outerFeathered = feather != null and !feather.?.inner and verbs.items.len > 0;
+            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0;
             if (outerFeathered) {
                 const f = feather.?;
                 var oP = std.ArrayList(V2).empty;
@@ -7809,11 +7875,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const fvref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{outerIdx}) catch unreachable;
                 const fpref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{outerIdx}) catch unreachable;
                 {
+                    // Outer feather blur sigma = strength(749) only — offset
+                    // props feed rebuildInnerPath, which is inner-only
+                    // (feather.cpp:85-102).
                     const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
                     fargs[0] = mkArg.f(allocator, "f", frame);
                     fargs[1] = mkArg.f(allocator, "verbs", fvref3);
                     fargs[2] = mkArg.f(allocator, "pts", fpref3);
-                    fargs[3] = mkArg.f(allocator, "strength", ff(allocator, f.strength));
+                    fargs[3] = mkArg.f(allocator, "strength",
+                        kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength));
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
