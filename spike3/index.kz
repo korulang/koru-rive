@@ -1809,15 +1809,70 @@ fn artboardOfSpike(dec: *const core.Decoded, idx: usize) usize {
     return idx;
 }
 
-// Flex child rect {x,y,w,h} within a type-409 LayoutComponent parent. Minimal
-// Yoga slice: row/column by flexDirection(598, 2/3=horizontal), gap(498/499),
-// padding(512-515), fixed/fill/hug sizing via the child's 420-style
-// scaleTypes(655/656: 0=fixed,1=fill,2=hug) + declared w/h(7/8). All observed
-// clip_anim_layout children are scaleType=fill. justify/align default to
-// start/stretch (their props are absent in this fixture). Returns {0,0,0,0}
-// when the parent is not a 409 or the child is not a flex-flow participant.
+// Flex-item whitelist for flexChildRect's kid collection: only components
+// that occupy layout space. Paint (SolidColor/Fill/Stroke/gradient), anim/SM/
+// VM objects and meta types are children of containers in the file but are
+// never flex items — artboard47's children include two Fills that must not
+// count as kids.
+fn isFlexItemSpike(t: u64) bool {
+    return switch (t) {
+        3, 4, 7, 8, 12, 16, 51, 52, 92, 100, 134, 409, 559 => true,
+        else => false,
+    };
+}
+// Content bounds of an artboard in its own local space: union of parametric
+// drawable bounds (Ellipse/Rectangle/Triangle/Polygon/Star — centered on the
+// node origin) transformed by each drawable's worldMat. null when the
+// artboard has no measurable geometry (fill-only artboards) — callers fall
+// back to declared w/h. Path(12)/PointsPath(16) vertex bounds are a named
+// residual.
+fn artboardContentBounds(dec: *const core.Decoded, abIdx: usize) ?[4]f32 {
+    var x0: f32 = 0;
+    var y0: f32 = 0;
+    var x1: f32 = 0;
+    var y1: f32 = 0;
+    var found = false;
+    for (dec.objects, 0..) |o, i| {
+        const t = o.type_key;
+        if (t != 4 and t != 7 and t != 8 and t != 51 and t != 52) continue;
+        const owner = owningArtboard(dec, i) orelse continue;
+        if (owner != abIdx) continue;
+        if ((propU(o.props, 129, 0) & 1) != 0) continue;
+        const w = propF(o.props, 20, 0);
+        const h = propF(o.props, 21, 0);
+        if (w <= 0 or h <= 0) continue;
+        const m = worldMat(dec, i);
+        const hw = w / 2;
+        const hh = h / 2;
+        const cs = [4][2]f32{ .{ -hw, -hh }, .{ hw, -hh }, .{ -hw, hh }, .{ hw, hh } };
+        for (cs) |c| {
+            const px = m[0] * c[0] + m[2] * c[1] + m[4];
+            const py = m[1] * c[0] + m[3] * c[1] + m[5];
+            if (!found) {
+                x0 = px; x1 = px; y0 = py; y1 = py; found = true;
+            } else {
+                if (px < x0) x0 = px;
+                if (px > x1) x1 = px;
+                if (py < y0) y0 = py;
+                if (py > y1) y1 = py;
+            }
+        }
+    }
+    if (!found) return null;
+    return .{ x0, y0, x1, y1 };
+}
+// Flex child rect {x,y,w,h} within a type-409 LayoutComponent or type-1
+// Artboard parent. Minimal Yoga slice: row/column by flexDirection(598,
+// 2/3=horizontal), gap(498/499), padding(512-515), fixed/fill/hug sizing via
+// the child's 420-style scaleTypes(655/656: 0=fixed,1=fill,2=hug) + declared
+// w/h(7/8), and 9-way alignment(632) distributing the packed group on the
+// main axis and each child on the cross axis. Style-less children with no
+// declared size default to fill (the ArtboardComponentList). Returns
+// {0,0,0,0} when the parent is not a layout container or the child is not a
+// flex-flow participant.
 fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32) [4]f32 {
-    if (dec.objects[pidx].type_key != 409) return .{ 0, 0, 0, 0 };
+    const ptk = dec.objects[pidx].type_key;
+    if (ptk != 409 and ptk != 1) return .{ 0, 0, 0, 0 };
     // Parent container style = the 420 child of pidx.
     var dir: u64 = 2;
     var gapH: f32 = 0;
@@ -1826,6 +1881,7 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     var padR: f32 = 0;
     var padT: f32 = 0;
     var padB: f32 = 0;
+    var algn: u64 = 0;
     for (cidx.get(@intCast(pidx))) |si| {
         const st = &dec.objects[si];
         if (st.type_key != 420) continue;
@@ -1836,6 +1892,7 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
         padR = propF(st.props, 513, 0);
         padT = propF(st.props, 514, 0);
         padB = propF(st.props, 515, 0);
+        algn = propU(st.props, 632, 0);
         break;
     }
     const horiz = dir == 2 or dir == 3;
@@ -1844,13 +1901,13 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
     const availMain = if (horiz) cw else ch;
     const crossExtent = if (horiz) ch else cw;
-    // Collect flex-flow children of pidx (skip style/meta + hidden).
+    // Collect flex-flow children of pidx (whitelist + hidden).
     var kids = std.ArrayList(usize).empty;
     defer kids.deinit(std.heap.page_allocator);
     for (cidx.get(@intCast(pidx))) |ci| {
         const co = &dec.objects[ci];
         const ct = co.type_key;
-        if (ct == 420 or ct == 1056 or ct == 1057 or ct == 1066) continue;
+        if (!isFlexItemSpike(ct)) continue;
         if ((propU(co.props, 129, 0) & 1) != 0) continue;
         kids.append(std.heap.page_allocator, ci) catch {};
     }
@@ -1877,6 +1934,7 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
         var sh: u64 = 0;
         var wu: u64 = 1;
         var hu: u64 = 1;
+        var hasStyle = false;
         for (cidx.get(@intCast(ki))) |si| {
             const st = &dec.objects[si];
             if (st.type_key == 420) {
@@ -1884,15 +1942,22 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
                 sh = propU(st.props, 656, 0);
                 wu = propU(st.props, 607, 1);
                 hu = propU(st.props, 608, 1);
+                hasStyle = true;
                 break;
             }
         }
-        const ms = if (horiz) sw else sh;
-        const cs = if (horiz) sh else sw;
+        const md0 = if (horiz) propF(dec.objects[ki].props, 7, 0) else propF(dec.objects[ki].props, 8, 0);
+        const cd0 = if (horiz) propF(dec.objects[ki].props, 8, 0) else propF(dec.objects[ki].props, 7, 0);
+        // Style-less child with no declared size defaults to fill — the
+        // ArtboardComponentList has no 420 style of its own and must stretch
+        // to its parent's content box.
+        var ms = if (horiz) sw else sh;
+        var cs = if (horiz) sh else sw;
+        if (!hasStyle and md0 == 0 and cd0 == 0) { ms = 1; cs = 1; }
         const mu = if (horiz) wu else hu;
         const cu = if (horiz) hu else wu;
-        const md = if (horiz) propF(dec.objects[ki].props, 7, 0) else propF(dec.objects[ki].props, 8, 0);
-        const cd = if (horiz) propF(dec.objects[ki].props, 8, 0) else propF(dec.objects[ki].props, 7, 0);
+        const md = md0;
+        const cd = cd0;
         mScale.append(std.heap.page_allocator, ms) catch {};
         cScale.append(std.heap.page_allocator, cs) catch {};
         mDecl.append(std.heap.page_allocator, md) catch {};
@@ -1911,6 +1976,23 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     var leftover = availMain - totalFixedMain - gapsTotal;
     if (leftover < 0) leftover = 0;
     const fillShare = if (nFill > 0) leftover / nFill else 0;
+    // 632 9-way alignment -> per-axis justify/align: 0 start, 1 center,
+    // 2 end (spaceBetween* collapses to start — named residual).
+    const xj: u64 = switch (algn) { 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 };
+    const yj: u64 = switch (algn) { 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 };
+    const mainAl = if (horiz) xj else yj;
+    const crossAl = if (horiz) yj else xj;
+    // Packed group extent on the main axis (fill children absorb leftover, so
+    // the group typically spans availMain and center/end shifts vanish).
+    var groupMain = gapsTotal;
+    for (mScale.items, 0..) |ms, k| {
+        groupMain += if (ms == 1) fillShare else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+    }
+    const mainShift = switch (mainAl) {
+        1 => (availMain - groupMain) / 2,
+        2 => availMain - groupMain,
+        else => 0,
+    };
     // Walk children: main offset accumulates; resolve target's rect.
     var acc: f32 = if (horiz) padL else padT;
     for (kids.items, 0..) |ki, k| {
@@ -1919,8 +2001,13 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
         const mainSz = if (ms == 1) fillShare else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
         const crossSz = if (cs == 1) crossExtent else if (cUnit.items[k] == 2) cDecl.items[k] * crossExtent / 100 else cDecl.items[k];
         if (ki == child) {
-            const ox = if (horiz) acc else (if (horiz) padT else padL);
-            const oy = if (horiz) (if (horiz) padT else padL) else acc;
+            const crossShift = switch (crossAl) {
+                1 => (crossExtent - crossSz) / 2,
+                2 => crossExtent - crossSz,
+                else => 0,
+            };
+            const ox = if (horiz) acc + mainShift else padL + crossShift;
+            const oy = if (horiz) padT + crossShift else acc + mainShift;
             const w = if (horiz) mainSz else crossSz;
             const h = if (horiz) crossSz else mainSz;
             return .{ ox, oy, w, h };
@@ -1988,6 +2075,14 @@ fn layoutChildOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, chi
             return .{ x, y };
         }
     }
+    // Style-less child of a layout container: still a flex item when it is a
+    // whitelisted type — the ArtboardComponentList carries no 420 style of
+    // its own and must resolve through the parent's flex layout.
+    const p = dec.objects[child].parent_obj;
+    if (p >= 0) {
+        const pt = dec.objects[@intCast(p)].type_key;
+        if (pt == 409 or pt == 1) return flexChildOffset(dec, cidx, child, @intCast(p), parentW, parentH);
+    }
     return .{ 0, 0 };
 }
 // World-space origin of a node by summing layout offsets up the ancestor
@@ -2012,13 +2107,17 @@ fn layoutOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, nodeIdx:
     }
     return .{ x, y };
 }
-// Row slot transform: list world transform composed with a main-axis offset
-// of rowIdx * (item size + gap). Direction/gap from the parent
-// LayoutComponentStyle(420): flexDirection(598) 2/3=horizontal,
-// gapH(498)/gapV(499). The list's translation is replaced by the
-// layout-resolved origin (layout-positioned ancestors are invisible to
+// Row slot transform: list world transform composed with the item's aligned
+// rect inside the list content box, translated so the item's content-bounds
+// minimum lands on that rect (sizeless artboards like reset_phase's 'part'
+// anchor their draws at the artboard origin, which is the bounds CENTER for
+// centered parametric content — the -boundsMin term is what places the dot
+// inside the card instead of straddling the slot origin). Direction/gap/
+// padding/alignment(632) come from the parent LayoutComponentStyle(420);
+// flexDirection(598) 2/3=horizontal. The list's translation is replaced by
+// the layout-resolved origin (layout-positioned ancestors are invisible to
 // worldMat).
-fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: usize, itemAb: usize, rowIdx: usize) Mat2 {
+fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: usize, itemAb: usize, rowIdx: usize, rowCount: usize) Mat2 {
     const lo = &dec.objects[listIdx];
     var dir: i64 = 2;
     var gapH: f32 = 0;
@@ -2030,6 +2129,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     var padB: f32 = 0;
     var contW: f32 = 0;
     var contH: f32 = 0;
+    var algn: u64 = 0;
     const p = lo.parent_obj;
     if (p >= 0) {
         contW = propF(dec.objects[@intCast(p)].props, 7, 0);
@@ -2045,6 +2145,7 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
                 padR = propF(st.props, 513, 0);
                 padT = propF(st.props, 514, 0);
                 padB = propF(st.props, 515, 0);
+                algn = propU(st.props, 632, 0);
                 break;
             }
         }
@@ -2052,28 +2153,77 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     const ia = &dec.objects[itemAb];
     const iw = propF(ia.props, 7, 0);
     const ih = propF(ia.props, 8, 0);
+    const bounds = artboardContentBounds(dec, itemAb);
+    const itemW = if (iw > 0) iw else if (bounds) |b| b[2] - b[0] else 0;
+    const itemH = if (ih > 0) ih else if (bounds) |b| b[3] - b[1] else 0;
+    // Bounds-min anchor: only content extending NEGATIVE of the artboard
+    // origin pulls the slot (positive insets are internal layout — cl2's
+    // item shapes sit at (13,26) inside a 100x100 cell and must not drag
+    // the row off the padding origin).
+    const bminX = if (bounds) |b| @min(b[0], 0) else 0;
+    const bminY = if (bounds) |b| @min(b[1], 0) else 0;
     const horiz = dir == 2 or dir == 3;
-    const pitch = if (horiz) iw + gapH else ih + gapV;
+    const itemMain = if (horiz) itemW else itemH;
+    const itemCross = if (horiz) itemH else itemW;
+    const gapMain = if (horiz) gapH else gapV;
+    const gapCross = if (horiz) gapV else gapH;
+    const pitch = itemMain + gapMain;
+    const crossPitch = itemCross + gapCross;
     const org = layoutOriginSpike(dec, cidx, listIdx);
     const base: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
-    // flexWrap(604)==1: items-per-line = floor((contentMain+gap)/pitch); slot
-    // decomposes into (index-in-line, line) — cl2's 12 items wrap 4x3.
-    if (wrap and pitch > 0) {
-        const gapMain = if (horiz) gapH else gapV;
-        const avail = if (horiz) contW - padL - padR else contH - padT - padB;
-        const crossPitch = if (horiz) ih + gapV else iw + gapH;
-        if (avail > 0) {
-            const perLine = @max(@as(usize, 1), @as(usize, @intFromFloat(@floor((avail + gapMain) / pitch))));
-            const idxIn = rowIdx % perLine;
-            const line = rowIdx / perLine;
-            const mainOff = @as(f32, @floatFromInt(idxIn)) * pitch;
-            const crossOff = @as(f32, @floatFromInt(line)) * crossPitch;
-            const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, mainOff, crossOff } else .{ 1, 0, 0, 1, crossOff, mainOff };
-            return matMul(base, local);
+    // List content box in list-local space: the 559's own flex rect within
+    // its parent (fill -> the parent's content box). Falls back to the
+    // parent content extent when unresolvable.
+    var boxW = contW - padL - padR;
+    var boxH = contH - padT - padB;
+    if (p >= 0) {
+        const br = flexChildRect(dec, cidx, listIdx, @intCast(p), contW, contH);
+        if (br[2] > 0 and br[3] > 0) {
+            boxW = br[2];
+            boxH = br[3];
         }
     }
-    const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
-    const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
+    if (boxW <= 0) boxW = contW;
+    if (boxH <= 0) boxH = contH;
+    const availMain = if (horiz) boxW else boxH;
+    const availCross = if (horiz) boxH else boxW;
+    // 632 9-way -> per-axis justify/align: 0 start, 1 center, 2 end
+    // (spaceBetween* collapses to start — named residual).
+    const xj: u64 = switch (algn) { 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 };
+    const yj: u64 = switch (algn) { 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 };
+    const mainAl = if (horiz) xj else yj;
+    const crossAl = if (horiz) yj else xj;
+    var mainOff: f32 = 0;
+    var crossOff: f32 = 0;
+    var groupMain = itemMain;
+    if (wrap and pitch > 0 and availMain > 0) {
+        // flexWrap(604)==1: items-per-line = floor((contentMain+gap)/pitch);
+        // slot decomposes into (index-in-line, line) — cl2's 12 items
+        // wrap 4x3.
+        const perLine = @max(@as(usize, 1), @as(usize, @intFromFloat(@floor((availMain + gapMain) / pitch))));
+        const idxIn = rowIdx % perLine;
+        const line = rowIdx / perLine;
+        mainOff = @as(f32, @floatFromInt(idxIn)) * pitch;
+        crossOff = @as(f32, @floatFromInt(line)) * crossPitch;
+        const lineCount = @min(perLine, rowCount -| line * perLine);
+        groupMain = @as(f32, @floatFromInt(lineCount)) * itemMain + @as(f32, @floatFromInt(lineCount -| 1)) * gapMain;
+    } else {
+        mainOff = @as(f32, @floatFromInt(rowIdx)) * pitch;
+        groupMain = @as(f32, @floatFromInt(rowCount)) * itemMain + @as(f32, @floatFromInt(rowCount -| 1)) * gapMain;
+    }
+    mainOff += switch (mainAl) {
+        1 => (availMain - groupMain) / 2,
+        2 => availMain - groupMain,
+        else => 0,
+    };
+    crossOff += switch (crossAl) {
+        1 => (availCross - itemCross) / 2,
+        2 => availCross - itemCross,
+        else => 0,
+    };
+    const rx = if (horiz) mainOff else crossOff;
+    const ry = if (horiz) crossOff else mainOff;
+    const local: Mat2 = .{ 1, 0, 0, 1, rx - bminX, ry - bminY };
     return matMul(base, local);
 }
 // Viewport clip AABB for a list: the parent LayoutComponent's bounds in
@@ -2557,7 +2707,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
                     continue;
                 };
-                const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx);
+                const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx, rows.len);
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
                 const ih2 = propF(ia2.props, 8, 0);
@@ -2570,7 +2720,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     const rx = slot[4]; const ry = slot[5];
                     if (iw2 > 0 and ih2 > 0 and (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h)) continue;
                 }
-                if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWGO ab={d} list={d} itemAb={d} row={d} vp={any}\n", .{ abIdx, i, itemAb, rowIdx, vp != null });
+                if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWGO ab={d} list={d} itemAb={d} row={d} vp={any} slot=({d:.1},{d:.1}) base=({d:.1},{d:.1}) iw={d:.1} ih={d:.1}\n", .{ abIdx, i, itemAb, rowIdx, vp != null, slot[4], slot[5], baseMat[4], baseMat[5], iw2, ih2 });
                 const rowBase = matMul(baseMat, slot);
                 const rowStart = draws.items.len;
                 // Item-artboard SM mask: rows of a list whose item artboard
