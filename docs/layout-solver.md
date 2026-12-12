@@ -157,10 +157,76 @@ basisUnits, grid (P3 — real but minority).
   FontAsset/FileAssetContents path exists (emptybind proved bytes
   decode); glyph advance may need the canvas text measure or a
   cached approximation. Flag: measure can start as bbox-of-runs.
-EOF
-cd /Users/larsde/src/koru-rive && git add docs/layout-solver.md && git commit -m "design: layout solver — evidence-scoped phases for t4f
 
-Measure->wrap->main-axis->cross-axis->absolute->grid; per-item rect
-contract feeds class-2 paints, FLD bounds, class-1 instance sizing.
-Census-justified P0/P1/P2/P3 tiers; deferred list + risks (units,
-styleId indirection, nested recursion, text measure)." && git log --oneline -1 && hc send t42 "LAYOUT SOLVER DESIGN DOC COMMITTED — docs/layout-solver.md ($(git rev-parse --short HEAD)). Phases: A measure (intrinsic sizes incl NestedArtboard fit/fitToLayoutParent) -> B wrap line-breaking -> C main-axis distribution (fractional fill dominant) -> D cross-axis align+gap+padding+margin -> E absolute position -> F grid (P3). Output contract: per-item computed rect consumed by LC-paint pass (class-2), FLD bounds, NestedArtboard expansion (class-1). Census numbers embedded as coverage justification; deferred list explicit (flexBasis/aspectRatio/minmax/borders/justifyItems/overflow/RTL ~0-6 files each). Risks named: units siblings, styleId indirection, nested-LC recursion, text measure needs font metrics. Design only — implementation is t4f's after list-binding."
+## Evidence update — scored-gate mapping (t13j arc, koru-rive-cons-fix)
+
+Three scored gates pin this engine; all three were fresh-verified
+post-flip (scoreboard @ survey commit 7745d61):
+
+| gate | dist | mechanism needed | layout inputs |
+|---|---:|---|---|
+| image_fit_alignment_3 | 0.5293 | flexWrap(604) line-break + per-item rects + Image.fit compose | STATIC — 'Timeline 1' is an empty animation |
+| image_fit_alignment_updated_test | 0.5554 | same machinery | ANIMATED — kf props 7/8 on 6 objects |
+| transition_artboard_condition_test | 0.6410 | nested-AB instance scale-to-fit (452 scaleTypes 667/668) + runtime instance width feeding child-SM abc conditions | ANIMATED — container w 100→21.55 drives the compared width |
+
+Corpus census of holders: ~10x 409+420+100 cells in image_fit_3
+(one of each ImageFit 0-7), 3x 409 cells in updated_test, nested
+452 inside animated 409 chain in transition_artboard_condition.
+
+### Corrections to the design above
+
+1. **"static solve per frame" non-goal is falsified.** Two of three
+   gates keyframe LayoutComponent width/height (props 7/8) — the
+   solve inputs must accept runtime-evaluated values (the kfExpr
+   machinery already used for bones/constraints/trim). Emit the
+   layout solve as runtime expressions where inputs are keyed;
+   compile-time constants remain valid for static inputs.
+2. **New consumer family: Image.fit(974) + alignmentX/Y(975/976).**
+   Not in the original consumer list. Semantics ported from
+   rive-cpp `image.cpp updateImageScale` (~370-490):
+   fitScale per mode — contain=min(s), cover=max(s), fitWidth=w/imgW,
+   fitHeight=h/imgH, none=1, scaleDown=min(s,1), fill/resize=
+   non-uniform (w/imgW, h/imgH). Alignment offset =
+   `-bounds*scale + remainder*align` where bounds=-img*origin,
+   align=(alignmentX+1)/2. Composed as `M = T(offset)*UserLocal*
+   S(fitScale)`; legacy files (pre-7.2, `m_layoutScaleSeparate`=0)
+   overwrite scaleX/scaleY instead — flag per-file.
+3. **New edge: layout→SM feedback.** abc conditions (496/497,
+   already extracted+evaluated correctly) read
+   `artboard->layoutWidth()/layoutHeight()` = the SOLVED size, so
+   child-SM condition eval consumes runtime layout output. This is
+   what pins transition_artboard_condition: ours feeds the child SM
+   static file props (608x391) where ref feeds the instance-scaled
+   width (<300 at all ticks → 'red' state; ours → 'green').
+4. **Nested-artboard render gap confirmed in code:** the 92/451/452
+   path (index.kz ~3146-3217) draws child content at FILE size with
+   only an alignment-hack origin (~3181-3210); `instanceWidth/
+   HeightScaleType` (667/668), `NestedArtboardLeaf.fit`(538) and
+   `fitToLayoutParent`(1098) are never read. Ref composes a scale
+   into the instance rect.
+
+### Leg plan (bounded, merge-readiness per leg)
+
+- **Leg 1 — image_fit_alignment_3 (static slice).** flexWrap line
+  breaking in the existing flexChildRect slice + layout-positioned
+  draw rects for LC children (Image + shapes) + Image.fit/alignment
+  compose. Compile-time solve suffices (empty animation). Target:
+  0.5293 → ~0.
+- **Leg 2 — image_fit_alignment_updated_test (runtime inputs).**
+  Same machinery with kfExpr-evaluated layout inputs (w/h/pos props
+  7/8/13/14 keyed). Introduces the runtime-solve emission path all
+  later legs reuse. Target: 0.5554 → ~0.
+- **Leg 3 — transition_artboard_condition_test.** Nested-AB
+  instance scale-to-fit render + runtime instance width/height
+  feeding `{s}_abw/abh` in child-SM abc eval. Target: 0.6410 → ~0.
+- **Leg 4 — sweep.** Regression pass over remaining 409/420/452/100
+  holders; grid (P3) stays deferred per census.
+
+Risks added: layout→SM dependency ordering (abc eval must run after
+layout solve within a frame); `m_layoutScaleSeparate` resolved —
+it is FILE VERSION ≥7.2 (image.cpp:155, importStack major/minor),
+not a serialized prop; our `Decoded` currently discards the header
+version (decode() reads the varu64s at rive_core.zig:1207-1210 but
+keeps only objects+artboards) — plumb major/minor through for leg 2;
+flexWrap interacts with alignment(632) packing — wrap lines align
+independently on cross axis.
