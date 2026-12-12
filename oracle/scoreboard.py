@@ -944,10 +944,27 @@ def summarize(rows):
 
 
 def main():
-    only = None
-    if "--only" in sys.argv:
-        only = sys.argv[sys.argv.index("--only") + 1]
+    # --only is repeatable: every occurrence names one gate. A single --only
+    # keeps the solo-probe ergonomics; repeated flags used to silently drop
+    # all but the first, leaving stale rows looking freshly measured.
+    only = set()
+    i = 1
+    while i < len(sys.argv):
+        if sys.argv[i] == "--only":
+            if i + 1 >= len(sys.argv) or sys.argv[i + 1].startswith("--"):
+                print("scoreboard: --only requires a gate name", file=sys.stderr)
+                sys.exit(2)
+            only.add(sys.argv[i + 1])
+            i += 2
+        else:
+            i += 1
     manifest = json.load(open(os.path.join(ORACLE, "scoreboard_manifest.json")))
+    known = {m["gate"] for m in manifest}
+    if only:
+        unknown = sorted(only - known)
+        if unknown:
+            print(f"scoreboard: --only gate(s) not in manifest: {unknown}", file=sys.stderr)
+            sys.exit(2)
     gates_json = {g["gate"] for g in json.load(open(os.path.join(ORACLE, "gates.json")))}
     have = {m["gate"] for m in manifest}
     missing = gates_json - have
@@ -968,7 +985,7 @@ def main():
     rows = []
     for spec in manifest:
         tag = spec["gate"]
-        if only and tag != only:
+        if only and tag not in only:
             continue
         row = {"gate": tag, "riv": spec["riv"], "ab": spec["ab"],
                "w": spec["w"], "h": spec["h"], "tick": spec.get("tick", 1)}
@@ -1080,7 +1097,10 @@ def main():
             sb["summary"] = summarize(sb["gates"])
             json.dump(sb, open(sb_path, "w"), indent=1)
             print(f"updated {sb_path} row(s): {[r['gate'] for r in rows]}")
-        print(json.dumps(rows[0] if rows else {}, indent=1))
+        if len(rows) == 1:
+            print(json.dumps(rows[0], indent=1))
+        else:
+            print(json.dumps([{"gate": r["gate"], "dist": r.get("dist"), "status": r.get("status")} for r in rows], indent=1))
 
 
 if __name__ == "__main__":
