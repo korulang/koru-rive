@@ -241,11 +241,12 @@ fn opacityProduct(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Alloc
 }
 // Gradient opacity arg: base (static gradient opacity) times the runtime
 // ancestor-opacity product when any chain object is keyframed.
-fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
+fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, gradIdx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
+    const popX = kfExpr(evals, alloc, gradIdx, 46, clock, anim);
     const chain = chainOpacityExpr(evals, alloc, dec, idx, clock, anim);
-    if (chain != null or pre != null) {
+    if (chain != null or pre != null or popX != null) {
         var parts = std.ArrayList([]const u8).empty;
-        parts.append(alloc, ff(alloc, @as(f64, base))) catch {};
+        parts.append(alloc, popX orelse ff(alloc, @as(f64, base))) catch {};
         if (pre) |p| parts.append(alloc, p) catch {};
         if (chain) |c| parts.append(alloc, c) catch {} else parts.append(alloc, ff(alloc, @as(f64, worldOpacity(dec, idx)))) catch {};
         var out = std.ArrayList(u8).empty;
@@ -848,7 +849,7 @@ fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, all
         acc = segEnd;
     }
 }
-const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null };
+const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, solid: ?usize = null };
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
 // DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
@@ -1096,7 +1097,17 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
         // bound-instance scope mirror); unset/wrong name -> no rows, matching
         // the ref's unresolved-path blank under auto-pick.
         if (convId < 0) return &.{};
-        if (boundVmIdSpike(dec) != @as(i64, @intCast(vmId))) return &.{};
+        // Bound-instance scope mirror: the source prop's VM must be the one
+        // SPIKE3_VM_NAME selected — OR the list must be NESTED inside an
+        // artboard that itself binds that VM (reset_phase: each main row
+        // carries its own 559 reading main.numCircles; the row-scoped
+        // instance is exactly what the outer list's synthesis provides).
+        const boundOk = boundVmIdSpike(dec) == @as(i64, @intCast(vmId));
+        const nestedOk = blk: {
+            const ow = owningArtboard(dec, listIdx) orelse break :blk false;
+            break :blk propU(dec.objects[ow].props, 583, ~@as(u64, 0)) == vmId;
+        };
+        if (!boundOk and !nestedOk) return &.{};
         const cidx = converterByIdSpike(dec, @intCast(convId)) orelse return &.{};
         const conv = &dec.objects[cidx];
         if (conv.type_key != 568) return &.{};
@@ -2019,7 +2030,7 @@ fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?
             return .{ .w = w, .h = h, .color = color, .grad = gi };
         }
         if ((color >> 24) & 0xFF == 0) continue;
-        return .{ .w = w, .h = h, .color = color };
+        return .{ .w = w, .h = h, .color = color, .solid = solidColorIdx(dec, spi) };
     }
     return null;
 }
@@ -2286,28 +2297,45 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP listrows ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden559 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             const rows = listRowsSpike(dec, i, alloc);
+            if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWS559 ab={d} idx={d} n={d}\n", .{ abIdx, i, rows.len });
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, cidx, i);
             const clipStart = draws.items.len;
             const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
             for (rows, 0..) |row, rowIdx| {
-                const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
+                const itemAb = itemArtboardForVm(dec, row.vmId) orelse {
+                    if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
+                    continue;
+                };
                 const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx);
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
                 const ih2 = propF(ia2.props, 8, 0);
                 if (vp) |v| {
                     // Cull rows fully outside the viewport AABB (listRowVisible).
+                    // Item artboards without explicit width/height props (the
+                    // part artboard in reset_phase sizes from content) have
+                    // iw2==ih2==0 — a 0-size row is never "outside", so skip
+                    // the cull rather than drop every row.
                     const rx = slot[4]; const ry = slot[5];
-                    if (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h) continue;
+                    if (iw2 > 0 and ih2 > 0 and (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h)) continue;
                 }
+                if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWGO ab={d} list={d} itemAb={d} row={d} vp={any}\n", .{ abIdx, i, itemAb, rowIdx, vp != null });
                 const rowBase = matMul(baseMat, slot);
                 const rowStart = draws.items.len;
+                // Item-artboard SM mask: rows of a list whose item artboard
+                // carries its own SM (virtualize_blendmode's blend layers)
+                // gate on that child's sm_anim_mask_{k}, same as the
+                // NestedArtboard crossing resolves for `child`.
+                var rowAnim: ?[]const u8 = anim;
+                for (childAnims) |ca| {
+                    if (ca.abObj == itemAb) { rowAnim = ca.arg; break; }
+                }
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
-                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
+                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine, bindMap);
+                collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opPrefix, childAnims, spine, bindMap);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 for (draws.items[rowStart..]) |*d| d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
@@ -2352,7 +2380,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const fr = flexWorldRect(dec, cidx, i);
                 if (fr[2] > 0 and fr[3] > 0) {
                     if (itemBgRect(dec, cidx, i)) |bg0| {
-                        const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad };
+                        const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0], fr[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                     }
@@ -2393,7 +2421,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (fillW) rw = pw;
                 if (fillH) rh = ph;
                 const org = layoutOriginSpike(dec, cidx, pob);
-                const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad };
+                const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
             }
@@ -2728,6 +2756,64 @@ fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, id
     if (evals.get(key)) |e| {
         if (anim) |a| return std.fmt.allocPrint(alloc, "{s}({s}, {s})", .{ e, clock, a }) catch null;
         return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
+    }
+    return null;
+}
+
+// ---- blend modes ----------------------------------------------------------
+// rive-cpp resolution (shape.cpp:342 syncShapePaintBlendModes,
+// shape_paint.cpp:109 ShapePaint::blendMode, blend_mode.hpp):
+//   ShapePaint.blendModeValue(747) == 127 inherits the drawable's
+//   Drawable.blendModeValue(23, default srcOver=3); any other value wins.
+//   additiveAmount (drawable 450 / paint 452, u8 0..255) only matters for
+//   additive(12): additiveness = amount/255, and amount 0 folds the render
+//   mode back to srcOver (renderBlendModeFor). Artboard background paints
+//   never receive a blendMode() push (artboard.cpp drawContent calls
+//   shapePaint->draw directly), so they stay srcOver and never route here.
+// `amt` is emitted as additiveness 0..1; only read by the renderer for
+// additive draws. mode/amt that resolve to plain srcOver return on=false so
+// the emit stays byte-identical to the pre-blend stream.
+const BlendEmit = struct { on: bool, mode: u8, amt: []const u8 };
+fn blendEmit(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), paintIdx: ?usize, drawableIdx: usize, clock: []const u8, anim: ?[]const u8) BlendEmit {
+    var mode: u64 = propU(dec.objects[drawableIdx].props, 23, 3);
+    var amtIdx: usize = drawableIdx;
+    var amtKey: u16 = 450;
+    var amtDflt: f64 = @floatFromInt(propU(dec.objects[drawableIdx].props, 450, 255));
+    if (paintIdx) |pi| {
+        const pb = propU(dec.objects[pi].props, 747, 127);
+        if (pb != 127) {
+            mode = pb;
+            amtIdx = pi;
+            amtKey = 452;
+            amtDflt = @floatFromInt(propU(dec.objects[pi].props, 452, 255));
+        }
+    }
+    if (mode == 3) return .{ .on = false, .mode = 3, .amt = "0" };
+    const amtKf = kfExpr(trackEvals, alloc, amtIdx, amtKey, clock, anim);
+    if (mode == 12) {
+        if (amtKf == null and boundPropF(dec, amtIdx, amtKey, amtDflt) <= 0) {
+            return .{ .on = false, .mode = 3, .amt = "0" };
+        }
+        const amt: []const u8 = if (amtKf) |e|
+            std.fmt.allocPrint(alloc, "(({s}) / 255.0)", .{e}) catch ff(alloc, 1.0)
+        else
+            ff(alloc, boundPropF(dec, amtIdx, amtKey, amtDflt) / 255.0);
+        return .{ .on = true, .mode = 12, .amt = amt };
+    }
+    return .{ .on = true, .mode = @intCast(@min(mode, 255)), .amt = "0" };
+}
+
+// First Fill(20)/Stroke(24) paint under a Text's TextStyleRun(137) children —
+// mirrors findTextColor's traversal so text blend resolution follows the same
+// paint the color came from.
+fn firstTextPaint(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usize) ?usize {
+    for (cidx.get(@intCast(textIdx))) |ci| {
+        const c = &dec.objects[ci];
+        if (c.type_key != 137) continue;
+        for (cidx.get(@intCast(ci))) |fi| {
+            const fl = &dec.objects[fi];
+            if (fl.type_key == 20 or fl.type_key == 24) return fi;
+        }
     }
     return null;
 }
@@ -3607,7 +3693,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var gradSeq: usize = 0;
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
-                const op = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                const opRaw = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                // *Blend draw twins share the base verb's SVG shape; the blend
+                // mode itself has no static-SVG equivalent here.
+                const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
                 if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "push")) {
                     const a = kf(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     const b = kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0");
@@ -4132,6 +4221,28 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const child = resolveNestedArtboard(&dec, i) orelse continue;
             edges.append(allocator, .{ .from = owner, .to = child }) catch {};
         }
+        // List-item edges: an ArtboardComponentList(559)'s rows are instances
+        // of the bound VM's item artboard — reachable only through the list,
+        // so the 92/451/452 walk above never sees them (virtualize_blendmode's
+        // child SM lives on the item artboard). Gate on SPIKE3_LIST_ROWS so
+        // non-list builds stay byte-identical.
+        if (std.posix.getenv("SPIKE3_LIST_ROWS") != null) {
+            for (dec.objects, 0..) |*o, i| {
+                if (o.type_key != 559) continue;
+                const owner = owningArtboard(&dec, i) orelse continue;
+                const rows = listRowsSpike(&dec, i, allocator);
+                defer if (rows.len > 0) allocator.free(rows);
+                for (rows) |row| {
+                    if (itemArtboardForVm(&dec, row.vmId)) |itemAb| {
+                        edges.append(allocator, .{ .from = owner, .to = itemAb }) catch {};
+                    }
+                }
+            }
+        }
+        if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) {
+            std.debug.print("CHILDEDGES n={d}\n", .{edges.items.len});
+            for (edges.items) |e| std.debug.print("  edge {d}->{d}\n", .{ e.from, e.to });
+        }
         var queue = std.ArrayList(usize).empty;
         queue.append(allocator, ab) catch {};
         var enqueued = std.AutoHashMap(usize, void).init(allocator);
@@ -4153,10 +4264,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const already = for (childSms.items) |cs| { if (cs.abObj == cand) break true; } else false;
             if (already) continue;
             if (core.extractSm(allocator, &dec, smObj)) |g| {
+                if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} ok\n", .{ cand, smObj });
                 const inputs = core.extractSmInputs(allocator, &dec, smObj);
                 applyNestedNumberDefaults(&dec, cand, inputs);
                 childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = inputs }) catch {};
-            }
+            } else if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} extract-fail\n", .{ cand, smObj });
         }
     }
     // Same-artboard additional SMs: smForArtboard returns only the first
@@ -4479,6 +4591,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         trackCount += 1;
+    }
+
+    if (std.posix.getenv("SPIKE3_TRACE_OPTRK") != null) {
+        var tit = propTracks.keyIterator();
+        while (tit.next()) |tk| {
+            const prop = @as(u16, @intCast(tk.* & 0xFFFF));
+            if (prop == 18 or prop == 46) {
+                const oi = @as(usize, @intCast(tk.* >> 16));
+                std.debug.print("OPTRK obj={d} t{d} prop={d} ntrk={d}\n", .{ oi, dec.objects[oi].type_key, prop, propTracks.get(tk.*).?.items.len });
+            }
+        }
     }
 
     var grpIt = propTracks.iterator();
@@ -5673,7 +5796,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
             }
             emitPath.f(&invs, home, frame, allocator, &bgV, &bgP, &.{}, "", null);
-            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.opacity, clock, smAnimArg, null);
+            const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, spi, gi.grad_idx, gi.opacity, clock, smAnimArg, null);
             if (gi.kind == 1089) {
                 if (isFill) {
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
@@ -6243,7 +6366,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
                 }
                 gradCount += 1;
-                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
+                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
                 if (gi.kind == 1089) {
                     const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
@@ -6269,12 +6392,21 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
                 }
             } else {
+                // Keyframed SolidColor channels ride __eval_N like the Shape
+                // paint path — a list-item artboard's bg fill is exactly where
+                // virtualize_blendmode's red/green blend anims land.
+                const bAnimE = dc.anim orelse smAnimArg;
+                const brX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", bAnimE) else null;
+                if (std.posix.getenv("SPIKE3_DEBUG_BG") != null) std.debug.print("BGEMIT idx={d} solid={?d} rX={} gX={} bX={} aX={}\n", .{ dc.idx, bg.solid, brX != null, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) != null else false });
+                const bgX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) else null;
+                const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
+                const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
                 const args = allocator.alloc(ast.Arg, 5) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", ff(allocator, a));
+                args[1] = mkArg.f(allocator, "r", brX orelse ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", bgX orelse ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", bbX orelse ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", baX orelse ff(allocator, a));
                 invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
             }
             {
@@ -6446,20 +6578,26 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (std.posix.getenv("SPIKE3_TRACE") != null) {
                     std.debug.print("  image obj={d} w={d} h={d} ox={d} oy={d}\n", .{ i, ib.w, ib.h, ox, oy });
                 }
-                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "bytes", quoted);
-                args[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
-                args[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
-                args[4] = mkArg.f(allocator, "ox", ff(allocator, ox));
-                args[5] = mkArg.f(allocator, "oy", ff(allocator, oy));
                 const ownOp = opacityProduct(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
                 const opExpr: []const u8 = if (ownOp) |oo| blk: {
                     if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
                     break :blk oo;
                 } else if (dc.opq) |pre| pre else "1.0";
-                args[6] = mkArg.f(allocator, "o", opExpr);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.image", args)) catch unreachable;
+                const be = blendEmit(allocator, &dec, &trackEvals, null, i, clock, dc.anim orelse smAnimArg);
+                const nExtra: usize = if (be.on) 2 else 0;
+                const iargs = allocator.alloc(ast.Arg, 7 + nExtra) catch unreachable;
+                iargs[0] = mkArg.f(allocator, "f", frame);
+                iargs[1] = mkArg.f(allocator, "bytes", quoted);
+                iargs[2] = mkArg.f(allocator, "w", ff(allocator, ib.w));
+                iargs[3] = mkArg.f(allocator, "h", ff(allocator, ib.h));
+                iargs[4] = mkArg.f(allocator, "ox", ff(allocator, ox));
+                iargs[5] = mkArg.f(allocator, "oy", ff(allocator, oy));
+                iargs[6] = mkArg.f(allocator, "o", opExpr);
+                if (be.on) {
+                    iargs[7] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                    iargs[8] = mkArg.f(allocator, "amt", be.amt);
+                }
+                invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.imageBlend" else "draw.image", iargs)) catch unreachable;
             }
             {
                 const args = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6481,6 +6619,23 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
                 break :blk oo;
             } else if (dc.opq) |pre| pre else "1.0";
+            // Mesh draws take the hosting Image drawable's blend — rive-cpp
+            // Image::draw passes renderBlendMode() into Mesh::draw. Walk to
+            // the ancestor Image(100); fall back to the mesh object itself.
+            var meshBlendIdx: usize = i;
+            {
+                var pn: i64 = dec.objects[i].parent_obj;
+                var pd: usize = 0;
+                while (pn >= 0 and pd < 16) : (pd += 1) {
+                    const pnu: usize = @intCast(pn);
+                    const po = &dec.objects[pnu];
+                    if (po.type_key == 100) { meshBlendIdx = pnu; break; }
+                    if (po.type_key == 1) break;
+                    pn = po.parent_obj;
+                }
+            }
+            const mbe = blendEmit(allocator, &dec, &trackEvals, null, meshBlendIdx, clock, dc.anim orelse smAnimArg);
+            const mExtra: usize = if (mbe.on) 2 else 0;
             if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
                 std.debug.print("MESHOP idx={d} anim={} opq={} op={?s}", .{ i, dc.anim != null, dc.opq != null, ownOp });
                 var ap: i64 = @intCast(dec.objects[i].parent_obj);
@@ -6771,7 +6926,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         invs.append(allocator, mkInv.f(allocator, home, "transform.push", t2)) catch unreachable;
                     }
                     if (texUri) |turi| {
-                        const dargs = allocator.alloc(ast.Arg, 9) catch unreachable;
+                        const dargs = allocator.alloc(ast.Arg, 9 + mExtra) catch unreachable;
                         dargs[0] = mkArg.f(allocator, "f", frame);
                         dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
                         dargs[2] = mkArg.f(allocator, "verts", std.fmt.allocPrint(allocator, "&{s}_verts", .{tag}) catch unreachable);
@@ -6781,8 +6936,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dargs[6] = mkArg.f(allocator, "uvs", std.fmt.allocPrint(allocator, "&{s}_uvs", .{tag}) catch unreachable);
                         dargs[7] = mkArg.f(allocator, "bytes", std.fmt.allocPrint(allocator, "\"{s}\"", .{turi}) catch unreachable);
                         dargs[8] = mkArg.f(allocator, "o", opExpr);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.texturedMesh", dargs)) catch unreachable;
+                        if (mbe.on) {
+                            dargs[9] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                            dargs[10] = mkArg.f(allocator, "amt", mbe.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.texturedMeshBlend" else "draw.texturedMesh", dargs)) catch unreachable;
                     } else {
+                        // skinnedMesh only pushes path segments — the blend
+                        // rides the paired gray draw.fillBlend below.
                         const dargs = allocator.alloc(ast.Arg, 6) catch unreachable;
                         dargs[0] = mkArg.f(allocator, "f", frame);
                         dargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{tag}) catch unreachable);
@@ -6791,11 +6952,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         dargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{tag}) catch unreachable);
                         dargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{tag}) catch unreachable);
                         invs.append(allocator, mkInv.f(allocator, home, "draw.skinnedMesh", dargs)) catch unreachable;
-                        const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        const fargs = allocator.alloc(ast.Arg, 5 + mExtra) catch unreachable;
                         fargs[0] = mkArg.f(allocator, "f", frame);
                         fargs[1] = mkArg.f(allocator, "r", "0.6"); fargs[2] = mkArg.f(allocator, "g", "0.6");
                         fargs[3] = mkArg.f(allocator, "b", "0.6"); fargs[4] = mkArg.f(allocator, "a", opExpr);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+                        if (mbe.on) {
+                            fargs[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                            fargs[6] = mkArg.f(allocator, "amt", mbe.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.fillBlend" else "draw.fill", fargs)) catch unreachable;
                     }
                     {
                         const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6856,13 +7021,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 emitPath.f(&invs, home, frame, allocator, mverbs.items, mpts.items, &.{}, "", null);
             }
             {
-                const fargs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                const fargs = allocator.alloc(ast.Arg, 5 + mExtra) catch unreachable;
                 fargs[0] = mkArg.f(allocator, "f", frame);
                 fargs[1] = mkArg.f(allocator, "r", "0.6");
                 fargs[2] = mkArg.f(allocator, "g", "0.6");
                 fargs[3] = mkArg.f(allocator, "b", "0.6");
                 fargs[4] = mkArg.f(allocator, "a", opExpr);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", fargs)) catch unreachable;
+                if (mbe.on) {
+                    fargs[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                    fargs[6] = mkArg.f(allocator, "amt", mbe.amt);
+                }
+                invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.fillBlend" else "draw.fill", fargs)) catch unreachable;
             }
             {
                 const pargs = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -6986,13 +7155,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
                             const b = @as(f64, @floatFromInt(textColor & 0xFF)) / 255.0;
                             const a = @as(f64, @floatFromInt((textColor >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
-                            const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                            const be = blendEmit(allocator, &dec, &trackEvals, firstTextPaint(&dec, &cidx, i), i, clock, dc.anim orelse smAnimArg);
+                            const nExtra: usize = if (be.on) 2 else 0;
+                            const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
                             args[0] = mkArg.f(allocator, "f", frame);
                             args[1] = mkArg.f(allocator, "r", ff(allocator, r));
                             args[2] = mkArg.f(allocator, "g", ff(allocator, g));
                             args[3] = mkArg.f(allocator, "b", ff(allocator, b));
                             args[4] = mkArg.f(allocator, "a", ff(allocator, a));
-                            invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                            if (be.on) {
+                                args[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                                args[6] = mkArg.f(allocator, "amt", be.amt);
+                            }
+                            invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                         }
                         {
                             const args = allocator.alloc(ast.Arg, 1) catch unreachable;
@@ -7281,6 +7456,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 else => {},
             };
 
+            // Effective blend for this paint: paint.blendModeValue(747) wins
+            // unless 127-inherit, else the shape drawable's (23/450).
+            const be = blendEmit(allocator, &dec, &trackEvals, paintIdx, i, clock, dc.anim orelse smAnimArg);
+            const beExtra: usize = if (be.on) 2 else 0;
+
             // Inner Feather(533): clip to the shape's own path, draw the
             // feathered inner path, restore (feather.cpp:85,
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
@@ -7520,23 +7700,27 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         std.debug.print("  angular shape={d} paint={d} opacity={d} tx={d} ty={d} rot={d} scx={d} scy={d}\n", .{ i, paintIdx, gi.opacity, gi.tx, gi.ty, gi.rot, gi.scx, gi.scy });
                     }
                     if (isFill) {
-                        const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
                         args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
                         args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
                         args[7] = mkArg.f(allocator, "stops", stopsRef);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
+                        if (be.on) {
+                            args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[9] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillAngularGradientBlend" else "draw.fillAngularGradient", args)) catch unreachable;
                     } else {
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
-                        const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
-                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                        args[1] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                         args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
                         args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
                         args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
@@ -7546,27 +7730,35 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                         args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
                         args[10] = mkArg.f(allocator, "stops", stopsRef);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.strokeAngularGradient", args)) catch unreachable;
+                        if (be.on) {
+                            args[11] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[12] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeAngularGradientBlend" else "draw.strokeAngularGradient", args)) catch unreachable;
                     }
                 } else if (isFill) {
-                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", sxE);
                     args[4] = mkArg.f(allocator, "sy", syE);
                     args[5] = mkArg.f(allocator, "ex", exE);
                     args[6] = mkArg.f(allocator, "ey", eyE);
                     args[7] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
+                    if (be.on) {
+                        args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                        args[9] = mkArg.f(allocator, "amt", be.amt);
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillGradientBlend" else "draw.fillGradient", args)) catch unreachable;
                 } else {
                     const thick = @as(f64, propF(paint.props, 47, 1.0));
                     const join = propU(paint.props, 49, 0);
                     const cap = propU(paint.props, 48, 0);
-                    const args = allocator.alloc(ast.Arg, 11) catch unreachable;
+                    const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{kind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
+                    args[2] = mkArg.f(allocator, "opacity", gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq));
                     args[3] = mkArg.f(allocator, "sx", sxE);
                     args[4] = mkArg.f(allocator, "sy", syE);
                     args[5] = mkArg.f(allocator, "ex", exE);
@@ -7575,7 +7767,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[8] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                     args[9] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
                     args[10] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.strokeGradient", args)) catch unreachable;
+                    if (be.on) {
+                        args[11] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                        args[12] = mkArg.f(allocator, "amt", be.amt);
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeGradientBlend" else "draw.strokeGradient", args)) catch unreachable;
                 }
             } else {
                 const color = paintColorBound(&dec, &cidx, paintIdx);
@@ -7606,13 +7802,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const gA: []const u8 = gX orelse ff(allocator, g);
                     const bA: []const u8 = bX orelse ff(allocator, b);
                     if (isFill) {
-                        const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 5 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "r", rA);
                         args[2] = mkArg.f(allocator, "g", gA);
                         args[3] = mkArg.f(allocator, "b", bA);
                         args[4] = mkArg.f(allocator, "a", aArg);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                        if (be.on) {
+                            args[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[6] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                     } else {
                         // TrimPath: re-emit the trimmed path before the stroke.
                         if (trimForPaint(&dec, &cidx, paintIdx)) |tr| {
@@ -7626,7 +7826,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
-                        const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         args[1] = mkArg.f(allocator, "r", rA);
                         args[2] = mkArg.f(allocator, "g", gA);
@@ -7635,7 +7835,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         args[5] = mkArg.f(allocator, "thickness", ff(allocator, thick));
                         args[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{join}) catch unreachable);
                         args[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{cap}) catch unreachable);
-                        invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", args)) catch unreachable;
+                        if (be.on) {
+                            args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[9] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.strokeBlend" else "draw.stroke", args)) catch unreachable;
                     }
                 }
             }
@@ -7721,14 +7925,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             while (ki2.next()) |x| {
                 const xi: usize = x.*;
                 var usesAnim = false;
+                var mMut = false;
+                var init = std.ArrayList(u8).empty;
+                defer init.deinit(allocator);
                 var body = std.ArrayList(u8).empty;
                 defer body.deinit(allocator);
                 if (nodeXformAnim(&trackEvals, xi)) {
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __nmat_{d}(s, anim);\n", .{xi}) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "__nmat_{d}(s, anim)", .{xi}) catch unreachable) catch unreachable;
                     usesAnim = true;
                 } else {
                     const lm = localMat(&dec.objects[xi]);
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = [6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "[6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                 }
                 var p = dec.objects[xi].parent_obj;
                 var depth: usize = 0;
@@ -7736,6 +7943,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const po = &dec.objects[@intCast(p)];
                     if (po.type_key == 1) break;
                     const pi: usize = @intCast(p);
+                    mMut = true;
                     if (nodeXformAnim(&trackEvals, pi)) {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
                         usesAnim = true;
@@ -7750,6 +7958,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // only s/anim reference form in this body — so both params
                 // are dead and must be discarded for zig.
                 if (!usesAnim) dcode.appendSlice(allocator, "    _ = s; _ = anim;\n") catch unreachable;
+                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} m = {s};\n", .{ if (mMut) "var" else "const", init.items }) catch unreachable) catch unreachable;
                 dcode.appendSlice(allocator, body.items) catch unreachable;
                 dcode.appendSlice(allocator, "    return m;\n}\n") catch unreachable;
             }
