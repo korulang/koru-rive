@@ -185,3 +185,46 @@ window close now flushes the pending batch; the batch optimisation stays
 disabled (`g_metal_batch=false`, named delta) because its command buffer
 errors. A blur was tested and rejected (AA vs local-fidelity/ink-colour).
 The only remaining failure is the `mesh` NOTE.
+
+## Alpha contract — straight-alpha readback (2026-12-12)
+
+**Contract:** both sides are compared as *straight-alpha RGB*. The ref
+harness renders to a canvas whose backing store is premultiplied; the
+PNG readback unpremultiplies, and `dist_terms` then `convert("RGB")`
+drops alpha — so the ref side of every comparison is unpremultiplied
+straight color. Ours must therefore emit straight-alpha RGB too.
+
+**Mechanism:** the Metal blend unit stores premultiplied texels
+(`src.rgb*src.a + dst.rgb*(1-src.a)`). `readbackAndWrite` in
+`spike3/index.metal.kz` now unpremultiplies in place before `writeBmp`
+(`unpremultiply`, round(v*255/a) clamp 255; a==0 -> rgb 0, matching
+canvas readback semantics; a==255 identity so alpha-free gates are
+byte-identical). BMP's 4th byte is ignored downstream — only RGB is
+scored.
+
+**Why it mattered:** before this, ours' flattened composite was compared
+against ref's straight color — rsf rendered the correct alpha (34/255)
+but scored as (34,0,0) vs (255,0,0): full-channel diff + coverage
+0.133 < 0.15 ink threshold -> dist 0.848 on a pixel-perfect render.
+After: dist 0.0000.
+
+**Motion-term corollary:** the same flattening made ours' alpha ramps
+visible in RGB while ref's lived in the dropped alpha channel —
+`ref_motion` read 0 on any alpha-only animation. With straight-alpha
+output ours' RGB is static across opacity ramps, matching ref. The
+remaining rsf motion signal (15.938 both sides) is the genuine
+hidden->shown transition, now measured symmetrically.
+
+**Harness fix shipped with it:** `ref_series` reused the static tick-N
+render for series slot t1 unconditionally — valid only when the static
+render IS tick 1. For tick>1 specs the t1 slot showed post-schedule
+state, flattening `ref_motion` to 0 (rsf: all five "frames" were the
+tick-3 pure-red image -> rm=0 -> m_err pinned 1.0). Reuse now requires
+`tick == 1`; tick>1 specs render t1 fresh.
+
+**Infra fix shipped with it:** `/tmp/koru-compare` is shared across
+worktrees — frames BMPs and the default `/tmp/spike3-metal.bmp` were
+readable/writable by concurrent sessions (observed torn BMPs: foreign
+500x500 headers inside 200x200 frame files). `build_frames` now sets a
+per-process `SPIKE3_OUT_BMP` and a pid-suffixed frame dir;
+`build_ours`' bmp path is pid-suffixed likewise.

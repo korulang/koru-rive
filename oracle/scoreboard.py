@@ -187,6 +187,22 @@ def build_ours(spec, tag):
     if not os.path.exists(riv):
         return None, f"riv not found: {spec['riv']}"
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
+    # advances=N: run N substeps of 1/30s instead of one compressed
+    # dt=tick/30 advance. Needed by input_events gates whose post-fire
+    # animation must accrue state_time like the ref harness's per-pump
+    # advances (rsf: vm.fire enters PanelShown mid-schedule; a single
+    # advance renders the new state at time 0 -> opacity 0 -> black).
+    # Ours-side only — ref always pumps `tick` advances of 1/30.
+    n_adv = spec.get("advances")
+    if n_adv is not None:
+        try:
+            n_adv = int(n_adv)
+        except (TypeError, ValueError):
+            return None, f"advances: not an int: {spec.get('advances')!r}"
+        if not 1 <= n_adv <= 600:
+            return None, f"advances: out of range 1..600: {n_adv}"
+    else:
+        n_adv = 0
     # SPIKE3_NOVMC mirrors oracle render_browser.mjs:145 — the harness binds a
     # view model only when BIND_VM=1, so unbound rows bake all vmc conditions
     # dead (vi=-1). Bake-time env, so it joins the exe cache key.
@@ -196,7 +212,7 @@ def build_ours(spec, tag):
     # agnostic, but keying on the transcript keeps future baked schedules
     # honest and satisfies the both-ours-keys requirement. Legacy `inputs`
     # stays out of this key exactly as before.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -209,8 +225,14 @@ def build_ours(spec, tag):
             os.unlink(exe)
         # Gate source must live at repo root for `kr/`+`rive/` resolution.
         kz = os.path.join(ROOT, f".gate_{key}.kz")
-        dt = tick / 30.0
-        open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
+        if n_adv:
+            chain = " |> ".join(
+                f"kr/spike3:advance(s, dt: {repr(1.0 / 30.0)})" for _ in range(n_adv))
+            open(kz, "w").write(
+                "~import kr/spike3\n\n"
+                f"~kr/spike3:create(): s |> {chain} |> kr/spike3:render(s) |> kr/spike3:free(s)\n")
+        else:
+            open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
         env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
         if _lr(spec):
@@ -224,7 +246,10 @@ def build_ours(spec, tag):
         if r.returncode != 0:
             return None, "build: " + (r.stderr or r.stdout)[-300:]
         _json_write(stamp, {"spec": spec_id})
-    bmp = f"{CACHE}/{tag}_ours.bmp"
+    # pid suffix: CACHE is shared across worktrees — same-tag concurrent
+    # runs would otherwise tear each other's BMP (same class as the
+    # frames-dir fix below).
+    bmp = f"{CACHE}/{tag}_ours_{os.getpid()}.bmp"
     # Freshness: a stub/foreign exe must not inherit a previous run's BMP.
     try:
         os.unlink(bmp)
@@ -233,6 +258,13 @@ def build_ours(spec, tag):
     run_env = _env(SPIKE3_OUT_BMP=bmp)
     if _lr(spec):
         run_env["SPIKE3_LIST_ROWS"] = "1"
+    # RIVE_INPUTS reaches the emitted __advanceSm prologue — the shared
+    # schedule grammar (name:val@t / name@t / vm:name@t / pointermove:).
+    # Covers event kinds SPIKE3_INPUTS cannot express (vm.fire, sm.fire,
+    # bool sm.set); number sets are idempotent across both channels.
+    ref_sched = schedule_envs(spec)["ref"]
+    if ref_sched:
+        run_env["RIVE_INPUTS"] = ref_sched
     r = run([exe], env=run_env, timeout=300)
     if r.returncode != 0 or not os.path.exists(bmp):
         # Self-heal: a stamped exe that can't run (flaky-emission bad binary,
@@ -310,6 +342,7 @@ def _lr(spec):
 # OR `input_events` (structured list). input_events entries:
 #   {"t": int>=0, "kind": "sm.set",  "input": name, "value": bool|number}
 #   {"t": int>=0, "kind": "sm.fire", "input": name}
+#   {"t": int>=0, "kind": "vm.fire", "input": name}   # VM trigger on bound instance
 #   {"t": int>=0, "kind": "pointer.move|down|up", "x": f, "y": f, "id"?: int>=0}
 #   {"t": int>=0, "kind": "pointer.scroll", "dx": f, "dy": f, "id"?: int>=0}
 # Semantics: `t` = advance index after which the event applies (all three
@@ -318,7 +351,7 @@ def _lr(spec):
 # expressible today (ref @0 degrades to post-advance-1; SPIKE3_INPUTS is
 # 1-based and drops it); translation warns rather than silently skewing.
 INPUT_EVENT_KINDS = frozenset({
-    "sm.set", "sm.fire",
+    "sm.set", "sm.fire", "vm.fire",
     "pointer.move", "pointer.down", "pointer.up", "pointer.scroll",
 })
 _INPUT_NAME_BAD = set(";@:")  # would corrupt the env-string grammar
@@ -364,7 +397,7 @@ def parse_input_events(spec):
             raise InputEventsError(f"input_events[{i}] ({kind}): 't' must be an int >= 0")
         allowed = {"t", "kind"}
         out = {"t": t, "kind": kind}
-        if kind in ("sm.set", "sm.fire"):
+        if kind in ("sm.set", "sm.fire", "vm.fire"):
             allowed.add("input")
             out["input"] = _ie_name(ev)
             if kind == "sm.set":
@@ -374,7 +407,7 @@ def parse_input_events(spec):
                     raise InputEventsError(f"input_events[{i}] sm.set {out['input']!r}: 'value' must be bool or finite number")
                 out["value"] = v
             elif "value" in ev:
-                raise InputEventsError(f"input_events[{i}] sm.fire {out['input']!r}: 'value' not allowed on fire")
+                raise InputEventsError(f"input_events[{i}] {kind} {out['input']!r}: 'value' not allowed on fire")
         else:
             keys = ("x", "y") if kind != "pointer.scroll" else ("dx", "dy")
             for k in keys:
@@ -403,10 +436,12 @@ def _ie_numstr(v):
 def schedule_envs(spec):
     """-> {"ref": str|None, "ours": str|None, "canon": list|None, "warnings": [str]}
     Translates canonical input_events to today's backend env grammars:
-      ref  -> RIVE_INPUTS  (render_browser.mjs name:val@t / name@t)
+      ref  -> RIVE_INPUTS  (render_browser.mjs name:val@t / name@t / vm:name@t)
       ours -> SPIKE3_INPUTS (spike3 frames proc; number-valued sm.set only,
              t>=1 — bools/triggers/pointer have no channel there yet)
-    Legacy `inputs` passes through verbatim to both (status quo)."""
+    vm.fire has no SPIKE3_INPUTS form; ours receives the same RIVE_INPUTS
+    string via build_frames/build_ours run env instead. Legacy `inputs`
+    passes through verbatim to both (status quo)."""
     if "_sched" in spec:
         return spec["_sched"]
     canon, _ = parse_input_events(spec)
@@ -435,6 +470,13 @@ def schedule_envs(spec):
         elif k == "sm.fire":
             ref_parts.append(f"{ev['input']}@{t}")
             warnings.append(f"{pre} {ev['input']}: triggers not expressible via SPIKE3_INPUTS")
+        elif k == "vm.fire":
+            # ViewModelInstanceTrigger fire on the bound VM instance.
+            # vm:name@t is the shared RIVE_INPUTS token — ours consumes the
+            # same string via the __advanceSm prologue (build_frames passes
+            # the ref schedule through as RIVE_INPUTS), so no ours_parts
+            # entry and no expressibility warning.
+            ref_parts.append(f"vm:{ev['input']}@{t}")
         else:
             warnings.append(f"{pre}: pointer events have no backend channel yet "
                             "(render_browser listeners disabled); dropped from env schedules")
@@ -468,7 +510,8 @@ def _ref_input_errors(stdout):
         if "smLog" not in j:
             continue
         return [s for s in (j.get("smLog") or [])
-                if s.startswith("MISSING:") or s.startswith("ERR:")]
+                if s.startswith("MISSING:") or s.startswith("ERR:")
+                or s.startswith("MISSING-VM:") or s.startswith("ERR-VM:")]
     return None
 
 
@@ -511,13 +554,21 @@ def build_frames(spec, tag):
     # expressible subset of input_events (number sm.set, t>=1). Keyed on the
     # emitted string — events with no ours channel don't change ours output.
     ours_sched = schedule_envs(spec)["ours"] or ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
+    # Ours output now depends on the full canonical transcript (RIVE_INPUTS
+    # pass-through carries vm.fire/sm.fire/bool-set), not just the
+    # SPIKE3_INPUTS subset — key on the canonical hash.
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
     # frames (observed 2026-12-10: selftest-stub exe + leftover BMPs produced
     # a false dist delta and a false "no comparable SM frames").
-    fdir = f"{CACHE}/frames_{tag}_{key}"
+    # Per-process frame dir + bmp path: /tmp/koru-compare is shared across
+    # worktrees, so a concurrent session running the same gate collides on
+    # both the spike3-frame-N.bmp names AND the default /tmp/spike3-metal.bmp
+    # the frames exe re-reads every frame (observed 2026-12-12: torn BMPs —
+    # 500x500 foreign headers inside 200x200 frame files).
+    fdir = f"{CACHE}/frames_{tag}_{key}_{os.getpid()}"
     spec_id = {"key": key}
     stamp = exe + ".spec.json"
     os.makedirs(fdir, exist_ok=True)
@@ -533,6 +584,8 @@ def build_frames(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
+        if _lr(spec):
+            env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
         if spec.get("vm_name"):
@@ -550,11 +603,18 @@ def build_frames(spec, tag):
             pass
     env = _env(SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
-               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
+               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1",
+               SPIKE3_OUT_BMP=f"{fdir}/.src.bmp")
     if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
     if ours_sched:
         env["SPIKE3_INPUTS"] = ours_sched
+    # Same RIVE_INPUTS pass-through as build_ours: the frames exe's
+    # __advanceSm prologue consumes the shared grammar (vm:name@t fires
+    # land here for real — SPIKE3_INPUTS cannot express them).
+    ref_sched = schedule_envs(spec)["ref"]
+    if ref_sched:
+        env["RIVE_INPUTS"] = ref_sched
     t0 = time.time()
     # Freshness: only frames THIS run writes may score — clear stale BMPs so
     # a stub/foreign exe fails loud instead of inheriting last run's output.
@@ -611,7 +671,11 @@ def ref_series(spec, tag, have_tick1, rep=0):
     """-> list of ref PNGs at ticks [1,3,5,7,9] (tick1 reuses static render on rep0)."""
     out = []
     for t in (1, 3, 5, 7, 9):
-        if t == 1 and have_tick1 and rep == 0:
+        # tick1 reuse is only valid when the static render IS a tick-1
+        # render. For tick>1 specs (rsf tick=3 + vm.fire@1) the static PNG
+        # shows the post-schedule state while true t1 is pre-consumption —
+        # reusing it flattened ref_motion to 0 and pinned m_err at 1.0.
+        if t == 1 and have_tick1 and rep == 0 and spec.get("tick", 1) == 1:
             out.append(f"{CACHE}/{tag}_ref.png")
             continue
         p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
