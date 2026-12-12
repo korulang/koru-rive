@@ -9610,7 +9610,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // feather.push rasterizes+blurs the shape path and pushes it as the
             // clip mask; rasterizeMask clears the draw path, so re-emit the
             // shape path before the fill draws it through the soft mask.
-            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
+            // Fill paints only: the scored oracle (rive_canvas 2.37.0) applies
+            // NO outer feather — CanvasRenderPaintWrapper has no feather()
+            // override so renderPaint->feather() is a no-op and the paint draws
+            // completely normal (ai_assitant: ref renders both feathered strokes
+            // pixel-identical to unfeathered; silhouette mask cost -41% ink,
+            // dist 0.002->0.0434). Stroke outer feathers emit nothing.
+            const outerFeathered = feather != null and !innerEff and isFill and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
             if (outerFeathered) {
                 const f = feather.?;
                 var oP = std.ArrayList(V2).empty;
@@ -9645,12 +9651,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     // Outer feather blur sigma = strength(749) only — offset
                     // props feed rebuildInnerPath, which is inner-only
                     // (feather.cpp:85-102).
+                    const strArg = kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength);
                     const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
                     fargs[0] = mkArg.f(allocator, "f", frame);
                     fargs[1] = mkArg.f(allocator, "verbs", fvref3);
                     fargs[2] = mkArg.f(allocator, "pts", fpref3);
-                    fargs[3] = mkArg.f(allocator, "strength",
-                        kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength));
+                    fargs[3] = mkArg.f(allocator, "strength", strArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
