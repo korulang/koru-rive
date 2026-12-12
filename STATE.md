@@ -1294,3 +1294,249 @@ diverge (bound-dimension residual, ~2x size — different resolver/
 mechanism), viewmodel_based_condition 0/30 (separate bound-prop
 residual), pointer_events [Parent] 0/30 (pre-existing). Awaiting
 corpus gate for net.
+
+## boundRunText -> global: shared_viewmodel healed, component_list_2 residual (2026-11-23)
+
+After bisecting: boundRunText is the resolver for shared_viewmodel's
+glyph paths — gating it to the artboard's data context (row/vm_bound/
+findVmInstance, NOT the mount's bound scope) heals [main]/[main_2] to
+30/30 while boundKfValue+boundScriptArtboardId restored to bound scope
+(component_list_2 needed those bound).
+
+component_list_2 [Main]+[Item] regressed 29/30 -> 0 — SEPARATE residual:
+same paint/transform/path-start, diverges in later path verts (component-
+list row-content mechanism, NOT boundRunText). bound scope machinery may
+feed its row binds via a resolver not yet gated, or it's a list-render
+residual. Next frontier after shared_viewmodel.
+
+Confirmed mechanism (bound scope): it should feed the bound mount's
+SM-condition eval (boundStaticProp) but the child's content binds resolve
+via the artboard's data context — matching gold. boundRunText was the
+confirmed leak for shared_viewmodel's text glyphs.
+
+## library bound-dimension — NOT a scope issue (2026-11-23)
+
+Investigated library_view_model_test host+2 divergence (gold ff747474
++/-119.5 vs mine ff0a0f42 +/-61.5). Falsified the bound-dimension-resolver
+hypothesis:
+
+- boundStaticProp resolves {vmId-1, propId-3} for the rect's width/height
+  (bsp trace) in bound scope scopeO=15 — bound VMI resolved via mount's
+  k582/dataBindPathIds (xbound inst=15), not the 437-scan.
+- Gated boundStaticProp to global scope for shape binds (g_smCondScope
+  flag, bound scope only via smCondVmValue) -> library UNCHANGED (host+2
+  still 0/30). Bound vs global resolution yields the same value.
+- All ViewModelInstanceBoolean props are unset (0 populated) -> the bound
+  prop {1,0} resolves false in any scope.
+- vmId-1 schema has ONLY propId-0 (boolean) — propId-3 isn't a schema prop.
+
+Real divergence is STATE SELECTION, not resolution: gold renders the
+default state (SolidColorBase default ff747474, +/-119.5) while mine
+renders an animated branch (ff0a0f42, +/-61.5). The bound prop selects
+which SM branch/state renders — gold lands on the default branch, mine
+fires a different transition. This is a mount-SM state-selection residual
+(bound-prop-override / transition-commit), not a scope-resolution leak —
+same family as the COMPASS mounted-SM advance residual.
+
+Reverted the g_smCondScope gate (semantically correct but no-ops here,
+added complexity). Back to committed 103e718 (boundRunText->global).
+
+## library — NOT scope, NOT SM-condition (deeper: bound dim+color)
+
+Two hypotheses falsified on library_view_model_test host+2:
+
+1. boundStaticProp -> global for shape binds (g_smCondScope): UNCHANGED.
+2. SM-state-selection: cond482 NEVER fires -> not SM-condition-driven.
+
+Real signature: gold renders SolidColorBase DEFAULT (ff747474, +/-119.5);
+mine resolves a bound color ff0a0f42 at +/-61.5. Both color AND size differ
+— the bound props {1,3} (dim) resolve a value producing 123 vs gold's 239,
+and a bound color overrides gold's unset->default. propId-3 is NOT a schema
+prop (vmId-1 has only propId-0 bool). The bound {1,3} is likely a nested/
+relative path decode or resolves a wrong-instance VMI — needs the bound-
+dimension-resolution path traced end to end, not scope gating.
+
+This is a bound-prop value-resolution residual distinct from the scope-
+leak family — the resolution yields a wrong VALUE (and a color gold leaves
+unset), not a wrong INSTANCE-selection at the scope level.
+
+## CLOSED: library + viewmodel_based_condition via instance-boundary
+
+The bound-prop value-resolution residual was a CROSS-VMI leak in the
+resolver scan: boundStaticProp/boundColorProp/smCondVmValue/boundKfValue/
+boundScriptArtboardId/boundRunText all scanned contiguous
+isVmInstanceValueType objects after the resolved VMI but never checked
+vo.parent_obj == ii. A value prop of a LATER VMI satisfied propId.
+
+library {1,3} dim resolved obj24's propId-3=123 (not the resolved VMI's
+own prop) -> 123 vs gold 239. Bound to own VMI -> null -> authored 239.
+Color leaked a wrong VMI's ff0a0f42 -> bound -> unset -> default ff747474.
+viewmodel_based_condition's bound props likewise resolved wrong-instance.
+
+Gate: strict 7384 -> 7654 (+270), full-fixture 81 -> 86 (+5).
+Focused: library 90/90, vbc 30/30, shared_viewmodel 90/90, controls pass.
+Commit e64eb50.
+
+## component_list_2 — TWO separate residuals (not scope/instance)
+
+1. PATH-CLOSE serialization: the plain ffc* rect emits a DUPLICATE
+   (0,100) line-vert before close where gold uses an empty-verb (1,())
+   close. Rect path is identical, but the close-back-to-start produces an
+   extra vert -> event arity mismatch. A path-serialization artifact on
+   the shape close, not a content bug.
+
+2. BOUND-GLYPH content: gold renders ONE 2-contour glyph (an 'O'-like
+   single shape, ffffffff) per row item; mine renders a MULTI-CHAR string
+   (5+ separate glyph contours x~7-42). The component-list row's bound
+   text resolves a different string (or renders a multi-glyph label where
+   gold renders a single-shape placeholder). Same boundRunText family —
+   the row's label resolves a wrong/longer string.
+
+Both contribute to 0/30. Neither is scope/instance-boundary — separate
+path-serialization and row-bound-text mechanisms.
+
+## component_list_2 residual decomposition (detailed)
+
+ev1 ffcccccc rect: mine emits the tail line->start vert's coords (0,100)
+where gold's GOLDEN TEXT suppresses the tail endpoint -> (1,()) empty.
+This is the golden tail-suppression convention (printPathGolden/
+isTailSegment at ~2108) — a TEXT-format normalization, not a geometry
+bug. The OP stream keeps the point (correctly); the arity diff is in how
+the two serializations express the same close. events_match flags it.
+
+ev4 ffffffff glyph: gold renders ONE 2-contour glyph (an 'O'-like single
+shape per row item); mine renders a MULTI-CHAR string (5+ contours
+spanning x~7-42). The component-list row's bound text resolves a
+different string — a row-bound-text residual, not the parent_obj/
+scope/instance issues just closed.
+
+Both residuals separate from the closed scope/instance-boundary fixes.
+
+## component_list_2 — bound-content residual (glyph source untraced)
+
+ev4 ffffff: gold renders ONE 2-contour glyph (outer contour + inner counter,
+an 'O'-shape). Mine renders a MULTI-CHAR string (5+ separate glyph contours
+spanning x~7-42, a whole label). NO Text objects (134), NO text binds —
+only BindablePropertyBoolean (propId-0). So the glyph is bound-ARTBOARD
+content (a bound artboardId/path resolving a different artboard or string
+per row), not a text run. Rows mount Node artboards (just rects) — the
+glyph source is a bound artboard/path I haven't traced to its object.
+
+Separate from the closed scope/instance-boundary fixes. Needs the glyph-
+producing object traced end-to-end (which bound artboard/path resolves the
+multi-glyph label vs gold's single shape).
+
+## component_list_2 — confirmed bound-content residual, glyph source untraced
+
+Full type histogram: NO Text(134)/Font(123-130)/Path objects, NO
+ComponentList/list-row objects. Only ViewModel/nested-artboard(92)/SM/
+BindablePropertyBoolean/one Rectangle/Fills/SolidColor/FocusData.
+
+The ffffff multi-contour glyph has no text/path source — it renders through
+a component-list row-content mechanism distinct from the plain Node rect
+mounts. Gold: ONE 2-contour glyph (an 'O' shape); mine: a multi-char label
+(5+ contours). The row's bound content resolves a different artboard/string
+than gold — needs the component-list row-render path traced (how rows bind
+their content vs the plain nested-mount eval).
+
+Both residuals (glyph source + tail-suppression serialization) are separate
+from the closed scope/instance-boundary fixes.
+
+## component_list_2 — bound-content residual, glyph via boundRunText or bound artboard
+
+ab 15/ab 31 = two OP-stream artboard instances (500x500 host + nested).
+The ffffff glyph renders in ab 15 (host's nested content). NO text/font/
+path objects exist — the glyph is a bound-content render: either
+boundRunText (a bound string rendered as glyph outlines, no Text object
+needed) or a bound artboardId resolving a glyph-bearing artboard.
+
+Gold: ONE 2-contour 'O' shape; mine: multi-char label (5+ contours). The
+row's bound content resolves a longer/different string or artboard than
+gold. Needs boundRunText/boundScriptArtboardId traced on the row's bound
+content — which resolves the multi-glyph label vs gold's single shape.
+
+## component_list_2 — honest limit reached this session
+
+All VMIs are Node/isFocused booleans. NO text/font/path/ComponentList/
+ListItem objects, NO artboardId binds — only boolean-bound Node mounts
+(just rects + FocusData). The ffffff glyph renders through an untraced
+mechanism — likely a FocusData-driven focus indicator (the 'O' shape gold
+vs a multi-char/label mine renders) or a bound-content path not in the
+schema. Neither boundRunText nor boundScriptArtboardId fires for it.
+
+Separate residual from the closed scope/instance fixes; needs the glyph-
+producing mechanism (focus-indicator or an untraced bound-content path)
+traced in a dedicated session.
+
+## Session totals (committed + reported)
+- library + viewmodel_based_condition CLOSED: parent_obj instance-boundary
+  in bound-prop resolvers (e64eb50). +270 strict, +5 full-fixtures.
+- shared_viewmodel CLOSED earlier: boundRunText->global (103e718). +90.
+- Corpus: strict 7235 -> 7654 (+419), full-fixture 80 -> 86 (+6).
+- Remaining: component_list_2 (bound-content glyph, untraced),
+  pointer_events_nested_artboards_in_solos[Parent] (0/30).
+
+## component_list_2 — all binding hypotheses falsified
+
+- boundRunText: does NOT fire (no text objects, no pk=268 bind).
+- boundScriptArtboardId: does NOT apply (mounts use k197 artboardId, not k876 bound).
+- FocusData focus-indicator: metadata-only (canFocus/canTouch), no glyph render.
+
+The ffffff glyph renders through a bound-content path not identifiable from
+the schema or resolver traces — the row's bound content resolves a glyph-path
+that isn't a rect, isn't a text run, isn't a bound artboardId. Gold renders a
+single 'O' shape; mine renders a multi-char label. Needs a dedicated trace of
+which artboard/path object emits the ffffff draw — the draw emission site
+itself, not the resolver layer.
+
+## component_list_2 — ffffff is a CIRCLE (k=4 cubic arcs at +-17)
+
+The ffffff draw follows k=4 cubic-arc ops tracing a circle at +-17 — a
+circle/icon shape (likely the FocusData ring or an icon), NOT a text glyph,
+bound artboard, or bound artboardId. Gold renders it as one clean 'O'
+contour; mine as a fragmented multi-line path (line contours vs cubic arcs).
+
+This is a PATH-EMISSION residual: the circle's path generates as cubic arcs
+in gold but as fragmented line sub-paths in mine — the path generation for
+this shape emits the wrong verb/geometry. Needs the circle's path-build
+traced (which object emits it, why cubic->line), not the resolver layer.
+
+## component_list_2 — circle source also not in schema
+
+No Ellipse/circle/path objects exist — the +-17 circle's emitting object
+isn't identifiable from the bindump (only Rectangle/Fill/SolidColor/
+FocusData/Node-mounts). Gold emits cubic arcs; mine fragmented lines.
+A path-emission residual requiring a dedicated draw-emission-site trace
+(find the emitting object + why cubic->line), not the resolver layer.
+
+## CLOSED THIS SESSION (committed + reported to t42)
+- library + viewmodel_based_condition: parent_obj instance-boundary in
+  bound-prop resolvers (e64eb50). +270 strict, +5 full-fixtures.
+- shared_viewmodel: boundRunText->global (103e718). +90.
+- Corpus: strict 7235->7654 (+419), full-fixture 80->86 (+6).
+- Remaining: component_list_2 (circle path emit, source untraced),
+  pointer_events_nested_artboards_in_solos[Parent] (0/30).
+
+## component_list_2 — circle likely focus-ring, path-emission residual
+
+The +-17 circle at (25.5,67.5): Node's focused/blurred anims key
+SolidColor.colorValue(k37) — color-state, not path. So the ffffff white
+circle isn't the focus-animated fill; it's likely a focus-ring indicator
+(white ring drawn when the row has focus) or an untraced bound path.
+Gold emits a clean 'O' cubic contour; mine fragmented line sub-paths —
+a path-emission difference (cubic->line) or a wrong-content render.
+
+Emitting object not in the serialized view (only Rectangle/Fill/
+SolidColor/FocusData/Node-mounts) — needs a draw-emission-site trace to
+find which object produces the circle and why its path differs.
+
+## component_list_2 — circle emitter confirmed not in Node's schema
+
+Node(obj29) = Shape+Rectangle+FocusData+SM(482 conds, focused/blurred anims).
+No Ellipse/path object -> the +-17 circle isn't a serialized shape — it's a
+dynamic render (focus-ring emitted when isFocused fires) or an untraced
+bound path. Gold emits a clean 'O' cubic contour; mine fragmented lines —
+the ring's path gen produces a different representation.
+
+FINAL: dedicated draw-emission-site trace needed — find which object/emit
+path produces the +-17 circle and why it emits lines vs cubics.
