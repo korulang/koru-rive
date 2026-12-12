@@ -854,8 +854,30 @@ const DmatSpec = struct { id: usize, idx: usize, base: Mat2, anim: ?[]const u8, 
 // whether that chain carries transform keyframes. Stored outermost→innermost.
 const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool };
 // Transform-constraint record: constrained object index -> target object index
-// + strength + constraint kind (87=Translation, 88=Scale).
-const ConsEnt = struct { kind: u16, tgt: usize, str: f32 };
+// + strength + constraint kind (87=Translation, 88=Scale) + the full
+// TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
+// at collection so the emitted __cw_ fns can run the ref algorithm verbatim.
+const ConsEnt = struct {
+    kind: u16,
+    tgt: usize,
+    str: f32,
+    srcLocal: bool, // sourceSpace == local (179)
+    dstLocal: bool, // destSpace == local (180)
+    mmLocal: bool, // minMaxSpace == local (195)
+    copy: bool, // doesCopy (189, default true)
+    copyY: bool, // doesCopyY (192, default true)
+    offset: bool, // offset (188)
+    cf: f32, // copyFactor (182, default 1)
+    cfY: f32, // copyFactorY (185, default 1)
+    minOn: bool, // min (190)
+    maxOn: bool, // max (191)
+    minYOn: bool, // minY (193)
+    maxYOn: bool, // maxY (194)
+    minV: f32, // minValue (183)
+    maxV: f32, // maxValue (184)
+    minVY: f32, // minValueY (186)
+    maxVY: f32, // maxValueY (187)
+};
 // Per-child-artboard SM anim-mask field reference: child artboard object
 // index -> the Scene field expression its draw sites pass as the `anim` arg.
 const ChildAnimRef = struct { abObj: usize, arg: []const u8 };
@@ -2661,6 +2683,260 @@ fn consAdjExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *
         cn = co.parent_obj;
     }
     return e;
+}
+
+// ---- __cw_ constrained-world fns ------------------------------------------
+// Ref-faithful constraint eval (rive-cpp constraints/*.cpp): each constrained
+// component's worldTransform is recomputed in place — translation lerps
+// world-space (87), scale decomposes/blends/recomposes keeping rotation,
+// skew and translation (88) — and descendants inherit through the normal
+// parent chain. __cw_<idx>(s, anim) returns exactly that: the node's world in
+// artboard space with every constraint on its self+ancestor chain applied at
+// the level the ref applies it. Emitted once per scene when consByNode is
+// non-empty; consumed by the _bmf bone path (and later draw sites).
+
+// levelMatExpr output normalized to an explicit [6]f64 literal type so `var m`
+// declarations and __mm6 calls type-check uniformly (it emits "[_]f64{...}").
+fn consLevel6(alloc: std.mem.Allocator, lvl: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "[6]f64{s}", .{lvl[6..]}) catch unreachable;
+}
+
+// Self+ancestor chain (artboard boundary excluded) contains a constrained node.
+fn chainHasCons(dec: *const core.Decoded, consByNode: *const std.AutoHashMap(usize, std.ArrayList(ConsEnt)), idx: usize) bool {
+    var cn: i64 = @intCast(idx);
+    var d: usize = 0;
+    while (cn >= 0 and d < 33) : (d += 1) {
+        const ci: usize = @intCast(cn);
+        const co = &dec.objects[ci];
+        if (co.type_key == 1) break;
+        if (consByNode.contains(ci)) return true;
+        cn = co.parent_obj;
+    }
+    return false;
+}
+
+// composedTranslation() exprs — (x(), y()) with the same bone overrides
+// levelMatExpr applies (Bone::x = parent length, RootBone props 90/91).
+fn consLocalXY(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), idx: usize, clock: []const u8, anim: ?[]const u8) struct { x: []const u8, y: []const u8 } {
+    const o = &dec.objects[idx];
+    const kx = kfExpr(trackEvals, alloc, idx, 13, clock, anim);
+    const ky = kfExpr(trackEvals, alloc, idx, 14, clock, anim);
+    var lx = if (kx == null) boundPropF(dec, idx, 13, propF(o.props, 13, 0)) else propF(o.props, 13, 0);
+    var ly = if (ky == null) boundPropF(dec, idx, 14, propF(o.props, 14, 0)) else propF(o.props, 14, 0);
+    if (o.type_key == 40) {
+        ly = 0;
+        lx = blk: {
+            const par = o.parent_obj;
+            if (par < 0) break :blk 0;
+            const po = &dec.objects[@intCast(par)];
+            break :blk if (po.type_key == 40 or po.type_key == 41) propF(po.props, 89, 0) else 0;
+        };
+    } else if (o.type_key == 41) {
+        lx = boundPropF(dec, idx, 90, propF(o.props, 90, 0));
+        ly = boundPropF(dec, idx, 91, propF(o.props, 91, 0));
+    }
+    return .{ .x = xfScalar(alloc, kx, lx), .y = xfScalar(alloc, ky, ly) };
+}
+
+// Local scaleX()/scaleY() exprs for ScaleConstraint's offset branch.
+fn consLocalScale(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), idx: usize, clock: []const u8, anim: ?[]const u8) struct { x: []const u8, y: []const u8 } {
+    const o = &dec.objects[idx];
+    const ksx = kfExpr(trackEvals, alloc, idx, 16, clock, anim);
+    const ksy = kfExpr(trackEvals, alloc, idx, 17, clock, anim);
+    const sx = if (ksx == null) boundPropF(dec, idx, 16, propF(o.props, 16, 1)) else propF(o.props, 16, 1);
+    const sy = if (ksy == null) boundPropF(dec, idx, 17, propF(o.props, 17, 1)) else propF(o.props, 17, 1);
+    return .{ .x = xfScalar(alloc, ksx, sx), .y = xfScalar(alloc, ksy, sy) };
+}
+
+// getParentWorld(component): the direct parent's constrained world. The
+// artboard boundary (or a missing parent) yields identity — root-artboard
+// worlds are identity under the artboard-space convention __cw_ shares.
+fn consParentWorldExpr(alloc: std.mem.Allocator, dec: *const core.Decoded, idx: usize) []const u8 {
+    const p = dec.objects[idx].parent_obj;
+    if (p < 0) return "[6]f64{ 1, 0, 0, 1, 0, 0 }";
+    const po = &dec.objects[@intCast(p)];
+    if (po.type_key == 1) return "[6]f64{ 1, 0, 0, 1, 0, 0 }";
+    return std.fmt.allocPrint(alloc, "__cw_{d}(s, anim)", .{@as(usize, @intCast(p))}) catch unreachable;
+}
+
+// Emit one constraint's worth of statements mutating `m` (the node's
+// in-progress world) — a line-for-line port of TranslationConstraint::constrain
+// (87) / ScaleConstraint::constrain (88). Var names carry the per-node index k
+// so multiple constraints on one component stay distinct. localAnchor is
+// Vec2D() for every TransformComponent (only LayoutComponent overrides it),
+// so landAnchor/composeKeepingAnchor reduce to the plain compose/lerp below.
+fn emitConsApply(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), idx: usize, ce: ConsEnt, k: usize, anySm: bool, body: *std.ArrayList(u8)) void {
+    const animStr: ?[]const u8 = if (anySm) "anim" else null;
+    const tgtW = std.fmt.allocPrint(alloc, "__cw_{d}(s, anim)", .{ce.tgt}) catch unreachable;
+    const sv = ff(alloc, ce.str);
+    const ks = std.fmt.allocPrint(alloc, "{d}", .{k}) catch unreachable;
+    if (ce.kind == 87) {
+        // transformB = tgt->worldTransform (constrained), sourceSpace reproject.
+        const tbKw = if (ce.srcLocal) "var" else "const";
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    {s} tb{s} = {s};\n", .{ tbKw, ks, tgtW }) catch unreachable) catch unreachable;
+        if (ce.srcLocal) {
+            const pws = consParentWorldExpr(alloc, dec, ce.tgt);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pws{s} = {s};\n", .{ ks, pws }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (__minv6d(pws{s}) == 0.0) {{ return m; }}\n", .{ks}) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    tb{s} = __mm6(__minv6(pws{s}), tb{s});\n", .{ ks, ks, ks }) catch unreachable) catch unreachable;
+        }
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    var bx{s} = tb{s}[4];\n    var by{s} = tb{s}[5];\n", .{ ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        // doesCopy/doesCopyY + copyFactor + offset(localA = composedTranslation)
+        var lxA: ?[]const u8 = null;
+        var lyA: ?[]const u8 = null;
+        if (ce.offset and (ce.copy or ce.copyY)) {
+            const xy = consLocalXY(alloc, dec, trackEvals, idx, "s", animStr);
+            lxA = xy.x;
+            lyA = xy.y;
+        }
+        if (!ce.copy) {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = {s};\n", .{ ks, if (ce.dstLocal) "0.0" else "m[4]" }) catch unreachable) catch unreachable;
+        } else {
+            const cf = ff(alloc, ce.cf);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = bx{s} * {s};\n", .{ ks, ks, cf }) catch unreachable) catch unreachable;
+            if (ce.offset) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = bx{s} + {s};\n", .{ ks, ks, lxA.? }) catch unreachable) catch unreachable;
+        }
+        if (!ce.copyY) {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = {s};\n", .{ ks, if (ce.dstLocal) "0.0" else "m[5]" }) catch unreachable) catch unreachable;
+        } else {
+            const cfy = ff(alloc, ce.cfY);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = by{s} * {s};\n", .{ ks, ks, cfy }) catch unreachable) catch unreachable;
+            if (ce.offset) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = by{s} + {s};\n", .{ ks, ks, lyA.? }) catch unreachable) catch unreachable;
+        }
+        // destSpace == local: translationB = parentWorld * translationB
+        if (ce.dstLocal) {
+            const pw = consParentWorldExpr(alloc, dec, idx);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pwd{s} = {s};\n", .{ ks, pw }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const nb{s} = pwd{s}[0] * bx{s} + pwd{s}[2] * by{s} + pwd{s}[4];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = pwd{s}[1] * bx{s} + pwd{s}[3] * by{s} + pwd{s}[5];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = nb{s};\n", .{ ks, ks }) catch unreachable) catch unreachable;
+        }
+        // minMaxSpace == local: clamp in parent-local coords
+        if (ce.mmLocal) {
+            const pwm = consParentWorldExpr(alloc, dec, idx);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pwm{s} = {s};\n", .{ ks, pwm }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (__minv6d(pwm{s}) == 0.0) {{ return m; }}\n", .{ks}) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ivm{s} = __minv6(pwm{s});\n", .{ ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const nb2{s} = ivm{s}[0] * bx{s} + ivm{s}[2] * by{s} + ivm{s}[4];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = ivm{s}[1] * bx{s} + ivm{s}[3] * by{s} + ivm{s}[5];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = nb2{s};\n", .{ ks, ks }) catch unreachable) catch unreachable;
+        }
+        if (ce.maxOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bx{s} > {s}) {{ bx{s} = {s}; }}\n", .{ ks, ff(alloc, ce.maxV), ks, ff(alloc, ce.maxV) }) catch unreachable) catch unreachable;
+        if (ce.minOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bx{s} < {s}) {{ bx{s} = {s}; }}\n", .{ ks, ff(alloc, ce.minV), ks, ff(alloc, ce.minV) }) catch unreachable) catch unreachable;
+        if (ce.maxYOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (by{s} > {s}) {{ by{s} = {s}; }}\n", .{ ks, ff(alloc, ce.maxVY), ks, ff(alloc, ce.maxVY) }) catch unreachable) catch unreachable;
+        if (ce.minYOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (by{s} < {s}) {{ by{s} = {s}; }}\n", .{ ks, ff(alloc, ce.minVY), ks, ff(alloc, ce.minVY) }) catch unreachable) catch unreachable;
+        if (ce.mmLocal) {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const nb3{s} = pwm{s}[0] * bx{s} + pwm{s}[2] * by{s} + pwm{s}[4];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    by{s} = pwm{s}[1] * bx{s} + pwm{s}[3] * by{s} + pwm{s}[5];\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bx{s} = nb3{s};\n", .{ ks, ks }) catch unreachable) catch unreachable;
+        }
+        // transformA[4/5] = translationA*ti + translationB*t; landAnchor is a
+        // no-op for TransformComponent (localAnchor == Vec2D()).
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const t{s} = {s};\n    const ti{s} = 1.0 - t{s};\n", .{ ks, sv, ks, ks }) catch unreachable) catch unreachable;
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m[4] = m[4] * ti{s} + bx{s} * t{s};\n    m[5] = m[5] * ti{s} + by{s} * t{s};\n", .{ ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        return;
+    }
+    if (ce.kind == 88) {
+        // transformB = tgt->worldTransform, sourceSpace reproject, then
+        // componentsB = transformB.decompose().
+        const tbKw2 = if (ce.srcLocal) "var" else "const";
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    {s} tb{s} = {s};\n", .{ tbKw2, ks, tgtW }) catch unreachable) catch unreachable;
+        if (ce.srcLocal) {
+            const pws = consParentWorldExpr(alloc, dec, ce.tgt);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pws{s} = {s};\n", .{ ks, pws }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (__minv6d(pws{s}) == 0.0) {{ return m; }}\n", .{ks}) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    tb{s} = __mm6(__minv6(pws{s}), tb{s});\n", .{ ks, ks, ks }) catch unreachable) catch unreachable;
+        }
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ac{s} = __mdec(m);\n    var bc{s} = __mdec(tb{s});\n", .{ ks, ks, ks }) catch unreachable) catch unreachable;
+        var sxA: ?[]const u8 = null;
+        var syA: ?[]const u8 = null;
+        if (ce.offset and (ce.copy or ce.copyY)) {
+            const sc = consLocalScale(alloc, dec, trackEvals, idx, "s", animStr);
+            sxA = sc.x;
+            syA = sc.y;
+        }
+        // scaleX branch (bc[2]); !doesCopy -> destLocal ? 1 : A.scaleX
+        if (!ce.copy) {
+            const dfl = if (ce.dstLocal) "1.0" else std.fmt.allocPrint(alloc, "ac{s}[2]", .{ks}) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[2] = {s};\n", .{ ks, dfl }) catch unreachable) catch unreachable;
+        } else {
+            const cf = ff(alloc, ce.cf);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[2] = bc{s}[2] * {s};\n", .{ ks, ks, cf }) catch unreachable) catch unreachable;
+            if (ce.offset) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[2] = bc{s}[2] * {s};\n", .{ ks, ks, sxA.? }) catch unreachable) catch unreachable;
+        }
+        if (!ce.copyY) {
+            const dfy = if (ce.dstLocal) "1.0" else std.fmt.allocPrint(alloc, "ac{s}[3]", .{ks}) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[3] = {s};\n", .{ ks, dfy }) catch unreachable) catch unreachable;
+        } else {
+            const cfy = ff(alloc, ce.cfY);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[3] = bc{s}[3] * {s};\n", .{ ks, ks, cfy }) catch unreachable) catch unreachable;
+            if (ce.offset) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[3] = bc{s}[3] * {s};\n", .{ ks, ks, syA.? }) catch unreachable) catch unreachable;
+        }
+        // destSpace == local: recompose B in parent space, transform to world,
+        // re-decompose (ref scale_constraint.cpp:65-74).
+        if (ce.dstLocal) {
+            const pw = consParentWorldExpr(alloc, dec, idx);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const cb{s} = __mm6({s}, __mcomp(bc{s}));\n    bc{s} = __mdec(cb{s});\n", .{ ks, pw, ks, ks, ks }) catch unreachable) catch unreachable;
+        }
+        if (ce.mmLocal) {
+            const pwm = consParentWorldExpr(alloc, dec, idx);
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pwm{s} = {s};\n", .{ ks, pwm }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (__minv6d(pwm{s}) == 0.0) {{ return m; }}\n", .{ks}) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ivm{s} = __minv6(pwm{s});\n", .{ ks, ks }) catch unreachable) catch unreachable;
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const cb2{s} = __mm6(ivm{s}, __mcomp(bc{s}));\n    bc{s} = __mdec(cb2{s});\n", .{ ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        }
+        if (ce.maxOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bc{s}[2] > {s}) {{ bc{s}[2] = {s}; }}\n", .{ ks, ff(alloc, ce.maxV), ks, ff(alloc, ce.maxV) }) catch unreachable) catch unreachable;
+        if (ce.minOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bc{s}[2] < {s}) {{ bc{s}[2] = {s}; }}\n", .{ ks, ff(alloc, ce.minV), ks, ff(alloc, ce.minV) }) catch unreachable) catch unreachable;
+        if (ce.maxYOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bc{s}[3] > {s}) {{ bc{s}[3] = {s}; }}\n", .{ ks, ff(alloc, ce.maxVY), ks, ff(alloc, ce.maxVY) }) catch unreachable) catch unreachable;
+        if (ce.minYOn) body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    if (bc{s}[3] < {s}) {{ bc{s}[3] = {s}; }}\n", .{ ks, ff(alloc, ce.minVY), ks, ff(alloc, ce.minVY) }) catch unreachable) catch unreachable;
+        if (ce.mmLocal) {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const cb3{s} = __mm6(pwm{s}, __mcomp(bc{s}));\n    bc{s} = __mdec(cb3{s});\n", .{ ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        }
+        // rotation/x/y/skew copy from A; scale lerps; composeKeepingAnchor is a
+        // no-op (localAnchor == Vec2D()).
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const t{s} = {s};\n    const ti{s} = 1.0 - t{s};\n", .{ ks, sv, ks, ks }) catch unreachable) catch unreachable;
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[0] = ac{s}[0];\n    bc{s}[1] = ac{s}[1];\n    bc{s}[4] = ac{s}[4];\n    bc{s}[5] = ac{s}[5];\n", .{ ks, ks, ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    bc{s}[2] = ac{s}[2] * ti{s} + bc{s}[2] * t{s};\n    bc{s}[3] = ac{s}[3] * ti{s} + bc{s}[3] * t{s};\n    m = __mcomp(bc{s});\n", .{ ks, ks, ks, ks, ks, ks, ks, ks, ks, ks, ks }) catch unreachable) catch unreachable;
+        return;
+    }
+}
+
+// One __cw_<idx> fn body: self local, ancestor chain with __cw_ substitution
+// at constrained ancestors, then this node's own constraints in file order.
+fn emitConsWorldFn(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), consByNode: *const std.AutoHashMap(usize, std.ArrayList(ConsEnt)), idx: usize, anySm: bool) []const u8 {
+    const animStr: ?[]const u8 = if (anySm) "anim" else null;
+    var body = std.ArrayList(u8).empty;
+    defer body.deinit(alloc);
+    var usesAnim = false;
+    const selfLvl = levelMatExpr(alloc, dec, trackEvals, idx, "s", animStr);
+    if (hasTKeys(trackEvals, idx)) usesAnim = true;
+    body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    var m = {s};\n", .{consLevel6(alloc, selfLvl)}) catch unreachable) catch unreachable;
+    var p = dec.objects[idx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        if (po.type_key == 1) break;
+        const pi: usize = @intCast(p);
+        if (consByNode.contains(pi)) {
+            body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6(__cw_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
+            usesAnim = true;
+            break;
+        }
+        const lvl = levelMatExpr(alloc, dec, trackEvals, pi, "s", animStr);
+        if (hasTKeys(trackEvals, pi)) usesAnim = true;
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6({s}, m);\n", .{consLevel6(alloc, lvl)}) catch unreachable) catch unreachable;
+        p = po.parent_obj;
+    }
+    if (consByNode.get(idx)) |ents| {
+        usesAnim = true; // every constraint emits __cw_<tgt>(s, anim)
+        for (ents.items, 0..) |ce, k| emitConsApply(alloc, dec, trackEvals, idx, ce, k, anySm, &body);
+    }
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    if (!usesAnim) out.appendSlice(alloc, "    _ = anim;\n") catch unreachable;
+    out.appendSlice(alloc, body.items) catch unreachable;
+    out.appendSlice(alloc, "    return m;\n") catch unreachable;
+    return out.toOwnedSlice(alloc) catch unreachable;
 }
 
 const V2 = struct { x: f32, y: f32 };
@@ -5167,10 +5443,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     }
     var cworldNeed = std.AutoHashMap(usize, void).init(allocator);
     defer cworldNeed.deinit();
+    // Extra nodes that need a __cw_ fn beyond consByNode closure: _bmf bones
+    // on constrained chains (unconstrained bones under constrained ancestors).
+    var cwExtra = std.AutoHashMap(usize, void).init(allocator);
+    defer cwExtra.deinit();
     const noCons = std.posix.getenv("SPIKE3_NOCONS") != null;
+    const noCons87 = std.posix.getenv("SPIKE3_NOCONS87") != null;
+    const noCons88 = std.posix.getenv("SPIKE3_NOCONS88") != null;
     for (dec.objects) |co| {
         if (noCons) break;
         if (co.type_key != 87 and co.type_key != 88) continue;
+        if ((co.type_key == 87 and noCons87) or (co.type_key == 88 and noCons88)) continue;
         const con = co.parent_obj;
         if (con < 0) continue;
         const cnode: usize = @intCast(con);
@@ -5180,7 +5463,27 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         const tidx = slotToIdx(&dec, @intCast(conAb), tslot) orelse continue;
         const g = consByNode.getOrPut(cnode) catch continue;
         if (!g.found_existing) g.value_ptr.* = .empty;
-        g.value_ptr.append(allocator, .{ .kind = @intCast(co.type_key), .tgt = tidx, .str = propF(co.props, 172, 1.0) }) catch continue;
+        g.value_ptr.append(allocator, .{
+            .kind = @intCast(co.type_key),
+            .tgt = tidx,
+            .str = propF(co.props, 172, 1.0),
+            .srcLocal = propU(co.props, 179, 0) == 1,
+            .dstLocal = propU(co.props, 180, 0) == 1,
+            .mmLocal = propU(co.props, 195, 0) == 1,
+            .copy = propB(co.props, 189, true),
+            .copyY = propB(co.props, 192, true),
+            .offset = propB(co.props, 188, false),
+            .cf = propF(co.props, 182, 1.0),
+            .cfY = propF(co.props, 185, 1.0),
+            .minOn = propB(co.props, 190, false),
+            .maxOn = propB(co.props, 191, false),
+            .minYOn = propB(co.props, 193, false),
+            .maxYOn = propB(co.props, 194, false),
+            .minV = propF(co.props, 183, 0.0),
+            .maxV = propF(co.props, 184, 0.0),
+            .minVY = propF(co.props, 186, 0.0),
+            .maxVY = propF(co.props, 187, 0.0),
+        }) catch continue;
         cworldNeed.put(cnode, {}) catch {};
         cworldNeed.put(tidx, {}) catch {};
     }
@@ -5953,8 +6256,22 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         }
                         const ibLit = std.fmt.allocPrint(allocator, "[_]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, invB[0]), ff(allocator, invB[1]), ff(allocator, invB[2]), ff(allocator, invB[3]), ff(allocator, invB[4]), ff(allocator, invB[5]) }) catch unreachable;
                         if (boneIdx) |bi2| {
-                            if (ancestorMatExpr(allocator, &dec, &trackEvals, bi2, clock, smAnimArg)) |be0| {
-                                const be = if (consByNode.count() > 0) consAdjExpr(allocator, &dec, &trackEvals, &consByNode, &bindMap, bi2, be0, clock, smAnimArg) else be0;
+                            // Constrained chain -> __cw_<bi2> gives the ref's
+                            // constrained world directly (87 lerp + 88 decompose/
+                            // blend/recompose at the right hierarchy level).
+                            var beCw: ?[]const u8 = null;
+                            if (consByNode.count() > 0 and chainHasCons(&dec, &consByNode, bi2)) {
+                                cwExtra.put(bi2, {}) catch {};
+                                beCw = std.fmt.allocPrint(allocator, "__cw_{d}(s, {s})", .{ bi2, if (anySm) "s.sm_anim_mask" else "0" }) catch null;
+                            }
+                            const beRt: ?[]const u8 = if (beCw) |bc|
+                                bc
+                            else
+                                blk: {
+                                    const e0 = ancestorMatExpr(allocator, &dec, &trackEvals, bi2, clock, smAnimArg) orelse break :blk null;
+                                    break :blk if (consByNode.count() > 0) consAdjExpr(allocator, &dec, &trackEvals, &consByNode, &bindMap, bi2, e0, clock, smAnimArg) else e0;
+                                };
+                            if (beRt) |be| {
                                 anyBoneAnim = true;
                                 const bw = std.fmt.allocPrint(allocator, "__bw{d}", .{ti}) catch unreachable;
                                 tdefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const {s} = {s};\n", .{ bw, be }) catch unreachable) catch unreachable;
@@ -5963,24 +6280,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                                     ee.appendSlice(allocator, std.fmt.allocPrint(allocator, " ((__mm6({s}, {s}))[{d}]),", .{ bw, ibLit, k }) catch unreachable) catch unreachable;
                                 }
                             } else {
-                                var wst = worldMatB(&dec, bi2, &bindMap);
-                                var cn: i64 = @intCast(bi2);
-                                var cd: usize = 0;
-                                while (cn >= 0 and cd < 33) : (cd += 1) {
-                                    const cnIdx: usize = @intCast(cn);
-                                    const co = &dec.objects[cnIdx];
-                                    if (co.type_key == 1) break;
-                                    if (consByNode.get(cnIdx)) |ents| {
-                                        for (ents.items) |ce| {
-                                            if (ce.kind != 87) continue;
-                                            const cwm = worldMatB(&dec, cnIdx, &bindMap);
-                                            const tw = worldMatB(&dec, ce.tgt, &bindMap);
-                                            wst[4] += ce.str * (tw[4] - cwm[4]);
-                                            wst[5] += ce.str * (tw[5] - cwm[5]);
-                                        }
-                                    }
-                                    cn = co.parent_obj;
-                                }
+                                const wst = worldMatB(&dec, bi2, &bindMap);
                                 const dl = matMul(wst, invB);
                                 for (0..6) |k| ee.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, dl[k])}) catch unreachable) catch unreachable;
                             }
@@ -6457,7 +6757,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             for (dc.spine) |se| {
                 if (se.chainAnim) { spineAnim = true; break; }
             }
-            if (chainXformAnim(&trackEvals, &dec, i) or spineAnim) {
+            const chainCw = consByNode.count() > 0 and chainHasCons(&dec, &consByNode, i);
+            if (chainXformAnim(&trackEvals, &dec, i) or spineAnim or chainCw) {
                 // Ancestor-chain keyframes (within artboard OR across type-92
                 // spine): emit __dmat_<id>(clock, anim0..animK) composing
                 // self+ancestors+instance spine at runtime (generated post-loop).
@@ -7089,57 +7390,94 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             sig.appendSlice(allocator, ") [6]f64 {\n") catch unreachable;
             dcode.appendSlice(allocator, sig.items) catch unreachable;
-            // Constraint deltas for every constrained node on this draw's chain
-            // (self+ancestors, artboard space): m[4/5] += strength*(targetWorld -
-            // worldC). Emitted pre-base so the delta composes under baseMat.
-            var consDelta = std.ArrayList(u8).empty;
-            defer consDelta.deinit(allocator);
-            if (consByNode.count() > 0) {
-                var cn: i64 = @intCast(sp.idx);
-                var cd: usize = 0;
-                while (cn >= 0 and cd < 33) : (cd += 1) {
-                    const cnIdx: usize = @intCast(cn);
-                    const co = &dec.objects[cnIdx];
-                    if (co.type_key == 1) break;
-                    if (consByNode.get(cnIdx)) |ents| {
-                        for (ents.items) |ce| {
-                            if (ce.kind != 87) continue;
-                            consDelta.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m[4] += {s} * ((__cworld_{d}(s, anim0))[4] - (__cworld_{d}(s, anim0))[4]);\n    m[5] += {s} * ((__cworld_{d}(s, anim0))[5] - (__cworld_{d}(s, anim0))[5]);\n", .{ ff(allocator, ce.str), ce.tgt, cnIdx, ff(allocator, ce.str), ce.tgt, cnIdx }) catch unreachable) catch unreachable;
+            // Constrained-chain draws substitute __cw_<node>(s, anim) at the
+            // deepest constrained node on each walked chain — the ref's
+            // in-place worldTransform update — replacing both the old additive
+            // consDelta and that node's whole ancestor tail. animK usage is
+            // computed up front so `_ = animN` discards only fire for params
+            // no emitted call references.
+            const hasCons = consByNode.count() > 0;
+            var anim0Used = false;
+            var selfByCw = false;
+            if (hasCons) {
+                if (consByNode.contains(sp.idx)) {
+                    selfByCw = true;
+                    anim0Used = true;
+                } else {
+                    if (nodeXformAnim(&trackEvals, sp.idx)) anim0Used = true;
+                    var p0 = dec.objects[sp.idx].parent_obj;
+                    var d0: usize = 0;
+                    while (p0 >= 0 and d0 < 33) : (d0 += 1) {
+                        const po0 = &dec.objects[@intCast(p0)];
+                        if (po0.type_key == 1) break;
+                        const pi0: usize = @intCast(p0);
+                        if (consByNode.contains(pi0)) {
+                            anim0Used = true;
+                            break;
                         }
+                        if (nodeXformAnim(&trackEvals, pi0)) anim0Used = true;
+                        p0 = po0.parent_obj;
                     }
-                    cn = co.parent_obj;
+                }
+            } else if (selfChainXformAnim(&trackEvals, &dec, sp.idx)) {
+                anim0Used = true;
+            }
+            var spineCwUsed = std.ArrayList(bool).empty;
+            defer spineCwUsed.deinit(allocator);
+            for (0..sp.spine.len) |_| spineCwUsed.append(allocator, false) catch unreachable;
+            if (hasCons) {
+                for (sp.spine, 0..) |se, sr| {
+                    var sn0: i64 = @intCast(se.instIdx);
+                    var sd0: usize = 0;
+                    while (sn0 >= 0 and sd0 < 32) : (sd0 += 1) {
+                        const so0 = &dec.objects[@intCast(sn0)];
+                        if (so0.type_key == 1) break;
+                        const si0: usize = @intCast(sn0);
+                        if (consByNode.contains(si0)) {
+                            spineCwUsed.items[sr] = true;
+                            break;
+                        }
+                        sn0 = so0.parent_obj;
+                    }
                 }
             }
-            // animK params go unused when that level's chain is literal-only
-            // for this draw — discard exactly those (a used param must NOT be
-            // discarded: Zig rejects pointless discards).
-            if (!selfChainXformAnim(&trackEvals, &dec, sp.idx) and consDelta.items.len == 0) {
+            if (!anim0Used) {
                 dcode.appendSlice(allocator, "    _ = anim0;\n") catch unreachable;
             }
             for (0..sp.spine.len) |r| {
-                if (!sp.spine[r].chainAnim) {
-                    dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    _ = anim{d};\n", .{sp.spine.len - r}) catch unreachable) catch unreachable;
+                const anIdx = sp.spine.len - r;
+                const used = sp.spine[r].chainAnim or spineCwUsed.items[r];
+                if (!used) {
+                    dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    _ = anim{d};\n", .{anIdx}) catch unreachable) catch unreachable;
                 }
             }
-            if (nodeXformAnim(&trackEvals, sp.idx)) {
+            if (selfByCw) {
+                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __cw_{d}(s, anim0);\n", .{sp.idx}) catch unreachable) catch unreachable;
+            } else if (nodeXformAnim(&trackEvals, sp.idx)) {
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __nmat_{d}(s, anim0);\n", .{sp.idx}) catch unreachable) catch unreachable;
             } else {
                 const lm = localMat(&dec.objects[sp.idx]);
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = [6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
             }
-            var p = dec.objects[sp.idx].parent_obj;
-            var depth: usize = 0;
-            while (p >= 0 and depth < 32) : (depth += 1) {
-                const po = &dec.objects[@intCast(p)];
-                if (po.type_key == 1) break;
-                if (nodeXformAnim(&trackEvals, @intCast(p))) {
+            if (!selfByCw) {
+                var p = dec.objects[sp.idx].parent_obj;
+                var depth: usize = 0;
+                while (p >= 0 and depth < 32) : (depth += 1) {
+                    const po = &dec.objects[@intCast(p)];
+                    if (po.type_key == 1) break;
                     const pi: usize = @intCast(p);
-                    dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim0), m);\n", .{pi}) catch unreachable) catch unreachable;
-                } else {
-                    const lm = localMat(po);
-                    dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    if (hasCons and consByNode.contains(pi)) {
+                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__cw_{d}(s, anim0), m);\n", .{pi}) catch unreachable) catch unreachable;
+                        break;
+                    }
+                    if (nodeXformAnim(&trackEvals, pi)) {
+                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim0), m);\n", .{pi}) catch unreachable) catch unreachable;
+                    } else {
+                        const lm = localMat(po);
+                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    }
+                    p = po.parent_obj;
                 }
-                p = po.parent_obj;
             }
             // Spine segments, innermost→outermost: child-artboard origin,
             // then the instance node's own chain in the parent artboard.
@@ -7155,9 +7493,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 while (sn >= 0 and sdepth < 32) : (sdepth += 1) {
                     const so = &dec.objects[@intCast(sn)];
                     if (so.type_key == 1) break;
-                    if (nodeXformAnim(&trackEvals, @intCast(sn))) {
-                        const ni2: usize = @intCast(sn);
-                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, {s}), m);\n", .{ ni2, an }) catch unreachable) catch unreachable;
+                    const si: usize = @intCast(sn);
+                    if (hasCons and consByNode.contains(si)) {
+                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__cw_{d}(s, {s}), m);\n", .{ si, an }) catch unreachable) catch unreachable;
+                        break;
+                    }
+                    if (nodeXformAnim(&trackEvals, si)) {
+                        dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, {s}), m);\n", .{ si, an }) catch unreachable) catch unreachable;
                     } else {
                         const lm = localMat(so);
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
@@ -7165,7 +7507,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     sn = so.parent_obj;
                 }
             }
-            if (consDelta.items.len > 0) dcode.appendSlice(allocator, consDelta.items) catch unreachable;
             if (sp.spine.len == 0) {
                 const bm = sp.base;
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, bm[0]), ff(allocator, bm[1]), ff(allocator, bm[2]), ff(allocator, bm[3]), ff(allocator, bm[4]), ff(allocator, bm[5]) }) catch unreachable) catch unreachable;
@@ -7175,6 +7516,64 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         const dItem = allocator.create(ast.Item) catch unreachable;
         dItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = dcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
         appended.append(allocator, dItem.*) catch unreachable;
+    }
+
+    // ---- constrained worlds (__cw_) ------------------------------------------
+    // One fn per node whose constrained world is needed: every consByNode key
+    // (constrained components), every constraint target, and every parent
+    // world a local-space branch references. Bodies unroll the ancestor chain
+    // with __cw_ substitution at constrained ancestors — the same recursion
+    // the ref's worldTransform update performs — then run each of the node's
+    // own constraints in file order via emitConsApply.
+    if (consByNode.count() > 0) {
+        var cwNodes = std.AutoHashMap(usize, void).init(allocator);
+        defer cwNodes.deinit();
+        var cwKeys = consByNode.keyIterator();
+        while (cwKeys.next()) |ck| {
+            const cn: usize = ck.*;
+            cwNodes.put(cn, {}) catch {};
+            const ents = consByNode.get(cn).?;
+            for (ents.items) |ce| {
+                cwNodes.put(ce.tgt, {}) catch {};
+                const needTgtPW = ce.srcLocal;
+                const needCnPW = ce.dstLocal or ce.mmLocal;
+                if (needTgtPW or needCnPW) {
+                    const base: usize = if (needTgtPW) ce.tgt else cn;
+                    const bp = dec.objects[base].parent_obj;
+                    if (bp >= 0) {
+                        const bpi: usize = @intCast(bp);
+                        if (dec.objects[bpi].type_key != 1) cwNodes.put(bpi, {}) catch {};
+                    }
+                }
+            }
+        }
+        var cwList = std.ArrayList(usize).empty;
+        defer cwList.deinit(allocator);
+        var cwIt = cwNodes.keyIterator();
+        while (cwIt.next()) |nk| cwList.append(allocator, nk.*) catch unreachable;
+        var cweIt = cwExtra.keyIterator();
+        while (cweIt.next()) |ek| {
+            if (!cwNodes.contains(ek.*)) cwList.append(allocator, ek.*) catch unreachable;
+        }
+        std.sort.insertion(usize, cwList.items, {}, struct {
+            fn lt(_: void, a: usize, b: usize) bool {
+                return a < b;
+            }
+        }.lt);
+        var ccode = std.ArrayList(u8).empty;
+        defer ccode.deinit(allocator);
+        // Runtime helpers: decompose/compose (Mat2D::decompose/compose ports)
+        // and the affine inverse pair (Mat2D::invert/invertOrIdentity).
+        ccode.appendSlice(allocator, "fn __mdec(m: [6]f64) [6]f64 {\n    const rot = @import(\"std\").math.atan2(m[1], m[0]);\n    const den = m[0] * m[0] + m[1] * m[1];\n    const sx = @sqrt(den);\n    const sy = if (sx == 0.0) 0.0 else (m[0] * m[3] - m[2] * m[1]) / sx;\n    const sk = @import(\"std\").math.atan2(m[0] * m[2] + m[1] * m[3], den);\n    return .{ m[4], m[5], sx, sy, rot, sk };\n}\n") catch unreachable;
+        ccode.appendSlice(allocator, "fn __mcomp(c: [6]f64) [6]f64 {\n    const co = @import(\"std\").math.cos(c[4]);\n    const si = @import(\"std\").math.sin(c[4]);\n    var r = [6]f64{ co * c[2], si * c[2], -si * c[3], co * c[3], c[0], c[1] };\n    if (c[5] != 0.0) {\n        r[2] = r[0] * c[5] + r[2];\n        r[3] = r[1] * c[5] + r[3];\n    }\n    return r;\n}\n") catch unreachable;
+        ccode.appendSlice(allocator, "fn __minv6d(m: [6]f64) f64 { return m[0] * m[3] - m[1] * m[2]; }\n") catch unreachable;
+        ccode.appendSlice(allocator, "fn __minv6(m: [6]f64) [6]f64 {\n    const id = 1.0 / __minv6d(m);\n    return .{ m[3] * id, -m[1] * id, -m[2] * id, m[0] * id, (m[2] * m[5] - m[3] * m[4]) * id, (m[1] * m[4] - m[0] * m[5]) * id };\n}\n") catch unreachable;
+        for (cwList.items) |ni| {
+            ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __cw_{d}(s: *Scene, anim: u64) [6]f64 {{\n{s}}}\n", .{ ni, emitConsWorldFn(allocator, &dec, &trackEvals, &consByNode, ni, anySm) }) catch unreachable) catch unreachable;
+        }
+        const cwItem = allocator.create(ast.Item) catch unreachable;
+        cwItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ccode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
+        appended.append(allocator, cwItem.*) catch unreachable;
     }
 
     // ---- animated vertex paths --------------------------------------------
