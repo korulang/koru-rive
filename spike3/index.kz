@@ -2907,33 +2907,50 @@ fn emitConsWorldFn(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEval
     const animStr: ?[]const u8 = if (anySm) "anim" else null;
     var body = std.ArrayList(u8).empty;
     defer body.deinit(alloc);
+    // Param-usage tracking: every runtime call this body can emit takes `s`
+    // (__eval_N(s[, anim]), __cw_N(s, anim)); `anim` is only referenced when
+    // anySm (kfExpr emits the (s) form otherwise) or by the unconditional
+    // `(s, anim)` __cw_ calls in ancestor substitution / emitConsApply.
+    var usesS = false;
     var usesAnim = false;
+    var mMut = false;
     const selfLvl = levelMatExpr(alloc, dec, trackEvals, idx, "s", animStr);
-    if (hasTKeys(trackEvals, idx)) usesAnim = true;
-    body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    var m = {s};\n", .{consLevel6(alloc, selfLvl)}) catch unreachable) catch unreachable;
+    if (hasTKeys(trackEvals, idx)) {
+        usesS = true;
+        if (anySm) usesAnim = true;
+    }
     var p = dec.objects[idx].parent_obj;
     var depth: usize = 0;
     while (p >= 0 and depth < 32) : (depth += 1) {
         const po = &dec.objects[@intCast(p)];
         if (po.type_key == 1) break;
         const pi: usize = @intCast(p);
+        mMut = true;
         if (consByNode.contains(pi)) {
             body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6(__cw_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
+            usesS = true;
             usesAnim = true;
             break;
         }
         const lvl = levelMatExpr(alloc, dec, trackEvals, pi, "s", animStr);
-        if (hasTKeys(trackEvals, pi)) usesAnim = true;
+        if (hasTKeys(trackEvals, pi)) {
+            usesS = true;
+            if (anySm) usesAnim = true;
+        }
         body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6({s}, m);\n", .{consLevel6(alloc, lvl)}) catch unreachable) catch unreachable;
         p = po.parent_obj;
     }
     if (consByNode.get(idx)) |ents| {
-        usesAnim = true; // every constraint emits __cw_<tgt>(s, anim)
+        usesS = true; // every constraint emits __cw_<tgt>(s, anim)
+        usesAnim = true;
+        if (ents.items.len > 0) mMut = true;
         for (ents.items, 0..) |ce, k| emitConsApply(alloc, dec, trackEvals, idx, ce, k, anySm, &body);
     }
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
+    if (!usesS) out.appendSlice(alloc, "    _ = s;\n") catch unreachable;
     if (!usesAnim) out.appendSlice(alloc, "    _ = anim;\n") catch unreachable;
+    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    {s} m = {s};\n", .{ if (mMut) "var" else "const", consLevel6(alloc, selfLvl) }) catch unreachable) catch unreachable;
     out.appendSlice(alloc, body.items) catch unreachable;
     out.appendSlice(alloc, "    return m;\n") catch unreachable;
     return out.toOwnedSlice(alloc) catch unreachable;
@@ -7595,11 +7612,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const ents = consByNode.get(cn).?;
             for (ents.items) |ce| {
                 cwNodes.put(ce.tgt, {}) catch {};
-                const needTgtPW = ce.srcLocal;
-                const needCnPW = ce.dstLocal or ce.mmLocal;
-                if (needTgtPW or needCnPW) {
-                    const base: usize = if (needTgtPW) ce.tgt else cn;
-                    const bp = dec.objects[base].parent_obj;
+                // Local-space branches each need a parent world: srcLocal
+                // reprojects the target (parent of tgt), dstLocal/mmLocal
+                // reproject/clamp the constrained node's own translation
+                // (parent of cn). Both can be true at once — add independently.
+                if (ce.srcLocal) {
+                    const bp = dec.objects[ce.tgt].parent_obj;
+                    if (bp >= 0) {
+                        const bpi: usize = @intCast(bp);
+                        if (dec.objects[bpi].type_key != 1) cwNodes.put(bpi, {}) catch {};
+                    }
+                }
+                if (ce.dstLocal or ce.mmLocal) {
+                    const bp = dec.objects[cn].parent_obj;
                     if (bp >= 0) {
                         const bpi: usize = @intCast(bp);
                         if (dec.objects[bpi].type_key != 1) cwNodes.put(bpi, {}) catch {};
