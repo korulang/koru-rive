@@ -1012,7 +1012,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -1049,7 +1049,11 @@ const ConsEnt = struct {
 };
 // Per-child-artboard SM anim-mask field reference: child artboard object
 // index -> the Scene field expression its draw sites pass as the `anim` arg.
-const ChildAnimRef = struct { abObj: usize, arg: []const u8 };
+// mount: the NestedArtboard object this mask serves (-1 = non-mount instance
+// such as a list-row child, matched by abObj instead). inst: mount-instance
+// ordinal; >0 tags the mask arg with the instance index in bits 60-63 so
+// multi-instance eval fns can select per-instance SM state fields.
+const ChildAnimRef = struct { abObj: usize, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
 // Animated vertex path: one spec per PointsPath contour carrying keyed
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
@@ -1159,6 +1163,62 @@ fn trackAnimOwners(alloc: std.mem.Allocator, dec: *const core.Decoded) AnimLink 
     }
     return .{ .owners = owners, .ids = ids };
 }
+
+// ---- multi-mount child-SM instance dispatch -------------------------------
+// A child artboard mounted N times runs N StateMachineInstances in the ref.
+// Each instance gets its own childSms slot k_j; draws under mount j carry
+// `s.sm_anim_mask_{k_j} | (j << 60)` as their anim arg, and eval fns extract
+// `__mi = anim >> 60` to select per-instance sm_*_{k_j} fields. miByK maps a
+// base childSms index (the k every track resolves to) to the instance ks.
+
+// layers[j] = the SM layer this gateId occupies in instance j's graph —
+// synthetic nest layers differ per mount, so the layer is looked up per
+// instance rather than reusing the base entry's smL.
+fn miInstanceLayers(childMaps: []const std.AutoHashMap(i64, i64), ks: []const i64, gateId: i64, fallback: i64, alloc: std.mem.Allocator) []i64 {
+    const out = alloc.alloc(i64, ks.len) catch unreachable;
+    for (ks, 0..) |kj, j| {
+        out[j] = childMaps[@intCast(kj)].get(@intCast(gateId)) orelse fallback;
+    }
+    return out;
+}
+
+// `(switch (__mi) { j => s.<field>_<k_j>[<l_j>], ..., else => <k0 expr> })`
+fn miSmFieldExpr(alloc: std.mem.Allocator, field: []const u8, ks: []const i64, layers: []const i64) []const u8 {
+    var out = std.ArrayList(u8).empty;
+    out.appendSlice(alloc, "(switch (__mi) { ") catch unreachable;
+    for (ks, 0..) |kj, j| {
+        const lj = layers[j];
+        out.appendSlice(alloc, std.fmt.allocPrint(alloc, "{d} => s.{s}_{d}[{d}], ", .{ j, field, kj, lj }) catch unreachable) catch unreachable;
+    }
+    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "else => s.{s}_{d}[{d}] }})", .{ field, ks[0], layers[0] }) catch unreachable) catch unreachable;
+    return out.toOwnedSlice(alloc) catch unreachable;
+}
+
+const WExprs = struct { f: []const u8, fw: []const u8, ft: []const u8, a: []const u8, w: []const u8 };
+
+// Mix-weight/fanim field exprs for a child-SM-gated track. ks != null means
+// the owning child has per-mount instances: every field becomes a __mi
+// switch over the instance slots with per-instance layer resolution.
+fn childWExprs(alloc: std.mem.Allocator, smK: i64, smL: i64, gateId: i64, ks: ?[]const i64, childMaps: []const std.AutoHashMap(i64, i64)) WExprs {
+    if (ks) |kss| {
+        const layers = miInstanceLayers(childMaps, kss, gateId, smL, alloc);
+        return .{
+            .f = miSmFieldExpr(alloc, "sm_fanim", kss, layers),
+            .fw = miSmFieldExpr(alloc, "sm_fanmw", kss, layers),
+            .ft = miSmFieldExpr(alloc, "sm_fanimt", kss, layers),
+            .a = miSmFieldExpr(alloc, "sm_anim", kss, layers),
+            .w = miSmFieldExpr(alloc, "sm_mixw", kss, layers),
+        };
+    }
+    return .{
+        .f = std.fmt.allocPrint(alloc, "s.sm_fanim_{d}[{d}]", .{ smK, smL }) catch unreachable,
+        .fw = std.fmt.allocPrint(alloc, "s.sm_fanmw_{d}[{d}]", .{ smK, smL }) catch unreachable,
+        .ft = std.fmt.allocPrint(alloc, "s.sm_fanimt_{d}[{d}]", .{ smK, smL }) catch unreachable,
+        .a = std.fmt.allocPrint(alloc, "s.sm_anim_{d}[{d}]", .{ smK, smL }) catch unreachable,
+        .w = std.fmt.allocPrint(alloc, "s.sm_mixw_{d}[{d}]", .{ smK, smL }) catch unreachable,
+    };
+}
+
 // Recursively collect shapes in DRAW ORDER (bottom->top = reverse stream per
 // artboard, nested content inline at the NestedArtboard's position). Each
 // shape's world matrix is baseMat x its own, where baseMat accumulates the
@@ -2183,13 +2243,23 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
     const availMain = if (horiz) cw else ch;
     const crossExtent = if (horiz) ch else cw;
-    // Collect flex-flow children of pidx (whitelist + hidden).
+    // Collect flex-flow children of pidx (whitelist + hidden). Absolutely-
+    // positioned children (style positionType 597==2, e.g. bankcard's
+    // button bar obj21) are out of flow — they keep positionLeft/Top rects
+    // and must not consume flex space (rive-cpp layout: absolute items are
+    // excluded from the yoga flow).
     var kids = std.ArrayList(usize).empty;
     defer kids.deinit(std.heap.page_allocator);
     for (cidx.get(@intCast(pidx))) |ci| {
         const co = &dec.objects[ci];
         if (!isFlexItemSpike(dec, cidx, ci)) continue;
         if ((propU(co.props, 129, 0) & 1) != 0) continue;
+        var absolute = false;
+        for (cidx.get(@intCast(ci))) |sti| {
+            const st = &dec.objects[sti];
+            if (st.type_key == 420 and propU(st.props, 597, 0) == 2) { absolute = true; break; }
+        }
+        if (absolute) continue;
         kids.append(std.heap.page_allocator, ci) catch {};
     }
     const n = kids.items.len;
@@ -2453,6 +2523,45 @@ fn layoutParentWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, pidx
     }
     if (po.type_key != 409) return null;
     return layoutWorldRect(dec, cidx, pidx);
+}
+
+// LayoutComponent.propagateSizeToChildren → ParametricPath::controlSize
+// (rive-cpp layout_component.cpp ~1520 / parametric_path.cpp ~28): content-
+// sizing rewrites a parametric path's width/height to the owning Layout-
+// Component's solved border-box. Shape::controlSize reaches only the FIRST
+// parametric path child; Node(2) groups are barriers, Solo(147) and other
+// containers pass through, a nested 409 is its own authority. Returns the
+// {w,h} override for `pathIdx` or null. Size only — placement stays on the
+// transform chain (controlSize writes width()/height(), never position).
+fn layoutPathSizeOverride(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, pathIdx: usize) ?[2]f32 {
+    var firstParam: ?usize = null;
+    for (dec.objects, 0..) |*c, ci| {
+        if (c.parent_obj != @as(i64, @intCast(shapeIdx))) continue;
+        switch (c.type_key) {
+            4, 7, 8, 51, 52 => {
+                firstParam = ci;
+                break;
+            },
+            else => {},
+        }
+    }
+    if (firstParam == null or firstParam.? != pathIdx) return null;
+    var p = dec.objects[shapeIdx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        switch (po.type_key) {
+            409 => {
+                const r = layoutWorldRect(dec, cidx, @intCast(p)) orelse return null;
+                if (r[2] <= 0 or r[3] <= 0) return null;
+                return .{ r[2], r[3] };
+            },
+            1, 2 => return null,
+            else => {},
+        }
+        p = po.parent_obj;
+    }
+    return null;
 }
 
 // Image.fit(974)+alignmentX/Y(975/976) compose — port of Image::updateImageScale
@@ -3514,7 +3623,11 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // NestedArtboard crossing resolves for `child`.
                 var rowAnim: ?[]const u8 = anim;
                 for (childAnims) |ca| {
-                    if (ca.abObj == itemAb) { rowAnim = ca.arg; break; }
+                    // Rows share the child's base instance: non-mount
+                    // instances match by artboard; mount instances only via
+                    // their inst==0 base entry (extra mount instances are
+                    // per-mount state and must not leak into rows).
+                    if (ca.abObj == itemAb and (ca.mount < 0 or ca.inst == 0)) { rowAnim = ca.arg; break; }
                 }
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
@@ -3654,7 +3767,11 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // through (ungated tracks ignore it either way).
                 var childAnim: ?[]const u8 = anim;
                 for (childAnims) |ca| {
-                    if (ca.abObj == child) { childAnim = ca.arg; break; }
+                    // Per-mount instance state: each NestedArtboard mount
+                    // resolves ITS OWN childSms instance's mask (with the
+                    // inst tag for multi-mount children). Mounts of
+                    // SM-less children fall through to the parent arg.
+                    if (ca.mount == @as(i64, @intCast(i))) { childAnim = ca.arg; break; }
                 }
                 // Spine entry: this crossing's instance node, the child
                 // artboard's frame origin, THIS level's anim mask (gates the
@@ -3698,7 +3815,13 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 const childBase = matMul(matMul(baseMat, instWm), origin);
                 if (itemBgRect(dec, cidx, child)) |bg| {
-                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                    // The child artboard's ShapePaint bg draws inside its own
+                    // drawInternal — at THIS crossing's z-position, not
+                    // hoisted to the frame front. rankAnchor pins it just
+                    // under the mount's content (child ranks sit above the
+                    // crossing's); bankcard's card bg was darkened by the
+                    // parent LC's difference gradient painted over it.
+                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .rankAnchor = i, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
@@ -3741,7 +3864,7 @@ fn isAncestorOrSelf(dec: *const core.Decoded, idx: usize, anc: usize) bool {
 }
 // Build a shape's closed path into verbs+pts (LOCAL space). Reused by the
 // draw walk and clip-source building. Returns false if no path.
-fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
+fn buildShapePath(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
     var pathIdx: ?usize = null;
     for (dec.objects, 0..) |*c, ci| {
         if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
@@ -3765,7 +3888,7 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
             }
         }
     } else {
-        if (!synthParametric(pathObj, &pvs, alloc)) return false;
+        if (!synthParametric(pathObj, &pvs, alloc, layoutPathSizeOverride(dec, cidx, shapeIdx, pi))) return false;
     }
     // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
     // and fileVert emit vertices in the path object's own space, but the
@@ -4436,9 +4559,9 @@ const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 
 
 // synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
 // vertex ring; buildPath turns it into verbs. (Polygon/Star/Triangle later.)
-fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator) bool {
-    const w = propF(o.props, 20, 0);
-    const h = propF(o.props, 21, 0);
+fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator, sizeOv: ?[2]f32) bool {
+    const w = if (sizeOv) |sv| sv[0] else propF(o.props, 20, 0);
+    const h = if (sizeOv) |sv| sv[1] else propF(o.props, 21, 0);
     // originX/originY default to 0.5 (centered); the offset is the NEGATIVE
     // origin fraction scaled by the size (rive-cpp ParametricPath::update).
     const oxx = -propF(o.props, 123, 0.5) * w;
@@ -5398,8 +5521,33 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // sm_anim_mask_{k} fields, ticked per-layer inside __advanceSm (the
     // spike3 port of rive/index.kz's per-target smActiveAnimIdx resolution).
 
-    const ChildSm = struct { abObj: usize, graph: core.SmGraph, inputs: []core.SmInput };
+    // mount: the NestedArtboard(92/451/452) object this SM instance serves,
+    // -1 for non-mount instances (same-artboard extra SMs, list-row children).
+    // inst: ordinal among the child artboard's mount instances (0 = the base
+    // childSms entry); -1 when the instance is not mount-keyed. Multiple
+    // mounts of one child artboard each get their own childSms entry — the
+    // ref runs a separate StateMachineInstance per mount, so state_time,
+    // anim masks, nest-driver slots and NSM inputs must not collapse.
+    const ChildSm = struct { abObj: usize, mount: i64 = -1, inst: i64 = -1, graph: core.SmGraph, inputs: []core.SmInput };
     var childSms = std.ArrayList(ChildSm).empty;
+    var mountRecs = std.ArrayList(struct { mount: usize, owner: usize, child: usize }).empty;
+    // mountsByChild: every REACHABLE mount of each child artboard, in object
+    // order (mountRecs is built in index order, so lists stay sorted).
+    // Mount[0] is served by the child's base childSms entry; mounts[1..] get
+    // appended instance entries. instKs[abObj] = the childSms indices of all
+    // of that child's instances in inst order ([k0, k1, ...]).
+    var mountsByChild = std.AutoHashMap(usize, std.ArrayList(usize)).init(allocator);
+    defer {
+        var mit = mountsByChild.valueIterator();
+        while (mit.next()) |l| l.deinit(allocator);
+        mountsByChild.deinit();
+    }
+    var instKs = std.AutoHashMap(usize, std.ArrayList(i64)).init(allocator);
+    defer {
+        var iit = instKs.valueIterator();
+        while (iit.next()) |l| l.deinit(allocator);
+        instKs.deinit();
+    }
     {
         var edges = std.ArrayList(struct { from: usize, to: usize }).empty;
         for (dec.objects, 0..) |*o, i| {
@@ -5407,6 +5555,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const owner = owningArtboard(&dec, i) orelse continue;
             const child = resolveNestedArtboard(&dec, i) orelse continue;
             edges.append(allocator, .{ .from = owner, .to = child }) catch {};
+            mountRecs.append(allocator, .{ .mount = i, .owner = owner, .child = child }) catch {};
         }
         // List-item edges: an ArtboardComponentList(559)'s rows are instances
         // of the bound VM's item artboard — reachable only through the list,
@@ -5445,6 +5594,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
             }
         }
+        for (mountRecs.items) |mr| {
+            if (!enqueued.contains(mr.owner)) continue;
+            var gop = mountsByChild.getOrPut(mr.child) catch continue;
+            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(usize).empty;
+            gop.value_ptr.append(allocator, mr.mount) catch {};
+        }
         for (queue.items) |cand| {
             if (cand == ab) continue;
             const smObj = core.smForArtboard(&dec, cand) orelse continue;
@@ -5454,8 +5609,49 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} ok\n", .{ cand, smObj });
                 const inputs = core.extractSmInputs(allocator, &dec, smObj);
                 applyNestedNumberDefaults(&dec, cand, inputs);
-                childSms.append(allocator, .{ .abObj = cand, .graph = g, .inputs = inputs }) catch {};
+                const m0: i64 = if (mountsByChild.get(cand)) |ml| if (ml.items.len > 0) @intCast(ml.items[0]) else -1 else -1;
+                childSms.append(allocator, .{ .abObj = cand, .mount = m0, .inst = if (m0 >= 0) @as(i64, 0) else -1, .graph = g, .inputs = inputs }) catch {};
             } else if (std.posix.getenv("SPIKE3_DEBUG_CHILDREN") != null) std.debug.print("CHILDSM cand={d} sm={d} extract-fail\n", .{ cand, smObj });
+        }
+        // Per-mount instances: the ref runs one StateMachineInstance per
+        // NestedArtboard mount, so mounts[1..] of a child get their own
+        // childSms entries (own sm_state_*/sm_anim_mask_*/nest slots/NSM
+        // inputs). Appended after every base entry so existing k indices —
+        // and the eval fns baked against them — keep their meaning; the
+        // base entry serves mounts[0]. Iterate a fixed prefix by index:
+        // appends may realloc items, so no pointers/ slices are held.
+        //
+        // Encoding bound: the instance tag lives in anim-mask bits 60-63, so
+        // a child qualifies only with <=16 mounts and <60 animation
+        // ordinals (gateIds are per-artboard animation ordinals — same
+        // stream-order count trackAnimOwners assigns). Over-bound children
+        // keep the pre-fix shared-instance behavior.
+        var animOrdByAb = std.AutoHashMap(i64, i64).init(allocator);
+        defer animOrdByAb.deinit();
+        {
+            var curAb: i64 = -1;
+            for (dec.objects, 0..) |*o, oi| {
+                if (o.type_key == 1) curAb = @intCast(oi);
+                if (o.type_key == 31 or o.type_key == 61) {
+                    const c = animOrdByAb.get(curAb) orelse 0;
+                    animOrdByAb.put(curAb, c + 1) catch {};
+                }
+            }
+        }
+        const baseN = childSms.items.len;
+        for (0..baseN) |bi| {
+            const cs = childSms.items[bi];
+            if (cs.mount < 0 or cs.inst != 0) continue;
+            const ml = mountsByChild.get(cs.abObj) orelse continue;
+            if (ml.items.len < 2 or ml.items.len > 16) continue;
+            if ((animOrdByAb.get(@intCast(cs.abObj)) orelse 0) >= 60) continue;
+            var ks = std.ArrayList(i64).empty;
+            ks.append(allocator, @intCast(bi)) catch {};
+            for (ml.items[1..], 1..) |m, j| {
+                childSms.append(allocator, .{ .abObj = cs.abObj, .mount = @intCast(m), .inst = @intCast(j), .graph = cs.graph, .inputs = cs.inputs }) catch {};
+                ks.append(allocator, @intCast(childSms.items.len - 1)) catch {};
+            }
+            instKs.put(cs.abObj, ks) catch {};
         }
     }
     // Same-artboard additional SMs: smForArtboard returns only the first
@@ -5491,9 +5687,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         mix: f64,
         time: f64,
     };
-    var nestByChild = std.AutoHashMap(usize, std.ArrayList(NestSlot)).init(allocator);
-    var boundChildren = std.AutoHashMap(usize, void).init(allocator);
-    defer boundChildren.deinit();
+    // Nest-driver slots and NSM bindings are per MOUNT instance, not per
+    // child artboard: two mounts of the same child each run their own SM
+    // instance, so drivers under mount A must never leak into mount B's
+    // slots (death_knight's Sword mounts carry different isPlaying/speed).
+    var nestByMount = std.AutoHashMap(usize, std.ArrayList(NestSlot)).init(allocator);
+    var boundMounts = std.AutoHashMap(usize, void).init(allocator);
+    defer boundMounts.deinit();
     for (dec.objects) |*o| {
         if (o.type_key != 95) continue;
         var p = o.parent_obj;
@@ -5501,7 +5701,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         while (p >= 0 and hops < 16) : (hops += 1) {
             const po = &dec.objects[@intCast(p)];
             if (po.type_key == 92 or po.type_key == 451 or po.type_key == 452) {
-                if (resolveNestedArtboard(&dec, @intCast(p))) |ch| boundChildren.put(ch, {}) catch {};
+                boundMounts.put(@intCast(p), {}) catch {};
                 break;
             }
             p = po.parent_obj;
@@ -5533,19 +5733,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         if (naIdx < 0) continue;
         const child = resolveNestedArtboard(&dec, @intCast(naIdx)) orelse continue;
         if (child == ab) continue;
-        var gop = nestByChild.getOrPut(child) catch continue;
+        var gop = nestByMount.getOrPut(@intCast(naIdx)) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(NestSlot).empty;
         var dup = false;
         for (gop.value_ptr.items) |ns| {
             if (ns.aid == @as(i64, @intCast(aidU))) { dup = true; break; }
         }
         if (dup) {
-            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTDUP child={d} aid={d} obj={d}\n", .{ child, aidU, i });
-            continue; // shared childAb mounts with identical driver collapse to one clock
+            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTDUP mount={d} aid={d} obj={d}\n", .{ naIdx, aidU, i });
+            continue; // identical drivers on the SAME mount collapse to one clock
         }
         if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) {
             const playF: f64 = if (propB(o.props, 201, false)) 1.0 else 0.0;
-            std.debug.print("NESTOBJ child={d} aid={d} otype={d} spd={d} play={d} mix={d} tim={d} obj={d}\n", .{ child, aidU, o.type_key, propF(o.props, 199, -1.0), playF, propF(o.props, 200, -1.0), propF(o.props, 202, -1.0), i });
+            std.debug.print("NESTOBJ child={d} mount={d} aid={d} otype={d} spd={d} play={d} mix={d} tim={d} obj={d}\n", .{ child, naIdx, aidU, o.type_key, propF(o.props, 199, -1.0), playF, propF(o.props, 200, -1.0), propF(o.props, 202, -1.0), i });
         }
         const isSimple = o.type_key == 96;
         gop.value_ptr.append(allocator, .{
@@ -5558,11 +5758,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             .time = @as(f64, propF(o.props, 202, 0.0)),
         }) catch {};
     }
-    // Per-child slot lists aligned with childSms + synthetic layer injection.
+    // Per-instance slot lists aligned with childSms + synthetic layer
+    // injection. Each instance draws drivers/NSM bindings from ITS mount —
+    // mounts of the same child no longer share slots.
     var childNests = std.ArrayList(std.ArrayList(NestSlot)).empty;
     var childBound = std.ArrayList(bool).empty;
     for (childSms.items, 0..) |*cs, k| {
-        const slots = nestByChild.get(cs.abObj) orelse std.ArrayList(NestSlot).empty;
+        const slots = if (cs.mount >= 0) nestByMount.get(@intCast(cs.mount)) orelse std.ArrayList(NestSlot).empty else std.ArrayList(NestSlot).empty;
         var g = cs.graph;
         if (slots.items.len > 0) {
             const n = slots.items.len;
@@ -5595,25 +5797,32 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             g.entry_slots = newES;
             g.layers = oldLayers + @as(i64, @intCast(n));
             cs.graph = g;
-            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTSM k={d} ab={d} bound={d} slots={d} layers={d}\n", .{ k, cs.abObj, @intFromBool(boundChildren.contains(cs.abObj)), n, g.layers });
+            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTSM k={d} ab={d} mount={d} bound={d} slots={d} layers={d}\n", .{ k, cs.abObj, cs.mount, @intFromBool(cs.mount >= 0 and boundMounts.contains(@intCast(cs.mount))), n, g.layers });
         } else if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) {
-            std.debug.print("NESTSM k={d} ab={d} bound={d} slots=0\n", .{ k, cs.abObj, @intFromBool(boundChildren.contains(cs.abObj)) });
+            std.debug.print("NESTSM k={d} ab={d} mount={d} bound={d} slots=0\n", .{ k, cs.abObj, cs.mount, @intFromBool(cs.mount >= 0 and boundMounts.contains(@intCast(cs.mount))) });
         }
         childNests.append(allocator, slots) catch {};
         // Same-artboard extra SMs (abObj == ab) are live root-artboard SMs,
-        // not dormant nested children — always bound. Non-nested children
-        // (559 list rows etc.) likewise always run their own SM.
-        childBound.append(allocator, cs.abObj == ab or boundChildren.contains(cs.abObj) or !nestedChildren.contains(cs.abObj)) catch {};
+        // not dormant nested children — always bound. Mount instances bind
+        // only when THEIR mount carries a type-95 NestedStateMachine;
+        // non-mount children (559 list rows etc.) always run their own SM.
+        const instBound = if (cs.mount >= 0)
+            boundMounts.contains(@intCast(cs.mount))
+        else
+            !nestedChildren.contains(cs.abObj);
+        childBound.append(allocator, cs.abObj == ab or instBound) catch {};
     }
     // NestedBool(123)/NestedNumber(124) feed child-SM inputs per frame —
-    // prop238/239 may carry keyframe tracks (leg-B). Collected per childAb
-    // here, resolved to input fields and emitted before each child's tick.
+    // prop238/239 may carry keyframe tracks (leg-B). Collected per MOUNT
+    // (the NSM's parent NestedArtboard) so each SM instance reads only its
+    // own mount's inputs; resolved to input fields and emitted before each
+    // child's tick.
     const NestVal = struct { srcIdx: usize, prop: u16, inputIdx: usize, isNum: bool };
-    var nestValByChild = std.AutoHashMap(usize, std.ArrayList(NestVal)).init(allocator);
+    var nestValByMount = std.AutoHashMap(usize, std.ArrayList(NestVal)).init(allocator);
     defer {
-        var it = nestValByChild.valueIterator();
+        var it = nestValByMount.valueIterator();
         while (it.next()) |l| l.deinit(allocator);
-        nestValByChild.deinit();
+        nestValByMount.deinit();
     }
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key != 123 and o.type_key != 124) continue;
@@ -5632,13 +5841,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         if (child == ab) continue;
         const iid = propU(o.props, 237, std.math.maxInt(u64));
         if (iid == std.math.maxInt(u64)) continue;
-        var gop = nestValByChild.getOrPut(child) catch continue;
+        var gop = nestValByMount.getOrPut(@intCast(so.parent_obj)) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(NestVal).empty;
         gop.value_ptr.append(allocator, .{ .srcIdx = i, .prop = if (o.type_key == 124) @as(u16, 239) else 238, .inputIdx = @intCast(iid), .isNum = o.type_key == 124 }) catch {};
     }
     var childNestVals = std.ArrayList(std.ArrayList(NestVal)).empty;
     for (childSms.items) |cs| {
-        childNestVals.append(allocator, nestValByChild.get(cs.abObj) orelse std.ArrayList(NestVal).empty) catch {};
+        childNestVals.append(allocator, if (cs.mount >= 0) nestValByMount.get(@intCast(cs.mount)) orelse std.ArrayList(NestVal).empty else std.ArrayList(NestVal).empty) catch {};
     }
     const anySm = smIdx != null or childSms.items.len > 0;
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
@@ -5670,7 +5879,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     const smAnimArg: ?[]const u8 = if (anySm) std.fmt.allocPrint(allocator, "{s}.sm_anim_mask", .{scene}) catch null else null;
     var childAnims = std.ArrayList(ChildAnimRef).empty;
     for (childSms.items, 0..) |cs, k| {
-        childAnims.append(allocator, .{ .abObj = cs.abObj, .arg = std.fmt.allocPrint(allocator, "{s}.sm_anim_mask_{d}", .{ scene, k }) catch unreachable }) catch unreachable;
+        // Instance ordinals >0 tag the mask arg with the instance index in
+        // bits 60-63: every consumer either bit-tests low gateId bits (immune
+        // to the tag) or is an MI eval fn that extracts __mi = anim >> 60.
+        // GateIds stay < 60 in every corpus SM; instKs guards the overflow.
+        const arg = if (cs.inst > 0)
+            std.fmt.allocPrint(allocator, "({s}.sm_anim_mask_{d} | (@as(u64, {d}) << 60))", .{ scene, k, cs.inst }) catch unreachable
+        else
+            std.fmt.allocPrint(allocator, "{s}.sm_anim_mask_{d}", .{ scene, k }) catch unreachable;
+        childAnims.append(allocator, .{ .abObj = cs.abObj, .mount = cs.mount, .inst = cs.inst, .arg = arg }) catch unreachable;
     }
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
@@ -5703,7 +5920,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         constVal: f64,
         ab: i64,
     };
-    const WExprs = struct { f: []const u8, fw: []const u8, ft: []const u8, a: []const u8, w: []const u8 };
     var propTracks = std.AutoHashMap(u64, std.ArrayList(TrkEntry)).init(allocator);
     defer {
         var pit = propTracks.valueIterator();
@@ -5916,7 +6132,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                 }
             } else {
+                // First match wins: per-mount instance entries share the
+                // base's abObj and append after it, so the base k is always
+                // the first hit — the canonical smK miByK/childWExprs key
+                // on. (Last-match here once mixed instance k into smK while
+                // timeExpr kept the base's, splitting one track across two
+                // instances' fields.)
                 for (childSms.items, 0..) |cs2, k2| {
+                    if (smK != -2) break;
                     if (tr.ab == @as(i64, @intCast(cs2.abObj))) {
                         if (animLayerMaps.child[k2].get(@intCast(gateId))) |ly| {
                             smK = @intCast(k2);
@@ -6037,6 +6260,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
 
+    // miByK: base childSms index -> all instance indices for multi-mount
+    // children (instKs keyed by abObj; ks[0] is the base k tracks resolve
+    // to). Single-instance children are absent — their evals stay untouched.
+    var miByK = std.AutoHashMap(i64, []const i64).init(allocator);
+    defer miByK.deinit();
+    {
+        var mit = instKs.iterator();
+        while (mit.next()) |e| {
+            if (e.value_ptr.items.len < 2) continue;
+            miByK.put(@intCast(e.value_ptr.items[0]), e.value_ptr.items) catch {};
+        }
+    }
     var grpIt = propTracks.iterator();
     var grpIdx: usize = 0;
     while (grpIt.next()) |entry| : (grpIdx += 1) {
@@ -6101,6 +6336,33 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 orderedLen += 1;
             }
             const orderedList = ordered[0..orderedLen];
+
+            // Multi-mount instance dispatch: tracks gated on a child SM
+            // with per-mount instances read sm_state_time via a __mi switch
+            // (instance ordinal from anim-mask bits 60-63). Rewrite
+            // timeExpr in place so every downstream format site emits the
+            // switch unchanged; s.clock/joy exprs carry no per-instance
+            // state and pass through. wex/mex sites consult miByK per
+            // track at emission.
+            var groupMI = false;
+            for (orderedList) |te| {
+                if (te.smK >= 0 and miByK.contains(te.smK)) { groupMI = true; break; }
+            }
+            if (groupMI) {
+                for (ordered[0..orderedLen]) |*te| {
+                    if (te.smK < 0) continue;
+                    const ks = miByK.get(te.smK) orelse continue;
+                    if (std.mem.indexOf(u8, te.timeExpr, "sm_state_time") == null) continue;
+                    const layers = miInstanceLayers(animLayerMaps.child, ks, te.gateId, te.smL, allocator);
+                    te.timeExpr = miSmFieldExpr(allocator, "sm_state_time", ks, layers);
+                }
+                // __mi selects the mount instance for every MI expr below.
+                // No `_ = __mi` discard: groupMI guarantees a track with
+                // smK in miByK, and the needsV loop always emits that
+                // track's MI wex switches — __mi is provably used, and a
+                // pointless-discard is a zig error.
+                body.appendSlice(allocator, "    const __mi = anim >> 60;\n") catch unreachable;
+            }
 
             // SPIKE3_CLOCK evaluated-bake: replay the ordered track list the
             // way the emitted eval does — the LAST entry-active gated track
@@ -6204,13 +6466,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         .ft = std.fmt.allocPrint(allocator, "s.sm_fanimt[{d}]", .{te.smL}) catch unreachable,
                         .a = std.fmt.allocPrint(allocator, "s.sm_anim[{d}]", .{te.smL}) catch unreachable,
                         .w = std.fmt.allocPrint(allocator, "s.sm_mixw[{d}]", .{te.smL}) catch unreachable,
-                    } else WExprs{
-                        .f = std.fmt.allocPrint(allocator, "s.sm_fanim_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                        .fw = std.fmt.allocPrint(allocator, "s.sm_fanmw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                        .ft = std.fmt.allocPrint(allocator, "s.sm_fanimt_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                        .a = std.fmt.allocPrint(allocator, "s.sm_anim_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                        .w = std.fmt.allocPrint(allocator, "s.sm_mixw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                    };
+                    } else childWExprs(allocator, te.smK, te.smL, te.gateId, miByK.get(te.smK), animLayerMaps.child);
                     body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.f, te.gateId, wex.fw, te.trackIdx, wex.ft, te.trackIdx, wex.ft, wex.fw }) catch unreachable) catch unreachable;
                 }
             }
@@ -6254,12 +6510,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             .ft = "",
                             .a = std.fmt.allocPrint(allocator, "s.sm_anim[{d}]", .{te.smL}) catch unreachable,
                             .w = std.fmt.allocPrint(allocator, "s.sm_mixw[{d}]", .{te.smL}) catch unreachable,
-                        } else WExprs{
-                            .f = "",
-                            .fw = "",
-                            .ft = "",
-                            .a = std.fmt.allocPrint(allocator, "s.sm_anim_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
-                            .w = std.fmt.allocPrint(allocator, "s.sm_mixw_{d}[{d}]", .{ te.smK, te.smL }) catch unreachable,
+                        } else blk: {
+                            const cw = childWExprs(allocator, te.smK, te.smL, te.gateId, miByK.get(te.smK), animLayerMaps.child);
+                            break :blk WExprs{ .f = "", .fw = "", .ft = "", .a = cw.a, .w = cw.w };
                         };
                         if (te.inBlend) {
                             var firstTargetAid: i64 = -1;
@@ -6285,7 +6538,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                                 if (targetTrack == null) continue;
                                 const mex = switch (bc.source) {
                                     1 => ff(allocator, bc.mix),
-                                    0 => if (te.smK < 0) std.fmt.allocPrint(allocator, "(__sm_input_get_step(s, {d}, __step) / 100.0)", .{bc.inputId}) catch "0.0" else std.fmt.allocPrint(allocator, "(__sm{d}_input_get(s, {d}) / 100.0)", .{ te.smK, bc.inputId }) catch "0.0",
+                                    0 => if (te.smK < 0) std.fmt.allocPrint(allocator, "(__sm_input_get_step(s, {d}, __step) / 100.0)", .{bc.inputId}) catch "0.0" else if (miByK.get(te.smK) != null) std.fmt.allocPrint(allocator, "(__sm_mi{d}_input_get(s, __mi, {d}) / 100.0)", .{ te.smK, bc.inputId }) catch "0.0" else std.fmt.allocPrint(allocator, "(__sm{d}_input_get(s, {d}) / 100.0)", .{ te.smK, bc.inputId }) catch "0.0",
                                     2 => blk: {
                                         if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk "0.0";
                                         const vi = vmKeyToVi.get(bc.vmKey) orelse break :blk "0.0";
@@ -6888,6 +7141,24 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 scode.appendSlice(allocator, "}\n") catch unreachable;
             }
         }
+        // Per-mount instance input dispatch: eval fns call
+        // __sm_mi{baseK}_input_get(s, __mi, idx) where __mi is the mount
+        // ordinal carried in anim-mask bits 60-63; each arm forwards to
+        // that instance's namespaced input_get. Only multi-mount children
+        // get a dispatcher.
+        {
+            var miit = instKs.iterator();
+            while (miit.next()) |e| {
+                const ks = e.value_ptr.items;
+                if (ks.len < 2) continue;
+                const baseK = ks[0];
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __sm_mi{d}_input_get(s: *Scene, mi: u64, idx: i64) f64 {{\n    return switch (mi) {{\n", .{baseK}) catch unreachable) catch unreachable;
+                for (ks, 0..) |kj, j| {
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        {d} => __sm{d}_input_get(s, idx),\n", .{ j, kj }) catch unreachable) catch unreachable;
+                }
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "        else => __sm{d}_input_get(s, idx),\n    }};\n}}\n", .{ks[0]}) catch unreachable) catch unreachable;
+            }
+        }
         if (childSms.items.len > 0) {
             // Generic per-child layered tick — identical semantics to the
             // root __advanceSm body, parameterized on the child's baked arrays
@@ -6947,7 +7218,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             }
                         }
                     } else {
-                        if (!synthParametric(o, &pvs, allocator)) continue;
+                        // Hit-test polys mirror draw geometry — the same
+                        // controlSize override applies when the path's owning
+                        // Shape resolves through a 409 (nearest type-3 ancestor;
+                        // non-direct children fail the first-param check inside).
+                        var shapeAnc: i64 = o.parent_obj;
+                        var shapeOwner: ?usize = null;
+                        var sd: usize = 0;
+                        while (shapeAnc >= 0 and sd < 32) : (sd += 1) {
+                            if (dec.objects[@intCast(shapeAnc)].type_key == 3) { shapeOwner = @intCast(shapeAnc); break; }
+                            shapeAnc = dec.objects[@intCast(shapeAnc)].parent_obj;
+                        }
+                        const szOv = if (shapeOwner) |so| layoutPathSizeOverride(&dec, &cidx, so, oi) else null;
+                        if (!synthParametric(o, &pvs, allocator, szOv)) continue;
                     }
                     if (pvs.items.len < 3) continue;
                     const wm = worldMat(&dec, oi);
@@ -7361,6 +7644,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // is the scene backdrop (e.g. 0xFF313131 for click_event).
     const bgW = propF(dec.objects[ab].props, 7, 0);
     const bgH = propF(dec.objects[ab].props, 8, 0);
+    // cpp updateRenderPath: the artboard-local paint path is the bounds rect
+    // OFFSET by -layoutW*originX,-layoutH*originY; the frame-origin translate
+    // inside cfRoot then lands it on (0,0,w,h). Emitting (0,0,w,h) here
+    // double-applies the origin — clip_abc's bg fills rendered shifted
+    // off-canvas (black).
+    const bgOx = propF(dec.objects[ab].props, 11, 0);
+    const bgOy = propF(dec.objects[ab].props, 12, 0);
+    const bgX0 = -bgW * bgOx;
+    const bgY0 = -bgH * bgOy;
+    const bgX1 = bgW - bgW * bgOx;
+    const bgY1 = bgH - bgH * bgOy;
+    const bgP = [_]V2{ .{ .x = bgX0, .y = bgY0 }, .{ .x = bgX1, .y = bgY0 }, .{ .x = bgX1, .y = bgY1 }, .{ .x = bgX0, .y = bgY1 } };
     const bgV = [_]u8{ 0, 1, 1, 1, 5 }; // move, line, line, line, close
     for (dec.objects, 0..) |*sp, spi| {
         if (sp.parent_obj != @as(i64, @intCast(ab))) continue;
@@ -7449,7 +7744,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
             }
             gradCount += 1;
-            const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
             {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
@@ -7534,7 +7828,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         const color = paintColorBound(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
-        const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
@@ -7738,10 +8031,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // nested expansions violate: the item artboard's own bg is appended
     // BEFORE its LCs' draws, so reversal put the panel bg on top and
     // blanked scroll_test's gradient content (our_ink=0).
+    var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
+    defer ranks.deinit();
     var orderedDraws = std.ArrayList(DrawCmd).empty;
     defer orderedDraws.deinit(allocator);
     for (draws.items) |dc| {
-        if (dc.bg != null) orderedDraws.append(allocator, dc) catch unreachable;
+        // Bg draws sort with content when their paint position is knowable:
+        // rankAnchor (nested-artboard mount crossing) or a ranked idx (LC
+        // fills — cpp draws the ShapePaint at the component's own z-slot).
+        // Bankcard's card panel is ab111's LC112 Fill: hoisted to the frame
+        // front it sat UNDER the parent LC's difference gradient and
+        // darkened ~3x. Only unrated bg (list-row/artboard bgs) keep the
+        // front-hoist.
+        if (dc.bg != null and dc.rankAnchor == null and ranks.get(dc.idx) == null) orderedDraws.append(allocator, dc) catch unreachable;
     }
     std.sort.insertion(DrawCmd, orderedDraws.items, {}, struct {
         fn lt(_: void, a: DrawCmd, b: DrawCmd) bool {
@@ -7754,15 +8056,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var content = std.ArrayList(DrawCmd).empty;
         defer content.deinit(allocator);
         for (draws.items) |dc| {
-            if (dc.bg == null) content.append(allocator, dc) catch unreachable;
+            if (dc.bg == null or dc.rankAnchor != null or ranks.get(dc.idx) != null) content.append(allocator, dc) catch unreachable;
         }
-        var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
-        defer ranks.deinit();
         const RCtx = struct { r: *const std.AutoHashMap(usize, usize) };
         std.sort.insertion(DrawCmd, content.items, RCtx{ .r = &ranks }, struct {
             fn lt(c: RCtx, a: DrawCmd, b: DrawCmd) bool {
-                const ra = c.r.get(a.idx) orelse std.math.maxInt(usize);
-                const rb = c.r.get(b.idx) orelse std.math.maxInt(usize);
+                const ra = c.r.get(a.rankAnchor orelse a.idx) orelse std.math.maxInt(usize);
+                const rb = c.r.get(b.rankAnchor orelse b.idx) orelse std.math.maxInt(usize);
                 if (ra != rb) return ra < rb;
                 return a.idx < b.idx;
             }
@@ -8195,7 +8495,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             defer cVerbs.deinit(allocator);
             var cPts = std.ArrayList(V2).empty;
             defer cPts.deinit(allocator);
-            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
+            if (!buildShapePath(&dec, &cidx, srcIdx, allocator, &cVerbs, &cPts)) continue;
             xformPts(&cPts, worldMatB(&dec, srcIdx, &bindMap));
             var ccode = std.ArrayList(u8).empty;
             ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
@@ -9061,7 +9361,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                 }
             } else {
-                if (!synthParametric(pc, &cpvs, allocator)) continue;
+                if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
             }
             var cverbs = std.ArrayList(u8).empty;
             defer cverbs.deinit(allocator);
@@ -9432,7 +9732,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // feather.push rasterizes+blurs the shape path and pushes it as the
             // clip mask; rasterizeMask clears the draw path, so re-emit the
             // shape path before the fill draws it through the soft mask.
-            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
+            // Fill paints only: the scored oracle (rive_canvas 2.37.0) applies
+            // NO outer feather — CanvasRenderPaintWrapper has no feather()
+            // override so renderPaint->feather() is a no-op and the paint draws
+            // completely normal (ai_assitant: ref renders both feathered strokes
+            // pixel-identical to unfeathered; silhouette mask cost -41% ink,
+            // dist 0.002->0.0434). Stroke outer feathers emit nothing.
+            const outerFeathered = feather != null and !innerEff and isFill and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
             if (outerFeathered) {
                 const f = feather.?;
                 var oP = std.ArrayList(V2).empty;
@@ -9467,12 +9773,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     // Outer feather blur sigma = strength(749) only — offset
                     // props feed rebuildInnerPath, which is inner-only
                     // (feather.cpp:85-102).
+                    const strArg = kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength);
                     const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
                     fargs[0] = mkArg.f(allocator, "f", frame);
                     fargs[1] = mkArg.f(allocator, "verbs", fvref3);
                     fargs[2] = mkArg.f(allocator, "pts", fpref3);
-                    fargs[3] = mkArg.f(allocator, "strength",
-                        kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength));
+                    fargs[3] = mkArg.f(allocator, "strength", strArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
