@@ -2331,6 +2331,124 @@ fn soloGate(dec: *const core.Decoded, evals: *std.AutoHashMap(u64, []const u8), 
     return .none;
 }
 
+// ---- SPIKE3_CLOCK evaluated-bake ------------------------------------------
+// Layout-family props (artboard/Lc w/h 7/8, x 9, clip 196, display 596,
+// direction 599, intrinsicallySized 606, scaleType 655, trackValue 1063)
+// feed the compile-time layout solver — kfExpr can't reach them. bakeSmInfo
+// simulates the SM advance for SPIKE3_CLOCK ticks; each gated track's
+// post-advance value IS evalKf(kf, layer state_time), baked into the
+// object's static prop so all solver consumers see the tick-time value.
+// Anything unverifiable (in-flight mix, abc-conditioned SM) stays static.
+
+const BakeSmInfo = struct { stateTimes: []f64, activeAnims: []i64, ok: bool };
+
+fn bakeNumCondOk(op: u8, v: f64, c: f64) bool {
+    return switch (op) { 0 => v == c, 1 => v != c, 2 => v <= c, 3 => v >= c, 4 => v < c, else => v > c };
+}
+
+// Post-advance SM state for one graph: mirrors __advanceSm/__tickSmChild
+// for `nticks` plain advances with no inputs/events. Returns per-layer
+// state_time and the active animation ordinal (anims[state]); ok=false
+// when a mix is still in flight at the end (fanim blend — not bakeable).
+// Precondition (the SPIKE3_CLOCK contract): unbound build (SPIKE3_NOVMC —
+// every VM condition fails closed) and no input_events (no vm: pend marks),
+// so vmc/vmt-conditioned transitions can never fire. abc-conditioned SMs
+// are rejected outright — artboard w/h may itself be baked, circular.
+fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.SmInput, animDur: *const std.AutoHashMapUnmanaged(i64, f64), nticks: i64, inc: f64) BakeSmInfo {
+    const nl = g.entry_slots.len;
+    const stateTimes = alloc.alloc(f64, @max(nl, 1)) catch unreachable;
+    const activeAnims = alloc.alloc(i64, @max(nl, 1)) catch unreachable;
+    var states = alloc.alloc(i64, @max(nl, 1)) catch unreachable;
+    var mixLeft = alloc.alloc(f64, @max(nl, 1)) catch unreachable;
+    var mixEarly = alloc.alloc(u8, @max(nl, 1)) catch unreachable;
+    for (0..@max(nl, 1)) |i| {
+        states[i] = -1;
+        stateTimes[i] = 0.0;
+        activeAnims[i] = -1;
+        mixLeft[i] = 0.0;
+        mixEarly[i] = 0;
+    }
+    for (g.entry_slots, 0..) |es, i| states[i] = es;
+    // abc-conditioned transitions can't be evaluated honestly pre-bake.
+    if (g.abc_ti.len > 0) return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .ok = false };
+    var tick: i64 = 0;
+    while (tick < nticks) : (tick += 1) {
+        var li: usize = 0;
+        while (li < nl) : (li += 1) {
+            if (states[li] < 0) continue;
+            stateTimes[li] += inc;
+            var canChange = true;
+            if (mixLeft[li] > 0.0) {
+                mixLeft[li] -= inc;
+                if (mixLeft[li] < 0.0) mixLeft[li] = 0.0;
+                canChange = mixLeft[li] <= 0.0 or mixEarly[li] != 0;
+            }
+            if (!canChange) continue;
+            var iter: usize = 0;
+            while (iter < 100) : (iter += 1) {
+                var fired = false;
+                var pass: usize = 0;
+                while (pass < 2) : (pass += 1) {
+                    var i: usize = 0;
+                    while (i < g.t_from.len) : (i += 1) {
+                        if (g.t_layer[i] != @as(i64, @intCast(li))) continue;
+                        const isAny = g.t_from[i] == -1;
+                        if ((pass == 0) != isAny) continue;
+                        if (!isAny and g.t_from[i] != states[li]) continue;
+                        if (g.t_to[i] == states[li]) continue;
+                        const ti = @as(i64, @intCast(i));
+                        var condOk = true;
+                        // vmc/vmt specs fail closed under the bake contract
+                        for (g.vmc_ti) |t| if (t == ti) { condOk = false; break; };
+                        if (condOk) for (g.vmt_ti) |t| if (t == ti) { condOk = false; break; };
+                        const ii = g.t_input[i];
+                        if (condOk and ii >= 0) {
+                            var iv: f64 = 0.0;
+                            if (@as(usize, @intCast(ii)) < inputs.len) {
+                                const inp = inputs[@intCast(ii)];
+                                iv = if (inp.kind == 2) 0.0 else inp.value;
+                            }
+                            condOk = if (g.t_ckind[i] == 1) bakeNumCondOk(g.t_op[i], iv, g.t_cval[i]) else if (g.t_op[i] == 0) iv != 0.0 else iv == 0.0;
+                        }
+                        var exitOk = true;
+                        if ((g.t_flags[i] & 4) != 0) {
+                            const oldAnim = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) g.anims[@intCast(states[li])] else -1;
+                            const sd = if (oldAnim >= 0) animDur.get(oldAnim) orelse 0.0 else 0.0;
+                            const ex = if ((g.t_flags[i] & 8) != 0) g.t_exit[i] / 100.0 * sd else g.t_exit[i] / 1000.0 * 30.0;
+                            exitOk = sd <= 0.0 or stateTimes[li] >= ex;
+                        }
+                        if (!(condOk and exitOk)) continue;
+                        const md = g.t_dur[i];
+                        var mf: f64 = 0.0;
+                        if (md > 0.0) {
+                            if ((g.t_flags[i] & 2) != 0) {
+                                const oldAnim2 = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) g.anims[@intCast(states[li])] else -1;
+                                const sd2 = if (oldAnim2 >= 0) animDur.get(oldAnim2) orelse 0.0 else 0.0;
+                                mf = md / 100.0 * sd2;
+                            } else mf = md / 1000.0 * 30.0;
+                        }
+                        states[li] = g.t_to[i];
+                        stateTimes[li] = 0.0;
+                        mixLeft[li] = mf;
+                        mixEarly[li] = if ((g.t_flags[i] & 32) != 0) 1 else 0;
+                        fired = true;
+                        break;
+                    }
+                    if (fired) break;
+                }
+                if (!fired) break;
+            }
+        }
+    }
+    var ok = true;
+    var li2: usize = 0;
+    while (li2 < nl) : (li2 += 1) {
+        activeAnims[li2] = if (states[li2] >= 0 and @as(usize, @intCast(states[li2])) < g.anims.len) g.anims[@intCast(states[li2])] else -1;
+        if (mixLeft[li2] > 0.0) ok = false;
+    }
+    return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .ok = ok };
+}
+
 // Paint rank via DFS of the object forest, mirroring collectArtboard's
 // artboard recursion (NestedArtboard expands to the child artboard's tree at
 // the instance's position). Flat shape-index order misorders sibling groups
@@ -4512,6 +4630,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     }
 
     var trackCount: usize = 0;
+    var kfByIdx = std.ArrayList(*core.KfTrack).empty;
     if (std.posix.getenv("SPIKE3_DEBUG_GATES") != null) {
         if (smGraph) |g| {
             std.debug.print("SMANIMS", .{});
@@ -4754,6 +4873,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             blendRep = if (directBlendAid >= 0) directBlendAid else firstBlendAid;
         }
         g.?.append(allocator, .{ .trackIdx = trackCount, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
+        kfByIdx.append(allocator, tr) catch {};
         trackCount += 1;
     }
 
@@ -4765,6 +4885,43 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const oi = @as(usize, @intCast(tk.* >> 16));
                 std.debug.print("OPTRK obj={d} t{d} prop={d} ntrk={d}\n", .{ oi, dec.objects[oi].type_key, prop, propTracks.get(tk.*).?.items.len });
             }
+        }
+    }
+
+    // ---- SPIKE3_CLOCK evaluated-bake setup --------------------------------
+    // SPIKE3_CLOCK = total advance ticks at render (scoreboard sets it for
+    // plain tick gates). bakeSmInfo simulates the SM advance for that many
+    // ticks; each gated track's post-advance value IS evalKf(kf, layer
+    // state_time), baked into the object's static prop so compile-time
+    // layout consumers see the tick-time value.
+    var bakeClock: f64 = -1.0;
+    if (std.posix.getenv("SPIKE3_CLOCK")) |csv| {
+        bakeClock = std.fmt.parseFloat(f64, csv) catch -1.0;
+    }
+    // Per-advance clock increment (dt*30) — matches the emitted advance's
+    // accumulation exactly; single-advance gates use the 6-decimal dt.
+    var bakeInc: f64 = 1.0;
+    if (std.posix.getenv("SPIKE3_CLOCK_DT")) |dts| {
+        bakeInc = std.fmt.parseFloat(f64, dts) catch 1.0;
+    }
+    var simTicks: i64 = 0;
+    var rootBake: ?BakeSmInfo = null;
+    var childBakes: []?BakeSmInfo = &.{};
+    var bakedVals = std.AutoHashMap(u64, f64).init(allocator);
+    defer bakedVals.deinit();
+    if (bakeClock >= 0.0) {
+        var animDur = std.AutoHashMapUnmanaged(i64, f64){};
+        for (tracks) |*tr2| {
+            const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFF) else tr2.prop_key;
+            const ao2 = animLink.owners.get(.{ .ab = tr2.ab, .slot = tr2.obj_slot, .key = lk2 }) orelse continue;
+            const aid2 = animLink.ids.get(ao2) orelse continue;
+            if ((animDur.get(aid2) orelse 0.0) < tr2.duration) animDur.put(allocator, aid2, tr2.duration) catch {};
+        }
+        simTicks = @as(i64, @intFromFloat(bakeClock));
+        if (smGraph) |g| rootBake = bakeSmInfo(allocator, g, smInputs, &animDur, simTicks, bakeInc);
+        if (childSms.items.len > 0) {
+            childBakes = allocator.alloc(?BakeSmInfo, childSms.items.len) catch unreachable;
+            for (childSms.items, 0..) |cs, k| childBakes[k] = bakeSmInfo(allocator, cs.graph, cs.inputs, &animDur, simTicks, bakeInc);
         }
     }
 
@@ -4832,6 +4989,70 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 orderedLen += 1;
             }
             const orderedList = ordered[0..orderedLen];
+
+            // SPIKE3_CLOCK evaluated-bake: replay the ordered track list the
+            // way the emitted eval does — the LAST entry-active gated track
+            // wins; ungated/blended/unresolvable-SM props stay static. The
+            // eval clock is the post-advance layer state_time from the SM
+            // simulation (transitions may have fired and reset it).
+            var bakeV: f64 = 0.0;
+            var hasBakeV = false;
+            if (bakeClock >= 0.0) {
+                var bad = false;
+                var lastActive: i64 = -1;
+                var lastClk: f64 = 0.0;
+                for (orderedList, 0..) |te, oi| {
+                    if (te.inBlend) { bad = true; break; }
+                    // Clock source must be provable: sm_state_time* -> the
+                    // owning layer's post-advance state_time; s.clock ->
+                    // nticks*inc. Anything else (joy_*, fanim blend clocks)
+                    // is runtime-state-dependent — stay static.
+                    const clkIsStateTime = std.mem.indexOf(u8, te.timeExpr, "sm_state_time") != null;
+                    const clkIsClock = std.mem.eql(u8, te.timeExpr, "s.clock");
+                    if (!clkIsStateTime and !clkIsClock) { bad = true; break; }
+                    var clk: f64 = -1.0;
+                    if (te.gateId < 0) {
+                        // Ungated tracks emit s.clock (joy rejected above).
+                        clk = @as(f64, @floatFromInt(simTicks)) * bakeInc;
+                    } else {
+                        var info: ?BakeSmInfo = null;
+                        if (te.ab >= 0) {
+                            if (te.ab == @as(i64, @intCast(ab))) info = rootBake
+                            else {
+                                var k: usize = 0;
+                                while (k < childSms.items.len) : (k += 1) {
+                                    if (@as(i64, @intCast(childSms.items[k].abObj)) == te.ab) { info = childBakes[k]; break; }
+                                }
+                            }
+                        }
+                        const bi = info orelse { bad = true; break; };
+                        if (!bi.ok) { bad = true; break; }
+                        if (clkIsClock) {
+                            // Mask-gated but clock-timed: active iff any layer
+                            // plays the anim; value clock is s.clock.
+                            var li3: usize = 0;
+                            while (li3 < bi.activeAnims.len) : (li3 += 1) {
+                                if (bi.activeAnims[li3] == te.gateId) { clk = @as(f64, @floatFromInt(simTicks)) * bakeInc; break; }
+                            }
+                        } else if (te.smL >= 0 and @as(usize, @intCast(te.smL)) < bi.activeAnims.len and bi.activeAnims[@intCast(te.smL)] == te.gateId) {
+                            clk = bi.stateTimes[@intCast(te.smL)];
+                        } else {
+                            var li3: usize = 0;
+                            while (li3 < bi.activeAnims.len) : (li3 += 1) {
+                                if (bi.activeAnims[li3] == te.gateId) { clk = bi.stateTimes[li3]; break; }
+                            }
+                        }
+                    }
+                    if (clk >= 0.0) { lastActive = @intCast(oi); lastClk = clk; }
+                }
+                if (!bad and lastActive >= 0) {
+                    const te = orderedList[@intCast(lastActive)];
+                    bakeV = core.evalKf(kfByIdx.items[te.trackIdx], lastClk);
+                    hasBakeV = true;
+                }
+            }
+            if (hasBakeV) bakedVals.put(key, bakeV) catch {};
+
             // __v must be declared iff an emitted line will reference it.
             // Layered writes need hasLayered; blend1d contrib blocks emit
             // __v writes only at the representative aid when at least one
@@ -5001,6 +5222,41 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         appended.append(allocator, appItem.*) catch unreachable;
         trackEvals.put(key, evalName) catch unreachable;
         bindVals.put(evalName, fallback) catch unreachable;
+    }
+
+    // ---- SPIKE3_CLOCK evaluated-bake: write tick-time values into the -----
+    // static props that layout consumers read at compile time. Type-
+    // preserving; absent props and color/bytes values keep their static form.
+    if (bakeClock >= 0.0) {
+        if (std.posix.getenv("SPIKE3_DEBUG_BAKE") != null) {
+            std.debug.print("BAKE clock={d} rootOk={} n={d} childSms={d}\n", .{ bakeClock, if (rootBake) |rb| rb.ok else false, bakedVals.count(), childSms.items.len });
+            for (childSms.items, 0..) |cs, k| {
+                const bi = childBakes[k] orelse continue;
+                std.debug.print("  BAKE child{d} abObj={d} ok={} st={any} an={any}\n", .{ k, cs.abObj, bi.ok, bi.stateTimes, bi.activeAnims });
+            }
+            var bit0 = bakedVals.iterator();
+            while (bit0.next()) |e| std.debug.print("  BAKE obj={d} prop={d} v={d}\n", .{ e.key_ptr.* >> 16, e.key_ptr.* & 0xFFFF, e.value_ptr.* });
+        }
+        var bit = bakedVals.iterator();
+        while (bit.next()) |e| {
+            const k = e.key_ptr.*;
+            const v = e.value_ptr.*;
+            const oi = @as(usize, @intCast(k >> 16));
+            var pk: u16 = @intCast(k & 0xFFFF);
+            // Flagged prop_keys (0x8000|key) carry the real id in the low
+            // byte — same decode the animLink lookup uses.
+            if ((pk & 0x8000) != 0) pk = @intCast(pk & 0xFF);
+            for (dec.objects[oi].props) |*pr| {
+                if (pr.key != pk) continue;
+                switch (pr.value) {
+                    .dbl => pr.value = .{ .dbl = @as(f32, @floatCast(v)) },
+                    .uint => pr.value = .{ .uint = @as(u64, @intFromFloat(@round(v))) },
+                    .boolean => pr.value = .{ .boolean = v != 0.0 },
+                    else => {},
+                }
+                break;
+            }
+        }
     }
 
     // ---- state-machine inputs: emit the typed setter surface ---------------
