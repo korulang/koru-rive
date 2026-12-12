@@ -1038,12 +1038,45 @@ fn writeBmp(path: []const u8, px: []const u8, w: u32, h: u32) void {
     }
 }
 
+// Straight-alpha recovery for the readback buffer. The blend unit stores
+// premultiplied texels (src.rgb*src.a + dst.rgb*(1-src.a)); the ref
+// harness's canvas->PNG readback unpremultiplies the same way before
+// convert("RGB") compares, so ours must unpremultiply too — otherwise a
+// correct alpha renders as a flattened composite and every translucent
+// gate reads as a full-channel diff (rsf: ours (34,0,0) vs ref (255,0,0)
+// at identical alpha 34). a==0 keeps rgb=0 (blend invariant: zero-alpha
+// texels carry zero rgb from the transparent clear); a==255 is identity,
+// so alpha-free gates are byte-identical.
+fn unpremul8(v: u8, a: u8) u8 {
+    if (a == 255) return v;
+    const p: u32 = (@as(u32, v) * 255 + @as(u32, a) / 2) / @as(u32, a);
+    return @intCast(@min(p, 255));
+}
+
+fn unpremultiply(buf: []u8, npix: usize) void {
+    for (0..npix) |i| {
+        const a = buf[i * 4 + 3];
+        if (a == 0) {
+            // canvas readback reports rgb=0 wherever alpha=0; a non-blended
+            // draw could leave stray rgb under zero alpha — zero it to match.
+            buf[i * 4 + 0] = 0;
+            buf[i * 4 + 1] = 0;
+            buf[i * 4 + 2] = 0;
+        } else if (a != 255) {
+            buf[i * 4 + 0] = unpremul8(buf[i * 4 + 0], a);
+            buf[i * 4 + 1] = unpremul8(buf[i * 4 + 1], a);
+            buf[i * 4 + 2] = unpremul8(buf[i * 4 + 2], a);
+        }
+    }
+}
+
 fn readbackAndWrite() void {
     const npix = @as(usize, @intCast(FB_W * FB_H));
     const buf = std.heap.page_allocator.alloc(u8, npix * 4) catch @panic("spike3 metal: OOM readback");
     defer std.heap.page_allocator.free(buf);
     const reg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = FB_W, .height = FB_H, .depth = 1 } };
     mtlSend4(void, [*]u8, u64, Region, u64, fb_tex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, FB_W * 4, reg, @as(u64, 0));
+    unpremultiply(buf, npix);
     writeBmp(OUT_BMP, buf, @intCast(FB_W), @intCast(FB_H));
 }
 

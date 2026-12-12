@@ -246,7 +246,10 @@ def build_ours(spec, tag):
         if r.returncode != 0:
             return None, "build: " + (r.stderr or r.stdout)[-300:]
         _json_write(stamp, {"spec": spec_id})
-    bmp = f"{CACHE}/{tag}_ours.bmp"
+    # pid suffix: CACHE is shared across worktrees — same-tag concurrent
+    # runs would otherwise tear each other's BMP (same class as the
+    # frames-dir fix below).
+    bmp = f"{CACHE}/{tag}_ours_{os.getpid()}.bmp"
     # Freshness: a stub/foreign exe must not inherit a previous run's BMP.
     try:
         os.unlink(bmp)
@@ -560,7 +563,12 @@ def build_frames(spec, tag):
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
     # frames (observed 2026-12-10: selftest-stub exe + leftover BMPs produced
     # a false dist delta and a false "no comparable SM frames").
-    fdir = f"{CACHE}/frames_{tag}_{key}"
+    # Per-process frame dir + bmp path: /tmp/koru-compare is shared across
+    # worktrees, so a concurrent session running the same gate collides on
+    # both the spike3-frame-N.bmp names AND the default /tmp/spike3-metal.bmp
+    # the frames exe re-reads every frame (observed 2026-12-12: torn BMPs —
+    # 500x500 foreign headers inside 200x200 frame files).
+    fdir = f"{CACHE}/frames_{tag}_{key}_{os.getpid()}"
     spec_id = {"key": key}
     stamp = exe + ".spec.json"
     os.makedirs(fdir, exist_ok=True)
@@ -595,7 +603,8 @@ def build_frames(spec, tag):
             pass
     env = _env(SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
-               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
+               SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1",
+               SPIKE3_OUT_BMP=f"{fdir}/.src.bmp")
     if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
     if ours_sched:
@@ -662,7 +671,11 @@ def ref_series(spec, tag, have_tick1, rep=0):
     """-> list of ref PNGs at ticks [1,3,5,7,9] (tick1 reuses static render on rep0)."""
     out = []
     for t in (1, 3, 5, 7, 9):
-        if t == 1 and have_tick1 and rep == 0:
+        # tick1 reuse is only valid when the static render IS a tick-1
+        # render. For tick>1 specs (rsf tick=3 + vm.fire@1) the static PNG
+        # shows the post-schedule state while true t1 is pre-consumption —
+        # reusing it flattened ref_motion to 0 and pinned m_err at 1.0.
+        if t == 1 and have_tick1 and rep == 0 and spec.get("tick", 1) == 1:
             out.append(f"{CACHE}/{tag}_ref.png")
             continue
         p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
