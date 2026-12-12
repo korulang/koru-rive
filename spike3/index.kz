@@ -268,12 +268,13 @@ fn childOf(dec: *const core.Decoded, parent: usize, tk: u64) ?usize {
 // KeyFrameColor.value is prop 88 (.color); the target prop is SolidColor.color
 // (37). extractTracks only bakes f64 values, so color tracks are synthesized
 // here as FOUR per-channel KfTracks (r,g,b,a in 0..1) under synthetic prop keys
-// 0x8000|(ch<<8)|37 — they flow through the same bake/gate/bindVals machinery.
-// The real prop (37) is recovered via prop_key & 0xFF for animLink lookups.
-const COL_R: u16 = 0x8000 | (0 << 8) | 37;
-const COL_G: u16 = 0x8000 | (1 << 8) | 37;
-const COL_B: u16 = 0x8000 | (2 << 8) | 37;
-const COL_A: u16 = 0x8000 | (3 << 8) | 37;
+// 0x8000|(ch<<12)|37 — they flow through the same bake/gate/bindVals machinery.
+// cb occupies bits 0-11 (prop keys reach 0x344+); ch sits at bits 12-14.
+// The real prop (37) is recovered via prop_key & 0xFFF for animLink lookups.
+const COL_R: u16 = 0x8000 | (0 << 12) | 37;
+const COL_G: u16 = 0x8000 | (1 << 12) | 37;
+const COL_B: u16 = 0x8000 | (2 << 12) | 37;
+const COL_A: u16 = 0x8000 | (3 << 12) | 37;
 
 const BlendContrib = struct { aid: i64, source: u8, mix: f64, inputId: i64, vmKey: u64 };
 fn blendContribs(alloc: std.mem.Allocator, dec: *const core.Decoded, ab: i64) []BlendContrib {
@@ -404,7 +405,10 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
             curKey = @intCast(switch (v) { .uint => |u| u, else => 0 });
             continue;
         }
-        if (curKey != 37 and curKey != 38) continue;
+        // 836 = ViewModelCustomPropertyColor's value prop: SM "color N"
+        // animations keyframe the custom property (prop88 .color), which
+        // drives VM-bound fills through the shared VM path (reset_phase).
+        if (curKey != 37 and curKey != 38 and curKey != 836) continue;
         const col = if (propByKey(o.props, 88)) |v| switch (v) { .color => |c| c, else => continue } else continue;
         const frame = propU(o.props, 67, 0);
         const interp: u8 = @intCast(propU(o.props, 68, 0));
@@ -434,7 +438,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
         }
         const cb: u16 = e.key_ptr.prop;
         for (0..4) |ch| {
-            const cp: u16 = 0x8000 | (@as(u16, @intCast(ch)) << 8) | cb;
+            const cp: u16 = colKey(ch, cb);
             const keys = alloc.alloc(core.KfKey, ks.len) catch continue;
             for (ks, 0..) |k, ki| {
                 // 0xAARRGGBB channel extraction must match the static decode
@@ -1442,6 +1446,98 @@ fn boundColorSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, ins
                     return rc;
                 }
                 return null;
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// VM bind path ([viewModelId, propertyId]) for a bound prop — the 447-walk
+// half of boundColorSpike without instance/value resolution.
+fn boundVmPathSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, abIdx: usize) ?[2]i64 {
+    _ = abIdx;
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (lastBindable == @as(i64, @intCast(targetIdx)) and tk == 447) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk != propKey) continue;
+                if (flags & 16 != 0) return null;
+                const bytes = pb orelse return null;
+                var pos: usize = 0;
+                var path = std.ArrayList(u64).empty;
+                defer path.deinit(std.heap.page_allocator);
+                while (pos < bytes.len) {
+                    const v = readVarU64Spike(bytes, &pos) orelse return null;
+                    path.append(std.heap.page_allocator, v) catch return null;
+                }
+                if (path.items.len != 2) return null;
+                return .{ @as(i64, @intCast(path.items[0])), @as(i64, @intCast(path.items[1])) };
+            }
+            continue;
+        }
+        lastBindable = @as(i64, @intCast(i));
+    }
+    return null;
+}
+
+// A SolidColor bound to a VM color prop that a ViewModelCustomPropertyColor
+// (value prop 836) also binds — and that custom property carries SM-driven
+// color-channel tracks. Rive routes the animation through the shared VM path,
+// so the fill must read the custom property's channel evals, not the static
+// VM instance value (reset_phase: part circles stay gray while ref cycles
+// pink c54e81). Returns the custom-property object index.
+fn animatedBoundColorObj(dec: *const core.Decoded, trackEvals: *const std.AutoHashMap(u64, []const u8), scIdx: usize) ?usize {
+    // Same unbound-harness gate as boundColorSpike: with no VM instance the
+    // 447 resolution is dead and the fill must not pick up bound-prop evals.
+    if (std.posix.getenv("SPIKE3_NOVMC") != null) return null;
+    const abIdx = owningArtboard(dec, scIdx) orelse return null;
+    const path = boundVmPathSpike(dec, scIdx, 37, abIdx) orelse return null;
+    const chR: u16 = 0x8000 | (0 << 12) | 836;
+    var lastBindable: i64 = -1;
+    for (dec.objects, 0..) |o, i| {
+        const tk = o.type_key;
+        if (tk == 446 or tk == 447) {
+            if (tk == 447 and lastBindable >= 0) {
+                var pk: u64 = 0;
+                var flags: u64 = 0;
+                var pb: ?[]const u8 = null;
+                for (o.props) |p| {
+                    if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
+                    if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                }
+                if (pk == 836 and flags & 16 == 0) {
+                    const bytes = pb orelse continue;
+                    var pos: usize = 0;
+                    var vmId: i64 = -1;
+                    var propId: i64 = -1;
+                    var n: usize = 0;
+                    var ok = true;
+                    while (pos < bytes.len) {
+                        const v = readVarU64Spike(bytes, &pos) orelse { ok = false; break; };
+                        if (n == 0) vmId = @intCast(v) else if (n == 1) propId = @intCast(v);
+                        n += 1;
+                    }
+                    if (ok and n == 2 and vmId == path[0] and propId == path[1]) {
+                        const cand: usize = @intCast(lastBindable);
+                        // No owning-artboard equality: the custom property lives
+                        // on the VM host artboard while the bound SolidColor can
+                        // sit in a nested list row — the shared [vmId,propId]
+                        // bind path is the correct scope, not artboard locality.
+                        if (trackEvals.contains((@as(u64, cand) << 16) | chR)) return cand;
+                    }
+                }
             }
             continue;
         }
@@ -2991,13 +3087,14 @@ fn buildFeatherInnerPath(
 // Feather(533) child of a Fill/Stroke. Only the INNER feather changes the
 // emitted structure (clip-to-shape + draw inner path); an outer feather is a
 // paint effect the render vocabulary applies without changing geometry.
-const FeatherInfo = struct { inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
+const FeatherInfo = struct { idx: usize, inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
 fn featherOf(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?FeatherInfo {
     for (cidx.get(@intCast(paintIdx))) |fii| {
         const f = &dec.objects[fii];
         if (f.type_key == 533) {
             const inner = if (propByKey(f.props, 752)) |v| switch (v) { .boolean => |b| b, .dbl => |x| x != 0, else => false } else false;
             return .{
+                .idx = fii,
                 .inner = inner,
                 .strength = propF(f.props, 749, 0),
                 .offX = propF(f.props, 750, 0),
@@ -3039,6 +3136,22 @@ fn kfExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, id
         if (anim) |a| return std.fmt.allocPrint(alloc, "{s}({s}, {s})", .{ e, clock, a }) catch null;
         return std.fmt.allocPrint(alloc, "{s}({s})", .{ e, clock }) catch null;
     }
+    return null;
+}
+
+// Packed synthetic color-channel prop key 0x8000|(ch<<12)|cb — cb needs 12
+// bits: prop 836 (0x344) overflowed the old 8-bit field and its high bits
+// silently absorbed the ch field, collapsing all four channels to one key.
+fn colKey(ch: usize, cb: u16) u16 {
+    return @as(u16, @intCast(@as(u64, 0x8000) | (@as(u64, ch) << 12) | @as(u64, cb)));
+}
+
+// Solid-color channel expr: the paint's own prop-37 keyframes win per channel;
+// a VM-bound fill driven by an animated custom property falls back to the
+// custom property's prop-836 channel evals (same VM path, reset_phase).
+fn colorChannelExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, si: ?usize, bi: ?usize, ch: usize, anim: ?[]const u8) ?[]const u8 {
+    if (si) |s| if (kfExpr(evals, alloc, s, colKey(ch, 37), "s", anim)) |e| return e;
+    if (bi) |b| return kfExpr(evals, alloc, b, colKey(ch, 836), "s", anim);
     return null;
 }
 
@@ -4117,7 +4230,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     if (std.posix.getenv("SPIKE3_DEBUG_SMOBJ") != null) {
         for (dec.objects, 0..) |*so, si| {
             switch (so.type_key) {
-                1, 3, 31, 53, 54, 55, 56, 58, 59, 61, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 92, 100, 127, 134, 409, 420, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 451, 452, 472, 473, 474, 479, 481, 484, 485, 482, 513, 559, 584, 586, 588, 598, 599 => {
+                1, 3, 29, 30, 31, 37, 50, 53, 54, 55, 56, 58, 59, 61, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 84, 92, 100, 127, 134, 142, 409, 420, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 451, 452, 472, 473, 474, 479, 481, 484, 485, 482, 513, 559, 584, 586, 588, 598, 599, 1067 => {
                     var props = std.ArrayList(u8).empty;
                     defer props.deinit(allocator);
                     for (so.props) |p| {
@@ -4668,9 +4781,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // (clock, anim); a track owned by animation `gateId` returns its bind
         // pose unless s.sm_anim matches. Other-artboard tracks stay ungated
         // (their own SMs are unmodeled) but keep the 2-arg arity.
-        // Synthetic color-channel keys (0x8000|ch<<8|37) link on the real
+        // Synthetic color-channel keys (0x8000|ch<<12|37) link on the real
         // prop 37 so they gate by the same animation as the SolidColor.
-        const linkKey: u16 = if (tr.prop_key & 0x8000 != 0) @as(u16, tr.prop_key & 0xFF) else tr.prop_key;
+        const linkKey: u16 = if (tr.prop_key & 0x8000 != 0) @as(u16, tr.prop_key & 0xFFF) else tr.prop_key;
         // Per-track owner first: extractTracks keys groups by {ab,slot,key,
         // owner} so tr.owner is the track's true animation even when several
         // animations drive the same prop (owners-map collapses to last-wins).
@@ -4702,13 +4815,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         // (echo: 9 opacity tracks mismatch, e.g. obj432 bind=0 kf0=0.37).
         const bindLit = blk: {
             if (tr.prop_key & 0x8000 != 0) {
-                // Synthetic color channel (0x8000|ch<<8|cb): bind = channel ch
+                // Synthetic color channel (0x8000|ch<<12|cb): bind = channel ch
                 // of the object's real packed color prop cb (0xAARRGGBB, same
                 // decode as gradientStops/paintColor) — NOT evalKf(tr,0), whose
                 // frame-0 diverges from bind whenever the track starts elsewhere
                 // (echo __grad_2: fallbacks {0,1,0,0} vs bind blue {0,.44,1,1}).
-                const cb = tr.prop_key & 0xFF;
-                const ch: u6 = @intCast((tr.prop_key >> 8) & 0x7F);
+                const cb = tr.prop_key & 0xFFF;
+                const ch: u6 = @intCast((tr.prop_key >> 12) & 0x7);
                 const so = &dec.objects[objIdx];
                 const col: u32 = if (propByKey(so.props, cb)) |v| switch (v) { .color => |c| c, else => 0 } else blk2: {
                     break :blk2 if (so.type_key == 18 and cb == 37) 0xFF747474 else 0;
@@ -5531,7 +5644,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // denominator for percentage exits (rive-cpp exitTimeSeconds).
                 var animDurMap = std.AutoHashMapUnmanaged(i64, f64){};
                 for (tracks) |*tr2| {
-                    const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFF) else tr2.prop_key;
+                    const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFFF) else tr2.prop_key;
                     const ao2 = animLink.owners.get(.{ .ab = tr2.ab, .slot = tr2.obj_slot, .key = lk2 }) orelse continue;
                     const aid2 = animLink.ids.get(ao2) orelse continue;
                     if ((animDurMap.get(aid2) orelse 0.0) < tr2.duration) animDurMap.put(allocator, aid2, tr2.duration) catch {};
@@ -5682,7 +5795,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var animDurMap = std.AutoHashMapUnmanaged(i64, f64){};
             for (tracks) |*tr2| {
                 if (tr2.ab != @as(i64, @intCast(cs.abObj))) continue;
-                const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFF) else tr2.prop_key;
+                const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFFF) else tr2.prop_key;
                 const ao2 = animLink.owners.get(.{ .ab = tr2.ab, .slot = tr2.obj_slot, .key = lk2 }) orelse continue;
                 const aid2 = animLink.ids.get(ao2) orelse continue;
                 if ((animDurMap.get(aid2) orelse 0.0) < tr2.duration) animDurMap.put(allocator, aid2, tr2.duration) catch {};
@@ -6158,9 +6271,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const lb = ff(allocator, b); const la = ff(allocator, a);
                 const lp = ff(allocator, s.pos);
                 const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
-                const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "s", gstopAnimStr);
-                const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "s", gstopAnimStr);
-                const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "s", gstopAnimStr);
+                const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x9026, "s", gstopAnimStr);
+                const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0xA026, "s", gstopAnimStr);
+                const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0xB026, "s", gstopAnimStr);
                 const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
                 if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
                 gexprs.appendSlice(allocator, &.{ erO orelse lr, egO orelse lg, ebO orelse lb, eaO orelse la, epO orelse lp }) catch unreachable;
@@ -6796,9 +6909,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const lcb = ff(allocator, cb); const lca = ff(allocator, ca);
                     const lp = ff(allocator, s.pos);
                     const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
-                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "s", gstopAnimStr);
-                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "s", gstopAnimStr);
-                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "s", gstopAnimStr);
+                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x9026, "s", gstopAnimStr);
+                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0xA026, "s", gstopAnimStr);
+                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0xB026, "s", gstopAnimStr);
                     const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
                     if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
                     gexprs.appendSlice(allocator, &.{ erO orelse lcr, egO orelse lcg, ebO orelse lcb, eaO orelse lca, epO orelse lp }) catch unreachable;
@@ -7746,7 +7859,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const color0 = paintColorBound(&dec, &cidx, paintIdx0);
                 if (((color0 >> 24) & 0xFF) == 0) {
                     const solid0 = solidColorIdx(&dec, paintIdx0);
-                    const keyedA0 = if (solid0) |si0| kfExpr(&trackEvals, allocator, si0, COL_A, "s", dc.anim orelse smAnimArg) else null;
+                    const bc0 = if (solid0) |si0| animatedBoundColorObj(&dec, &trackEvals, si0) else null;
+                    const keyedA0 = colorChannelExpr(&trackEvals, allocator, solid0, bc0, 3, dc.anim orelse smAnimArg);
                     if (keyedA0 == null) continue;
                 }
             }
@@ -7943,8 +8057,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // feathered inner path, restore (feather.cpp:85,
             // shape_paint.cpp:185-221). Outer feather is a paint effect with
             // no emit-structure change.
-            const feather = if (std.posix.getenv("SPIKE3_FEATHER") != null) featherOf(&dec, &cidx, paintIdx) else null;
-            const feathered = feather != null and feather.?.inner and verbs.items.len > 0;
+            const feather = featherOf(&dec, &cidx, paintIdx);
+            // rive-cpp Feather::isInner() = inner && parent is Fill — an
+            // inner-flagged feather on a Stroke renders as an OUTER feather.
+            const innerEff = feather != null and feather.?.inner and isFill;
+            const feathered = innerEff and verbs.items.len > 0;
             if (feathered) {
                 const f = feather.?;
                 // clip.push (shape path in world space)
@@ -7987,6 +8104,67 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[2] = mkArg.f(allocator, "pts", fpref);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.push", args)) catch unreachable;
                 }
+                // Keyframed feather props (749 strength / 750-751 offset)
+                // rebuild the inner path per frame — route through the
+                // runtime builder (feather.pushInner + path.innerFeather)
+                // fed by shape-local path arrays instead of the
+                // compile-time-baked inner path below.
+                const fAnimE = dc.anim orelse smAnimArg;
+                const strE = kfExpr(&trackEvals, allocator, f.idx, 749, clock, fAnimE);
+                const offXE = kfExpr(&trackEvals, allocator, f.idx, 750, clock, fAnimE);
+                const offYE = kfExpr(&trackEvals, allocator, f.idx, 751, clock, fAnimE);
+                if (strE != null or offXE != null or offYE != null) {
+                    var lV = std.ArrayList(u8).empty;
+                    defer lV.deinit(allocator);
+                    var lP = std.ArrayList(V2).empty;
+                    defer lP.deinit(allocator);
+                    lV.appendSlice(allocator, verbs.items) catch unreachable;
+                    lP.appendSlice(allocator, pts.items) catch unreachable;
+                    var localIdx: usize = 0;
+                    {
+                        var h = std.hash.Wyhash.hash(0, lV.items);
+                        h = h *% 1099511628211 +% std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(lP.items));
+                        if (featherDedup.get(h)) |prev| {
+                            localIdx = prev;
+                        } else {
+                            localIdx = clipCount;
+                            var fcode4 = std.ArrayList(u8).empty;
+                            fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{localIdx}) catch unreachable) catch unreachable;
+                            for (lV.items) |v| fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
+                            fcode4.appendSlice(allocator, " };\n") catch unreachable;
+                            fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{localIdx}) catch unreachable) catch unreachable;
+                            for (lP.items) |pt| fcode4.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
+                            fcode4.appendSlice(allocator, " };\n") catch unreachable;
+                            const fItem4 = allocator.create(ast.Item) catch unreachable;
+                            featherLitBytes += fcode4.items.len;
+                            fItem4.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode4.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                            appended.append(allocator, fItem4.*) catch unreachable;
+                            featherDedup.put(h, localIdx) catch unreachable;
+                            clipCount += 1;
+                        }
+                    }
+                    const fvref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{localIdx}) catch unreachable;
+                    const fpref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{localIdx}) catch unreachable;
+                    const swArg = if (f.space_world) "1" else "0";
+                    const rtArgs = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    rtArgs[0] = mkArg.f(allocator, "f", frame);
+                    rtArgs[1] = mkArg.f(allocator, "verbs", fvref4);
+                    rtArgs[2] = mkArg.f(allocator, "pts", fpref4);
+                    rtArgs[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
+                    rtArgs[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
+                    rtArgs[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
+                    rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
+                    invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", rtArgs)) catch unreachable;
+                    const rtArgs2 = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    rtArgs2[0] = mkArg.f(allocator, "f", frame);
+                    rtArgs2[1] = mkArg.f(allocator, "verbs", fvref4);
+                    rtArgs2[2] = mkArg.f(allocator, "pts", fpref4);
+                    rtArgs2[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
+                    rtArgs2[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
+                    rtArgs2[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
+                    rtArgs2[6] = mkArg.f(allocator, "spaceWorld", swArg);
+                    invs.append(allocator, mkInv.f(allocator, home, "path.innerFeather", rtArgs2)) catch unreachable;
+                } else {
                 // inner path verbs (shape-local, under the active transform)
                 var iV = std.ArrayList(u8).empty;
                 defer iV.deinit(allocator);
@@ -8034,13 +8212,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, iV.items, iP.items, &.{}, "", null);
+                }
             }
 
             // Outer Feather(533): blur the shape's own coverage outward (halo).
             // feather.push rasterizes+blurs the shape path and pushes it as the
             // clip mask; rasterizeMask clears the draw path, so re-emit the
             // shape path before the fill draws it through the soft mask.
-            const outerFeathered = feather != null and !feather.?.inner and verbs.items.len > 0;
+            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0;
             if (outerFeathered) {
                 const f = feather.?;
                 var oP = std.ArrayList(V2).empty;
@@ -8073,11 +8252,15 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const fvref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{outerIdx}) catch unreachable;
                 const fpref3 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{outerIdx}) catch unreachable;
                 {
+                    // Outer feather blur sigma = strength(749) only — offset
+                    // props feed rebuildInnerPath, which is inner-only
+                    // (feather.cpp:85-102).
                     const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
                     fargs[0] = mkArg.f(allocator, "f", frame);
                     fargs[1] = mkArg.f(allocator, "verbs", fvref3);
                     fargs[2] = mkArg.f(allocator, "pts", fpref3);
-                    fargs[3] = mkArg.f(allocator, "strength", ff(allocator, f.strength));
+                    fargs[3] = mkArg.f(allocator, "strength",
+                        kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength));
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
@@ -8102,7 +8285,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, r), ff(allocator, g), ff(allocator, b), ff(allocator, a), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
                 }
                 gcode.appendSlice(allocator, " };\n") catch unreachable;
-                // Animated stops: prop-38 color channels (0x8000|(ch<<8)|38)
+                // Animated stops: prop-38 color channels (0x8000|(ch<<12)|38)
                 // and prop-39 pos eval per frame — __gstop_<id> refills the
                 // stops var and returns its slice (pure expr arg, no ordering).
                 const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
@@ -8117,9 +8300,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const lb = ff(allocator, b); const la = ff(allocator, a);
                     const lp = ff(allocator, s.pos);
                     const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
-                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x8126, "s", gstopAnimStr);
-                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0x8226, "s", gstopAnimStr);
-                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0x8326, "s", gstopAnimStr);
+                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x9026, "s", gstopAnimStr);
+                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0xA026, "s", gstopAnimStr);
+                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0xB026, "s", gstopAnimStr);
                     const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
                     if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
                     gexprs.appendSlice(allocator, &.{ erO orelse lr, egO orelse lg, ebO orelse lb, eaO orelse la, epO orelse lp }) catch unreachable;
@@ -8254,7 +8437,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             } else {
                 const color = paintColorBound(&dec, &cidx, paintIdx);
                 const solidIdx = solidColorIdx(&dec, paintIdx);
-                const aX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", dc.anim orelse smAnimArg) else null;
+                // VM-bound fill driven by an animated custom property: the
+                // channel evals live on the custom property object (prop 836),
+                // not the SolidColor (prop 37).
+                const bcIdx = if (solidIdx) |si| animatedBoundColorObj(&dec, &trackEvals, si) else null;
+                if (std.posix.getenv("SPIKE3_TRACE_FILL") != null) std.debug.print("FILLEMIT dc={d} paint={d} solid={?d} bc={?d}\n", .{ dc.idx, paintIdx, solidIdx, bcIdx });
+                const aAnim = dc.anim orelse smAnimArg;
+                const aX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 3, aAnim);
                 const colorA0 = (color >> 24) & 0xFF;
                 if (colorA0 == 0 and aX == null) continue;
                 if (colorA0 != 0 or aX != null) {
@@ -8263,9 +8452,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
                     // Color-keyframed channels ride __eval_N like transforms;
                     // paint opacity (prop 46) composes into alpha when keyed.
-                    const rX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", dc.anim orelse smAnimArg) else null;
-                    const gX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", dc.anim orelse smAnimArg) else null;
-                    const bX = if (solidIdx) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", dc.anim orelse smAnimArg) else null;
+                    const rX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 0, aAnim);
+                    const gX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 1, aAnim);
+                    const bX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 2, aAnim);
                     const popX = kfExpr(&trackEvals, allocator, paintIdx, 46, "s", dc.anim orelse smAnimArg);
                     const chainOp = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
                     const aArg: []const u8 = blk: {

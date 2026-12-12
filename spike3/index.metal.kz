@@ -2205,6 +2205,151 @@ fn blendU8(blend: i64) u8 {
     clipPop();
 }
 
+// Runtime inner-feather path for keyframed Feather props (749 strength,
+// 750/751 offset) — ports buildFeatherInnerPath (index.kz): innerPath =
+// addRect(bounds.pad(strength*1.5)) + addPathBackwards(path, offset) in
+// shape-local space. verbs/pts use the file encoding rasterizeMask consumes
+// (0 move, 1 line, 4 cubic, 5 close; pts = flat x,y pairs).
+const InnerPath = struct {
+    verbs: std.ArrayList(f64) = .empty,
+    pts: std.ArrayList(f64) = .empty,
+};
+
+fn innerPathOOM() noreturn {
+    @panic("spike3 metal: OOM inner path");
+}
+fn innerPathFree(p: *InnerPath) void {
+    p.verbs.deinit(std.heap.page_allocator);
+    p.pts.deinit(std.heap.page_allocator);
+    p.* = .{};
+}
+
+fn buildInnerPathRt(verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: bool, ctm: [6]f64) InnerPath {
+    const A = std.heap.page_allocator;
+    var out = InnerPath{};
+    const np = pts.len / 2;
+    if (np == 0) return out;
+    var minX = pts[0];
+    var maxX = pts[0];
+    var minY = pts[1];
+    var maxY = pts[1];
+    var pi: usize = 1;
+    while (pi < np) : (pi += 1) {
+        const x = pts[pi * 2];
+        const y = pts[pi * 2 + 1];
+        minX = @min(minX, x);
+        maxX = @max(maxX, x);
+        minY = @min(minY, y);
+        maxY = @max(maxY, y);
+    }
+    const pad = strength * 1.5;
+    const left = minX - pad;
+    const right = maxX + pad;
+    const top = minY - pad;
+    const bottom = maxY + pad;
+    var iox = offX;
+    var ioy = offY;
+    if (spaceWorld) {
+        if (metalMatInverse(ctm)) |inv| {
+            iox = inv[0] * offX + inv[2] * offY;
+            ioy = inv[1] * offX + inv[3] * offY;
+        }
+    }
+    const rectV = [_]f64{ 0, 1, 1, 1, 5 };
+    const rectP = [_]f64{ left, top, right, top, right, bottom, left, bottom };
+    out.verbs.appendSlice(A, &rectV) catch innerPathOOM();
+    out.pts.appendSlice(A, &rectP) catch innerPathOOM();
+    var ri = np;
+    while (ri > 0) {
+        ri -= 1;
+        out.pts.append(A, pts[ri * 2] + iox) catch innerPathOOM();
+        out.pts.append(A, pts[ri * 2 + 1] + ioy) catch innerPathOOM();
+    }
+    out.verbs.append(A, 0) catch innerPathOOM();
+    var closed = false;
+    var vi = verbs.len;
+    while (vi > 0) {
+        vi -= 1;
+        const v: u8 = @intFromFloat(verbs[vi]);
+        if (v == 5) {
+            closed = true;
+            continue;
+        }
+        if (v == 0 and closed) {
+            out.verbs.append(A, 5) catch innerPathOOM();
+            closed = false;
+        }
+        if (vi != 0) {
+            out.verbs.append(A, @floatFromInt(v)) catch innerPathOOM();
+        } else break;
+    }
+    return out;
+}
+
+fn innerPathWorld(p: *InnerPath, ctm: [6]f64) std.ArrayList(f64) {
+    const A = std.heap.page_allocator;
+    var w = std.ArrayList(f64).empty;
+    var i: usize = 0;
+    while (i + 1 < p.pts.items.len) : (i += 2) {
+        const x = p.pts.items[i];
+        const y = p.pts.items[i + 1];
+        w.append(A, ctm[0] * x + ctm[2] * y + ctm[4]) catch innerPathOOM();
+        w.append(A, ctm[1] * x + ctm[3] * y + ctm[5]) catch innerPathOOM();
+    }
+    return w;
+}
+
+~pub tor feather.pushInner { f: i64, verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: i64 }
+~proc feather.pushInner|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 18, .a = strength, .b = offX, .c = offY }) catch {};
+        return;
+    }
+    const ctm = currentCtm();
+    var ip = buildInnerPathRt(verbs, pts, strength, offX, offY, spaceWorld != 0, ctm);
+    defer innerPathFree(&ip);
+    if (ip.verbs.items.len == 0) return;
+    var wp = innerPathWorld(&ip, ctm);
+    defer wp.deinit(std.heap.page_allocator);
+    featherPush(ip.verbs.items, wp.items, @floatCast(strength));
+}
+
+~pub tor path.innerFeather { f: i64, verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: i64 }
+~proc path.innerFeather|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 19, .a = strength, .b = offX, .c = offY }) catch {};
+        return;
+    }
+    var ip = buildInnerPathRt(verbs, pts, strength, offX, offY, spaceWorld != 0, currentCtm());
+    defer innerPathFree(&ip);
+    if (path_painted) {
+        resetPath();
+        path_painted = false;
+    }
+    var pi: usize = 0;
+    for (ip.verbs.items) |vf| {
+        const code: u8 = @intFromFloat(vf);
+        switch (code) {
+            0, 1 => {
+                if (pi + 2 <= ip.pts.items.len) {
+                    pushSeg(code, ip.pts.items[pi .. pi + 2]);
+                    pi += 2;
+                }
+            },
+            4 => {
+                if (pi + 6 <= ip.pts.items.len) {
+                    pushSeg(3, ip.pts.items[pi .. pi + 6]);
+                    pi += 6;
+                }
+            },
+            5 => pushSeg(4, &.{}),
+            else => {},
+        }
+    }
+}
+
 ~pub tor frame.begin { f: i64, width: f64, height: f64 }
 ~proc frame.begin|zig {
     _ = f;
