@@ -179,7 +179,7 @@ def build_ours(spec, tag):
     # agnostic, but keying on the transcript keeps future baked schedules
     # honest and satisfies the both-ours-keys requirement. Legacy `inputs`
     # stays out of this key exactly as before.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -200,6 +200,8 @@ def build_ours(spec, tag):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
+        if spec.get("vm_name"):
+            env["SPIKE3_VM_NAME"] = spec["vm_name"]  # ours-side bound-VM pick (koruc build time)
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         os.unlink(kz)
         if r.returncode != 0:
@@ -492,7 +494,7 @@ def build_frames(spec, tag):
     # expressible subset of input_events (number sm.set, t>=1). Keyed on the
     # emitted string — events with no ours channel don't change ours output.
     ours_sched = schedule_envs(spec)["ours"] or ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|in{ours_sched}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -516,6 +518,8 @@ def build_frames(spec, tag):
                    SPIKE3_FRAME_DIR=fdir)
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
+        if spec.get("vm_name"):
+            env["SPIKE3_VM_NAME"] = spec["vm_name"]
         t0 = time.time()
         r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
         if r.returncode != 0:

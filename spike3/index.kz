@@ -843,7 +843,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null };
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -992,10 +992,16 @@ fn readVarU64Spike(b: []const u8, pos: *usize) ?u64 {
     return null;
 }
 const ListRow = struct { vmId: i64, instOrd: i64 };
+// Row-VM binding context carried on draws emitted inside a list row: the row's
+// item VM and its list position. Synthesized rows (NumberToList) have no file
+// ViewModelInstance objects — assignListIndex semantics make the row's
+// symbolListIndex property equal its position, which boundTextSpike consults.
+const RowBind = struct { vmId: i64, ord: i64 };
 fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Allocator) []ListRow {
     // find DataBindContext(447) whose nearest-preceding bindable is the 559
     var lastBindable: i64 = -1;
     var pathBytes: ?[]const u8 = null;
+    var convId: i64 = -1;
     for (dec.objects, 0..) |o, i| {
         if (o.type_key == 446 or o.type_key == 447) {
             if (lastBindable == @as(i64, @intCast(listIdx)) and o.type_key == 447) {
@@ -1009,6 +1015,9 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
                     for (o.props) |p2| {
                         if (p2.key == 588) {
                             switch (p2.value) { .bytes => |b| pathBytes = b, else => {} }
+                        }
+                        if (p2.key == 660) {
+                            switch (p2.value) { .uint => |u| { convId = @intCast(u); }, else => {} }
                         }
                     }
                 }
@@ -1045,7 +1054,28 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
             break;
         }
     }
-    if (!haveList) return &.{};
+    if (!haveList) {
+        // Converter path: the bound property is a number feeding a
+        // DataConverterNumberToList(568) — ref synthesizes count=floor(n)
+        // default instances of the converter's viewModelId. Ours only does so
+        // when SPIKE3_VM_NAME names the VM that owns the source prop (the
+        // bound-instance scope mirror); unset/wrong name -> no rows, matching
+        // the ref's unresolved-path blank under auto-pick.
+        if (convId < 0) return &.{};
+        if (boundVmIdSpike(dec) != @as(i64, @intCast(vmId))) return &.{};
+        const cidx = converterByIdSpike(dec, @intCast(convId)) orelse return &.{};
+        const conv = &dec.objects[cidx];
+        if (conv.type_key != 568) return &.{};
+        const rowVmId = @as(i64, @intCast(propU(conv.props, 816, ~@as(u64, 0))));
+        const n = vmScalarLookupSpike(dec, alloc, (vmId << 32) | propId) orelse return &.{};
+        const cf = @floor(n);
+        const count: usize = if (cf < 1.0) 0 else @min(@as(usize, @intFromFloat(cf)), @as(usize, 512));
+        var rows = std.ArrayList(ListRow).empty;
+        for (0..count) |ri| {
+            rows.append(alloc, .{ .vmId = rowVmId, .instOrd = @intCast(ri) }) catch break;
+        }
+        return rows.toOwnedSlice(alloc) catch rows.items;
+    }
     var rows = std.ArrayList(ListRow).empty;
     j = listValIdx + 1;
     while (j < dec.objects.len) : (j += 1) {
@@ -1053,6 +1083,79 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
         rows.append(alloc, .{ .vmId = @intCast(propU(dec.objects[j].props, 549, ~@as(u64, 0))), .instOrd = @intCast(propU(dec.objects[j].props, 550, ~@as(u64, 0))) }) catch break;
     }
     return rows.toOwnedSlice(alloc) catch rows.items;
+}
+
+// SPIKE3_VM_NAME -> viewModelId: the ordinal of the named ViewModel(435) among
+// all 435s in stream order (instances reference it via prop566 viewModelId).
+// -1 when unset or unmatched — mirrors render_browser.mjs RIVE_VM.
+fn boundVmIdSpike(dec: *const core.Decoded) i64 {
+    const nm = std.posix.getenv("SPIKE3_VM_NAME") orelse return -1;
+    var ord: i64 = 0;
+    for (dec.objects) |o| {
+        if (o.type_key != 435) continue;
+        var name: ?[]const u8 = null;
+        for (o.props) |p| {
+            if (p.value == .bytes and std.mem.endsWith(u8, p.name, ".name")) name = p.value.bytes;
+        }
+        if (name) |b| {
+            if (std.mem.eql(u8, b, nm)) return ord;
+        }
+        ord += 1;
+    }
+    return -1;
+}
+
+// DataBind.converterId is the ordinal of the converter among objects whose
+// type_name starts "DataConverter" in stream order (cl2: 0->NumberToList,
+// 1->ToString).
+fn converterByIdSpike(dec: *const core.Decoded, convId: i64) ?usize {
+    var ord: i64 = 0;
+    for (dec.objects, 0..) |o, i| {
+        const tn = o.type_name orelse continue;
+        if (!std.mem.startsWith(u8, tn, "DataConverter")) continue;
+        if (ord == convId) return i;
+        ord += 1;
+    }
+    return null;
+}
+
+// propId -> ViewModelProperty type_key: propId is the ordinal of the VM's
+// property objects (type_name "ViewModelProperty*") between its 435 and the
+// first 437/next-VM boundary.
+fn vmPropKindSpike(dec: *const core.Decoded, vmId: i64, propId: i64) ?u64 {
+    var vmOrd: i64 = -1;
+    var inVm = false;
+    var pOrd: i64 = 0;
+    for (dec.objects) |o| {
+        if (o.type_key == 435) {
+            vmOrd += 1;
+            inVm = vmOrd == vmId;
+            pOrd = 0;
+            continue;
+        }
+        if (!inVm) continue;
+        if (o.type_key == 437) { inVm = false; continue; }
+        const tn = o.type_name orelse "";
+        if (std.mem.startsWith(u8, tn, "ViewModelProperty")) {
+            if (pOrd == propId) return o.type_key;
+            pOrd += 1;
+        }
+    }
+    return null;
+}
+
+// File-wide VM scalar lookup: core.vmValueTable keys are vmId<<32|propId,
+// sorted — linear scan is fine at fixture scale.
+fn vmScalarLookupSpike(dec: *const core.Decoded, alloc: std.mem.Allocator, key: u64) ?f64 {
+    const t = core.vmValueTable(alloc, dec) orelse return null;
+    defer {
+        alloc.free(t.keys);
+        alloc.free(t.vals);
+    }
+    for (t.keys, 0..) |k, i| {
+        if (k == key) return t.vals[i];
+    }
+    return null;
 }
 // Item artboard for a row: the Artboard(1) whose viewModelId(583) == row.vmId.
 fn itemArtboardForVm(dec: *const core.Decoded, vmId: i64) ?usize {
@@ -1392,7 +1495,7 @@ fn smCondVmValueSpike(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: u
 // Text-valued twin (TextValueRun.text propKey 268): same 447-walk + instance
 // scope, reads the VM string value (type 433 -> prop 561 bytes). Number-bound
 // text needs the DataConverter chain (separate surface).
-fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize) ?[]const u8 {
+fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize, rowVm: ?RowBind) ?[]const u8 {
     var lastBindable: i64 = -1;
     for (dec.objects, 0..) |o, i| {
         const tk = o.type_key;
@@ -1401,10 +1504,12 @@ fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, inst
                 var pk: u64 = 0;
                 var flags: u64 = 0;
                 var pb: ?[]const u8 = null;
+                var cvId: i64 = -1;
                 for (o.props) |p| {
                     if (p.key == 586) pk = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 587) flags = if (p.value == .uint) p.value.uint else 0;
                     if (p.key == 588) { if (p.value == .bytes) pb = p.value.bytes; }
+                    if (p.key == 660) { if (p.value == .uint) cvId = @intCast(p.value.uint); }
                 }
                 if (pk != propKey) continue;
                 if (flags & 16 != 0) return null;
@@ -1429,7 +1534,17 @@ fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, inst
                 } else return null;
                 const iiu: usize = @intCast(ii);
                 const instOrd = vmInstanceOrdinalSpike(dec, iiu);
+                // Live list rows synthesize symbolListIndex(564) = row
+                // position (assignListIndex); the file's single instance
+                // value is only the default (0).
+                var synthOrd: ?i64 = null;
+                if (rowVm) |rv| {
+                    if (rv.vmId == vmId and vmPropKindSpike(dec, vmId, propId) == 564) synthOrd = rv.ord;
+                }
                 var j = iiu + 1;
+                var hitIdx: usize = 0;
+                var hitScalar: ?f64 = null;
+                var haveHit = false;
                 while (j < dec.objects.len) : (j += 1) {
                     const vo = &dec.objects[j];
                     if (!isVmInstanceValueType(vo.type_key)) {
@@ -1438,14 +1553,38 @@ fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, inst
                     }
                     if (!vmValueInScopeSpike(dec, j, iiu, instOrd, abIdx)) continue;
                     if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
-                    if (vo.type_key != 433) return null;
-                    var sb: ?[]const u8 = null;
-                    if (propByKey(vo.props, 561)) |v| switch (v) { .bytes => |b| sb = b, else => {} };
-                    if (sb) |b| {
-                        if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindText tgt={d} vm={d} prop={d} vo={d} s={s}\n", .{ targetIdx, vmId, propId, j, b });
-                        return b;
+                    hitIdx = j;
+                    hitScalar = vmScalarNumSpike(vo);
+                    haveHit = true;
+                    break;
+                }
+                if (haveHit) {
+                    const vo = &dec.objects[hitIdx];
+                    if (vo.type_key == 433) {
+                        var sb: ?[]const u8 = null;
+                        if (propByKey(vo.props, 561)) |v| switch (v) { .bytes => |b| sb = b, else => {} };
+                        if (sb) |b| {
+                            if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindText tgt={d} vm={d} prop={d} vo={d} s={s}\n", .{ targetIdx, vmId, propId, hitIdx, b });
+                            return b;
+                        }
                     }
-                    return null;
+                }
+                // Scalar -> DataConverterToString(490): symbolListIndex
+                // serializes as an integer ("0".."11" for cl2 labels). Other
+                // scalar kinds (number->"12.000000", enum->label lookup) are
+                // unimplemented and stay null rather than guess a format.
+                const intLike = synthOrd != null or (haveHit and dec.objects[hitIdx].type_key == 566);
+                const rawOrd: ?i64 = if (intLike) (synthOrd orelse (if (hitScalar) |hs| @as(i64, @intFromFloat(hs)) else null)) else null;
+                if (rawOrd) |ro| {
+                    if (cvId >= 0) {
+                        if (converterByIdSpike(dec, cvId)) |ci2| {
+                            if (dec.objects[ci2].type_key == 490) {
+                                const s = std.fmt.allocPrint(std.heap.page_allocator, "{d}", .{ro}) catch return null;
+                                if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindTextConv tgt={d} vm={d} prop={d} ord={d} s={s}\n", .{ targetIdx, vmId, propId, ro, s });
+                                return s;
+                            }
+                        }
+                    }
                 }
                 return null;
             }
@@ -1718,14 +1857,28 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     var dir: i64 = 2;
     var gapH: f32 = 0;
     var gapV: f32 = 0;
+    var wrap = false;
+    var padL: f32 = 0;
+    var padR: f32 = 0;
+    var padT: f32 = 0;
+    var padB: f32 = 0;
+    var contW: f32 = 0;
+    var contH: f32 = 0;
     const p = lo.parent_obj;
     if (p >= 0) {
+        contW = propF(dec.objects[@intCast(p)].props, 7, 0);
+        contH = propF(dec.objects[@intCast(p)].props, 8, 0);
         for (cidx.get(p)) |sti| {
             const st = &dec.objects[sti];
             if (st.type_key == 420) {
                 dir = @intCast(propU(st.props, 598, 2));
                 gapH = propF(st.props, 498, 0);
                 gapV = propF(st.props, 499, 0);
+                wrap = propU(st.props, 604, 0) == 1;
+                padL = propF(st.props, 512, 0);
+                padR = propF(st.props, 513, 0);
+                padT = propF(st.props, 514, 0);
+                padB = propF(st.props, 515, 0);
                 break;
             }
         }
@@ -1735,10 +1888,26 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx: 
     const ih = propF(ia.props, 8, 0);
     const horiz = dir == 2 or dir == 3;
     const pitch = if (horiz) iw + gapH else ih + gapV;
-    const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
-    const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
     const org = layoutOriginSpike(dec, cidx, listIdx);
     const base: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+    // flexWrap(604)==1: items-per-line = floor((contentMain+gap)/pitch); slot
+    // decomposes into (index-in-line, line) — cl2's 12 items wrap 4x3.
+    if (wrap and pitch > 0) {
+        const gapMain = if (horiz) gapH else gapV;
+        const avail = if (horiz) contW - padL - padR else contH - padT - padB;
+        const crossPitch = if (horiz) ih + gapV else iw + gapH;
+        if (avail > 0) {
+            const perLine = @max(@as(usize, 1), @as(usize, @intFromFloat(@floor((avail + gapMain) / pitch))));
+            const idxIn = rowIdx % perLine;
+            const line = rowIdx / perLine;
+            const mainOff = @as(f32, @floatFromInt(idxIn)) * pitch;
+            const crossOff = @as(f32, @floatFromInt(line)) * crossPitch;
+            const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, mainOff, crossOff } else .{ 1, 0, 0, 1, crossOff, mainOff };
+            return matMul(base, local);
+        }
+    }
+    const off = @as(f32, @floatFromInt(rowIdx)) * pitch;
+    const local: Mat2 = if (horiz) .{ 1, 0, 0, 1, off, 0 } else .{ 1, 0, 0, 1, 0, off };
     return matMul(base, local);
 }
 // Viewport clip AABB for a list: the parent LayoutComponent's bounds in
@@ -2082,11 +2251,15 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h) continue;
                 }
                 const rowBase = matMul(baseMat, slot);
+                const rowStart = draws.items.len;
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opPrefix, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, itemAb, rowBase, alloc, draws, clipSrcs, evals, clock, anim, opPrefix, childAnims, spine, bindMap);
+                // Tag every draw this row emitted with its VM/list-position so
+                // bound resolution can synthesize per-row values (listIndex).
+                for (draws.items[rowStart..]) |*d| d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
             }
             // Viewport clip: rows straddling the clip bounds must be masked, not
             // just culled — tag every draw this list emitted so the walk wraps
@@ -3567,6 +3740,44 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (o.type_key == 442) std.debug.print("  VMVAL442 vmId={d} pid={d} val={d}\n", .{ curVm, pid, propF(o.props, 575, 0.0) })
                 else if (o.type_key == 449) std.debug.print("  VMVAL449 vmId={d} pid={d} bool={}\n", .{ curVm, pid, propB(o.props, 593, false) });
             }
+        }
+    }
+    if (std.posix.getenv("SPIKE3_DEBUG_VMNAMES") != null) {
+        for (dec.objects, 0..) |*o, oi| {
+            if (std.posix.getenv("SPIKE3_DEBUG_VMALL") == null) {
+                switch (o.type_key) {
+                    435, 437, 441, 559, 427, 446, 447, 430, 434, 436, 443, 448 => {},
+                    else => continue,
+                }
+            }
+            std.debug.print("VMOBJ idx={d} tk={d} {s} par={d} props:", .{ oi, o.type_key, o.type_name orelse "?", o.parent_obj });
+            for (o.props) |p| {
+                switch (p.value) {
+                    .uint => |u| std.debug.print(" {s}={d}", .{ p.name, u }),
+                    .dbl => |f| std.debug.print(" {s}={d:.3}", .{ p.name, f }),
+                    .color => |c| std.debug.print(" {s}={x}", .{ p.name, c }),
+                    .boolean => |b| std.debug.print(" {s}={}", .{ p.name, b }),
+                    .bytes => |bb| {
+                        if (std.mem.endsWith(u8, p.name, ".name")) {
+                            std.debug.print(" {s}={s}", .{ p.name, bb });
+                        } else if (std.mem.endsWith(u8, p.name, "sourcePathIds")) {
+                            var pos: usize = 0;
+                            var first = true;
+                            std.debug.print(" {s}=[", .{p.name});
+                            while (pos < bb.len) {
+                                const v = readVarU64Spike(bb, &pos) orelse break;
+                                if (!first) std.debug.print(",", .{});
+                                std.debug.print("{d}", .{v});
+                                first = false;
+                            }
+                            std.debug.print("]", .{});
+                        } else {
+                            std.debug.print(" {s}=b{d}", .{ p.name, bb.len });
+                        }
+                    },
+                }
+            }
+            std.debug.print("\n", .{});
         }
     }
     const smInputs = if (smIdx) |si| core.extractSmInputs(allocator, &dec, si) else &.{};
@@ -6242,7 +6453,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (c.type_key == 135) {
                     if (propByKey(c.props, 268)) |v| switch (v) { .bytes => |b| str = b, else => {} };
                     if (owningArtboard(&dec, cix)) |tab| {
-                        if (boundTextSpike(&dec, cix, 268, -1, tab)) |bs| str = bs;
+                        if (boundTextSpike(&dec, cix, 268, -1, tab, dc.rowVm)) |bs| str = bs;
                     }
                 } else if (c.type_key == 137) {
                     fontSize = propF(c.props, 274, 0);
