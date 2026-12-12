@@ -267,3 +267,39 @@ t=0 skew in the gate note. The implementation leg should measure both.
   arrives via both envs once scoreboard passes `RIVE_INPUTS` through —
   writes are idempotent level sets, ordering preserved (canon sorted by
   t). No action needed; noted so the leg doesn't "fix" it.
+
+## Addendum — `advances` field (settle leg, 2026-12-12)
+
+`"advances": N` on a gate spec makes `build_ours` emit N chained
+`kr/spike3:advance(s, dt: 1/30)` calls instead of one compressed
+`dt=tick/30` advance. Ours-side only; ref always pumps `tick` advances.
+Use when an `input_events` schedule fires mid-timeline and the scored
+frame must show post-fire animation state — a single compressed advance
+leaves the entered state's `state_time` at 0 (entry animation evaluates
+at frame 0).
+
+Timing alignment (verified on reverse_state_freeze): ours `vm:name@t`
+marks pend during advance `t+1` and consumes same-advance; ref fires the
+trigger post-pump-`max(t,1)` and consumes the next advance. For `t>=1`
+both consume advance `t+1` — identical. For `t=0` ours is one advance
+early (ref @0 lands post-advance-1). Rule: **schedule `t>=1` whenever
+`advances` is used** — t=0's skew warning disappears and ours/ref
+consumption advances coincide exactly.
+
+Measured result (rsf, advances=3, vm.fire@1, tick=3): ours renders the
+PanelShown ramp at state_time=1 -> opacity 1/7.5 -> composite (34,0,0),
+the same animation time ref reaches at t3. dist unchanged at 0.84802 —
+not a channel failure: ours' BMP output flattens alpha onto opaque black
+while the ref PNG preserves it (convert("RGB") drops alpha -> pure
+(255,0,0)). frame_diff sees |221|, coverage sees 0.133 < 0.15 -> our_ink
+stays 0. The unblock is alpha-preserving ours output (PNG-with-alpha or
+unpremultiplied readback), named as follow-up; `advances=4` would cross
+the 0.15 ink threshold but compares ours' t4-equivalent frame against
+ref's t3 — rejected as timeline gaming.
+
+Frames-series path needs NO settle: the frames exe already advances
+1/30 per frame. With t=1 ours frames align exactly with ref tick series
+(f4 op 0.4 == ref t5 op 0.4, etc.). ours_motion vs ref_motion=0 is the
+same alpha-flatten quirk (ours RGB visibly ramps; ref's ramp lives in
+the alpha channel that convert("RGB") discards) — separate harness
+limitation, not a settle gap.
