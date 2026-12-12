@@ -860,7 +860,9 @@ fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usi
             // invalid trim applies nothing.
             const mode = propU(o.props, 117, 0);
             if (mode != 1 and mode != 2) return null;
-            return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 1), .offset = propF(o.props, 116, 0), .mode = @intCast(mode), .idx = queue[head] };
+            // m_End defaults 0.0f (trim_path_base.hpp:25) — a mode-only trim
+            // (pef top shapes) collapses the path to empty, not full-length.
+            return .{ .start = propF(o.props, 114, 0), .end = propF(o.props, 115, 0), .offset = propF(o.props, 116, 0), .mode = @intCast(mode), .idx = queue[head] };
         }
         for (cidx.get(@intCast(queue[head]))) |ci| {
             if (tail < queue.len) { queue[tail] = ci; tail += 1; }
@@ -1010,7 +1012,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -2181,13 +2183,23 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
     const availMain = if (horiz) cw else ch;
     const crossExtent = if (horiz) ch else cw;
-    // Collect flex-flow children of pidx (whitelist + hidden).
+    // Collect flex-flow children of pidx (whitelist + hidden). Absolutely-
+    // positioned children (style positionType 597==2, e.g. bankcard's
+    // button bar obj21) are out of flow — they keep positionLeft/Top rects
+    // and must not consume flex space (rive-cpp layout: absolute items are
+    // excluded from the yoga flow).
     var kids = std.ArrayList(usize).empty;
     defer kids.deinit(std.heap.page_allocator);
     for (cidx.get(@intCast(pidx))) |ci| {
         const co = &dec.objects[ci];
         if (!isFlexItemSpike(dec, cidx, ci)) continue;
         if ((propU(co.props, 129, 0) & 1) != 0) continue;
+        var absolute = false;
+        for (cidx.get(@intCast(ci))) |sti| {
+            const st = &dec.objects[sti];
+            if (st.type_key == 420 and propU(st.props, 597, 0) == 2) { absolute = true; break; }
+        }
+        if (absolute) continue;
         kids.append(std.heap.page_allocator, ci) catch {};
     }
     const n = kids.items.len;
@@ -2479,6 +2491,45 @@ fn layoutParentWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, pidx
     }
     if (po.type_key != 409) return null;
     return layoutWorldRect(dec, cidx, pidx);
+}
+
+// LayoutComponent.propagateSizeToChildren → ParametricPath::controlSize
+// (rive-cpp layout_component.cpp ~1520 / parametric_path.cpp ~28): content-
+// sizing rewrites a parametric path's width/height to the owning Layout-
+// Component's solved border-box. Shape::controlSize reaches only the FIRST
+// parametric path child; Node(2) groups are barriers, Solo(147) and other
+// containers pass through, a nested 409 is its own authority. Returns the
+// {w,h} override for `pathIdx` or null. Size only — placement stays on the
+// transform chain (controlSize writes width()/height(), never position).
+fn layoutPathSizeOverride(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, pathIdx: usize) ?[2]f32 {
+    var firstParam: ?usize = null;
+    for (dec.objects, 0..) |*c, ci| {
+        if (c.parent_obj != @as(i64, @intCast(shapeIdx))) continue;
+        switch (c.type_key) {
+            4, 7, 8, 51, 52 => {
+                firstParam = ci;
+                break;
+            },
+            else => {},
+        }
+    }
+    if (firstParam == null or firstParam.? != pathIdx) return null;
+    var p = dec.objects[shapeIdx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const po = &dec.objects[@intCast(p)];
+        switch (po.type_key) {
+            409 => {
+                const r = layoutWorldRect(dec, cidx, @intCast(p)) orelse return null;
+                if (r[2] <= 0 or r[3] <= 0) return null;
+                return .{ r[2], r[3] };
+            },
+            1, 2 => return null,
+            else => {},
+        }
+        p = po.parent_obj;
+    }
+    return null;
 }
 
 // Image.fit(974)+alignmentX/Y(975/976) compose — port of Image::updateImageScale
@@ -3787,7 +3838,13 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         bg = .{ .w = fb[2], .h = fb[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         bgMat = matMul(childBase, .{ 1, 0, 0, 1, -ox * fb[2], -oy * fb[3] });
                     }
-                    draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                    // The child artboard's ShapePaint bg draws inside its own
+                    // drawInternal — at THIS crossing's z-position, not
+                    // hoisted to the frame front. rankAnchor pins it just
+                    // under the mount's content (child ranks sit above the
+                    // crossing's); bankcard's card bg was darkened by the
+                    // parent LC's difference gradient painted over it.
+                    draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .rankAnchor = i, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
@@ -3830,7 +3887,7 @@ fn isAncestorOrSelf(dec: *const core.Decoded, idx: usize, anc: usize) bool {
 }
 // Build a shape's closed path into verbs+pts (LOCAL space). Reused by the
 // draw walk and clip-source building. Returns false if no path.
-fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
+fn buildShapePath(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
     var pathIdx: ?usize = null;
     for (dec.objects, 0..) |*c, ci| {
         if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
@@ -3854,7 +3911,7 @@ fn buildShapePath(dec: *const core.Decoded, shapeIdx: usize, alloc: std.mem.Allo
             }
         }
     } else {
-        if (!synthParametric(pathObj, &pvs, alloc)) return false;
+        if (!synthParametric(pathObj, &pvs, alloc, layoutPathSizeOverride(dec, cidx, shapeIdx, pi))) return false;
     }
     // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
     // and fileVert emit vertices in the path object's own space, but the
@@ -3928,83 +3985,6 @@ fn matInverse(m: Mat2) ?Mat2 {
     return .{ m[3] * id, -m[1] * id, -m[2] * id, m[0] * id, (m[2] * m[5] - m[3] * m[4]) * id, (m[1] * m[4] - m[0] * m[5]) * id };
 }
 
-// Feather::rebuildInnerPath port (feather.cpp:85-102): an inner feather draws
-// innerPath = addRect(bounds.pad(strength*1.5)) + addPathBackwards(path, offset).
-// The pad rect is clockwise 4-corner; addPathBackwards reverses points (offset
-// applied) and verbs (move/close swapped). points are the SHAPE-LOCAL path.
-fn buildFeatherInnerPath(
-    verbs: []const u8,
-    pts: []const V2,
-    strength: f32,
-    offX: f32,
-    offY: f32,
-    spaceIsWorld: bool,
-    shapeWorldT: Mat2,
-    alloc: std.mem.Allocator,
-    outVerbs: *std.ArrayList(u8),
-    outPts: *std.ArrayList(V2),
-) void {
-    if (pts.len == 0) return;
-    var minX = pts[0].x;
-    var maxX = pts[0].x;
-    var minY = pts[0].y;
-    var maxY = pts[0].y;
-    for (pts[1..]) |p| {
-        minX = @min(minX, p.x);
-        maxX = @max(maxX, p.x);
-        minY = @min(minY, p.y);
-        maxY = @max(maxY, p.y);
-    }
-    const pad = strength * 1.5;
-    const left = minX - pad;
-    const right = maxX + pad;
-    const top = minY - pad;
-    const bottom = maxY + pad;
-    var iox = offX;
-    var ioy = offY;
-    if (spaceIsWorld) {
-        if (matInverse(shapeWorldT)) |inv| {
-            iox = inv[0] * offX + inv[2] * offY;
-            ioy = inv[1] * offX + inv[3] * offY;
-        }
-    }
-    // addRect(bounds) clockwise: move(left,top) line(right,top)
-    // line(right,bottom) line(left,bottom) close.
-    outVerbs.append(alloc, 0) catch {};
-    outPts.append(alloc, .{ .x = left, .y = top }) catch {};
-    outVerbs.append(alloc, 1) catch {};
-    outPts.append(alloc, .{ .x = right, .y = top }) catch {};
-    outVerbs.append(alloc, 1) catch {};
-    outPts.append(alloc, .{ .x = right, .y = bottom }) catch {};
-    outVerbs.append(alloc, 1) catch {};
-    outPts.append(alloc, .{ .x = left, .y = bottom }) catch {};
-    outVerbs.append(alloc, 5) catch {};
-    // addPathBackwards: every point reversed then translated by innerOffset.
-    var ri = pts.len;
-    while (ri > 0) {
-        ri -= 1;
-        const p = pts[ri];
-        outPts.append(alloc, .{ .x = p.x + iox, .y = p.y + ioy }) catch {};
-    }
-    // Verbs reversed with move/close swapped to the other side of each contour.
-    outVerbs.append(alloc, 0) catch {};
-    var closed = false;
-    var vi = verbs.len;
-    while (vi > 0) {
-        vi -= 1;
-        const v = verbs[vi];
-        if (v == 5) {
-            closed = true;
-            continue;
-        }
-        if (v == 0 and closed) {
-            outVerbs.append(alloc, 5) catch {};
-            closed = false;
-        }
-        if (vi != 0) outVerbs.append(alloc, v) catch {} else break;
-    }
-}
-
 // Feather(533) child of a Fill/Stroke. Only the INNER feather changes the
 // emitted structure (clip-to-shape + draw inner path); an outer feather is a
 // paint effect the render vocabulary applies without changing geometry.
@@ -4017,7 +3997,9 @@ fn featherOf(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize)
             return .{
                 .idx = fii,
                 .inner = inner,
-                .strength = propF(f.props, 749, 0),
+                // m_Strength defaults 12.0f (feather_base.hpp:30) — absent
+                // prop must not collapse to 0 (zero-width ring = empty mask).
+                .strength = propF(f.props, 749, 12.0),
                 .offX = propF(f.props, 750, 0),
                 .offY = propF(f.props, 751, 0),
                 .space_world = propU(f.props, 748, 0) == 0,
@@ -4593,9 +4575,9 @@ const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 
 
 // synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
 // vertex ring; buildPath turns it into verbs. (Polygon/Star/Triangle later.)
-fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator) bool {
-    const w = propF(o.props, 20, 0);
-    const h = propF(o.props, 21, 0);
+fn synthParametric(o: *const core.RivObj, pvs: *std.ArrayList(PV), alloc: std.mem.Allocator, sizeOv: ?[2]f32) bool {
+    const w = if (sizeOv) |sv| sv[0] else propF(o.props, 20, 0);
+    const h = if (sizeOv) |sv| sv[1] else propF(o.props, 21, 0);
     // originX/originY default to 0.5 (centered); the offset is the NEGATIVE
     // origin fraction scaled by the size (rive-cpp ParametricPath::update).
     const oxx = -propF(o.props, 123, 0.5) * w;
@@ -7098,7 +7080,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             }
                         }
                     } else {
-                        if (!synthParametric(o, &pvs, allocator)) continue;
+                        // Hit-test polys mirror draw geometry — the same
+                        // controlSize override applies when the path's owning
+                        // Shape resolves through a 409 (nearest type-3 ancestor;
+                        // non-direct children fail the first-param check inside).
+                        var shapeAnc: i64 = o.parent_obj;
+                        var shapeOwner: ?usize = null;
+                        var sd: usize = 0;
+                        while (shapeAnc >= 0 and sd < 32) : (sd += 1) {
+                            if (dec.objects[@intCast(shapeAnc)].type_key == 3) { shapeOwner = @intCast(shapeAnc); break; }
+                            shapeAnc = dec.objects[@intCast(shapeAnc)].parent_obj;
+                        }
+                        const szOv = if (shapeOwner) |so| layoutPathSizeOverride(&dec, &cidx, so, oi) else null;
+                        if (!synthParametric(o, &pvs, allocator, szOv)) continue;
                     }
                     if (pvs.items.len < 3) continue;
                     const wm = worldMat(&dec, oi);
@@ -7466,7 +7460,25 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // artboard's own rotation/scale pivoted at the content-local origin.
     // Applies to top-level AND mounted artboards; the child path composes
     // the same origin term per instance (collectArtboard tk92 branch).
-    const cfOrg: Mat2 = .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
+    // Exception: artboards that serve as ArtboardComponentList item templates
+    // draw with frameOrigin=false in the runtime — the origin translate is
+    // suppressed even when the template itself is the top-level artboard
+    // (clfp_item: Item origin 0.5,0.5 renders content at canvas origin in
+    // ref; applying cfOrg displaced it by half the fit). cpp sets the flag
+    // on per-row instances; the wasm runtime marks the template itself.
+    var cfSkipOrigin = false;
+    for (dec.objects, 0..) |*lo, loi| {
+        if (lo.type_key != 559) continue;
+        const lrows = listRowsSpike(&dec, loi, allocator);
+        defer if (lrows.len > 0) allocator.free(lrows);
+        for (lrows) |lr| {
+            if (itemArtboardForRowSpike(&dec, loi, lr.vmId)) |ia| {
+                if (ia == ab) { cfSkipOrigin = true; break; }
+            }
+        }
+        if (cfSkipOrigin) break;
+    }
+    const cfOrg: Mat2 = if (cfSkipOrigin) .{ 1, 0, 0, 1, 0, 0 } else .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
     const cfRot = propF(dec.objects[ab].props, 15, 0);
     const cfSx = propF(dec.objects[ab].props, 16, 1);
     const cfSy = propF(dec.objects[ab].props, 17, 1);
@@ -7493,6 +7505,18 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // is the scene backdrop (e.g. 0xFF313131 for click_event).
     const bgW = propF(dec.objects[ab].props, 7, 0);
     const bgH = propF(dec.objects[ab].props, 8, 0);
+    // cpp updateRenderPath: the artboard-local paint path is the bounds rect
+    // OFFSET by -layoutW*originX,-layoutH*originY; the frame-origin translate
+    // inside cfRoot then lands it on (0,0,w,h). Emitting (0,0,w,h) here
+    // double-applies the origin — clip_abc's bg fills rendered shifted
+    // off-canvas (black).
+    const bgOx = propF(dec.objects[ab].props, 11, 0);
+    const bgOy = propF(dec.objects[ab].props, 12, 0);
+    const bgX0 = -bgW * bgOx;
+    const bgY0 = -bgH * bgOy;
+    const bgX1 = bgW - bgW * bgOx;
+    const bgY1 = bgH - bgH * bgOy;
+    const bgP = [_]V2{ .{ .x = bgX0, .y = bgY0 }, .{ .x = bgX1, .y = bgY0 }, .{ .x = bgX1, .y = bgY1 }, .{ .x = bgX0, .y = bgY1 } };
     const bgV = [_]u8{ 0, 1, 1, 1, 5 }; // move, line, line, line, close
     for (dec.objects, 0..) |*sp, spi| {
         if (sp.parent_obj != @as(i64, @intCast(ab))) continue;
@@ -7581,7 +7605,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
             }
             gradCount += 1;
-            const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
             {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
@@ -7666,7 +7689,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         const color = paintColorBound(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
-        const bgP = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bgW, .y = 0 }, .{ .x = bgW, .y = bgH }, .{ .x = 0, .y = bgH } };
         {
             const args = allocator.alloc(ast.Arg, 7) catch unreachable;
             args[0] = mkArg.f(allocator, "f", frame);
@@ -7870,10 +7892,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // nested expansions violate: the item artboard's own bg is appended
     // BEFORE its LCs' draws, so reversal put the panel bg on top and
     // blanked scroll_test's gradient content (our_ink=0).
+    var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
+    defer ranks.deinit();
     var orderedDraws = std.ArrayList(DrawCmd).empty;
     defer orderedDraws.deinit(allocator);
     for (draws.items) |dc| {
-        if (dc.bg != null) orderedDraws.append(allocator, dc) catch unreachable;
+        // Bg draws sort with content when their paint position is knowable:
+        // rankAnchor (nested-artboard mount crossing) or a ranked idx (LC
+        // fills — cpp draws the ShapePaint at the component's own z-slot).
+        // Bankcard's card panel is ab111's LC112 Fill: hoisted to the frame
+        // front it sat UNDER the parent LC's difference gradient and
+        // darkened ~3x. Only unrated bg (list-row/artboard bgs) keep the
+        // front-hoist.
+        if (dc.bg != null and dc.rankAnchor == null and ranks.get(dc.idx) == null) orderedDraws.append(allocator, dc) catch unreachable;
     }
     std.sort.insertion(DrawCmd, orderedDraws.items, {}, struct {
         fn lt(_: void, a: DrawCmd, b: DrawCmd) bool {
@@ -7886,15 +7917,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var content = std.ArrayList(DrawCmd).empty;
         defer content.deinit(allocator);
         for (draws.items) |dc| {
-            if (dc.bg == null) content.append(allocator, dc) catch unreachable;
+            if (dc.bg == null or dc.rankAnchor != null or ranks.get(dc.idx) != null) content.append(allocator, dc) catch unreachable;
         }
-        var ranks = computePaintRanks(&dec, &cidx, ab, allocator);
-        defer ranks.deinit();
         const RCtx = struct { r: *const std.AutoHashMap(usize, usize) };
         std.sort.insertion(DrawCmd, content.items, RCtx{ .r = &ranks }, struct {
             fn lt(c: RCtx, a: DrawCmd, b: DrawCmd) bool {
-                const ra = c.r.get(a.idx) orelse std.math.maxInt(usize);
-                const rb = c.r.get(b.idx) orelse std.math.maxInt(usize);
+                const ra = c.r.get(a.rankAnchor orelse a.idx) orelse std.math.maxInt(usize);
+                const rb = c.r.get(b.rankAnchor orelse b.idx) orelse std.math.maxInt(usize);
                 if (ra != rb) return ra < rb;
                 return a.idx < b.idx;
             }
@@ -8327,7 +8356,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             defer cVerbs.deinit(allocator);
             var cPts = std.ArrayList(V2).empty;
             defer cPts.deinit(allocator);
-            if (!buildShapePath(&dec, srcIdx, allocator, &cVerbs, &cPts)) continue;
+            if (!buildShapePath(&dec, &cidx, srcIdx, allocator, &cVerbs, &cPts)) continue;
             xformPts(&cPts, worldMatB(&dec, srcIdx, &bindMap));
             var ccode = std.ArrayList(u8).empty;
             ccode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __clip_{d}_verbs = [_]f64{{", .{clipCount}) catch unreachable) catch unreachable;
@@ -9193,7 +9222,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     }
                 }
             } else {
-                if (!synthParametric(pc, &cpvs, allocator)) continue;
+                if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
             }
             var cverbs = std.ArrayList(u8).empty;
             defer cverbs.deinit(allocator);
@@ -9442,7 +9471,21 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // rive-cpp Feather::isInner() = inner && parent is Fill — an
             // inner-flagged feather on a Stroke renders as an OUTER feather.
             const innerEff = feather != null and feather.?.inner and isFill;
-            const feathered = innerEff and verbs.items.len > 0;
+            if (std.posix.getenv("SPIKE3_DEBUG_FEATHER") != null and feather != null) {
+                std.debug.print("FEATHERSTAT shape={d} paint={d} tk={d} inner={} eff={} str={d:.1} ap={d} verbs={d} pts={d}\n", .{ i, paintIdx, paint.type_key, feather.?.inner, innerEff, feather.?.strength, apRanges.items.len, verbs.items.len, pts.items.len });
+            }
+            const feathered = innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_INNER") == null;
+            // Invisible solid paint: bail BEFORE the feathered clip/path
+            // pushes — the draw-side `colorA0 == 0` continue below would
+            // otherwise skip feather.pop/clip.pop and leak the masks for the
+            // rest of the frame.
+            if (gradientOf(&dec, paintIdx) == null) {
+                const invColor = paintColorBound(&dec, &cidx, paintIdx);
+                const invSolid = solidColorIdx(&dec, paintIdx);
+                const invBc = if (invSolid) |si| animatedBoundColorObj(&dec, &trackEvals, si) else null;
+                const invAX = colorChannelExpr(&trackEvals, allocator, invSolid, invBc, 3, dc.anim orelse smAnimArg);
+                if (((invColor >> 24) & 0xFF) == 0 and invAX == null) continue;
+            }
             if (feathered) {
                 const f = feather.?;
                 // clip.push (shape path in world space)
@@ -9494,7 +9537,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 const strE = kfExpr(&trackEvals, allocator, f.idx, 749, clock, fAnimE);
                 const offXE = kfExpr(&trackEvals, allocator, f.idx, 750, clock, fAnimE);
                 const offYE = kfExpr(&trackEvals, allocator, f.idx, 751, clock, fAnimE);
-                if (strE != null or offXE != null or offYE != null) {
+                {
                     var lV = std.ArrayList(u8).empty;
                     defer lV.deinit(allocator);
                     var lP = std.ArrayList(V2).empty;
@@ -9536,63 +9579,13 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     rtArgs[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
                     rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", rtArgs)) catch unreachable;
-                    const rtArgs2 = allocator.alloc(ast.Arg, 7) catch unreachable;
-                    rtArgs2[0] = mkArg.f(allocator, "f", frame);
-                    rtArgs2[1] = mkArg.f(allocator, "verbs", fvref4);
-                    rtArgs2[2] = mkArg.f(allocator, "pts", fpref4);
-                    rtArgs2[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
-                    rtArgs2[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
-                    rtArgs2[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
-                    rtArgs2[6] = mkArg.f(allocator, "spaceWorld", swArg);
-                    invs.append(allocator, mkInv.f(allocator, home, "path.innerFeather", rtArgs2)) catch unreachable;
-                } else {
-                // inner path verbs (shape-local, under the active transform)
-                var iV = std.ArrayList(u8).empty;
-                defer iV.deinit(allocator);
-                var iP = std.ArrayList(V2).empty;
-                defer iP.deinit(allocator);
-                buildFeatherInnerPath(verbs.items, pts.items, f.strength, f.offX, f.offY, f.space_world, wm, allocator, &iV, &iP);
-                // feather.push: inner path in world space -> blurred coverage
-                // mask pushed on the clip stack (clip.push(shape) already holds
-                // the hard outer edge, so blur(innerPath)∩shape feathers inward).
-                var fP2 = std.ArrayList(V2).empty;
-                defer fP2.deinit(allocator);
-                fP2.appendSlice(allocator, iP.items) catch unreachable;
-                xformPts(&fP2, wm);
-                var innerIdx: usize = 0;
-                {
-                    var h = std.hash.Wyhash.hash(0, iV.items);
-                    h = h *% 1099511628211 +% std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(fP2.items));
-                    if (featherDedup.get(h)) |prev| {
-                        innerIdx = prev;
-                    } else {
-                        innerIdx = clipCount;
-                        var fcode2 = std.ArrayList(u8).empty;
-                        fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_verbs = [_]f64{{", .{innerIdx}) catch unreachable) catch unreachable;
-                        for (iV.items) |v| fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d}.0,", .{v}) catch unreachable) catch unreachable;
-                        fcode2.appendSlice(allocator, " };\n") catch unreachable;
-                        fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __feather_{d}_pts = [_]f64{{", .{innerIdx}) catch unreachable) catch unreachable;
-                        for (fP2.items) |pt| fcode2.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable) catch unreachable;
-                        fcode2.appendSlice(allocator, " };\n") catch unreachable;
-                        const fItem2 = allocator.create(ast.Item) catch unreachable;
-                        featherLitBytes += fcode2.items.len;
-                        fItem2.* = ast.Item{ .inline_code = ast.InlineCode{ .code = fcode2.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
-                        appended.append(allocator, fItem2.*) catch unreachable;
-                        featherDedup.put(h, innerIdx) catch unreachable;
-                        clipCount += 1;
-                    }
-                }
-                const fvref2 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{innerIdx}) catch unreachable;
-                const fpref2 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{innerIdx}) catch unreachable;
-                {
-                    const fargs = allocator.alloc(ast.Arg, 4) catch unreachable;
-                    fargs[0] = mkArg.f(allocator, "f", frame);
-                    fargs[1] = mkArg.f(allocator, "verbs", fvref2);
-                    fargs[2] = mkArg.f(allocator, "pts", fpref2);
-                    fargs[3] = mkArg.f(allocator, "strength", ff(allocator, f.strength));
-                    invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
-                }
-                emitPath.f(&invs, home, frame, allocator, iV.items, iP.items, &.{}, "", null);
+                    // Draw path = the SHAPE itself: mask2 (blurred shape ∩
+                    // shape clip) already bounds coverage to the soft interior,
+                    // so shape∩mask2 == mask2 — the inner-path rect+reversed-
+                    // contour union is only needed by ref's analytic feather
+                    // shader, and under our nonzero-winding stencil it fills as
+                    // a ring (shape interior cancels) → zero coverage.
+                    emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
                 }
             }
 
@@ -9600,13 +9593,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             // feather.push rasterizes+blurs the shape path and pushes it as the
             // clip mask; rasterizeMask clears the draw path, so re-emit the
             // shape path before the fill draws it through the soft mask.
-            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0;
+            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
             if (outerFeathered) {
                 const f = feather.?;
                 var oP = std.ArrayList(V2).empty;
                 defer oP.deinit(allocator);
                 oP.appendSlice(allocator, pts.items) catch unreachable;
-                xformPts(&oP, wm);
                 var outerIdx: usize = 0;
                 {
                     var h = std.hash.Wyhash.hash(0, verbs.items);

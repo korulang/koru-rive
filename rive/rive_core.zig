@@ -2331,7 +2331,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
             var curK: i64 = 0;
             for (dec.objects) |*lo| {
                 if (lo.type_key == 114) {
-                    curT = @intCast(propUK(lo.props, 224, @bitCast(@as(i64, -1))));
+                    curT = @bitCast(propUK(lo.props, 224, @bitCast(@as(i64, -1))));
                     curK = @intCast(propUK(lo.props, 225, 0));
                     continue;
                 }
