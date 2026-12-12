@@ -2214,19 +2214,43 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
         var wu: u64 = 1;
         var hu: u64 = 1;
         var hasStyle = false;
-        for (cidx.get(@intCast(ki))) |si| {
-            const st = &dec.objects[si];
-            if (st.type_key == 420) {
-                sw = propU(st.props, 655, 0);
-                sh = propU(st.props, 656, 0);
-                wu = propU(st.props, 607, 1);
-                hu = propU(st.props, 608, 1);
-                hasStyle = true;
-                break;
+        const ko = &dec.objects[ki];
+        if (ko.type_key == 452) {
+            // NestedArtboardLayout mount: the flex item's sizing comes from
+            // the instance overrides, not a 420 style — scale types 667/668
+            // (0=fixed,1=fill,2=hug) and declared size 663/664 with units
+            // 665/666 (2=percent). Mirrors StyleOverrider::updateWidthOverride
+            // + mountedLayoutSizeSpike; absent instance size falls back to
+            // the mounted artboard's authored w/h (originalWidth/Height).
+            sw = propU(ko.props, 667, 0);
+            sh = propU(ko.props, 668, 0);
+            wu = propU(ko.props, 665, 1);
+            hu = propU(ko.props, 666, 1);
+            hasStyle = true;
+        } else {
+            for (cidx.get(@intCast(ki))) |si| {
+                const st = &dec.objects[si];
+                if (st.type_key == 420) {
+                    sw = propU(st.props, 655, 0);
+                    sh = propU(st.props, 656, 0);
+                    wu = propU(st.props, 607, 1);
+                    hu = propU(st.props, 608, 1);
+                    hasStyle = true;
+                    break;
+                }
             }
         }
-        const md0 = if (horiz) propF(dec.objects[ki].props, 7, 0) else propF(dec.objects[ki].props, 8, 0);
-        const cd0 = if (horiz) propF(dec.objects[ki].props, 8, 0) else propF(dec.objects[ki].props, 7, 0);
+        var md0 = if (horiz) propF(ko.props, 7, 0) else propF(ko.props, 8, 0);
+        var cd0 = if (horiz) propF(ko.props, 8, 0) else propF(ko.props, 7, 0);
+        if (ko.type_key == 452) {
+            const cab = resolveNestedArtboard(dec, ki);
+            const aw = if (cab) |c| propF(dec.objects[c].props, 7, 0) else 0;
+            const ah = if (cab) |c| propF(dec.objects[c].props, 8, 0) else 0;
+            const iw = propF(ko.props, 663, -1);
+            const ih = propF(ko.props, 664, -1);
+            md0 = if (horiz) (if (iw < 0) aw else iw) else (if (ih < 0) ah else ih);
+            cd0 = if (horiz) (if (ih < 0) ah else ih) else (if (iw < 0) aw else iw);
+        }
         // Style-less child with no declared size defaults to fill — the
         // ArtboardComponentList has no 420 style of its own and must stretch
         // to its parent's content box.
@@ -2387,8 +2411,10 @@ fn flexWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) 
     if (p < 0) return .{ 0, 0, 0, 0 };
     const po = &dec.objects[@intCast(p)];
     if (po.type_key == 1) {
-        // Child of artboard: fills artboard content box at origin.
-        return .{ 0, 0, propF(po.props, 7, 0), propF(po.props, 8, 0) };
+        // Child of artboard: fills the artboard's LAYOUT box at origin —
+        // mountedLayoutSizeSpike resolves 452 instance overrides.
+        const sz = artboardLayoutSizeSpike(dec, cidx, @intCast(p));
+        return .{ 0, 0, sz[0], sz[1] };
     }
     if (po.type_key != 409) return .{ 0, 0, 0, 0 };
     const pr = flexWorldRect(dec, cidx, @intCast(p));
@@ -2415,7 +2441,8 @@ fn layoutWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize
             if (dec.objects[si].type_key == 420) { hasStyle = true; break; }
         }
         if (!hasStyle) return null;
-        const r = flexChildRect(dec, cidx, idx, @intCast(p), propF(po.props, 7, 0), propF(po.props, 8, 0));
+        const psz = artboardLayoutSizeSpike(dec, cidx, @intCast(p));
+        const r = flexChildRect(dec, cidx, idx, @intCast(p), psz[0], psz[1]);
         if (r[2] <= 0 or r[3] <= 0) return null;
         return r;
     }
@@ -2447,7 +2474,8 @@ fn layoutParentWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, pidx
             if (dec.objects[si].type_key == 420) { hasStyle = true; break; }
         }
         if (!hasStyle) return null;
-        return .{ 0, 0, propF(po.props, 7, 0), propF(po.props, 8, 0) };
+        const psz = artboardLayoutSizeSpike(dec, cidx, pidx);
+        return .{ 0, 0, psz[0], psz[1] };
     }
     if (po.type_key != 409) return null;
     return layoutWorldRect(dec, cidx, pidx);
@@ -2564,8 +2592,11 @@ fn layoutOriginSpike(dec: *const core.Decoded, cidx: *const ChildIndex, nodeIdx:
         const p = dec.objects[cur].parent_obj;
         if (p < 0) break;
         const po = &dec.objects[@intCast(p)];
-        const pw = propF(po.props, 7, 0);
-        const ph = propF(po.props, 8, 0);
+        // Artboard parents size flex children by their LAYOUT box — a
+        // 452-mounted artboard's mounted dims, not authored w/h.
+        const psz = if (po.type_key == 1) artboardLayoutSizeSpike(dec, cidx, @intCast(p)) else null;
+        const pw = if (psz) |z| z[0] else propF(po.props, 7, 0);
+        const ph = if (psz) |z| z[1] else propF(po.props, 8, 0);
         const off = layoutChildOriginSpike(dec, cidx, cur, pw, ph);
         x += off[0];
         y += off[1];
@@ -3009,6 +3040,26 @@ fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abO
     return null;
 }
 
+// Layout-resolved w/h of an artboard object: the mounted box when a
+// NestedArtboardLayout(452) overrides it (667/668 via
+// mountedLayoutSizeSpike), the authored width/height props otherwise.
+fn artboardLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abObj: usize) [2]f32 {
+    if (mountedLayoutSizeSpike(dec, cidx, abObj)) |msz| return msz;
+    return .{ propF(dec.objects[abObj].props, 7, 0), propF(dec.objects[abObj].props, 8, 0) };
+}
+
+// Frame-origin offset (layoutW*originX, layoutH*originY) mapping an
+// artboard's content-local space onto its layout space — the shift every
+// flex/layout-space rect needs before composing with a content-local
+// baseMat (Artboard::drawContent's m_FrameOrigin, artboard.cpp:3347).
+// Uses the LAYOUT size, not authored — a mounted artboard's origin point
+// sits at layoutW*originX inside its mounted box.
+fn artboardOriginOffsetSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abObj: usize) [2]f32 {
+    const sz = artboardLayoutSizeSpike(dec, cidx, abObj);
+    const ao = &dec.objects[abObj];
+    return .{ sz[0] * propF(ao.props, 11, 0), sz[1] * propF(ao.props, 12, 0) };
+}
+
 // Embedded font bytes for a fontAssetId — the same FontAsset(...) ->
 // stream-adjacent FileAssetContents(106, prop 212) resolution the text
 // emit path uses.
@@ -3366,6 +3417,11 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             }
         }
     }
+    // Layout-space -> content-local shift for this artboard: flex/layout
+    // rects (flexWorldRect/layoutWorldRect/layoutOriginSpike) are measured
+    // from the layout box's top-left, while baseMat maps content-local
+    // (origin-point) space. Subtracting the frame-origin offset converts.
+    const abOrgOff = artboardOriginOffsetSpike(dec, cidx, abIdx);
     var si: usize = dec.objects.len;
     while (si > 0) {
         si -= 1;
@@ -3422,7 +3478,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (hasLayoutParticipantChild(dec, cidx, i)) {
                     // Yoga participant: solved slot rect feeds the fit box.
                     if (layoutWorldRect(dec, cidx, i)) |lr| {
-                        iwm = imageFitLocalMat(dec, i, .{ lr[0], lr[1] }, .{ lr[2], lr[3] }, imgB.w, imgB.h, false);
+                        iwm = imageFitLocalMat(dec, i, .{ lr[0] - abOrgOff[0], lr[1] - abOrgOff[1] }, .{ lr[2], lr[3] }, imgB.w, imgB.h, false);
                         isLayoutImg = true;
                     }
                 } else if (dec.objects[@intCast(imgParent)].type_key == 409) {
@@ -3434,7 +3490,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // Node sizing in the oracle (0.07 baseline) — controlSize
                     // propagation does not reach type-1 parents there.
                     if (layoutParentWorldRect(dec, cidx, @intCast(imgParent))) |pr| {
-                        iwm = imageFitLocalMat(dec, i, .{ pr[0], pr[1] }, .{ pr[2], pr[3] }, imgB.w, imgB.h, true);
+                        iwm = imageFitLocalMat(dec, i, .{ pr[0] - abOrgOff[0], pr[1] - abOrgOff[1] }, .{ pr[2], pr[3] }, imgB.w, imgB.h, true);
                         isLayoutImg = true;
                     }
                 }
@@ -3551,7 +3607,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             if (absolute) {
                 if (itemBgRect(dec, cidx, i)) |bg| {
                     const org = layoutOriginSpike(dec, cidx, i);
-                    const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+                    const lwm: Mat2 = .{ 1, 0, 0, 1, org[0] - abOrgOff[0], org[1] - abOrgOff[1] };
                     draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 continue;
@@ -3570,7 +3626,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (fr[2] > 0 and fr[3] > 0) {
                     if (itemBgRect(dec, cidx, i)) |bg0| {
                         const bg: BgRect = .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
-                        const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0], fr[1] };
+                        const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0] - abOrgOff[0], fr[1] - abOrgOff[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
                 }
@@ -3606,15 +3662,13 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (std.posix.getenv("SPIKE3_TRACE_LC") != null) std.debug.print("LCBG ab={d} idx={d} lr=({d:.1},{d:.1},{d:.1},{d:.1})\n", .{ abIdx, i, lr[0], lr[1], lr[2], lr[3] });
                     if (itemBgRect(dec, cidx, i)) |bg0| {
                         const bg: BgRect = .{ .w = lr[2], .h = lr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
-                        const lwm: Mat2 = .{ 1, 0, 0, 1, lr[0], lr[1] };
+                        const lwm: Mat2 = .{ 1, 0, 0, 1, lr[0] - abOrgOff[0], lr[1] - abOrgOff[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
                     continue;
                 }
             }
             if (itemBgRect(dec, cidx, i)) |bg0| {
-                const pw = propF(dec.objects[pob].props, 7, 0);
-                const ph = propF(dec.objects[pob].props, 8, 0);
                 var rw = bg0.w;
                 var rh = bg0.h;
                 if (hugW or hugH) {
@@ -3622,11 +3676,12 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (hugW) rw = fs[0];
                     if (hugH) rh = fs[1];
                 }
-                if (fillW) rw = pw;
-                if (fillH) rh = ph;
+                const psz = artboardLayoutSizeSpike(dec, cidx, pob);
+                if (fillW) rw = psz[0];
+                if (fillH) rh = psz[1];
                 const org = layoutOriginSpike(dec, cidx, pob);
                 const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
-                const lwm: Mat2 = .{ 1, 0, 0, 1, org[0], org[1] };
+                const lwm: Mat2 = .{ 1, 0, 0, 1, org[0] - abOrgOff[0], org[1] - abOrgOff[1] };
                 draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
             }
         } else if (o.type_key == 92 or o.type_key == 451 or o.type_key == 452) {
@@ -3637,7 +3692,65 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const ch = propF(dec.objects[child].props, 8, 0);
                 const ox = propF(dec.objects[child].props, 11, 0);
                 const oy = propF(dec.objects[child].props, 12, 0);
-                const origin = [_]f32{ 1, 0, 0, 1, cw * ox, ch * oy };
+                var origin = [_]f32{ 1, 0, 0, 1, cw * ox, ch * oy };
+                var instWm = worldMatB(dec, i, bindMap);
+                const ip = dec.objects[i].parent_obj;
+                // Flex-mounted NestedArtboardLayout(452): the mount IS the
+                // flex item, so its border box (flexWorldRect, in the owning
+                // artboard's layout space) is the mounted artboard's layout
+                // bounds — MOUNTLAYOUT lw/lh in rive-cpp. The child's origin
+                // point lands on the box's origin point: instWm translates
+                // box.xy into parent content-local coords (layout space minus
+                // the parent artboard's own frame-origin offset) and the
+                // frame origin uses the LAYOUT w/h, not authored —
+                // artboard.cpp:3347 layoutWidth()*originX(). Content stays
+                // authored-scale (layout size never rescales artboard
+                // content). flexWorldRect {0,0,0,0} = not flex-resolvable.
+                var flexBox: ?[4]f32 = null;
+                if (o.type_key == 452) {
+                    const fr = flexWorldRect(dec, cidx, i);
+                    var abp = ip;
+                    while (abp >= 0 and dec.objects[@intCast(abp)].type_key != 1) {
+                        abp = dec.objects[@intCast(abp)].parent_obj;
+                    }
+                    const ooff = if (abp >= 0) artboardOriginOffsetSpike(dec, cidx, @intCast(abp)) else .{ @as(f32, 0), @as(f32, 0) };
+                    if (fr[2] > 0 and fr[3] > 0) {
+                        if (abp >= 0) {
+                            flexBox = fr;
+                            instWm = .{ 1, 0, 0, 1, fr[0] - ooff[0], fr[1] - ooff[1] };
+                            origin = [_]f32{ 1, 0, 0, 1, fr[2] * ox, fr[3] * oy };
+                        }
+                    } else if (ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
+                        var org = layoutOriginSpike(dec, cidx, i);
+                        const lc = &dec.objects[@intCast(ip)];
+                        var aln: u64 = std.math.maxInt(u64);
+                        for (cidx.get(@intCast(ip))) |sti| {
+                            const st = &dec.objects[sti];
+                            if (st.type_key == 420 and propByKey(st.props, 632) != null) {
+                                aln = propU(st.props, 632, 0);
+                                break;
+                            }
+                        }
+                        const gp = lc.parent_obj;
+                        if (aln != std.math.maxInt(u64) and aln < 9 and gp >= 0) {
+                            const gpw = propF(dec.objects[@intCast(gp)].props, 7, 0);
+                            var lcw = propF(lc.props, 7, 0);
+                            const lch = propF(lc.props, 8, 0);
+                            for (cidx.get(@intCast(ip))) |sti2| {
+                                const st2 = &dec.objects[sti2];
+                                if (st2.type_key == 420) {
+                                    if (propU(st2.props, 655, 0) == 1) lcw = gpw;
+                                    break;
+                                }
+                            }
+                            org[0] = switch (aln % 3) { 0 => 0, 1 => (lcw - cw) / 2, else => lcw - cw };
+                            const row = aln / 3;
+                            org[1] = switch (row) { 0 => 0, 1 => (lch - ch) / 2, else => lch - ch };
+                        }
+                        instWm[4] = org[0] - ooff[0];
+                        instWm[5] = org[1] - ooff[1];
+                    }
+                }
                 // Instance-side opacity: the NestedArtboard node's own prop-18
                 // (keyframed or static) plus its ancestors in THIS artboard —
                 // resolved per-instance here, so duplicate instantiations of
@@ -3662,41 +3775,19 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
-                var instWm = worldMatB(dec, i, bindMap);
-                const ip = dec.objects[i].parent_obj;
-                if (o.type_key == 452 and ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
-                    var org = layoutOriginSpike(dec, cidx, i);
-                    const lc = &dec.objects[@intCast(ip)];
-                    var aln: u64 = std.math.maxInt(u64);
-                    for (cidx.get(@intCast(ip))) |sti| {
-                        const st = &dec.objects[sti];
-                        if (st.type_key == 420 and propByKey(st.props, 632) != null) {
-                            aln = propU(st.props, 632, 0);
-                            break;
-                        }
-                    }
-                    const gp = lc.parent_obj;
-                    if (aln != std.math.maxInt(u64) and aln < 9 and gp >= 0) {
-                        const pw = propF(dec.objects[@intCast(gp)].props, 7, 0);
-                        var lcw = propF(lc.props, 7, 0);
-                        const lch = propF(lc.props, 8, 0);
-                        for (cidx.get(@intCast(ip))) |sti2| {
-                            const st2 = &dec.objects[sti2];
-                            if (st2.type_key == 420) {
-                                if (propU(st2.props, 655, 0) == 1) lcw = pw;
-                                break;
-                            }
-                        }
-                        org[0] = switch (aln % 3) { 0 => 0, 1 => (lcw - cw) / 2, else => lcw - cw };
-                        const row = aln / 3;
-                        org[1] = switch (row) { 0 => 0, 1 => (lch - ch) / 2, else => lch - ch };
-                    }
-                    instWm[4] = org[0];
-                    instWm[5] = org[1];
-                }
                 const childBase = matMul(matMul(baseMat, instWm), origin);
-                if (itemBgRect(dec, cidx, child)) |bg| {
-                    draws.append(alloc, .{ .idx = child, .wm = childBase, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
+                if (itemBgRect(dec, cidx, child)) |bg0| {
+                    var bg = bg0;
+                    var bgMat = childBase;
+                    if (flexBox) |fb| {
+                        // Mounted artboard background covers its LAYOUT bounds:
+                        // the box w/h at content-local (-originX*bw,
+                        // -originY*bh) — updateRenderPath's bg AABB
+                        // (artboard.cpp:2372).
+                        bg = .{ .w = fb[2], .h = fb[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        bgMat = matMul(childBase, .{ 1, 0, 0, 1, -ox * fb[2], -oy * fb[3] });
+                    }
+                    draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, child, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });

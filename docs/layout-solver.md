@@ -235,6 +235,34 @@ Corpus census of holders: ~10x 409+420+100 cells in image_fit_3
    consistent with `LayoutComponent::propagateSizeToChildren`
    running on 409 containers but not propagating through the
    artboard boundary in rive_canvas 2.37.0.
+8. **L3 measured correction — layout space ≠ content-local space.**
+   Flex/layout rects (flexWorldRect/layoutWorldRect/layoutOriginSpike)
+   are measured from the layout box's top-left; `baseMat` maps
+   content-local (frame-origin) space. Every composition site must
+   subtract `artboardOriginOffsetSpike` = (layoutW·originX,
+   layoutH·originY) — layout dims, not authored, so mounted artboards
+   shift by their mounted box. Missing this painted every flex/bg
+   rect offset by the origin (artboard_width_test: parent LC bg
+   landed bottom-right, 192k black px vs ref's full-frame gray).
+   With the offset applied the fixture is byte-near-perfect
+   (107 diff px, dist 0.00002).
+9. **L3 — 452 mounts join flex as first-class items.** The mount
+   branch resolves its box via flexWorldRect (isFlexItemSpike already
+   whitelists 452; flexChildRect reads instance overrides 667/668
+   scale types + 663/664 declared size with 665/666 units, falling
+   back to the child artboard's authored w/h), composes
+   instWm = T(flexPos − parentOriginOffset) and the child frame
+   origin from the LAYOUT w/h (artboard.cpp:3347
+   layoutWidth()·originX), and paints the child artboard's own bg at
+   the layout box. Content stays authored-scale — layout size never
+   rescales child content.
+10. **L3 side-effect — clfp_item family 0.3729 → 0.0470.** The
+    Item-artboard gates (clfp_item/clfp_hover/kn_clfp_item/
+    kn_sm_input) improved ~8× from the same layout-space corrections;
+    verified by pre/post A/B (stash → rescore → pop), zero regressions
+    across all suspects. Pre-existing issues surfaced but unchanged:
+    state_machine_triggers compile OOM, clip_abc_* hole→0.8 flip,
+    dsm 0.1533 — all identical on HEAD.
 
 ### Leg plan (bounded, merge-readiness per leg)
 
@@ -250,6 +278,11 @@ Corpus census of holders: ~10x 409+420+100 cells in image_fit_3
 - **Leg 3 — transition_artboard_condition_test.** Nested-AB
   instance scale-to-fit render + runtime instance width/height
   feeding `{s}_abw/abh` in child-SM abc eval. Target: 0.6410 → ~0.
+  STATUS: static half landed (mount flex box + 667/668 sizing +
+  child bg at layout box; artboard_width_test 0.467→0.0000). Residual
+  0.5928 = runtime piece: the container's ANIMATED w/h must feed
+  mountedLayoutSizeSpike per-frame (currently compile-time static),
+  which is also leg-2's runtime-solve path for image_fit_updated.
 - **Leg 4 — sweep.** Regression pass over remaining 409/420/452/100
   holders; grid (P3) stays deferred per census.
 
