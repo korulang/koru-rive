@@ -6120,7 +6120,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var hasBlend1d = false;
             for (list) |te| {
                 if (te.gateId >= 0 and te.smK != -2) hasLayered = true;
-                if (te.gateId >= 0 and blend1dByAid.contains(te.gateId)) hasBlend1d = true;
+                // blend1dByAid is keyed by bare animation ordinal and holds
+                // only the ROOT SM's BlendState1DInput contribs — a child-SM
+                // track whose ordinal collides must not be claimed by the
+                // root blend (artboard_width_test: child anim1 eaten by root
+                // blend aid 1 -> steady-state eval never emitted).
+                if (te.gateId >= 0 and te.smK == -1 and blend1dByAid.contains(te.gateId)) hasBlend1d = true;
             }
             var hasUngated = false;
             // Upstream layers apply in ascending layer order and later writes
@@ -6232,7 +6237,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var needsV = hasLayered;
             if (!needsV and hasBlend1d) {
                 for (orderedList) |te| {
-                    if (te.gateId < 0) continue;
+                    if (te.gateId < 0 or te.smK != -1) continue;
                     const bci = blend1dByAid.get(te.gateId) orelse continue;
                     const firstBc = blend1ds[bci];
                     if (te.gateId != firstBc.aid) continue;
@@ -6275,8 +6280,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             for (orderedList) |te| {
                 if (te.gateId >= 0) {
-                    if (blend1dByAid.get(te.gateId)) |bci| {
-                        const firstBc = blend1ds[bci];
+                    // Root-SM tracks only: blend1dByAid/blend1ds describe the
+                    // root SM's BlendState1DInput; child-SM ordinals collide
+                    // numerically and must take the layered path instead.
+                    const bci = if (te.smK == -1) blend1dByAid.get(te.gateId) else null;
+                    if (bci) |bciVal| {
+                        const firstBc = blend1ds[bciVal];
                         // Emit the whole 1D blend once, at the stream position of
                         // its first contributing animation; sibling contribution
                         // tracks are consumed by that block rather than writing
