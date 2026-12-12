@@ -1096,7 +1096,17 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
         // bound-instance scope mirror); unset/wrong name -> no rows, matching
         // the ref's unresolved-path blank under auto-pick.
         if (convId < 0) return &.{};
-        if (boundVmIdSpike(dec) != @as(i64, @intCast(vmId))) return &.{};
+        // Bound-instance scope mirror: the source prop's VM must be the one
+        // SPIKE3_VM_NAME selected — OR the list must be NESTED inside an
+        // artboard that itself binds that VM (reset_phase: each main row
+        // carries its own 559 reading main.numCircles; the row-scoped
+        // instance is exactly what the outer list's synthesis provides).
+        const boundOk = boundVmIdSpike(dec) == @as(i64, @intCast(vmId));
+        const nestedOk = blk: {
+            const ow = owningArtboard(dec, listIdx) orelse break :blk false;
+            break :blk propU(dec.objects[ow].props, 583, ~@as(u64, 0)) == vmId;
+        };
+        if (!boundOk and !nestedOk) return &.{};
         const cidx = converterByIdSpike(dec, @intCast(convId)) orelse return &.{};
         const conv = &dec.objects[cidx];
         if (conv.type_key != 568) return &.{};
@@ -2269,21 +2279,30 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP listrows ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden559 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             const rows = listRowsSpike(dec, i, alloc);
+            if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWS559 ab={d} idx={d} n={d}\n", .{ abIdx, i, rows.len });
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, cidx, i);
             const clipStart = draws.items.len;
             const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
             for (rows, 0..) |row, rowIdx| {
-                const itemAb = itemArtboardForVm(dec, row.vmId) orelse continue;
+                const itemAb = itemArtboardForVm(dec, row.vmId) orelse {
+                    if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
+                    continue;
+                };
                 const slot = listRowSlotSpike(dec, cidx, i, itemAb, rowIdx);
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
                 const ih2 = propF(ia2.props, 8, 0);
                 if (vp) |v| {
                     // Cull rows fully outside the viewport AABB (listRowVisible).
+                    // Item artboards without explicit width/height props (the
+                    // part artboard in reset_phase sizes from content) have
+                    // iw2==ih2==0 — a 0-size row is never "outside", so skip
+                    // the cull rather than drop every row.
                     const rx = slot[4]; const ry = slot[5];
-                    if (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h) continue;
+                    if (iw2 > 0 and ih2 > 0 and (rx + iw2 <= v.x or rx >= v.x + v.w or ry + ih2 <= v.y or ry >= v.y + v.h)) continue;
                 }
+                if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWGO ab={d} list={d} itemAb={d} row={d} vp={any}\n", .{ abIdx, i, itemAb, rowIdx, vp != null });
                 const rowBase = matMul(baseMat, slot);
                 const rowStart = draws.items.len;
                 // Item-artboard SM mask: rows of a list whose item artboard
