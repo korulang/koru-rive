@@ -1729,6 +1729,164 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
     cur_path.cur = cur_path.start;
 }
 
+// TrimPath: re-parameterize the current path to the [s,e] arc-length span.
+// `off` is the raw offset prop — wrapped into [0,1) here exactly like ref's
+// renderOffset = fmod(fmod(offset,1)+1,1) before folding into s/e.
+// `m` is modeValue: 1=sequential (window over concatenated contour lengths),
+// 2=synchronized (each contour windows by its own length) — the two
+// TrimPathMode branches in rive-cpp trim_path.cpp. Only move/line/close
+// contribute segments (cubics are skipped), and the result is open
+// sub-paths — move to the interpolated start, lines through interior
+// vertices, line to the interpolated end, no close.
+const TrimSegRt = struct { ax: f64, ay: f64, bx: f64, by: f64 };
+
+fn trimSegWindowRt(segs: []const TrimSegRt, s0: f64, e0: f64, A: std.mem.Allocator, out: *std.ArrayList(PathSeg)) void {
+    var acc: f64 = 0;
+    var started = false;
+    for (segs) |sg| {
+        const dx = sg.bx - sg.ax;
+        const dy = sg.by - sg.ay;
+        const len = @sqrt(dx * dx + dy * dy);
+        const segEnd = acc + len;
+        if (len <= 0) { acc = segEnd; continue; }
+        if (!started and s0 < segEnd and s0 >= acc) {
+            const u = (s0 - acc) / len;
+            const px = sg.ax + dx * u;
+            const py = sg.ay + dy * u;
+            out.append(A, .{ .verb = 0, .pts = .{ px, py, 0, 0, 0, 0 } }) catch {};
+            started = true;
+        }
+        if (started and e0 <= segEnd) {
+            const u = (e0 - acc) / len;
+            const px = sg.ax + dx * u;
+            const py = sg.ay + dy * u;
+            out.append(A, .{ .verb = 1, .pts = .{ px, py, 0, 0, 0, 0 } }) catch {};
+            return;
+        }
+        if (started and segEnd < e0) {
+            out.append(A, .{ .verb = 1, .pts = .{ sg.bx, sg.by, 0, 0, 0, 0 } }) catch {};
+        }
+        acc = segEnd;
+    }
+}
+
+fn trimCurrentPath(s0in: f64, e0in: f64, off: f64, m: f64) void {
+    const A = std.heap.page_allocator;
+    const w = off - @floor(off);
+    const sFrac = s0in + w;
+    const eFrac = e0in + w;
+    const sync = @floor(m) == 2.0;
+    // Group segments by contour: verb 0 (move) closes the current contour.
+    var contours = std.ArrayList(std.ArrayList(TrimSegRt)).empty;
+    defer {
+        for (contours.items) |*c| c.deinit(A);
+        contours.deinit(A);
+    }
+    var curC = std.ArrayList(TrimSegRt).empty;
+    defer curC.deinit(A);
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    var haveCur = false;
+    for (cur_path.segs.items) |sg| {
+        switch (sg.verb) {
+            0 => {
+                if (haveCur and curC.items.len > 0) { contours.append(A, curC) catch {}; curC = std.ArrayList(TrimSegRt).empty; }
+                cx = sg.pts[0]; cy = sg.pts[1]; sx = cx; sy = cy; haveCur = true;
+            },
+            1 => {
+                if (haveCur) curC.append(A, .{ .ax = cx, .ay = cy, .bx = sg.pts[0], .by = sg.pts[1] }) catch {};
+                cx = sg.pts[0]; cy = sg.pts[1];
+            },
+            4 => {
+                if (haveCur) curC.append(A, .{ .ax = cx, .ay = cy, .bx = sx, .by = sy }) catch {};
+                cx = sx; cy = sy;
+            },
+            else => {},
+        }
+    }
+    if (haveCur and curC.items.len > 0) {
+        contours.append(A, curC) catch {};
+        curC = std.ArrayList(TrimSegRt).empty;
+    }
+    var out = std.ArrayList(PathSeg).empty;
+    defer out.deinit(A);
+    var lastX: f64 = 0;
+    var lastY: f64 = 0;
+    if (sync) {
+        // Synchronized: same fractions of EACH contour's own length.
+        for (contours.items) |*c| {
+            var clen: f64 = 0;
+            for (c.items) |sg| {
+                const dx = sg.bx - sg.ax;
+                const dy = sg.by - sg.ay;
+                clen += @sqrt(dx * dx + dy * dy);
+            }
+            if (clen <= 0) continue;
+            var s0 = clen * sFrac;
+            var e0 = clen * eFrac;
+            if (e0 < s0) { const t = s0; s0 = e0; e0 = t; }
+            if (s0 >= clen) { s0 -= clen; e0 -= clen; }
+            var wraps: u32 = 0;
+            while (true) {
+                const hi = @min(e0, clen);
+                if (hi > s0) {
+                    const before = out.items.len;
+                    trimSegWindowRt(c.items, s0, hi, A, &out);
+                    if (out.items.len > before) {
+                        const lp = out.items[out.items.len - 1].pts;
+                        lastX = lp[0]; lastY = lp[1];
+                    }
+                }
+                if (e0 <= clen or wraps >= 8) break;
+                s0 = 0;
+                e0 -= clen;
+                wraps += 1;
+            }
+        }
+    } else {
+        // Sequential: one window over the concatenated contour lengths.
+        var total: f64 = 0;
+        for (contours.items) |*c| {
+            for (c.items) |sg| {
+                const dx = sg.bx - sg.ax;
+                const dy = sg.by - sg.ay;
+                total += @sqrt(dx * dx + dy * dy);
+            }
+        }
+        if (total > 0) {
+            const s0 = @max(@min(total * sFrac, total * eFrac), 0.0);
+            const e0 = @min(@max(total * sFrac, total * eFrac), total);
+            if (e0 > s0) {
+                var all = std.ArrayList(TrimSegRt).empty;
+                defer all.deinit(A);
+                for (contours.items) |*c| all.appendSlice(A, c.items) catch {};
+                trimSegWindowRt(all.items, s0, e0, A, &out);
+                if (out.items.len > 0) {
+                    const lp = out.items[out.items.len - 1].pts;
+                    lastX = lp[0]; lastY = lp[1];
+                }
+            }
+        }
+    }
+    if (out.items.len == 0) return;
+    cur_path.segs.clearRetainingCapacity();
+    cur_path.segs.appendSlice(A, out.items) catch {};
+    cur_path.cur = .{ lastX, lastY };
+    cur_path.start = .{ out.items[0].pts[0], out.items[0].pts[1] };
+}
+
+~pub tor path.trim { f: i64, s: f64, e: f64, off: f64, m: f64 }
+~proc path.trim|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 18, .a = s, .b = e }) catch {};
+        return;
+    }
+    trimCurrentPath(s, e, off, m);
+}
+
 ~pub tor draw.fill { f: i64, r: f64, g: f64, b: f64, a: f64 }
 ~proc draw.fill|zig {
     _ = f;

@@ -228,3 +228,35 @@ readable/writable by concurrent sessions (observed torn BMPs: foreign
 500x500 headers inside 200x200 frame files). `build_frames` now sets a
 per-process `SPIKE3_OUT_BMP` and a pid-suffixed frame dir;
 `build_ours`' bmp path is pid-suffixed likewise.
+
+## SPIKE3_CLOCK evaluated-bake (layout-prop tick-time values)
+
+`build_ours` sets `SPIKE3_CLOCK=<total advance ticks>` +
+`SPIKE3_CLOCK_DT=<dt*30>` (koruc build time) for every spec without
+`input_events`/`inputs`/`bind_vm`/`vm_name` — the bake contract: unbound
+build (NOVMC), no scheduled inputs, so VM/input conditions are static.
+
+Why it exists: layout-family props (LayoutComponent/artboard w/h 7/8,
+x 9, clip 196, display 596, direction 599, intrinsicallySized 606,
+scaleType 655, GridTrack 1063, Solo 296, ...) feed a compile-time
+layout solver — the emitted kfExpr runtime eval writes draw-time values
+that never reach it. `bakeSmInfo` (spike3/index.kz) simulates
+`__advanceSm`/`__tickSmChild` for the tick count — entry states, mix
+windows, exit/percentage durations, input conditions on authored
+defaults — and returns post-advance per-layer `state_time` + active
+anim ordinal. A prop bakes iff every ordered track resolves: gated
+tracks take `evalKf(kf, layer state_time)`, ungated take
+`evalKf(kf, nticks*inc)`, and the last active entry wins (same order as
+the emitted eval). Rejected -> static: in-flight mix at end, abc-
+conditioned SMs (artboard w/h may itself bake — circular), vmc/vmt
+conditions (fail closed under NOVMC/no-events), joy/fanim clocks,
+blended tracks, unresolvable SM. `SPIKE3_DEBUG_BAKE=1` prints the sim
+result + every baked (obj, prop, value).
+
+Effect measured (2026-12-12, tick=1 gates): clip_anim_layout
+0.3875 -> 0.0000, clip_anim_nodes 0.2168 -> 0.0002. collapsing_elements
+and image_fit bake byte-identical (their tick-1 values coincide with
+statics — residual is the frames-series motion term, which needs
+runtime layout re-solve, out of scope). echo_show_demo bakes 503 props
+but moves 85/905216 px — draw-props are runtime-eval'd anyway; only
+compile-time consumers see the bake.
