@@ -2752,6 +2752,75 @@ fn lcPad4(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [4]f32 {
     return p;
 }
 
+// Flex-item predicate for the mounted-child layout-size pass: the cpp
+// provider set is LayoutComponent(409)/NestedArtboardLayout(452)/
+// ArtboardComponentList(559) plus anything carrying a LayoutParticipant(1066)
+// style child; isFlexItemSpike's whitelist covers the rest. Hidden items
+// (prop 129 bit 0) are excluded by the caller.
+fn isMountedFlexItemSpike(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) bool {
+    const t = dec.objects[idx].type_key;
+    if (t == 409 or t == 452 or t == 559) return true;
+    if (isFlexItemSpike(t)) return true;
+    for (cidx.get(@intCast(idx))) |g| {
+        if (dec.objects[g].type_key == 1066) return true;
+    }
+    return false;
+}
+
+// Layout-resolved size of a NestedArtboardLayout(452)-mounted child artboard,
+// for TransitionArtboardCondition eval: cpp reads artboard->layoutWidth() /
+// layoutHeight() — the yoga-resolved box, not the authored width/height
+// props. The mount's instance scale types override the child's own style
+// (StyleOverrider): 667/668 = 0 fixed (instanceWidth 663 / instanceHeight
+// 664 in units 665/666; absent width = authored), 1 fill (parent LayoutComponent
+// content box), 2 hug (authored). Sole visible flex child only — a fill item
+// in a multi-child container takes a share this bounded pass does not split,
+// and non-452 mounts carry no instance overrides. null -> caller uses authored.
+fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abObj: usize) ?[2]f32 {
+    const cw = propF(dec.objects[abObj].props, 7, 0);
+    const ch = propF(dec.objects[abObj].props, 8, 0);
+    for (dec.objects, 0..) |*mo, mi| {
+        if (mo.type_key != 452) continue;
+        if (resolveNestedArtboard(dec, mi) != abObj) continue;
+        const lp = mo.parent_obj;
+        if (lp < 0) return null;
+        const lco = &dec.objects[@intCast(lp)];
+        if (lco.type_key != 409) return null;
+        var nItems: usize = 0;
+        for (cidx.get(@intCast(lp))) |ci| {
+            const co = &dec.objects[ci];
+            if ((propU(co.props, 129, 0) & 1) != 0) continue;
+            if (isMountedFlexItemSpike(dec, cidx, ci)) nItems += 1;
+        }
+        if (nItems != 1) return null;
+        const pad = lcPad4(dec, cidx, @intCast(lp));
+        const boxW = propF(lco.props, 7, 0) - pad[0] - pad[1];
+        const boxH = propF(lco.props, 8, 0) - pad[2] - pad[3];
+        const sw = propU(mo.props, 667, 0);
+        const sh = propU(mo.props, 668, 0);
+        const fw = switch (sw) {
+            1 => boxW,
+            2 => cw,
+            else => blk: {
+                const iw = propF(mo.props, 663, -1);
+                if (iw < 0) break :blk cw;
+                break :blk if (propU(mo.props, 665, 1) == 2) iw * boxW / 100 else iw;
+            },
+        };
+        const fh = switch (sh) {
+            1 => boxH,
+            2 => ch,
+            else => blk: {
+                const ih = propF(mo.props, 664, -1);
+                if (ih < 0) break :blk ch;
+                break :blk if (propU(mo.props, 666, 1) == 2) ih * boxH / 100 else ih;
+            },
+        };
+        return .{ fw, fh };
+    }
+    return null;
+}
+
 // Embedded font bytes for a fontAssetId — the same FontAsset(...) ->
 // stream-adjacent FileAssetContents(106, prop 212) resolution the text
 // emit path uses.
@@ -6543,7 +6612,14 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             const cw = propF(dec.objects[cs.abObj].props, 7, 0);
             const ch = propF(dec.objects[cs.abObj].props, 8, 0);
-            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nconst {s}_abw: f64 = {s};\nconst {s}_abh: f64 = {s};\nvar {s}_listen = [_]__SmListen{{", .{ pre, ff(allocator, cw), pre, ff(allocator, ch), pre }) catch unreachable) catch unreachable;
+            // cpp evaluates TransitionArtboardCondition against the child's
+            // layoutWidth()/layoutHeight() — the NestedArtboardLayout-resolved
+            // box, not authored props (artboard_width_test: authored 500 but
+            // fill-mounted into a 663 box -> the >500 branch must fire).
+            const mdims = mountedLayoutSizeSpike(&dec, &cidx, cs.abObj);
+            const abw = if (mdims) |m| m[0] else cw;
+            const abh = if (mdims) |m| m[1] else ch;
+            scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nconst {s}_abw: f64 = {s};\nconst {s}_abh: f64 = {s};\nvar {s}_listen = [_]__SmListen{{", .{ pre, ff(allocator, abw), pre, ff(allocator, abh), pre }) catch unreachable) catch unreachable;
             for (g.listeners) |L| {
                 const vi: i64 = vmKeyToVi.get(L.key) orelse -1;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " .{{ .event = {d}, .vi = {d}, .val = {s} }},", .{ L.event, vi, ff(allocator, L.val) }) catch unreachable) catch unreachable;
