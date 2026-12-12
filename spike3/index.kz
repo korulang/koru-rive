@@ -855,7 +855,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
-const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null };
+const DrawCmd = struct { idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -2004,6 +2004,88 @@ fn listViewportSpike(dec: *const core.Decoded, cidx: *const ChildIndex, listIdx:
     if (!found or x1 <= x0 or y1 <= y0) return null;
     return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
 }
+const ScrollSpec = struct { sx: ?[]const u8 = null, sy: ?[]const u8 = null };
+// Runtime scroll offset for a virtualized ArtboardComponentList: the
+// ScrollConstraint(521) sibling (same parent_obj as the 559) translates its
+// scroll children by clampedOffset = scrollPercent * maxOffset, where
+// maxOffset = viewportExtent - contentExtent - viewportPad (rive-cpp
+// ScrollConstraint::maxOffsetY/maxOffsetX). scrollPercentX/Y (props 761/762)
+// are ordinary keyframable props, so the percent arrives through trackEvals.
+// Returns world-space translate exprs scaled by baseMat's linear terms —
+// the offset vector (0,off) in slot space maps to (m[2]*off, m[3]*off).
+fn scrollSpecSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: std.mem.Allocator, listIdx: usize, rowsLen: usize, itemAb: usize, baseMat: Mat2, evals: *std.AutoHashMap(u64, []const u8), anim: ?[]const u8) ?ScrollSpec {
+    const parent = dec.objects[listIdx].parent_obj;
+    if (parent < 0) return null;
+    var scIdx: usize = 0;
+    var found = false;
+    for (dec.objects, 0..) |so, si| {
+        if (so.type_key == 521 and so.parent_obj == parent and propB(so.props, 850, false)) {
+            scIdx = si;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return null;
+    // Content/viewport geometry mirrors listRowSlotSpike's style scan: the
+    // parent LayoutComponent's LayoutComponentStyle child carries direction,
+    // gaps and padding. contentExtent = (n-1)*pitch + item + padT + padB;
+    // viewportExtent = parent LC extent minus the list's layout origin.
+    var gapH: f32 = 0;
+    var gapV: f32 = 0;
+    var padL: f32 = 0;
+    var padR: f32 = 0;
+    var padT: f32 = 0;
+    var padB: f32 = 0;
+    for (cidx.get(@intCast(parent))) |sti| {
+        const st = &dec.objects[sti];
+        if (st.type_key == 420) {
+            gapH = propF(st.props, 498, 0);
+            gapV = propF(st.props, 499, 0);
+            padL = propF(st.props, 512, 0);
+            padR = propF(st.props, 513, 0);
+            padT = propF(st.props, 514, 0);
+            padB = propF(st.props, 515, 0);
+            break;
+        }
+    }
+    const po = &dec.objects[@intCast(parent)];
+    const ia = &dec.objects[itemAb];
+    const iw = propF(ia.props, 7, 0);
+    const ih = propF(ia.props, 8, 0);
+    const pw = propF(po.props, 7, 0);
+    const ph = propF(po.props, 8, 0);
+    const org = layoutOriginSpike(dec, cidx, listIdx);
+    const n = @max(rowsLen, 1);
+    // Y scroll (vertical lists): contentH vs viewportH.
+    const contentH = @as(f32, @floatFromInt(n - 1)) * (ih + gapV) + ih + padT + padB;
+    const vpH = @max(ph - org[1], 0);
+    const maxOffY = @min(@as(f32, 0), vpH - contentH - padB);
+    // X scroll (horizontal lists): contentW vs viewportW.
+    const contentW = @as(f32, @floatFromInt(n - 1)) * (iw + gapH) + iw + padL + padR;
+    const vpW = @max(pw - org[0], 0);
+    const maxOffX = @min(@as(f32, 0), vpW - contentW - padR);
+    var spec = ScrollSpec{};
+    if (maxOffY < 0) {
+        if (kfExpr(evals, alloc, scIdx, 762, "s", anim)) |pct| {
+            const local = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ pct, maxOffY }) catch return null;
+            // World delta of slot-space vector (0, local): (m[2]*l, m[3]*l).
+            if (@abs(baseMat[2]) > 1e-6) spec.sx = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ local, baseMat[2] }) catch null;
+            if (@abs(baseMat[3]) > 1e-6) spec.sy = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ local, baseMat[3] }) catch null;
+        }
+    }
+    if (maxOffX < 0) {
+        if (kfExpr(evals, alloc, scIdx, 761, "s", anim)) |pct| {
+            const local = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ pct, maxOffX }) catch return spec;
+            // World delta of slot-space vector (local, 0): (m[0]*l, m[1]*l).
+            const ox = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ local, baseMat[0] }) catch null;
+            const oy = std.fmt.allocPrint(alloc, "({s}) * ({d})", .{ local, baseMat[1] }) catch null;
+            spec.sx = if (ox) |x| if (spec.sx) |o| std.fmt.allocPrint(alloc, "({s}) + ({s})", .{ o, x }) catch null else x else spec.sx;
+            spec.sy = if (oy) |y| if (spec.sy) |o| std.fmt.allocPrint(alloc, "({s}) + ({s})", .{ o, y }) catch null else y else spec.sy;
+        }
+    }
+    if (spec.sx == null and spec.sy == null) return null;
+    return spec;
+}
 // Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
 fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?BgRect {
     const ab = &dec.objects[abIdx];
@@ -2301,6 +2383,12 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             const vp = listViewportSpike(dec, cidx, i);
             const clipStart = draws.items.len;
             const canvasClip: ?[4]f32 = if (vp) |v| aabbXform(v.x, v.y, v.w, v.h, baseMat) else null;
+            // Virtualized scroll: a ScrollConstraint sibling of this list with
+            // a keyframed scrollPercent gives every row draw a runtime offset.
+            const scrollSpec = if (rows.len > 0) blk: {
+                const firstAb = itemArtboardForVm(dec, rows[0].vmId) orelse break :blk null;
+                break :blk scrollSpecSpike(dec, cidx, alloc, i, rows.len, firstAb, baseMat, evals, anim);
+            } else null;
             for (rows, 0..) |row, rowIdx| {
                 const itemAb = itemArtboardForVm(dec, row.vmId) orelse {
                     if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
@@ -2344,6 +2432,12 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             // them in clip.push/pop (clv's bottom-band overflow).
             if (canvasClip) |cc| {
                 for (draws.items[clipStart..]) |*d| d.clip = cc;
+            }
+            if (scrollSpec) |ss| {
+                for (draws.items[clipStart..]) |*d| {
+                    if (ss.sx) |x| d.scrollX = if (d.scrollX) |old| std.fmt.allocPrint(alloc, "({s}) + ({s})", .{ old, x }) catch old else x;
+                    if (ss.sy) |y| d.scrollY = if (d.scrollY) |old| std.fmt.allocPrint(alloc, "({s}) + ({s})", .{ old, y }) catch old else y;
+                }
             }
         } else if (o.type_key == 409) {
             // LayoutComponent background: a Fill(20)/Stroke(24) child paints
@@ -2619,6 +2713,10 @@ fn aabbXform(x: f32, y: f32, w: f32, h: f32, m: Mat2) [4]f32 {
 fn clipEq(a: ?[4]f32, b: ?[4]f32) bool {
     if (a == null or b == null) return a == null and b == null;
     return a.?[0] == b.?[0] and a.?[1] == b.?[1] and a.?[2] == b.?[2] and a.?[3] == b.?[3];
+}
+fn optStrEq(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 fn matInverse(m: Mat2) ?Mat2 {
@@ -6155,6 +6253,8 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
     }
     var curClip: ?[4]f32 = null;
+    var curScrollX: ?[]const u8 = null;
+    var curScrollY: ?[]const u8 = null;
     for (finalDraws.items) |dc| {
         const i = dc.idx;
         const o = &dec.objects[i];
@@ -6189,6 +6289,32 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 vclipArgs[1] = mkArg.f(allocator, "verbs", vvref);
                 vclipArgs[2] = mkArg.f(allocator, "pts", vpref);
                 invs.append(allocator, mkInv.f(allocator, home, "clip.push", vclipArgs)) catch unreachable;
+            }
+        }
+
+        // Virtualized-list scroll offset: DrawCmds tagged with world-space
+        // translate exprs (scrollX/scrollY) bracket runs in a wrapper
+        // transform.push/pop — the offset composes ahead of each draw's own
+        // world matrix, translating the whole row block rigidly.
+        const scrollChanged = !optStrEq(dc.scrollX, curScrollX) or !optStrEq(dc.scrollY, curScrollY);
+        if (scrollChanged) {
+            if (curScrollX != null or curScrollY != null) {
+                const spopArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+                spopArgs[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", spopArgs)) catch unreachable;
+            }
+            curScrollX = dc.scrollX;
+            curScrollY = dc.scrollY;
+            if (dc.scrollX != null or dc.scrollY != null) {
+                const stArgs = allocator.alloc(ast.Arg, 7) catch unreachable;
+                stArgs[0] = mkArg.f(allocator, "f", frame);
+                stArgs[1] = mkArg.f(allocator, "a", "1.0");
+                stArgs[2] = mkArg.f(allocator, "b", "0.0");
+                stArgs[3] = mkArg.f(allocator, "c", "0.0");
+                stArgs[4] = mkArg.f(allocator, "d", "1.0");
+                stArgs[5] = mkArg.f(allocator, "e", dc.scrollX orelse "0.0");
+                stArgs[6] = mkArg.f(allocator, "g", dc.scrollY orelse "0.0");
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", stArgs)) catch unreachable;
             }
         }
 
@@ -7733,6 +7859,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         const vEndArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
         vEndArgs[0] = mkArg.f(allocator, "f", frame);
         invs.append(allocator, mkInv.f(allocator, home, "clip.pop", vEndArgs)) catch unreachable;
+    }
+    if (curScrollX != null or curScrollY != null) {
+        const sEndArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
+        sEndArgs[0] = mkArg.f(allocator, "f", frame);
+        invs.append(allocator, mkInv.f(allocator, home, "transform.pop", sEndArgs)) catch unreachable;
     }
 
     // ---- ancestor-chain transform fns --------------------------------------

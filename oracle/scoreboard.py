@@ -554,6 +554,8 @@ def build_frames(spec, tag):
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
+        if _lr(spec):
+            env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
         if spec.get("vm_name"):
