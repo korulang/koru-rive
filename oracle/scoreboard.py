@@ -54,6 +54,23 @@ THUMBS = "/tmp/campaign_thumbs"
 PY = sys.executable  # must be the dsh python (PIL+numpy)
 sys.path.insert(0, ORACLE)
 
+
+def _env(**overrides):
+    """Child env for koruc/exe/ref-render spawns. SPIKE3_* is stripped from
+    the inherited environment before overrides apply: the renderer reads
+    ~70 SPIKE3_* vars at BOTH compile time (emission gates: SPIKE3_MESH,
+    SPIKE3_NOCONS87, SPIKE3_NO_SOLO, SPIKE3_DEBUG_*, SPIKE3_AB_TYPES,
+    SPIKE3_VM_NAME, ...) and run time (FORCE_EVAL_*, FORCE_BIT/MASK/VM4*,
+    TRACE_*, DEBUG_*, SEED_*, READBACK, ...). The exe cache key is
+    src_hash()+spec only, so an inherited var silently selects a different
+    binary under the same key — measured 2026-12-12: a probe session's
+    exported SPIKE3_MESH=1 leaked through os.environ into the jellyfish
+    frames-exe build and scored ours_motion=3.366 (mesh) under the
+    standard gate, producing the env-contaminated 0.21122 row."""
+    e = {k: v for k, v in os.environ.items() if not k.startswith("SPIKE3_")}
+    e.update(overrides)
+    return e
+
 import numpy as np
 from PIL import Image
 import pixel_oracle as po
@@ -194,7 +211,7 @@ def build_ours(spec, tag):
         kz = os.path.join(ROOT, f".gate_{key}.kz")
         dt = tick / 30.0
         open(kz, "w").write(GATE_KZ.format(dt=f"{dt:.6f}"))
-        env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+        env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
         if _lr(spec):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
@@ -213,7 +230,7 @@ def build_ours(spec, tag):
         os.unlink(bmp)
     except OSError:
         pass
-    run_env = dict(os.environ, SPIKE3_OUT_BMP=bmp)
+    run_env = _env(SPIKE3_OUT_BMP=bmp)
     if _lr(spec):
         run_env["SPIKE3_LIST_ROWS"] = "1"
     r = run([exe], env=run_env, timeout=300)
@@ -239,7 +256,7 @@ def render_ref(spec, tag):
     riv = resolve_riv(spec["riv"])
     w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
     ref_png = f"{CACHE}/{tag}_ref.png"
-    env = dict(os.environ, RIVE_FIXTURE=riv)
+    env = _env(RIVE_FIXTURE=riv)
     if spec.get("bind_vm"):
         env["BIND_VM"] = "1"
     if spec.get("vm_name"):
@@ -512,7 +529,7 @@ def build_frames(spec, tag):
         kz = os.path.join(ROOT, "bench-frames.kz")
         if not os.path.exists(kz):
             open(kz, "w").write(FRAMES_KZ)
-        env = dict(os.environ, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+        env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                    SPIKE3_FRAME_DIR=fdir)
@@ -531,7 +548,7 @@ def build_frames(spec, tag):
             compile_s = json.load(open(COMPILE_TIMES)).get(f"frames_{key}", {}).get("seconds")
         except Exception:
             pass
-    env = dict(os.environ, SPIKE3_READBACK="frame",
+    env = _env(SPIKE3_READBACK="frame",
                SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
                SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1")
     if _lr(spec):
@@ -599,7 +616,7 @@ def ref_series(spec, tag, have_tick1, rep=0):
             continue
         p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
         riv = resolve_riv(spec["riv"])
-        env = dict(os.environ, RIVE_FIXTURE=riv)
+        env = _env(RIVE_FIXTURE=riv)
         if spec.get("bind_vm"):
             env["BIND_VM"] = "1"
         if spec.get("vm_name"):

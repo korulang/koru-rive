@@ -3119,33 +3119,50 @@ fn emitConsWorldFn(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEval
     const animStr: ?[]const u8 = if (anySm) "anim" else null;
     var body = std.ArrayList(u8).empty;
     defer body.deinit(alloc);
+    // Param-usage tracking: every runtime call this body can emit takes `s`
+    // (__eval_N(s[, anim]), __cw_N(s, anim)); `anim` is only referenced when
+    // anySm (kfExpr emits the (s) form otherwise) or by the unconditional
+    // `(s, anim)` __cw_ calls in ancestor substitution / emitConsApply.
+    var usesS = false;
     var usesAnim = false;
+    var mMut = false;
     const selfLvl = levelMatExpr(alloc, dec, trackEvals, idx, "s", animStr);
-    if (hasTKeys(trackEvals, idx)) usesAnim = true;
-    body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    var m = {s};\n", .{consLevel6(alloc, selfLvl)}) catch unreachable) catch unreachable;
+    if (hasTKeys(trackEvals, idx)) {
+        usesS = true;
+        if (anySm) usesAnim = true;
+    }
     var p = dec.objects[idx].parent_obj;
     var depth: usize = 0;
     while (p >= 0 and depth < 32) : (depth += 1) {
         const po = &dec.objects[@intCast(p)];
         if (po.type_key == 1) break;
         const pi: usize = @intCast(p);
+        mMut = true;
         if (consByNode.contains(pi)) {
             body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6(__cw_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
+            usesS = true;
             usesAnim = true;
             break;
         }
         const lvl = levelMatExpr(alloc, dec, trackEvals, pi, "s", animStr);
-        if (hasTKeys(trackEvals, pi)) usesAnim = true;
+        if (hasTKeys(trackEvals, pi)) {
+            usesS = true;
+            if (anySm) usesAnim = true;
+        }
         body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __mm6({s}, m);\n", .{consLevel6(alloc, lvl)}) catch unreachable) catch unreachable;
         p = po.parent_obj;
     }
     if (consByNode.get(idx)) |ents| {
-        usesAnim = true; // every constraint emits __cw_<tgt>(s, anim)
+        usesS = true; // every constraint emits __cw_<tgt>(s, anim)
+        usesAnim = true;
+        if (ents.items.len > 0) mMut = true;
         for (ents.items, 0..) |ce, k| emitConsApply(alloc, dec, trackEvals, idx, ce, k, anySm, &body);
     }
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
+    if (!usesS) out.appendSlice(alloc, "    _ = s;\n") catch unreachable;
     if (!usesAnim) out.appendSlice(alloc, "    _ = anim;\n") catch unreachable;
+    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    {s} m = {s};\n", .{ if (mMut) "var" else "const", consLevel6(alloc, selfLvl) }) catch unreachable) catch unreachable;
     out.appendSlice(alloc, body.items) catch unreachable;
     out.appendSlice(alloc, "    return m;\n") catch unreachable;
     return out.toOwnedSlice(alloc) catch unreachable;
@@ -5041,7 +5058,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
                 scode.appendSlice(allocator, "fn __sm_has(s: *Scene) bool { _ = s; return __sm_anims.len > 0; }\n") catch unreachable;
         }
-        if (smGraph == null) scode.appendSlice(allocator, "var __sm_state_direct = [_]u8{};\n") catch unreachable;
+        // len-1 zero sentinel, not {}: Zig rejects indexing a zero-length
+        // array type even behind a runtime len guard, and SM-less artboards
+        // hit the unconditional __sm_state_direct[@intCast(st)] read in the
+        // SPIKE3_TRACE block. st==0 reads 0 -> treated as non-direct, same
+        // as "no direct states".
+        if (smGraph == null) scode.appendSlice(allocator, "var __sm_state_direct = [_]u8{0};\n") catch unreachable;
         // Per-child-artboard SMs: same layered flat-array bake, namespaced
         // __sm{k}_*. State lives on s.sm_state_{k}[]/s.sm_anim_{k}[]/
         // s.sm_state_time_{k}[]/s.sm_anim_mask_{k}; inputs on s.input_c{k}_*.
@@ -7689,14 +7711,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             while (ki2.next()) |x| {
                 const xi: usize = x.*;
                 var usesAnim = false;
+                var mMut = false;
+                var init = std.ArrayList(u8).empty;
+                defer init.deinit(allocator);
                 var body = std.ArrayList(u8).empty;
                 defer body.deinit(allocator);
                 if (nodeXformAnim(&trackEvals, xi)) {
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = __nmat_{d}(s, anim);\n", .{xi}) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "__nmat_{d}(s, anim)", .{xi}) catch unreachable) catch unreachable;
                     usesAnim = true;
                 } else {
                     const lm = localMat(&dec.objects[xi]);
-                    body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var m = [6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }};\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    init.appendSlice(allocator, std.fmt.allocPrint(allocator, "[6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                 }
                 var p = dec.objects[xi].parent_obj;
                 var depth: usize = 0;
@@ -7704,6 +7729,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const po = &dec.objects[@intCast(p)];
                     if (po.type_key == 1) break;
                     const pi: usize = @intCast(p);
+                    mMut = true;
                     if (nodeXformAnim(&trackEvals, pi)) {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul(__nmat_{d}(s, anim), m);\n", .{pi}) catch unreachable) catch unreachable;
                         usesAnim = true;
@@ -7718,6 +7744,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // only s/anim reference form in this body — so both params
                 // are dead and must be discarded for zig.
                 if (!usesAnim) dcode.appendSlice(allocator, "    _ = s; _ = anim;\n") catch unreachable;
+                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    {s} m = {s};\n", .{ if (mMut) "var" else "const", init.items }) catch unreachable) catch unreachable;
                 dcode.appendSlice(allocator, body.items) catch unreachable;
                 dcode.appendSlice(allocator, "    return m;\n}\n") catch unreachable;
             }
@@ -7877,11 +7904,19 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const ents = consByNode.get(cn).?;
             for (ents.items) |ce| {
                 cwNodes.put(ce.tgt, {}) catch {};
-                const needTgtPW = ce.srcLocal;
-                const needCnPW = ce.dstLocal or ce.mmLocal;
-                if (needTgtPW or needCnPW) {
-                    const base: usize = if (needTgtPW) ce.tgt else cn;
-                    const bp = dec.objects[base].parent_obj;
+                // Local-space branches each need a parent world: srcLocal
+                // reprojects the target (parent of tgt), dstLocal/mmLocal
+                // reproject/clamp the constrained node's own translation
+                // (parent of cn). Both can be true at once — add independently.
+                if (ce.srcLocal) {
+                    const bp = dec.objects[ce.tgt].parent_obj;
+                    if (bp >= 0) {
+                        const bpi: usize = @intCast(bp);
+                        if (dec.objects[bpi].type_key != 1) cwNodes.put(bpi, {}) catch {};
+                    }
+                }
+                if (ce.dstLocal or ce.mmLocal) {
+                    const bp = dec.objects[cn].parent_obj;
                     if (bp >= 0) {
                         const bpi: usize = @intCast(bp);
                         if (dec.objects[bpi].type_key != 1) cwNodes.put(bpi, {}) catch {};
