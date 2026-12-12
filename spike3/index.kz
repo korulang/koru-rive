@@ -5087,6 +5087,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             p = po.parent_obj;
         }
     }
+    // Every artboard reachable through a NestedArtboard host (92/451/452)
+    // is a "nested child" for dormancy purposes — its own SM stays dormant
+    // unless a type-95 NestedStateMachine binds it. List-row children (559)
+    // are NOT nested: their item artboard's SM always runs, so they must not
+    // be mask-suppressed (reset_phase regression: part SMs zeroed -> motion 0).
+    var nestedChildren = std.AutoHashMap(usize, void).init(allocator);
+    defer nestedChildren.deinit();
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key != 92 and o.type_key != 451 and o.type_key != 452) continue;
+        if (resolveNestedArtboard(&dec, i)) |ch| nestedChildren.put(ch, {}) catch {};
+    }
     for (dec.objects, 0..) |*o, i| {
         if (o.type_key != 96 and o.type_key != 97 and o.type_key != 98) continue;
         const aidU = propU(o.props, 198, std.math.maxInt(u64));
@@ -5170,8 +5181,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         }
         childNests.append(allocator, slots) catch {};
         // Same-artboard extra SMs (abObj == ab) are live root-artboard SMs,
-        // not dormant nested children — always bound.
-        childBound.append(allocator, cs.abObj == ab or boundChildren.contains(cs.abObj)) catch {};
+        // not dormant nested children — always bound. Non-nested children
+        // (559 list rows etc.) likewise always run their own SM.
+        childBound.append(allocator, cs.abObj == ab or boundChildren.contains(cs.abObj) or !nestedChildren.contains(cs.abObj)) catch {};
     }
     // NestedBool(123)/NestedNumber(124) feed child-SM inputs per frame —
     // prop238/239 may carry keyframe tracks (leg-B). Collected per childAb
