@@ -7293,7 +7293,25 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     // artboard's own rotation/scale pivoted at the content-local origin.
     // Applies to top-level AND mounted artboards; the child path composes
     // the same origin term per instance (collectArtboard tk92 branch).
-    const cfOrg: Mat2 = .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
+    // Exception: artboards that serve as ArtboardComponentList item templates
+    // draw with frameOrigin=false in the runtime — the origin translate is
+    // suppressed even when the template itself is the top-level artboard
+    // (clfp_item: Item origin 0.5,0.5 renders content at canvas origin in
+    // ref; applying cfOrg displaced it by half the fit). cpp sets the flag
+    // on per-row instances; the wasm runtime marks the template itself.
+    var cfSkipOrigin = false;
+    for (dec.objects, 0..) |*lo, loi| {
+        if (lo.type_key != 559) continue;
+        const lrows = listRowsSpike(&dec, loi, allocator);
+        defer if (lrows.len > 0) allocator.free(lrows);
+        for (lrows) |lr| {
+            if (itemArtboardForRowSpike(&dec, loi, lr.vmId)) |ia| {
+                if (ia == ab) { cfSkipOrigin = true; break; }
+            }
+        }
+        if (cfSkipOrigin) break;
+    }
+    const cfOrg: Mat2 = if (cfSkipOrigin) .{ 1, 0, 0, 1, 0, 0 } else .{ 1, 0, 0, 1, cfAbW * propF(dec.objects[ab].props, 11, 0), cfAbH * propF(dec.objects[ab].props, 12, 0) };
     const cfRot = propF(dec.objects[ab].props, 15, 0);
     const cfSx = propF(dec.objects[ab].props, 16, 1);
     const cfSy = propF(dec.objects[ab].props, 17, 1);
