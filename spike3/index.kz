@@ -8414,6 +8414,119 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     continue;
                 }
             }
+            // Unskinned mesh with a resolvable textured ancestor: emit the
+            // same draw.texturedMesh contract as the skinned path but with
+            // an identity bone transform (boneMats slot0 = identity, every
+            // vertex weighted to it). Without this the mesh fell through to
+            // the solid path-fill below, painting a gray triangle over the
+            // host Image's quad — the image_listener_targets regression.
+            const utTag = std.fmt.allocPrint(allocator, "__utm_{d}", .{i}) catch unreachable;
+            const utUri: ?[]const u8 = blk: {
+                var pn: i64 = dec.objects[i].parent_obj;
+                var pimg: ?usize = null;
+                var pdepth: usize = 0;
+                while (pn >= 0 and pdepth < 16) : (pdepth += 1) {
+                    const pnu: usize = @intCast(pn);
+                    const po = &dec.objects[pnu];
+                    if (po.type_key == 100) { pimg = pnu; break; }
+                    if (po.type_key == 1) break;
+                    pn = po.parent_obj;
+                }
+                const pi3 = pimg orelse break :blk null;
+                const tib = resolveImageBytes(&dec, pi3) orelse break :blk null;
+                if (uverts.items.len == 0 or uvs.items.len == 0 or triIdx.items.len < 3) break :blk null;
+                const tb64len = std.base64.standard.Encoder.calcSize(tib.bytes.len);
+                const tb64 = allocator.alloc(u8, tb64len) catch unreachable;
+                _ = std.base64.standard.Encoder.encode(tb64, tib.bytes);
+                const tpng = tib.bytes.len >= 4 and tib.bytes[0] == 0x89 and tib.bytes[1] == 0x50 and tib.bytes[2] == 0x4E and tib.bytes[3] == 0x47;
+                break :blk std.fmt.allocPrint(allocator, "data:image/{s};base64,{s}", .{ if (tpng) "png" else "jpeg", tb64 }) catch null;
+            };
+            if (utUri) |turi| {
+                var ucode = std.ArrayList(u8).empty;
+                defer ucode.deinit(allocator);
+                ucode.appendSlice(allocator, "var ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_bm = [_]f64{ 1, 0, 0, 1, 0, 0 };\nfn ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_bmf(s: *Scene) []f64 { _ = s; return &") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_bm; }\nvar ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_verts = [_]f64{") catch unreachable;
+                for (uverts.items) |p| {
+                    ucode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, p.x), ff(allocator, p.y) }) catch unreachable) catch unreachable;
+                }
+                ucode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_uvs = [_]f64{") catch unreachable;
+                for (uvs.items) |p| {
+                    ucode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s},", .{ ff(allocator, p.x), ff(allocator, p.y) }) catch unreachable) catch unreachable;
+                }
+                ucode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_widx = [_]i64{") catch unreachable;
+                for (uvobj.items) |_| {
+                    ucode.appendSlice(allocator, " 0, 0, 0, 0,") catch unreachable;
+                }
+                ucode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_wval = [_]f64{") catch unreachable;
+                for (uvobj.items) |_| {
+                    ucode.appendSlice(allocator, " 255, 0, 0, 0,") catch unreachable;
+                }
+                ucode.appendSlice(allocator, " };\nvar ") catch unreachable;
+                ucode.appendSlice(allocator, utTag) catch unreachable;
+                ucode.appendSlice(allocator, "_tris = [_]i64{") catch unreachable;
+                for (triIdx.items) |tb| ucode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{tb}) catch unreachable) catch unreachable;
+                ucode.appendSlice(allocator, " };\n") catch unreachable;
+                const uItem = allocator.create(ast.Item) catch unreachable;
+                uItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ucode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, uItem.*) catch unreachable;
+                // ancestor world transform as CTM — same source the
+                // path-fill fallback uses below.
+                const utComp0: ?[]const u8 = ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg);
+                const utComp: ?[]const u8 = if (utComp0) |e0| (if (consByNode.count() > 0) consAdjExpr(allocator, &dec, &trackEvals, &consByNode, &bindMap, i, e0, clock, smAnimArg) else e0) else null;
+                {
+                    const upargs = allocator.alloc(ast.Arg, 7) catch unreachable;
+                    upargs[0] = mkArg.f(allocator, "f", frame);
+                    if (utComp) |comp| {
+                        const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                        var k: usize = 0;
+                        while (k < 6) : (k += 1) {
+                            upargs[k + 1] = mkArg.f(allocator, mnames[k], std.fmt.allocPrint(allocator, "({s})[{d}]", .{ comp, k }) catch unreachable);
+                        }
+                    } else {
+                        upargs[1] = mkArg.f(allocator, "a", ff(allocator, dc.wm[0]));
+                        upargs[2] = mkArg.f(allocator, "b", ff(allocator, dc.wm[1]));
+                        upargs[3] = mkArg.f(allocator, "c", ff(allocator, dc.wm[2]));
+                        upargs[4] = mkArg.f(allocator, "d", ff(allocator, dc.wm[3]));
+                        upargs[5] = mkArg.f(allocator, "e", ff(allocator, dc.wm[4]));
+                        upargs[6] = mkArg.f(allocator, "g", ff(allocator, dc.wm[5]));
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, "transform.push", upargs)) catch unreachable;
+                }
+                const udargs = allocator.alloc(ast.Arg, 9 + mExtra) catch unreachable;
+                udargs[0] = mkArg.f(allocator, "f", frame);
+                udargs[1] = mkArg.f(allocator, "boneMats", std.fmt.allocPrint(allocator, "{s}_bmf(s)", .{utTag}) catch unreachable);
+                udargs[2] = mkArg.f(allocator, "verts", std.fmt.allocPrint(allocator, "&{s}_verts", .{utTag}) catch unreachable);
+                udargs[3] = mkArg.f(allocator, "widx", std.fmt.allocPrint(allocator, "&{s}_widx", .{utTag}) catch unreachable);
+                udargs[4] = mkArg.f(allocator, "wval", std.fmt.allocPrint(allocator, "&{s}_wval", .{utTag}) catch unreachable);
+                udargs[5] = mkArg.f(allocator, "tris", std.fmt.allocPrint(allocator, "&{s}_tris", .{utTag}) catch unreachable);
+                udargs[6] = mkArg.f(allocator, "uvs", std.fmt.allocPrint(allocator, "&{s}_uvs", .{utTag}) catch unreachable);
+                udargs[7] = mkArg.f(allocator, "bytes", std.fmt.allocPrint(allocator, "\"{s}\"", .{turi}) catch unreachable);
+                udargs[8] = mkArg.f(allocator, "o", opExpr);
+                if (mbe.on) {
+                    udargs[9] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{mbe.mode}) catch unreachable);
+                    udargs[10] = mkArg.f(allocator, "amt", mbe.amt);
+                }
+                invs.append(allocator, mkInv.f(allocator, home, if (mbe.on) "draw.texturedMeshBlend" else "draw.texturedMesh", udargs)) catch unreachable;
+                {
+                    const upargs2 = allocator.alloc(ast.Arg, 1) catch unreachable;
+                    upargs2[0] = mkArg.f(allocator, "f", frame);
+                    invs.append(allocator, mkInv.f(allocator, home, "transform.pop", upargs2)) catch unreachable;
+                }
+                continue;
+            }
             var targs = allocator.alloc(ast.Arg, 7) catch unreachable;
             targs[0] = mkArg.f(allocator, "f", frame);
             const mComp0: ?[]const u8 = if (std.posix.getenv("SPIKE3_MESH") != null) ancestorMatExpr(allocator, &dec, &trackEvals, i, clock, smAnimArg) else null;
