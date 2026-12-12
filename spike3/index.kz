@@ -3954,7 +3954,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 }
             }
             var hasUngated = false;
-            var usedAnim = false;
             // Upstream layers apply in ascending layer order and later writes
             // compose over earlier ones. Sort same-property tracks by owning
             // layer while preserving stream order inside one layer; unordered
@@ -4000,7 +3999,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    var __v: f64 = {s};\n", .{list[0].baseLit}) catch unreachable) catch unreachable;
                 for (orderedList) |te| {
                     if (te.gateId < 0 or te.smK == -2) continue;
-                    usedAnim = true;
                     const wex = if (te.smK < 0) WExprs{
                         .f = std.fmt.allocPrint(allocator, "s.sm_fanim[{d}]", .{te.smL}) catch unreachable,
                         .fw = std.fmt.allocPrint(allocator, "s.sm_fanmw[{d}]", .{te.smL}) catch unreachable,
@@ -4107,7 +4105,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     } else {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
                     }
-                    usedAnim = true;
                 } else {
                     body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return __core.evalKf(&__kf_{d}, {s});\n", .{te.trackIdx, te.timeExpr}) catch unreachable) catch unreachable;
                     hasUngated = true;
@@ -4121,10 +4118,16 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    return {s};\n", .{fallback}) catch unreachable) catch unreachable;
                 }
             }
-            if (!usedAnim) {
-                code.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
-            }
-            code.appendSlice(allocator, body.toOwnedSlice(allocator) catch unreachable) catch unreachable;
+            const bodyBytes = body.toOwnedSlice(allocator) catch unreachable;
+            // Zig rejects unused fn params — discard s/anim exactly when the
+            // emitted body never references them. Constant bodies and
+            // blend1d-only bodies can reference neither (blend1d contrib
+            // blocks touch s.sm_*/__sm_input_get but never the anim mask).
+            const usesS = std.mem.indexOf(u8, bodyBytes, "s.") != null or std.mem.indexOf(u8, bodyBytes, "(s,") != null or std.mem.indexOf(u8, bodyBytes, "(s)") != null;
+            const usesAnim = std.mem.indexOf(u8, bodyBytes, "(anim &") != null or std.mem.indexOf(u8, bodyBytes, ", anim)") != null;
+            if (!usesS) code.appendSlice(allocator, "    _ = s;\n") catch unreachable;
+            if (!usesAnim) code.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            code.appendSlice(allocator, bodyBytes) catch unreachable;
             code.appendSlice(allocator, "}\n") catch unreachable;
         }
         const appItem = allocator.create(ast.Item) catch unreachable;
@@ -7074,7 +7077,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     p = po.parent_obj;
                 }
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __cworld_{d}(s: *Scene, anim: u64) [6]f64 {{\n", .{xi}) catch unreachable) catch unreachable;
-                if (!usesAnim) dcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+                // !usesAnim means no __nmat(s, anim) call was emitted — the
+                // only s/anim reference form in this body — so both params
+                // are dead and must be discarded for zig.
+                if (!usesAnim) dcode.appendSlice(allocator, "    _ = s; _ = anim;\n") catch unreachable;
                 dcode.appendSlice(allocator, body.items) catch unreachable;
                 dcode.appendSlice(allocator, "    return m;\n}\n") catch unreachable;
             }
