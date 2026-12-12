@@ -4837,6 +4837,164 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             childSms.append(allocator, .{ .abObj = ab, .graph = g, .inputs = core.extractSmInputs(allocator, &dec, extraSm) }) catch {};
         }
     }
+
+    // NestedAnimation playback (types 96/97/98 under NestedArtboard
+    // 92/451/452): rive-cpp advances each as a LinearAnimationInstance on the
+    // referenced child artboard and applies mix() — there is no player for
+    // them here, so each becomes a synthetic SM layer on the child's slot:
+    // entry -> a state slot carrying the animationId ordinal, with the tick's
+    // own state_time/mask/mixw writes overridden post-tick by __nest_{k}.
+    // Unbound children (no type-95 NestedStateMachine resolves to them) get
+    // their draw mask rebuilt from nest bits only — the ticking SM stays for
+    // semantic parity but stops gating draws, matching the ref where an
+    // unbound child SM never runs.
+    const NestSlot = struct {
+        aid: i64,
+        otype: u16,
+        srcIdx: usize,
+        layer: i64 = -1,
+        speed: f64,
+        playing: bool,
+        mix: f64,
+        time: f64,
+    };
+    var nestByChild = std.AutoHashMap(usize, std.ArrayList(NestSlot)).init(allocator);
+    var boundChildren = std.AutoHashMap(usize, void).init(allocator);
+    defer boundChildren.deinit();
+    for (dec.objects) |*o| {
+        if (o.type_key != 95) continue;
+        var p = o.parent_obj;
+        var hops: usize = 0;
+        while (p >= 0 and hops < 16) : (hops += 1) {
+            const po = &dec.objects[@intCast(p)];
+            if (po.type_key == 92 or po.type_key == 451 or po.type_key == 452) {
+                if (resolveNestedArtboard(&dec, @intCast(p))) |ch| boundChildren.put(ch, {}) catch {};
+                break;
+            }
+            p = po.parent_obj;
+        }
+    }
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key != 96 and o.type_key != 97 and o.type_key != 98) continue;
+        const aidU = propU(o.props, 198, std.math.maxInt(u64));
+        if (aidU == std.math.maxInt(u64)) continue;
+        var p = o.parent_obj;
+        var naIdx: i64 = -1;
+        var hops: usize = 0;
+        while (p >= 0 and hops < 16) : (hops += 1) {
+            const po = &dec.objects[@intCast(p)];
+            if (po.type_key == 92 or po.type_key == 451 or po.type_key == 452) { naIdx = p; break; }
+            p = po.parent_obj;
+        }
+        if (naIdx < 0) continue;
+        const child = resolveNestedArtboard(&dec, @intCast(naIdx)) orelse continue;
+        if (child == ab) continue;
+        var gop = nestByChild.getOrPut(child) catch continue;
+        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(NestSlot).empty;
+        var dup = false;
+        for (gop.value_ptr.items) |ns| {
+            if (ns.aid == @as(i64, @intCast(aidU))) { dup = true; break; }
+        }
+        if (dup) {
+            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTDUP child={d} aid={d} obj={d}\n", .{ child, aidU, i });
+            continue; // shared childAb mounts with identical driver collapse to one clock
+        }
+        if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) {
+            const playF: f64 = if (propB(o.props, 201, false)) 1.0 else 0.0;
+            std.debug.print("NESTOBJ child={d} aid={d} otype={d} spd={d} play={d} mix={d} tim={d} obj={d}\n", .{ child, aidU, o.type_key, propF(o.props, 199, -1.0), playF, propF(o.props, 200, -1.0), propF(o.props, 202, -1.0), i });
+        }
+        const isSimple = o.type_key == 96;
+        gop.value_ptr.append(allocator, .{
+            .aid = @intCast(aidU),
+            .otype = @intCast(o.type_key),
+            .srcIdx = i,
+            .speed = if (isSimple) @as(f64, propF(o.props, 199, 1.0)) else 1.0,
+            .playing = if (isSimple) propB(o.props, 201, true) else true,
+            .mix = @as(f64, propF(o.props, 200, 1.0)),
+            .time = @as(f64, propF(o.props, 202, 0.0)),
+        }) catch {};
+    }
+    // Per-child slot lists aligned with childSms + synthetic layer injection.
+    var childNests = std.ArrayList(std.ArrayList(NestSlot)).empty;
+    var childBound = std.ArrayList(bool).empty;
+    for (childSms.items, 0..) |*cs, k| {
+        const slots = nestByChild.get(cs.abObj) orelse std.ArrayList(NestSlot).empty;
+        var g = cs.graph;
+        if (slots.items.len > 0) {
+            const n = slots.items.len;
+            const oldLayers = g.layers;
+            const oldStates = @as(usize, @intCast(g.anims.len));
+            var newAnims = allocator.alloc(i64, g.anims.len + n) catch unreachable;
+            @memcpy(newAnims[0..g.anims.len], g.anims);
+            var newDirect = allocator.alloc(u8, g.state_direct.len + n) catch unreachable;
+            @memcpy(newDirect[0..g.state_direct.len], g.state_direct);
+            var newSL = allocator.alloc(i64, g.state_layer.len + n) catch unreachable;
+            @memcpy(newSL[0..g.state_layer.len], g.state_layer);
+            var newEL = allocator.alloc(i64, g.entry_layers.len + n) catch unreachable;
+            @memcpy(newEL[0..g.entry_layers.len], g.entry_layers);
+            var newES = allocator.alloc(i64, g.entry_slots.len + n) catch unreachable;
+            @memcpy(newES[0..g.entry_slots.len], g.entry_slots);
+            for (slots.items, 0..) |*ns, j| {
+                const sIdx = @as(i64, @intCast(oldStates + j));
+                const lIdx = oldLayers + @as(i64, @intCast(j));
+                newAnims[oldStates + j] = ns.aid;
+                newDirect[g.state_direct.len + j] = 0;
+                newSL[g.state_layer.len + j] = lIdx;
+                newEL[g.entry_layers.len + j] = lIdx;
+                newES[g.entry_slots.len + j] = sIdx;
+                ns.layer = lIdx;
+            }
+            g.anims = newAnims;
+            g.state_direct = newDirect;
+            g.state_layer = newSL;
+            g.entry_layers = newEL;
+            g.entry_slots = newES;
+            g.layers = oldLayers + @as(i64, @intCast(n));
+            cs.graph = g;
+            if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) std.debug.print("NESTSM k={d} ab={d} bound={d} slots={d} layers={d}\n", .{ k, cs.abObj, @intFromBool(boundChildren.contains(cs.abObj)), n, g.layers });
+        } else if (std.posix.getenv("SPIKE3_DEBUG_NEST") != null) {
+            std.debug.print("NESTSM k={d} ab={d} bound={d} slots=0\n", .{ k, cs.abObj, @intFromBool(boundChildren.contains(cs.abObj)) });
+        }
+        childNests.append(allocator, slots) catch {};
+        // Same-artboard extra SMs (abObj == ab) are live root-artboard SMs,
+        // not dormant nested children — always bound.
+        childBound.append(allocator, cs.abObj == ab or boundChildren.contains(cs.abObj)) catch {};
+    }
+    // NestedBool(123)/NestedNumber(124) feed child-SM inputs per frame —
+    // prop238/239 may carry keyframe tracks (leg-B). Collected per childAb
+    // here, resolved to input fields and emitted before each child's tick.
+    const NestVal = struct { srcIdx: usize, prop: u16, inputIdx: usize, isNum: bool };
+    var nestValByChild = std.AutoHashMap(usize, std.ArrayList(NestVal)).init(allocator);
+    defer {
+        var it = nestValByChild.valueIterator();
+        while (it.next()) |l| l.deinit(allocator);
+        nestValByChild.deinit();
+    }
+    for (dec.objects, 0..) |*o, i| {
+        if (o.type_key != 123 and o.type_key != 124) continue;
+        var p = o.parent_obj;
+        var nestedSm: i64 = -1;
+        var hops: usize = 0;
+        while (p >= 0 and hops < 16) : (hops += 1) {
+            const po = &dec.objects[@intCast(p)];
+            if (po.type_key == 95) { nestedSm = p; break; }
+            p = po.parent_obj;
+        }
+        if (nestedSm < 0) continue;
+        const so = &dec.objects[@intCast(nestedSm)];
+        if (so.parent_obj < 0) continue;
+        const child = resolveNestedArtboard(&dec, @intCast(so.parent_obj)) orelse continue;
+        if (child == ab) continue;
+        const iid = propU(o.props, 237, std.math.maxInt(u64));
+        if (iid == std.math.maxInt(u64)) continue;
+        var gop = nestValByChild.getOrPut(child) catch continue;
+        if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(NestVal).empty;
+        gop.value_ptr.append(allocator, .{ .srcIdx = i, .prop = if (o.type_key == 124) @as(u16, 239) else 238, .inputIdx = @intCast(iid), .isNum = o.type_key == 124 }) catch {};
+    }
+    var childNestVals = std.ArrayList(std.ArrayList(NestVal)).empty;
+    for (childSms.items) |cs| {
+        childNestVals.append(allocator, nestValByChild.get(cs.abObj) orelse std.ArrayList(NestVal).empty) catch {};
+    }
     const anySm = smIdx != null or childSms.items.len > 0;
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
@@ -4850,10 +5008,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         augmentBlendAnimLayers(&dec, ab, g2, &m);
         animLayerRoot = m;
     }
-    for (childSms.items) |cs| {
+    for (childSms.items, 0..) |cs, k| {
         var m = std.AutoHashMap(i64, i64).init(allocator);
-        for (cs.graph.anims, cs.graph.state_layer) |aid, sl| if (aid >= 0 and !m.contains(@intCast(aid))) m.put(@intCast(aid), sl) catch {};
-        augmentBlendAnimLayers(&dec, cs.abObj, &cs.graph, &m);
+        if (childBound.items[k]) {
+            for (cs.graph.anims, cs.graph.state_layer) |aid, sl| if (aid >= 0 and !m.contains(@intCast(aid))) m.put(@intCast(aid), sl) catch {};
+            augmentBlendAnimLayers(&dec, cs.abObj, &cs.graph, &m);
+        } else {
+            // Unbound child: the ticking SM is dormant in the ref, so only
+            // nested-animation aids may resolve to a layer — everything else
+            // falls back to bind through the suppressed mask.
+            for (childNests.items[k].items) |ns| m.put(ns.aid, ns.layer) catch {};
+        }
         animLayerChild.append(allocator, m) catch {};
     }
     const animLayerMaps: AnimLayerMaps = .{ .root = animLayerRoot, .child = animLayerChild.items };
@@ -5153,10 +5318,33 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var tit = propTracks.keyIterator();
         while (tit.next()) |tk| {
             const prop = @as(u16, @intCast(tk.* & 0xFFFF));
-            if (prop == 18 or prop == 46) {
+            if (prop == 18 or prop == 46 or (prop >= 199 and prop <= 202) or prop == 238 or prop == 239) {
                 const oi = @as(usize, @intCast(tk.* >> 16));
                 std.debug.print("OPTRK obj={d} t{d} prop={d} ntrk={d}\n", .{ oi, dec.objects[oi].type_key, prop, propTracks.get(tk.*).?.items.len });
             }
+        }
+    }
+    if (std.posix.getenv("SPIKE3_TRACE_NESTED") != null) {
+        for (dec.objects, 0..) |*o, i| {
+            if (o.type_key != 92 and o.type_key != 95 and o.type_key != 96 and o.type_key != 97 and o.type_key != 98 and o.type_key != 123 and o.type_key != 124) continue;
+            var abinfo: []const u8 = "";
+            if (o.type_key == 92) {
+                if (resolveNestedArtboard(&dec, i)) |ch| {
+                    const smo = core.smForArtboard(&dec, ch);
+                    abinfo = std.fmt.allocPrint(std.heap.page_allocator, " childAb={d} childSM={s} p895={d} p907={s} p908={s} p1014={d}", .{ ch, if (smo != null) "Y" else "n", propU(o.props, 895, 0), ff(std.heap.page_allocator, propF(o.props, 907, 1.0)), ff(std.heap.page_allocator, propF(o.props, 908, -1.0)), propU(o.props, 1014, 0) }) catch "";
+                } else abinfo = " childAb=-1";
+            }
+            if (o.type_key == 96 or o.type_key == 97 or o.type_key == 98) {
+                abinfo = std.fmt.allocPrint(std.heap.page_allocator, " p199={s} p200={s} p201={d} p202={s} parent={d}", .{ ff(std.heap.page_allocator, propF(o.props, 199, 1.0)), ff(std.heap.page_allocator, propF(o.props, 200, 1.0)), @intFromBool(propB(o.props, 201, true)), ff(std.heap.page_allocator, propF(o.props, 202, 0.0)), o.parent_obj }) catch "";
+            }
+            var chain = std.ArrayList(u8).empty;
+            var p = o.parent_obj;
+            var hops: usize = 0;
+            while (p >= 0 and hops < 12) : (hops += 1) {
+                chain.appendSlice(std.heap.page_allocator, std.fmt.allocPrint(std.heap.page_allocator, "{d}<-", .{dec.objects[@intCast(p)].type_key}) catch unreachable) catch unreachable;
+                p = dec.objects[@intCast(p)].parent_obj;
+            }
+            std.debug.print("NESTED idx={d} t={d} aid={d} iid={d} v238={d} v239={d}{s} parentchain={s}\n", .{ i, o.type_key, propU(o.props, 198, std.math.maxInt(u64)), propU(o.props, 237, std.math.maxInt(u64)), propF(o.props, 238, -1.0), propF(o.props, 239, -1.0), abinfo, chain.items });
         }
     }
 
@@ -5607,6 +5795,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         for (childSms.items, 0..) |cs, k| {
             const cl = @as(usize, @intCast(cs.graph.layers));
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_state_{d}: [{d}]i64 = @splat(-1), sm_anim_{d}: [{d}]i64 = @splat(-1), sm_state_time_{d}: [{d}]f64 = @splat(0.0), sm_anim_mask_{d}: u64 = 0, sm_mix_{d}: [{d}]f64 = @splat(0.0), sm_mix_early_{d}: [{d}]u8 = @splat(0), sm_fanim_{d}: [{d}]i64 = @splat(-1), sm_fanmw_{d}: [{d}]f64 = @splat(1.0), sm_mixw_{d}: [{d}]f64 = @splat(1.0), sm_mixt_{d}: [{d}]f64 = @splat(0.0), sm_fanimt_{d}: [{d}]f64 = @splat(0.0)", .{ k, cl, k, cl, k, cl, k, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl }) catch unreachable) catch unreachable;
+            for (childNests.items[k].items, 0..) |_, j| {
+                sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_nestclk_{d}_{d}: f64 = 0.0", .{ k, j }) catch unreachable) catch unreachable;
+            }
             for (cs.inputs) |inp| {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 const ty = if (inp.kind == 1) "f64" else "bool";
@@ -5980,6 +6171,55 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 scode.appendSlice(allocator, "        else => 0.0,\n    };\n") catch unreachable;
             }
             scode.appendSlice(allocator, "}\n") catch unreachable;
+            // Nested-animation driver: per-slot clock/mix writes onto the
+            // synthetic layers, then (unbound only) rebuild the draw mask
+            // from nest bits — the dormant SM's bits are dropped here.
+            if (childNests.items[k].items.len > 0) {
+                const nf = std.fmt.allocPrint(allocator, "__nest_{d}", .{k}) catch unreachable;
+                var nestUsesDt = false;
+                for (childNests.items[k].items) |ns| {
+                    if (ns.otype != 98) { nestUsesDt = true; break; }
+                }
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene, dt: f64) void {{\n{s}", .{ nf, if (nestUsesDt) "" else "    _ = dt;\n" }) catch unreachable) catch unreachable;
+                if (!childBound.items[k]) {
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask_{d} = 0;\n", .{k}) catch unreachable) catch unreachable;
+                }
+                for (childNests.items[k].items, 0..) |ns, j| {
+                    const tmf2 = std.fmt.allocPrint(allocator, "sm_state_time_{d}", .{k}) catch unreachable;
+                    const mxwf2 = std.fmt.allocPrint(allocator, "sm_mixw_{d}", .{k}) catch unreachable;
+                    const clkf = std.fmt.allocPrint(allocator, "sm_nestclk_{d}_{d}", .{ k, j }) catch unreachable;
+                    // Prop tracks on the driver object gate on the mask of the
+                    // artboard that owns them — the nest's parent artboard,
+                    // which is the root for every corpus case.
+                    var nestAnim: []const u8 = "s.sm_anim_mask";
+                    if (owningArtboard(&dec, ns.srcIdx)) |pAbv| {
+                        if (pAbv != ab) {
+                            for (childSms.items, 0..) |cs2, k2| {
+                                if (cs2.abObj == pAbv) {
+                                    nestAnim = std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}", .{k2}) catch unreachable;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (ns.otype == 98) {
+                        const dur = animDurMap.get(ns.aid) orelse 0.0;
+                        const tex = kfExpr(&trackEvals, allocator, ns.srcIdx, 202, "s", nestAnim) orelse ff(allocator, ns.time);
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.{s} = {s} * {s};\n", .{ clkf, tex, ff(allocator, dur) }) catch unreachable) catch unreachable;
+                    } else {
+                        const spx = if (ns.otype == 96) kfExpr(&trackEvals, allocator, ns.srcIdx, 199, "s", nestAnim) orelse ff(allocator, ns.speed) else ff(allocator, 1.0);
+                        const plx = if (ns.otype == 96) kfExpr(&trackEvals, allocator, ns.srcIdx, 201, "s", nestAnim) orelse ff(allocator, if (ns.playing) @as(f64, 1.0) else @as(f64, 0.0)) else ff(allocator, 1.0);
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ({s} != 0.0) s.{s} += dt * 30.0 * {s};\n", .{ plx, clkf, spx }) catch unreachable) catch unreachable;
+                    }
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.{s}[{d}] = s.{s};\n", .{ tmf2, ns.layer, clkf }) catch unreachable) catch unreachable;
+                    const mx = kfExpr(&trackEvals, allocator, ns.srcIdx, 200, "s", nestAnim) orelse ff(allocator, ns.mix);
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const __nmx{d}: f64 = {s};\n    s.{s}[{d}] = __nmx{d};\n", .{ j, mx, mxwf2, ns.layer, j }) catch unreachable) catch unreachable;
+                    if (!childBound.items[k]) {
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (__nmx{d} != 0.0) s.sm_anim_mask_{d} |= @as(u64, 1) << @intCast({d});\n", .{ j, k, ns.aid }) catch unreachable) catch unreachable;
+                    }
+                }
+                scode.appendSlice(allocator, "}\n") catch unreachable;
+            }
         }
         if (childSms.items.len > 0) {
             // Generic per-child layered tick — identical semantics to the
@@ -6196,6 +6436,37 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             const mxwf = std.fmt.allocPrint(allocator, "sm_mixw_{d}", .{k}) catch unreachable;
             const mixtf = std.fmt.allocPrint(allocator, "sm_mixt_{d}", .{k}) catch unreachable;
             const fatf = std.fmt.allocPrint(allocator, "sm_fanimt_{d}", .{k}) catch unreachable;
+            // NestedBool/NestedNumber -> child-SM input values, per frame,
+            // before the tick reads them (inputs are level-read each advance).
+            for (childNestVals.items[k].items) |nv| {
+                if (nv.inputIdx >= cs.inputs.len) continue;
+                const inp = cs.inputs[nv.inputIdx];
+                if (inp.kind == 2 or (nv.isNum != (inp.kind == 1))) continue;
+                const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
+                const no = &dec.objects[nv.srcIdx];
+                var nestAnimV: []const u8 = "s.sm_anim_mask";
+                if (owningArtboard(&dec, nv.srcIdx)) |pAbv| {
+                    if (pAbv != ab) {
+                        for (childSms.items, 0..) |cs2, k2| {
+                            if (cs2.abObj == pAbv) {
+                                nestAnimV = std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}", .{k2}) catch unreachable;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (nv.isNum) {
+                    const dfltV = ff(allocator, propF(no.props, nv.prop, @floatCast(inp.value)));
+                    const exV = kfExpr(&trackEvals, allocator, nv.srcIdx, nv.prop, "s", nestAnimV) orelse dfltV;
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = {s};\n", .{ cnm, exV }) catch unreachable) catch unreachable;
+                } else {
+                    if (kfExpr(&trackEvals, allocator, nv.srcIdx, nv.prop, "s", nestAnimV)) |exV| {
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = {s} != 0.0;\n", .{ cnm, exV }) catch unreachable) catch unreachable;
+                    } else {
+                        scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = {s};\n", .{ cnm, if (propB(no.props, nv.prop, inp.value != 0.0)) "true" else "false" }) catch unreachable) catch unreachable;
+                    }
+                }
+            }
             // Split into two format calls: the arg tuple exceeds Zig's
             // 32-arg-per-format limit once vmt/pend joined the signature.
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __tickSmChild(s, dt, {s}_entry[0..], {s}_anims[0..], {s}_t_layer[0..], {s}_t_from[0..], {s}_t_to[0..], {s}_t_input[0..], {s}_t_op[0..], {s}_t_ckind[0..], {s}_t_cval[0..], {s}_t_flags[0..], {s}_t_exit[0..], {s}_t_dur[0..], {s}_t_vmc[0..], {s}_vmc[0..], {s}_vmt[0..], s.sm_vmpend[0..], {s}_abc[0..], {s}_abw, {s}_abh, {s}_listen[0..], {s}_t_fire[0..], s.sm_vm[0..], {s}_state_dur[0..], ", .{ pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre }) catch unreachable) catch unreachable;
@@ -6204,6 +6475,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (inp.kind != 2) continue;
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.input_{s} = false;\n", .{cnm}) catch unreachable) catch unreachable;
+            }
+            if (childNests.items[k].items.len > 0) {
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __nest_{d}(s, dt);\n", .{k}) catch unreachable) catch unreachable;
+            } else if (!childBound.items[k]) {
+                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask_{d} = 0;\n", .{k}) catch unreachable) catch unreachable;
             }
         }
         // Same-artboard extra SMs share the artboard's animation-ordinal
