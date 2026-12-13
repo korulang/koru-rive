@@ -19,7 +19,7 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
-import glob, hashlib, json, math, os, re, subprocess, sys, time
+import glob, hashlib, json, math, os, re, shutil, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -297,6 +297,12 @@ def build_ours(spec, tag):
         im = im.resize((w, h), Image.NEAREST)
     im.save(ours_png)
     im.save(f"{THUMBS}/{tag}.png")
+    # bmp is write-once scratch — ours_png/thumb are the artifacts. Without
+    # this the pid-suffixed file accumulates forever (~30MB x every run).
+    try:
+        os.unlink(bmp)
+    except OSError:
+        pass
     return ours_png, None
 
 
@@ -668,6 +674,10 @@ def build_frames(spec, tag):
                 pass
         detail = "" if r is None else (r.stderr or "")[-200:]
         return None, {"error": f"frames run: missing {missing} {detail}".rstrip()}
+    # fdir's spike3-frame-*.bmp are write-once scratch (~350MB per run for
+    # large gates) — the scored artifacts are the {tag}_f<i>.png already
+    # extracted. rmtree keeps the shared cache from accumulating them.
+    shutil.rmtree(fdir, ignore_errors=True)
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
                    "frames_run_seconds": round(run_s, 2),
                    "_sm_sig": parse_ours_sm(r.stderr or "") if r else {}}
