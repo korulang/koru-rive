@@ -1021,7 +1021,7 @@ const DmatSpec = struct { id: usize, idx: usize, base: Mat2, anim: ?[]const u8, 
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
 // whether that chain carries transform keyframes. Stored outermost→innermost.
-const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null };
+const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2 };
 // Transform-constraint record: constrained object index -> target object index
 // + strength + constraint kind (87=Translation, 88=Scale) + the full
 // TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
@@ -4429,7 +4429,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
                 // chain carries transform keyframes.
-                const sentry: SpineEntry = .{ .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName };
+                const sentry: SpineEntry = .{ .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat };
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
@@ -10192,7 +10192,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 // spine): emit __dmat_<id>(clock, anim0..animK) composing
                 // self+ancestors+instance spine at runtime (generated post-loop).
                 const did = dmatSpecs.items.len;
-                dmatSpecs.append(allocator, .{ .id = did, .idx = i, .base = dc.base, .anim = dAnim, .spine = dc.spine }) catch unreachable;
+                // spine[0] is the outermost crossing; its crossBase is the
+                // parent artboard's baseMat — the outermost factor __dmat_
+                // must premul (dc.base would double-apply inner crossings).
+                const outerBase = if (dc.spine.len > 0) dc.spine[0].crossBase else dc.base;
+                dmatSpecs.append(allocator, .{ .id = did, .idx = i, .base = outerBase, .anim = dAnim, .spine = dc.spine }) catch unreachable;
                 var cn = i;
                 var cdepth: usize = 0;
                 while (cdepth < 33) : (cdepth += 1) {
@@ -11105,10 +11109,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     sn = so.parent_obj;
                 }
             }
-            if (sp.spine.len == 0) {
-                const bm = sp.base;
-                dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, bm[0]), ff(allocator, bm[1]), ff(allocator, bm[2]), ff(allocator, bm[3]), ff(allocator, bm[4]), ff(allocator, bm[5]) }) catch unreachable) catch unreachable;
-            }
+            // Outermost factor: the baseMat of the artboard containing the
+            // outermost crossing (spine[0].crossBase), or the draw's own
+            // base for spine-less draws. Spine segments replace the crossing
+            // compositions but never the containing artboard's baseMat.
+            const bm = sp.base;
+            dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, bm[0]), ff(allocator, bm[1]), ff(allocator, bm[2]), ff(allocator, bm[3]), ff(allocator, bm[4]), ff(allocator, bm[5]) }) catch unreachable) catch unreachable;
             dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (std.posix.getenv(\"SPIKE3_TRACE_DMAT\") != null) std.debug.print(\"DMAT {d} m=({{d:.2}},{{d:.2}},{{d:.2}},{{d:.2}},{{d:.2}},{{d:.2}})\\n\", .{{ m[0], m[1], m[2], m[3], m[4], m[5] }});\n    return m;\n}}\n", .{sp.id}) catch unreachable) catch unreachable;
         }
         const dItem = allocator.create(ast.Item) catch unreachable;
