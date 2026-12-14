@@ -1,5 +1,5 @@
-// GPOS pair advances for printable Latin text at default font coordinates.
-// All offsets are relative to the bounded GPOS table, never the whole font.
+// Pair spacing for printable Latin text at default font coordinates.
+// All offsets are relative to the bounded table, never the whole font.
 const std = @import("std");
 
 fn be16(d: []const u8, o: usize) ?u16 {
@@ -128,12 +128,48 @@ fn tagged(d: []const u8, list: usize, tag: [4]u8) ?usize {
     return null;
 }
 
-pub const Kerning = struct {
+pub const Kerning = union(enum) {
+    gpos: Gpos,
+    pairs: []const u8,
+
+    pub fn init(d: []const u8) ?Kerning {
+        return .{ .gpos = Gpos.init(d) orelse return null };
+    }
+
+    // Only version 0 with one horizontal format-0 subtable. Exclude
+    // cross-stream, minimum, override and multi-table composition.
+    pub fn legacy(d: []const u8) ?Kerning {
+        if (d.len < 18 or be32(d, 0) != 1 or be16(d, 4) != 0 or be16(d, 8) != 1) return null;
+        const size: usize = be16(d, 6).?;
+        const count: usize = be16(d, 10).?;
+        if (size > d.len - 4 or size < 14 + count * 6) return null;
+        return .{ .pairs = d[18..][0 .. count * 6] };
+    }
+
+    pub fn adjust(self: Kerning, first: u16, second: u16) i32 {
+        const pairs = switch (self) {
+            .gpos => |g| return g.adjust(first, second),
+            .pairs => |p| p,
+        };
+        const key = (@as(u32, first) << 16) | second;
+        var lo: usize = 0;
+        var hi = pairs.len / 6;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const pair = be32(pairs, mid * 6).?;
+            if (pair == key) return @as(i16, @bitCast(be16(pairs, mid * 6 + 4).?));
+            if (pair < key) lo = mid + 1 else hi = mid;
+        }
+        return 0;
+    }
+};
+
+const Gpos = struct {
     data: []const u8,
     feature: usize,
     lookups: usize,
 
-    pub fn init(d: []const u8) ?Kerning {
+    pub fn init(d: []const u8) ?Gpos {
         const scripts = off16(d, 0, 4) orelse return null;
         const features = off16(d, 0, 6) orelse return null;
         const lookups = off16(d, 0, 8) orelse return null;
@@ -153,7 +189,7 @@ pub const Kerning = struct {
         return null;
     }
 
-    pub fn adjust(self: Kerning, first: u16, second: u16) i32 {
+    pub fn adjust(self: Gpos, first: u16, second: u16) i32 {
         const d = self.data;
         const count = be16(d, self.lookups) orelse return 0;
         const n = be16(d, self.feature + 2) orelse return 0;
@@ -180,3 +216,16 @@ pub const Kerning = struct {
         return total;
     }
 };
+
+test "legacy pairs respect subtable bounds and coverage" {
+    var d = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 20, 0, 1, 0, 1, 0, 6, 0, 0, 0, 0, 0, 2, 0, 3, 255, 253 };
+    const kern = Kerning.legacy(&d).?;
+    try std.testing.expectEqual(-3, kern.adjust(2, 3));
+    try std.testing.expectEqual(0, kern.adjust(3, 2));
+    for (0..d.len) |len| try std.testing.expect(Kerning.legacy(d[0..len]) == null);
+    d[7] = 19;
+    try std.testing.expect(Kerning.legacy(&d) == null);
+    d[7] = 20;
+    d[9] = 5;
+    try std.testing.expect(Kerning.legacy(&d) == null);
+}

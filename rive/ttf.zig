@@ -43,7 +43,8 @@ pub fn parse(data: []const u8) ?Font {
     var cmap_off: ?usize = null;
     var loca_off: ?usize = null;
     var glyf_off: ?usize = null;
-    var kerning: ?Kerning = null;
+    var gpos: ?[]const u8 = null;
+    var legacy: ?[]const u8 = null;
     var hmtx_off: ?usize = null;
     var i: usize = 0;
     while (i < num_tables) : (i += 1) {
@@ -51,9 +52,11 @@ pub fn parse(data: []const u8) ?Font {
         if (rec + 16 > data.len) break;
         const tag = data[rec..rec + 4];
         const off: usize = @intCast(u32be(data, rec + 8));
-        if (std.mem.eql(u8, tag, "GPOS")) {
+        const positioning = std.mem.eql(u8, tag, "GPOS");
+        if (positioning or std.mem.eql(u8, tag, "kern")) {
             const size: usize = u32be(data, rec + 12);
-            if (off <= data.len and size <= data.len - off) kerning = Kerning.init(data[off..][0..size]);
+            const table = if (off <= data.len and size <= data.len - off) data[off..][0..size] else &.{};
+            if (positioning) gpos = table else legacy = table;
         }
         if (std.mem.eql(u8, tag, "head")) head_off = off;
         if (std.mem.eql(u8, tag, "maxp")) maxp_off = off;
@@ -67,7 +70,7 @@ pub fn parse(data: []const u8) ?Font {
     const mo = maxp_off orelse return null;
     return .{
         .data = data,
-        .kerning = kerning,
+        .kerning = if (gpos) |g| Kerning.init(g) else if (legacy) |k| Kerning.legacy(k) else null,
         .num_glyphs = u16be(data, mo + 4),
         .units_per_em = u16be(data, ho + 18),
         .cmap_off = cmap_off orelse return null,
@@ -134,7 +137,8 @@ pub fn advance(font: *const Font, gid: u16) f32 {
     return @floatFromInt(u16be(d, font.hmtx_off + @as(usize, n) * 4));
 }
 
-// Measure and draw with the same pair advance, even across paint buckets.
+// Measure and draw with the same step between visible origins. Applying
+// the full legacy pair to the preceding step also preserves line width.
 pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) f32 {
     const base = advance(font, gid);
     const kern = font.kerning orelse return base;
@@ -253,7 +257,7 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
     return .{ .contours = out };
 }
 
-fn checkAdvances(asset: []const u8, text: []const u8, expected: []const u16) !void {
+fn checkSteps(asset: []const u8, face: usize, text: []const u8, expected: []const u16) !void {
     const core = @import("rive_core.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -261,11 +265,16 @@ fn checkAdvances(asset: []const u8, text: []const u8, expected: []const u16) !vo
     const bytes = try std.fs.cwd().readFileAlloc(alloc, asset, 4 * 1024 * 1024);
     const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
     try std.testing.expectEqual(text.len, expected.len);
+    var ordinal: usize = 0;
     for (dec.objects) |obj| {
         if (obj.type_key != 106) continue;
         for (obj.props) |prop| {
             if (prop.key != 212 or prop.value != .bytes) continue;
             const font = parse(prop.value.bytes) orelse continue;
+            if (ordinal != face) {
+                ordinal += 1;
+                continue;
+            }
             for (text, expected, 0..) |byte, width, index| {
                 const gid = glyphIndex(&font, byte) orelse return error.MissingGlyph;
                 try std.testing.expectEqual(@as(f32, @floatFromInt(width)), runAdvance(&font, gid, text, index));
@@ -280,10 +289,18 @@ test "default Latin GPOS advances agree with HarfBuzz on embedded faces" {
     // hb-shape -O json --no-glyph-names on the first embedded TrueType face.
     const assets = "rive-cpp/tests/unit_tests/assets/";
     const buckets = assets ++ "text_effect_opacity_buckets.riv";
-    try checkAdvances(buckets, "afafafaf", &.{ 1588, 972, 1588, 972, 1588, 972, 1588, 1016 });
+    try checkSteps(buckets, 0, "afafafaf", &.{ 1588, 972, 1588, 972, 1588, 972, 1588, 1016 });
     // 'r' is in the first subtable, but these pairs require the next one.
-    try checkAdvances(buckets, "rcrdrerfrort", &.{ 1000, 1572, 1000, 1748, 1000, 1640, 1144, 1016, 1000, 1680, 1144, 1024 });
-    try checkAdvances(assets ++ "new_text.riv", "Text Run", &.{ 555, 499, 494, 361, 330, 722, 585, 619 });
-    try checkAdvances(assets ++ "new_text.riv", "here is ", &.{ 607, 499, 456, 499, 330, 305, 403, 330 });
-    try checkAdvances(assets ++ "text_language.riv", "New Artboard", &.{ 749, 474, 767, 206, 585, 425, 328, 516, 524, 554, 397, 560 });
+    try checkSteps(buckets, 0, "rcrdrerfrort", &.{ 1000, 1572, 1000, 1748, 1000, 1640, 1144, 1016, 1000, 1680, 1144, 1024 });
+    try checkSteps(assets ++ "new_text.riv", 0, "Text Run", &.{ 555, 499, 494, 361, 330, 722, 585, 619 });
+    try checkSteps(assets ++ "new_text.riv", 0, "here is ", &.{ 607, 499, 456, 499, 330, 305, 403, 330 });
+    try checkSteps(assets ++ "text_language.riv", 0, "New Artboard", &.{ 749, 474, 767, 206, 585, 425, 328, 516, 524, 554, 397, 560 });
+}
+
+test "legacy horizontal kern matches HarfBuzz origins and total width" {
+    // Differences of consecutive (pen + x_offset), with line width as the
+    // last endpoint. HarfBuzz distributes each adjustment over both glyphs.
+    for (1..3) |face| {
+        try checkSteps("rive-cpp/tests/unit_tests/assets/new_text.riv", face, "AVATAR To", &.{ 909, 909, 889, 834, 950, 1069, 471, 813, 930 });
+    }
 }
