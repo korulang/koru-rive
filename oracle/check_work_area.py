@@ -20,7 +20,8 @@ ASSETS = HERE.parent / "rive-cpp/tests/unit_tests/assets"
 FIXTURES = ("bad_skin", "solo_test", "data_bind_solo", "follow_path",
             "follow_path_solos", "follow_path_with_0_opacity", "follow_path_shapes",
             "follow_path_constraint", "follow_path_path", "follow_path_path_0_opacity",
-            "animation_reset_cases", "quantize_test", "looping_timeline_events", "transition_actions")
+            "animation_reset_cases", "quantize_test", "looping_timeline_events", "transition_actions",
+            "double_line")
 
 
 def candidate_frames(path):

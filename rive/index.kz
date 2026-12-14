@@ -10856,7 +10856,11 @@ fn textEffect(r: *const Riv, ti: usize, ri: usize) ?TextEffect {
     return null;
 }
 
-fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, nextRun: i64, advOut: *f64, effect: ?TextEffect, faded: bool) bool {
+// Explicit breaks can end a run or occupy an entire run with no glyphs.
+// Carry their vertical advance independently of the cached glyph outlines.
+const RunBreaks = struct { startX: f64, advanceY: f64 = 0 };
+
+fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, nextRun: i64, advOut: *f64, breaks: ?*RunBreaks, effect: ?TextEffect, faded: bool) bool {
     // A Text holds one or more TextValueRun children, each with its own style
     // and text; rive draws one path PER RUN. runOverride selects one run;
     // -1 falls back to the first (callers that still want one draw).
@@ -10967,6 +10971,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     const utf8 = std.unicode.Utf8View.init(text) catch return false;
     var codepoints = utf8.iterator();
     var droppedTail = false;
+    var explicitLines: i64 = 0;
     if (t_sizing == 2 and t_box_w > 0 and t_box_h > 0) {
         // Text.wrapValue (683): 0=wrap 1=noWrap; Text.wordBreakValue
         // (446): 0=breakWord 1=normal 2=breakAll — authored values gate
@@ -11096,6 +11101,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             cps.append(alloc, b) catch return false;
             cpsLine.append(alloc, line) catch return false;
         }
+        if (breaks) |br| {
+            explicitLines = line;
+            br.advanceY = @as(f64, @floatFromInt(line)) * lineHeight;
+        }
     }
 
     if (envOn("RIVE_TRACE_TV")) {
@@ -11222,6 +11231,9 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     tk = psHashI(tk, @as(i64, @intCast(textIdx)));
     tk = psHashI(tk, @as(i64, @intCast(runIdx)));
     tk = psHashI(tk, runOverride);
+    const firstX = if (explicitLines > 0) breaks.?.startX else 0;
+    tk = psHashI(tk, explicitLines);
+    tk = psHashI(tk, @as(i64, @bitCast(firstX)));
     const split = effect != null and effect.? == .fade;
     if (split) {
         const f = effect.?.fade;
@@ -11262,7 +11274,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     }
     const ptE = if (profOn()) profNow() else 0;
     for (cps.items, cpsLine.items) |ch, cl| {
-        if (cl != curLine) { curLine = cl; pen = 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
+        if (cl != curLine) { curLine = cl; pen = if (cl == 0) firstX else 0; prevGid = null; baseY = asc + @as(f64, @floatFromInt(cl)) * lineHeight; }
         if (ch < 0x20) continue;
         const gid = cmapGlyph(font, ch);
         fpAdvIdx += 1;
@@ -11471,6 +11483,10 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     // Shaped advance crosses same-style run boundaries: the pair adjustment
     // after this run's last glyph belongs to the next run's origin. emitText-
     // DrawableOps passes nextRun only inside one styleId group.
+    if (explicitLines > 0 and curLine < explicitLines) {
+        pen = 0;
+        prevGid = null;
+    }
     if (nextRun >= 0) {
         if (prevGid) |lg| {
             if (runFirstChar(r, @intCast(nextRun))) |nc| {
@@ -11501,7 +11517,7 @@ fn emitTextDraw(r: *const Riv, textIdx: usize, frame: i64) void {
     var textColor: u32 = 0xFF313131;
     var textFillRule: i64 = 2;
     var adv0: f64 = 0;
-    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, -1, &adv0, null, false)) return;
+    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, -1, &adv0, null, null, false)) return;
 // golden text convention: only the FINAL drawing segment of the whole
 // path drops its terminal point (closed contours keep theirs — the close
 // verb draws the return). Suppress exactly that one.
@@ -13280,6 +13296,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
             var gfr: i64 = 2;
             var haveG = false;
             var xoff: f64 = 0;
+            var runY: f64 = 0;
             var rk: usize = gi;
             while (rk < gj) : (rk += 1) {
                 const ri = runIdxs.items[rk];
@@ -13296,8 +13313,9 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                 var rcolor: u32 = 0xFF000000;
                 var rfr: i64 = 2;
                 var radv: f64 = 0;
+                var br = RunBreaks{ .startX = xoff };
                 const ptTP = if (profOn()) profNow() else 0;
-                const tdpOk = textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), nextRun, &radv, effect, faded);
+                const tdpOk = textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), nextRun, &radv, &br, effect, faded);
                 if (profOn()) g_prof.dtxP +%= @as(u64, @intCast(profNow() - ptTP));
                 if (envOn("RIVE_TRACE_TXT")) {
                     var hh: u64 = 1469598103934665603;
@@ -13308,6 +13326,8 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                     std.debug.print("TD ti={d} run={d} np={d} nv={d} col={x} fr={d} adv={d:.3} h={x}\n", .{ ti, ri, rp.items.len, rv.items.len, rcolor, rfr, radv, hh });
                 }
                 if (!tdpOk) continue;
+                // For runs spanning lines the first line already includes xoff.
+                if (br.advanceY != 0) xoff = 0;
                 if (!haveG) { gcolor = rcolor; gfr = rfr; haveG = true; }
                 var vp: usize = 0;
                 for (rv.items) |v| {
@@ -13316,11 +13336,12 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                     gverbs.append(alloc, v) catch {};
                     for (0..np) |k| {
                         const sp = rp.items[vp + k];
-                        gpts.append(alloc, .{ .x = @floatCast(@as(f64, sp.x) + xoff), .y = sp.y }) catch {};
+                        gpts.append(alloc, .{ .x = @floatCast(@as(f64, sp.x) + xoff), .y = @floatCast(@as(f64, sp.y) + runY) }) catch {};
                     }
                     vp += np;
                 }
                 xoff += radv;
+                runY += br.advanceY;
             }
             if (!haveG) { gi = gj; continue; }
             // Horizontal box alignment applies once to the concatenated run
