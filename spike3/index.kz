@@ -12,6 +12,7 @@
 ~[build == metal]part metal
 
 ~import std/build
+~import kr/trim
 
 const std = @import("std");
 const core = @import("rive/rive_core.zig");
@@ -4726,6 +4727,16 @@ const TextFade = struct {
     }
 };
 
+// The compiler can partition a static run once. A changing partition
+// needs a runtime path, even if the initial range happens to be simple.
+fn staticTextEffects(dec: *const core.Decoded) bool {
+    for (dec.objects) |obj| switch (obj.type_key) {
+        25, 446, 447, 643 => return false,
+        else => {},
+    };
+    return true;
+}
+
 fn textFade(dec: *const core.Decoded, cidx: *const ChildIndex, text: usize, str: []const u8) ?TextFade {
     var group: ?usize = null;
     var runs: usize = 0;
@@ -4761,11 +4772,6 @@ fn textFade(dec: *const core.Decoded, cidx: *const ChildIndex, text: usize, str:
     const paint = firstTextPaint(dec, cidx, text) orelse return null;
     const children = cidx.get(@intCast(paint));
     if (dec.objects[paint].type_key != 20 or children.len != 1 or dec.objects[children[0]].type_key != 18) return null;
-    // Don't bake a keyed or bound range into an unchanging glyph partition.
-    for (dec.objects) |obj| switch (obj.type_key) {
-        25, 446, 447, 643 => return null,
-        else => {},
-    };
     const opacity = propF(gp, 324, 1);
     if (!(opacity >= 0 and opacity < 1)) return null;
     const count: f32 = @floatFromInt(str.len);
@@ -5241,7 +5247,7 @@ fn emitConsWorldFn(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEval
     return out.toOwnedSlice(alloc) catch unreachable;
 }
 
-const V2 = struct { x: f32, y: f32 };
+const V2 = koru_kr.koru_trim.V2;
 const PV = struct { is_cubic: bool, pos: V2, in_p: V2, out_p: V2, radius: f32 = 0, vobj: i64 = -1, vtype: u64 = 0 };
 
 // synthParametric subset: Ellipse(4) and Rectangle(7). Returns the closed
@@ -10036,7 +10042,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     // text color: find a SolidColor descendant of this Text's TextStylePaint
                     textColor = findTextColor(&dec, &cidx, i) orelse 0xFF000000;
                     const scale = fontSize / @as(f32, @floatFromInt(font.units_per_em));
-                    const fade = textFade(&dec, &cidx, i, str);
+                    const fixed = staticTextEffects(&dec);
+                    const paint = firstTextPaint(&dec, &cidx, i);
+                    const trim = if (fixed and paint != null and dec.objects[paint.?].type_key == 20)
+                        trimForPaint(&dec, &cidx, paint.?) else null;
+                    const fade = if (fixed and trim == null) textFade(&dec, &cidx, i, str) else null;
                     const opacities = [_]f32{ 1, if (fade) |f| f.opacity else 0 };
                     for (opacities, 0..) |opacity, bucket| {
                         if (opacity == 0) continue;
@@ -10065,6 +10075,20 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                             }
                             cursor += ttf.advance(&font, gid) * scale;
                         }
+                        if (trim) |tr| {
+                            if (tr.start != 0 or tr.end != 1 or tr.offset != 0) {
+                                var tv = std.ArrayList(u8).empty;
+                                var points = std.ArrayList(V2).empty;
+                                koru_kr.koru_trim.bake_event.handler(&.{ .request = .{
+                                    .verbs = gv.items, .pts = gp.items, .start = tr.start, .end = tr.end,
+                                    .offset = tr.offset, .sync = tr.mode == 2, .allocator = allocator, .outV = &tv, .outP = &points,
+                                } });
+                                gv.deinit(allocator);
+                                gp.deinit(allocator);
+                                gv = tv;
+                                gp = points;
+                            }
+                        }
                         if (gv.items.len > 0) {
                             {
                                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
@@ -10086,7 +10110,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                                 // SolidColor::applyTo rounds the modulated alpha to a byte.
                                 const a = if (fade != null) @round(baseAlpha * opacity * 255.0) / 255.0 else baseAlpha;
                                 const aExpr: []const u8 = if (dc.opq) |pre| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ ff(allocator, a), pre }) catch ff(allocator, a) else ff(allocator, a);
-                                const be = blendEmit(allocator, &dec, &trackEvals, firstTextPaint(&dec, &cidx, i), i, clock, dc.anim orelse smAnimArg);
+                                const be = blendEmit(allocator, &dec, &trackEvals, paint, i, clock, dc.anim orelse smAnimArg);
                                 const nExtra: usize = if (be.on) 2 else 0;
                                 const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);

@@ -213,7 +213,7 @@ runs have identical straight RGB but different opacity. Selecting a saved
 frame isolates the evidence. Reproducing the state requires replay from
 the beginning.
 
-## Check text opacity independently of spacing
+## Check text opacity and trim independently of spacing
 
 Run from the repository root with the browser oracle installed. Each browser
 renders a fresh frame. The Metal capture must come from the same fixture.
@@ -232,8 +232,11 @@ koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames" &&
 All three renders have an opaque white background. Measure the darkest
 ink in each separated glyph. The lower line must give four 128s followed
 by four 255s. The upper line has a trim effect, so every surviving letter
-must use the maximum opacity. This check leaves trim geometry and letter
-spacing to the full frame comparison. Metal still draws an extra letter.
+must use the maximum opacity. The seventh letter is a partial repeat
+of the fifth. Its ink mass relative to the fifth measured 0.56 in both
+browsers and Metal. Check a broad interval to distinguish a partial letter
+from a complete or missing one. Letter spacing still differs by up to two
+pixels in this fixture. Keep the full frame comparison alongside this check.
 The new opacity path handles one static printable ASCII run, one plain
 solid fill and a single percentage range without falloff. Files with
 keyframes or bindings keep their existing rendering path.

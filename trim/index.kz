@@ -1,0 +1,417 @@
+// Cubic-preserving TrimPath for the runtime and scene compiler.
+const std = @import("std");
+pub const V2 = struct { x: f32, y: f32 };
+pub fn v2sub2(a: V2, b: V2) V2 { return .{ .x = a.x - b.x, .y = a.y - b.y }; }
+pub fn v2len(a: V2) f32 { return @sqrt(a.x * a.x + a.y * a.y); }
+pub fn v2dist2(a: V2, b: V2) f32 { const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy; }
+fn cubicAt(p0: V2, p1: V2, p2: V2, p3: V2, t: f32) V2 {
+    const u = 1 - t;
+    const a = u * u * u; const b = 3 * u * u * t; const c = 3 * u * t * t; const d = t * t * t;
+    return .{ .x = a * p0.x + b * p1.x + c * p2.x + d * p3.x,
+              .y = a * p0.y + b * p1.y + c * p2.y + d * p3.y };
+}
+fn cubicLen(p0: V2, p1: V2, p2: V2, p3: V2) f32 {
+    var acc: f32 = 0;
+    var prev = p0;
+    // Match rive-cpp ContourMeasure: cubic flattens to
+    // ceil(ceil(wangs_formula::cubic(pts, invTolerance))) uniform-t chords.
+    const N: usize = @intCast(@max(2, wangCubicNTrim(p0, p1, p2, p3)));
+    var i: usize = 1;
+    while (i <= N) : (i += 1) {
+        const cur = cubicAt(p0, p1, p2, p3, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(N)));
+        acc += v2len(v2sub2(cur, prev));
+        prev = cur;
+    }
+    return acc;
+}
+// Rive trim uses inverse tolerance 2 (2.25), while the path measure
+// for following a path uses 10 (56.25).
+fn wangCubicNTrim(p0: V2, p1: V2, p2: V2, p3: V2) u32 {
+    const v0x = p0.x - 2 * p1.x + p2.x;
+    const v0y = p0.y - 2 * p1.y + p2.y;
+    const v1x = p1.x - 2 * p2.x + p3.x;
+    const v1y = p1.y - 2 * p2.y + p3.y;
+    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 2.25;
+    const n = @ceil(@ceil(@sqrt(@sqrt(m))));
+    return @intFromFloat(@min(n, 100));
+}
+// Measure with the same chord subdivision for length and arc lookup.
+// Split only the boundary cubics. Flattening every segment changes the
+// stroke verb sequence and the shape of the resulting glyph contours.
+const TSeg = struct { kind: u8, p0: V2, c1: V2, c2: V2, end: V2, len: f32 }; // kind 0=line 1=cubic
+const TContour = struct { start: V2, segs: []TSeg, closed: bool, v5closed: bool };
+const Cubic4 = struct { p0: V2, p1: V2, p2: V2, p3: V2 };
+
+fn lerpV(a: V2, b: V2, t: f32) V2 { return .{ .x = a.x + (b.x - a.x) * t, .y = a.y + (b.y - a.y) * t }; }
+
+fn cubicSplitAt(c: Cubic4, t: f32) struct { l: Cubic4, r: Cubic4 } {
+    const a01 = lerpV(c.p0, c.p1, t);
+    const a12 = lerpV(c.p1, c.p2, t);
+    const a23 = lerpV(c.p2, c.p3, t);
+    const a012 = lerpV(a01, a12, t);
+    const a123 = lerpV(a12, a23, t);
+    const a0123 = lerpV(a012, a123, t);
+    return .{
+        .l = .{ .p0 = c.p0, .p1 = a01, .p2 = a012, .p3 = a0123 },
+        .r = .{ .p0 = a0123, .p1 = a123, .p2 = a23, .p3 = c.p3 },
+    };
+}
+
+// sub-cubic covering parameter range [t0,t1] of c
+fn cubicSub(c: Cubic4, t0: f32, t1: f32) Cubic4 {
+    var cur = c;
+    var tEnd1 = t1;
+    if (t0 > 0.0001) {
+        const s = cubicSplitAt(cur, t0);
+        cur = s.r;
+        tEnd1 = (t1 - t0) / (1 - t0);
+    }
+    if (tEnd1 < 0.9999) {
+        const s = cubicSplitAt(cur, tEnd1);
+        cur = s.l;
+    }
+    return cur;
+}
+
+// arc length (from segment start) -> curve parameter t.
+// Uses the SAME wangCubicN chord subdivision as cubicLen so the arc
+// parameterization is self-consistent (mismatched N caused the 0.12
+// junction gap). Builds a (t,cumdist) table then lerps t across the
+// bracketing chord — mirrors ContourMeasure::getPosTan.
+fn cubicTAtArc(c: Cubic4, target: f32) f32 {
+    const n = @max(2, @as(usize, @intCast(wangCubicNTrim(c.p0, c.p1, c.p2, c.p3))));
+    var acc: f32 = 0;
+    var prev = c.p0;
+    var i: usize = 1;
+    while (i <= n) : (i += 1) {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(n));
+        const cur = cubicAt(c.p0, c.p1, c.p2, c.p3, t);
+        const seg = v2len(v2sub2(cur, prev));
+        if (acc + seg >= target and seg > 0.0001) {
+            const f = @min((target - acc) / seg, 1);
+            const t0 = @as(f32, @floatFromInt(i - 1)) / @as(f32, @floatFromInt(n));
+            const t1 = t;
+            return t0 + f * (t1 - t0);
+        }
+        acc += seg;
+        prev = cur;
+    }
+    return 1;
+}
+
+fn segLenOf(kind: u8, p0: V2, c1: V2, c2: V2, end: V2) f32 {
+    if (kind == 0) return v2len(v2sub2(end, p0));
+    return cubicLen(p0, c1, c2, end);
+}
+
+fn contourLen(tc: TContour) f32 {
+    var len: f32 = 0;
+    for (tc.segs) |s| { len = len + s.len; }
+    return len;
+}
+
+// Parse verbs/pts into typed contours (quads degree-elevated to cubics).
+fn parseTrimContours(verbs: []const u8, pts: []const V2, alloc: std.mem.Allocator) []TContour {
+    var contours = std.ArrayList(TContour).empty;
+    var segs = std.ArrayList(TSeg).empty;
+    var vp: usize = 0;
+    var start: V2 = .{ .x = 0, .y = 0 };
+    var prev: V2 = .{ .x = 0, .y = 0 };
+    var open = false;
+    var closedIn = false;
+    const npFor = struct {
+        fn f(v: u8) usize { return if (v == 0 or v == 1) 1 else if (v == 2 or v == 3) 2 else if (v == 4) 3 else 0; }
+    }.f;
+    for (verbs) |v| {
+        const np = npFor(v);
+        if (vp + np > pts.len) break;
+        switch (v) {
+            0 => {
+                if (open and segs.items.len > 0) {
+                    const implClosed = closedIn or v2dist2(prev, start) < 0.01;
+                    contours.append(alloc, .{ .start = start, .segs = segs.toOwnedSlice(alloc) catch &.{}, .closed = implClosed, .v5closed = closedIn }) catch {};
+                }
+                segs = std.ArrayList(TSeg).empty; closedIn = false;
+                start = pts[vp]; prev = pts[vp]; open = true; vp += 1;
+            },
+            1 => {
+                if (!open) { start = pts[vp]; prev = pts[vp]; open = true; }
+                const e = pts[vp];
+                segs.append(alloc, .{ .kind = 0, .p0 = prev, .c1 = e, .c2 = e, .end = e, .len = v2len(v2sub2(e, prev)) }) catch {};
+                prev = e; vp += 1;
+            },
+            2, 3 => {
+                if (!open) { start = pts[vp]; prev = pts[vp]; open = true; }
+                const q = pts[vp]; const e = pts[vp + 1];
+                // degree-elevate quad -> cubic: c1=p0+2/3(q-p0), c2=e+2/3(q-e)
+                const c1 = lerpV(prev, q, 2.0 / 3.0);
+                const c2 = lerpV(e, q, 2.0 / 3.0);
+                segs.append(alloc, .{ .kind = 1, .p0 = prev, .c1 = c1, .c2 = c2, .end = e, .len = cubicLen(prev, c1, c2, e) }) catch {};
+                prev = e; vp += 2;
+            },
+            4 => {
+                if (!open) { start = pts[vp]; prev = pts[vp]; open = true; }
+                const c1 = pts[vp]; const c2 = pts[vp + 1]; const e = pts[vp + 2];
+                segs.append(alloc, .{ .kind = 1, .p0 = prev, .c1 = c1, .c2 = c2, .end = e, .len = cubicLen(prev, c1, c2, e) }) catch {};
+                prev = e; vp += 3;
+            },
+            5 => {
+                if (open and segs.items.len > 0 and v2dist2(prev, start) > 0.01) {
+                    segs.append(alloc, .{ .kind = 0, .p0 = prev, .c1 = start, .c2 = start, .end = start, .len = v2len(v2sub2(start, prev)) }) catch {};
+                    prev = start;
+                }
+                if (open and segs.items.len > 0) {
+                    contours.append(alloc, .{ .start = start, .segs = segs.toOwnedSlice(alloc) catch &.{}, .closed = true, .v5closed = true }) catch {};
+                }
+                segs = std.ArrayList(TSeg).empty; closedIn = false; open = false; vp += 0;
+            },
+            else => { vp += np; },
+        }
+    }
+    if (open and segs.items.len > 0) {
+        const implClosed = closedIn or v2dist2(prev, start) < 0.01;
+        contours.append(alloc, .{ .start = start, .segs = segs.toOwnedSlice(alloc) catch &.{}, .closed = implClosed, .v5closed = closedIn }) catch {};
+    }
+    return contours.toOwnedSlice(alloc) catch &.{};
+}
+
+const TrimOut = struct { v: []u8, p: []V2 };
+
+// Trim the arc-range [d0,d1] of one typed contour, preserving segment
+// types. Returns the subpath verbs/pts (leading move + first point).
+fn trimContourCubic(tc: TContour, d0: f32, d1: f32, alloc: std.mem.Allocator) TrimOut {
+    var tv = std.ArrayList(u8).empty;
+    var tp = std.ArrayList(V2).empty;
+    defer { tv.deinit(alloc); tp.deinit(alloc); }
+    if (d1 <= d0) return .{ .v = &.{}, .p = &.{} };
+    var pos: f32 = 0;
+    var pen: V2 = tc.start;
+    var emitted = false;
+    for (tc.segs) |s| {
+        const sStart = pos;
+        pos = pos + s.len;
+        if (pos < d0 or sStart > d1) continue;
+        const a0 = @max(d0 - sStart, 0);
+        const a1 = @min(d1 - sStart, s.len);
+        if (a1 <= a0) continue;
+        const whole = a0 <= 0.001 and a1 >= s.len - 0.001;
+        var emitStart: V2 = undefined;
+        var emitEnd: V2 = undefined;
+        var isCubic = false;
+        var subP1: V2 = undefined;
+        var subP2: V2 = undefined;
+        var subP3: V2 = undefined;
+        if (s.kind == 0) {
+            const t0 = if (whole) 0 else a0 / s.len;
+            const t1 = if (whole) 1 else a1 / s.len;
+            emitStart = lerpV(s.p0, s.end, t0);
+            emitEnd = lerpV(s.p0, s.end, t1);
+        } else {
+            const cc: Cubic4 = .{ .p0 = s.p0, .p1 = s.c1, .p2 = s.c2, .p3 = s.end };
+            const t0 = if (whole) 0 else cubicTAtArc(cc, a0);
+            const t1 = if (whole) 1 else cubicTAtArc(cc, a1);
+            const sub = cubicSub(cc, t0, t1);
+            emitStart = sub.p0;
+            emitEnd = sub.p3;
+            subP1 = sub.p1; subP2 = sub.p2; subP3 = sub.p3;
+            isCubic = true;
+        }
+        if (!emitted) {
+            tv.append(alloc, 0) catch {};
+            tp.append(alloc, emitStart) catch {};
+            emitted = true;
+        } else if (v2dist2(pen, emitStart) > 0.01) {
+            if (std.posix.getenv("RIVE_TRACE_TRIM") != null) std.debug.print("  JGAP pen=({d:.3},{d:.3}) start=({d:.3},{d:.3}) d={d:.4} kind={} a0={d:.1} a1={d:.1} slen={d:.1}", .{ pen.x, pen.y, emitStart.x, emitStart.y, @sqrt(v2dist2(pen, emitStart)), s.kind, a0, a1, s.len });
+            tv.append(alloc, 0) catch {};
+            tp.append(alloc, emitStart) catch {};
+        }
+        if (isCubic) {
+            tv.append(alloc, 4) catch {};
+            tp.append(alloc, subP1) catch {};
+            tp.append(alloc, subP2) catch {};
+            tp.append(alloc, subP3) catch {};
+        } else {
+            tv.append(alloc, 1) catch {};
+            tp.append(alloc, emitEnd) catch {};
+        }
+        pen = emitEnd;
+    }
+    return .{ .v = tv.toOwnedSlice(alloc) catch &.{}, .p = tp.toOwnedSlice(alloc) catch &.{} };
+}
+
+fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool, alloc: std.mem.Allocator, tverbs: *std.ArrayList(u8), tpts: *std.ArrayList(V2)) void {
+    const contours = parseTrimContours(verbs, pts, alloc);
+    defer {
+        for (contours) |tc| alloc.free(tc.segs);
+        alloc.free(contours);
+    }
+    const dbg = std.posix.getenv("RIVE_TRACE_TRIM") != null;
+    if (dbg) {
+        var nseg: usize = 0; var clen: f32 = 0;
+        for (contours) |tc| { nseg = nseg + tc.segs.len; clen = clen + contourLen(tc); }
+        std.debug.print("trim srcVerbs={d} srcPts={d} contours={d} segs={d} len={d:.2} start={d:.3} end={d:.3} off={d:.3} sync={}\n", .{ verbs.len, pts.len, contours.len, nseg, clen, start, end, offset, sync });
+        std.debug.print("  srcV=", .{});
+        for (verbs) |v| std.debug.print("{d}", .{v});
+        std.debug.print("\n", .{});
+    }
+    const ro = @mod(@mod(offset, 1.0) + 1.0, 1.0);
+    if (sync) {
+        // synchronized — port of rive-cpp trim_path.cpp TrimPathMode::
+        // synchronized: raw (start+offset)*len (NOT mod), subtract len
+        // once if start>=len, getSegment then a while(end>len) wrap-loop.
+        for (contours) |tc| {
+            const len = contourLen(tc);
+            if (len <= 0) continue;
+            var s0 = len * (start + ro);
+            var s1 = len * (end + ro);
+            if (s1 < s0) { const t = s0; s0 = s1; s1 = t; }
+            if (s0 >= len) { s0 -= len; s1 -= len; }
+            const out = trimContourCubic(tc, s0, @min(s1, len), alloc);
+            if (dbg) std.debug.print("  syncOut verbs={d} pts={d} s0={d:.1} s1={d:.1} len={d:.1}\n", .{ out.v.len, out.p.len, s0, s1, len });
+            tverbs.appendSlice(alloc, out.v) catch {};
+            tpts.appendSlice(alloc, out.p) catch {};
+            if (out.v.len > 0) alloc.free(out.v);
+            if (out.p.len > 0) alloc.free(out.p);
+            var e = s1;
+            while (e > len) {
+                e -= len;
+                const head = trimContourCubic(tc, 0, e, alloc);
+                if (head.p.len >= 2) {
+                    // ref: wrap head connects by !isClosed — open contours
+                    // continue the subpath (lineTo across seam); closed
+                    // contours coincide at the seam so connect too.
+                    const lastPt = tpts.items[tpts.items.len - 1];
+                    // wrap head joins iff endpoints coincide — closed
+                    // contours loop back (join), open contours gap (split)
+                    if (v2dist2(lastPt, head.p[0]) < 0.01) {
+                        tverbs.appendSlice(alloc, head.v[1..]) catch {};
+                        tpts.appendSlice(alloc, head.p[1..]) catch {};
+                    } else {
+                        tverbs.appendSlice(alloc, head.v) catch {};
+                        tpts.appendSlice(alloc, head.p) catch {};
+                    }
+                }
+                if (head.v.len > 0) alloc.free(head.v);
+                if (head.p.len > 0) alloc.free(head.p);
+            }
+            // ref: close() when start==0 && end==1 && contour closed
+            if (tc.v5closed and start == 0 and end == 1) {
+                tverbs.append(alloc, 5) catch {};
+            }
+        }
+        return;
+    }
+    // sequential: fractions of TOTAL length across all contours
+    var total: f32 = 0;
+    for (contours) |tc| { total = total + contourLen(tc); }
+    if (total <= 0) return;
+    var startLen = total * (start + ro);
+    var endLen = total * (end + ro);
+    if (endLen < startLen) { const t = startLen; startLen = endLen; endLen = t; }
+    if (startLen > total) {
+        const wrapped = @mod(startLen, total);
+        endLen = endLen - (startLen - wrapped);
+        startLen = wrapped;
+    }
+    endLen = @min(endLen, @max(startLen, 0) + total);
+    if (dbg) std.debug.print("  seq total={d:.1} win=[{d:.1},{d:.1}]\n", .{ total, startLen, endLen });
+    // Cyclic budget walk (rive-cpp trim_path.cpp sequential): endLen is a
+    // remaining budget decremented per contour; contours visited i%count
+    // so wrap cycles naturally. Collect (contourIdx, localStart, localEnd)
+    // segments, then emit reordered: index 0 first, then N-1..1 — keeps the
+    // wrap seam connected (last+first same contour draw adjacent).
+    var segC = std.ArrayList(usize).empty;
+    var segA = std.ArrayList(f32).empty;
+    var segB = std.ArrayList(f32).empty;
+    defer { segC.deinit(alloc); segA.deinit(alloc); segB.deinit(alloc); }
+    var sL = startLen;
+    var eL = endLen;
+    var i: usize = 0;
+    const nC = contours.len;
+    while (eL > 0 and nC > 0) {
+        const ci = i % nC;
+        const tc = contours[ci];
+        const len = contourLen(tc);
+        if (sL < len) {
+            segC.append(alloc, ci) catch {};
+            segA.append(alloc, sL) catch {};
+            segB.append(alloc, eL) catch {};
+            eL = eL - len;
+            sL = 0;
+        } else {
+            sL = sL - len;
+            eL = eL - len;
+        }
+        i += 1;
+        if (i > nC * 4 + 8) break; // safety: window can't exceed ~2 loops
+    }
+    // Emit: segment 0 first, then segments N-1 down to 1 (ref's
+    // startingIndex-- order) so a wrap seam stays connected.
+    var order = std.ArrayList(usize).empty;
+    defer order.deinit(alloc);
+    if (segC.items.len > 0) {
+        order.append(alloc, 0) catch {};
+        var k: usize = segC.items.len;
+        while (k > 1) : (k -= 1) order.append(alloc, k - 1) catch {};
+    }
+    var prevCi: usize = 9999;
+    for (order.items) |si2| {
+        const ci = segC.items[si2];
+        const tc = contours[ci];
+        const len = contourLen(tc);
+        const a = segA.items[si2];
+        const b = @min(segB.items[si2], len);
+        if (b <= a) continue;
+        const out = trimContourCubic(tc, a, b, alloc);
+        const connect = (prevCi == ci);
+        if (dbg) std.debug.print("  segEmit si={d} ci={d} a={d:.1} b={d:.1} connect={} pts={}", .{ si2, ci, a, b, connect, out.p.len });
+        // same-contour wrap pieces join only when endpoints coincide —
+        // closed contours loop back (join), open contours gap (split),
+        // matching the sync head-join rule.
+        if (connect and out.p.len >= 2 and tpts.items.len > 0) {
+            const lastPt = tpts.items[tpts.items.len - 1];
+            if (v2dist2(lastPt, out.p[0]) < 0.01) {
+                tverbs.appendSlice(alloc, out.v[1..]) catch {};
+                tpts.appendSlice(alloc, out.p[1..]) catch {};
+            } else {
+                tverbs.appendSlice(alloc, out.v) catch {};
+                tpts.appendSlice(alloc, out.p) catch {};
+            }
+        } else {
+            tverbs.appendSlice(alloc, out.v) catch {};
+            tpts.appendSlice(alloc, out.p) catch {};
+        }
+        if (out.v.len > 0) alloc.free(out.v);
+        if (out.p.len > 0) alloc.free(out.p);
+        // ref: close() when segment covers the whole closed contour
+        // (startLength==0 && endLength-startLength>=contourLength && isClosed)
+        if (tc.v5closed and a <= 0.001 and segB.items[si2] >= len - 0.001) {
+            tverbs.append(alloc, 5) catch {};
+        }
+        prevCi = ci;
+    }
+    if (dbg) {
+        var vc: [8]u8 = undefined;
+        var vn: usize = 0;
+        for (tverbs.items) |v| { if (vn < 8) { vc[vn] = v; vn += 1; } }
+        std.debug.print("  trimOut verbs={d} pts={d} vseq=", .{ tverbs.items.len, tpts.items.len });
+        for (vc[0..vn]) |v| std.debug.print("{d} ", .{v});
+        std.debug.print("\n", .{});
+    }
+}
+
+pub const Request = struct {
+    verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool,
+    allocator: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2),
+
+    pub fn apply(self: Request) void {
+        trimPathVerbs(self.verbs, self.pts, self.start, self.end, self.offset, self.sync, self.allocator, self.outV, self.outP);
+    }
+};
+
+// Both entry points are called from host code. Retain the appropriate
+// entry point in each emission phase even without a surface invocation.
+~[retain]pub tor trim { request: Request }
+~proc trim|zig { request.apply(); }
+~[comptime|retain]pub tor bake { request: Request }
+~proc bake|zig { request.apply(); }

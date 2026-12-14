@@ -1,4 +1,4 @@
-"""Compare text opacity per glyph, independently of the remaining trim and spacing errors."""
+"""Compare text opacity per glyph, independently of the remaining spacing errors."""
 
 from pathlib import Path
 import sys
@@ -27,22 +27,32 @@ def ink(path):
     # This font has a blank column between letters. Ignore antialiasing dust.
     def row(y):
         peaks = []
+        mass = []
         blank = True
         for x in range(image.width):
-            darkness = 255 - r.crop((x, y, x + 1, y + 100)).getextrema()[0]
+            column = r.crop((x, y, x + 1, y + 100))
+            darkness = 255 - column.getextrema()[0]
             if darkness > 10:
                 if blank:
                     peaks.append(0)
+                    mass.append(0)
+                mass[-1] += sum(255 - v for v in column.tobytes())
                 peaks[-1] = max(peaks[-1], darkness)
             blank = darkness <= 10
-        return peaks
+        return peaks, mass
     return row(0), row(100)
 
 
 def check(path):
-    effect, plain = ink(path)
+    (effect, mass), (plain, _) = ink(path)
     print(path.name, "effect", effect, "plain", plain)
-    if len(effect) < 6 or any(x != 255 for x in effect):
+    if len(effect) != 7:
+        raise ValueError("expected six full letters and part of the seventh")
+    # The seventh letter repeats the fifth. Compare within each renderer
+    # so antialiasing and subpixel placement can differ between renderers.
+    if not 0.5 < mass[6] / mass[4] < 0.75:
+        raise ValueError("expected the last letter to retain half to three quarters of its ink")
+    if any(x != 255 for x in effect):
         raise ValueError("effect must draw at the maximum glyph opacity")
     expected = [128] * 4 + [255] * 4
     if plain != expected:
