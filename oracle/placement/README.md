@@ -296,3 +296,35 @@ Both handlers share the curve algorithm. Comparing them alone missed a
 synchronized fill that emitted a close with no contour. The independent
 line expectation catches that shared error. For a one-sided control, force
 only the runtime handler to use stroke semantics in a scratch copy.
+
+### Compare trim frames with Canvas and WebGL
+
+Use the browser setup for backend_consensus.py and Python with numpy and
+Pillow. Run from the repo root with a fresh output directory per asset.
+
+```sh
+check_trim_frames() (
+  set -e
+  work=$(mktemp -d)
+  export SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/$1.riv"
+  export SPIKE3_AB="$2" SPIKE3_FB_W="$3" SPIKE3_FB_H="$4" SPIKE3_NOVMC=1
+  export SPIKE3_FRAME_DIR="$work" SPIKE3_FRAME_COUNT="$5" SPIKE3_FRAME_DT=0.0333333
+  export SPIKE3_READBACK=frame SPIKE3_OUT_BMP="$work/out.bmp"
+  koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames"
+  "$work/frames"
+  python3 oracle/placement/check_trim.py "$1" "$work"
+)
+check_trim_frames fill_trim_path main 1000 500 31
+check_trim_frames trim_path_linear 'New Artboard' 384 330 1
+check_trim_frames trim_path artboard-1 500 500 1
+check_trim_frames trim work 1920 1080 1
+```
+
+Frame zero follows the first advance. The fill check samples ten ticks,
+including seam crossings at 7, 13, 22 and 28. It checks the rendered RGB
+result. A nearly zero-length segment can change the recorded command count
+without changing coverage. The two stroke examples exercise multiple
+contours and curved cuts. The last asset has an empty range and must stay
+white. The limits count pixels whose largest channel difference exceeds
+16 against each browser separately. Browser disagreement is printed for
+context and never widens a limit.

@@ -871,141 +871,6 @@ fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usi
     }
     return null;
 }
-// Re-parameterize a straight-line path to the [start,end] arc-length span.
-// Works on the flat line-segment list (move/line/close); cubics are passed
-// through untouched (a later refinement). mode 1 (sequential) windows the
-// concatenated contour lengths; mode 2 (synchronized) windows each contour
-// by its own length — ref trim_path.cpp TrimPathMode branches.
-const TrimSeg = struct { a: V2, b: V2 };
-fn trimStraightPath(vbs: []const u8, pnts: []const V2, start: f32, end: f32, mode: u32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
-    const Seg = TrimSeg;
-    var contours = std.ArrayList(std.ArrayList(Seg)).empty;
-    defer {
-        for (contours.items) |*c| c.deinit(alloc);
-        contours.deinit(alloc);
-    }
-    var curC = std.ArrayList(Seg).empty;
-    defer curC.deinit(alloc);
-    var cur: V2 = .{ .x = 0, .y = 0 };
-    var subStart: V2 = .{ .x = 0, .y = 0 };
-    var haveCur = false;
-    var pp: usize = 0;
-    for (vbs) |v| {
-        switch (v) {
-            0 => {
-                if (haveCur and curC.items.len > 0) { contours.append(alloc, curC) catch {}; curC = std.ArrayList(Seg).empty; }
-                cur = pnts[pp]; subStart = cur; haveCur = true; pp += 1;
-            },
-            1 => { if (haveCur) curC.append(alloc, .{ .a = cur, .b = pnts[pp] }) catch {}; cur = pnts[pp]; pp += 1; },
-            5 => { if (haveCur) curC.append(alloc, .{ .a = cur, .b = subStart }) catch {}; },
-            else => {},
-        }
-    }
-    if (haveCur and curC.items.len > 0) {
-        contours.append(alloc, curC) catch {};
-        curC = std.ArrayList(Seg).empty;
-    }
-    if (mode == 2) {
-        // Synchronized: each contour trimmed by the same fractions of its
-        // own length (ref synchronized branch — swap, single-wrap subtract,
-        // repeat wraps emit extra pieces).
-        for (contours.items) |*c| {
-            var clen: f32 = 0;
-            for (c.items) |s| {
-                const dx = s.b.x - s.a.x;
-                const dy = s.b.y - s.a.y;
-                clen += @sqrt(dx * dx + dy * dy);
-            }
-            if (clen <= 0) continue;
-            var s0 = clen * start;
-            var e0 = clen * end;
-            if (e0 < s0) { const t = s0; s0 = e0; e0 = t; }
-            if (s0 >= clen) { s0 -= clen; e0 -= clen; }
-            var wraps: u32 = 0;
-            while (true) {
-                const hi = @min(e0, clen);
-                if (hi > s0) trimSegWindow(c.items, s0, hi, alloc, outV, outP);
-                if (e0 <= clen or wraps >= 8) break;
-                s0 = 0;
-                e0 -= clen;
-                wraps += 1;
-            }
-        }
-        return;
-    }
-    // Sequential: window over the concatenated contour lengths (existing
-    // behavior — contours contribute in order, no per-contour restart).
-    var total: f32 = 0;
-    for (contours.items) |*c| {
-        for (c.items) |s| {
-            const dx = s.b.x - s.a.x;
-            const dy = s.b.y - s.a.y;
-            total += @sqrt(dx * dx + dy * dy);
-        }
-    }
-    if (total <= 0) return;
-    const s0 = @max(@min(total * start, total * end), 0.0);
-    const e0 = @min(@max(total * start, total * end), total);
-    if (e0 <= s0) return;
-    var acc: f32 = 0;
-    var started = false;
-    for (contours.items) |*c| {
-        for (c.items) |s| {
-            const dx = s.b.x - s.a.x;
-            const dy = s.b.y - s.a.y;
-            const len = @sqrt(dx * dx + dy * dy);
-            const segEnd = acc + len;
-            if (len <= 0) { acc = segEnd; continue; }
-            if (!started and s0 < segEnd and s0 >= acc) {
-                const u = (s0 - acc) / len;
-                outV.append(alloc, 0) catch {};
-                outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
-                started = true;
-            }
-            if (started and e0 <= segEnd) {
-                const u = (e0 - acc) / len;
-                outV.append(alloc, 1) catch {};
-                outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
-                return;
-            }
-            if (started and segEnd < e0) {
-                outV.append(alloc, 1) catch {};
-                outP.append(alloc, s.b) catch {};
-            }
-            acc = segEnd;
-        }
-    }
-}
-// Emit the [s0,e0] arc-length window of one contour's segment list as
-// move+line verbs (interpolated endpoints, interior vertices verbatim).
-fn trimSegWindow(segs: []const TrimSeg, s0: f32, e0: f32, alloc: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2)) void {
-    var acc: f32 = 0;
-    var started = false;
-    for (segs) |s| {
-        const dx = s.b.x - s.a.x;
-        const dy = s.b.y - s.a.y;
-        const len = @sqrt(dx * dx + dy * dy);
-        const segEnd = acc + len;
-        if (len <= 0) { acc = segEnd; continue; }
-        if (!started and s0 < segEnd and s0 >= acc) {
-            const u = (s0 - acc) / len;
-            outV.append(alloc, 0) catch {};
-            outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
-            started = true;
-        }
-        if (started and e0 <= segEnd) {
-            const u = (e0 - acc) / len;
-            outV.append(alloc, 1) catch {};
-            outP.append(alloc, .{ .x = s.a.x + dx * u, .y = s.a.y + dy * u }) catch {};
-            return;
-        }
-        if (started and segEnd < e0) {
-            outV.append(alloc, 1) catch {};
-            outP.append(alloc, s.b) catch {};
-        }
-        acc = segEnd;
-    }
-}
 const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, solid: ?usize = null };
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
@@ -10184,6 +10049,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var cpts = std.ArrayList(V2).empty;
             defer cpts.deinit(allocator);
             buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
+            if (shapeTrimmed) {
+                const pm = localMat(pc);
+                for (cpts.items) |*pt| pt.* = xformV(pt.*, pm);
+            }
             if (cverbs.items.len > 0) {
                 const ptStart = pts.items.len;
                 verbs.appendSlice(allocator, cverbs.items) catch unreachable;
@@ -10408,8 +10277,9 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             }
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
         }
-        // emit path verbs
-        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+        // A trim consumes the current path. Give each paint on a trimmed
+        // shape its own source contours, including untrimmed siblings.
+        if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
         // emit all paints (Fill 20 + Stroke 24) in stream order — a shape can
         // carry several fills/strokes. Gradient paints (LinearGradient 22 /
         // RadialGradient 17 / AngularGradient 1089 child) bake their stops as
@@ -10556,7 +10426,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     // contour union is only needed by ref's analytic feather
                     // shader, and under our nonzero-winding stencil it fills as
                     // a ring (shape interior cancels) → zero coverage.
-                    emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                    if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
                 }
             }
 
@@ -10613,26 +10483,17 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     fargs[3] = mkArg.f(allocator, "strength", strArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.push", fargs)) catch unreachable;
                 }
-                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
 
-            // TrimPath(47): re-parameterize this paint's path by arc length.
-            // Animated 114/115/116 tracks — and ALL fill trims (the
-            // compile-time trimStraightPath only ever ran on strokes) — go
-            // through the runtime path.trim op on a fresh path emit; static
-            // stroke trims keep the compile-time emit below (byte-identical
-            // when no tracks exist).
-            const trOpt = trimForPaint(&dec, &cidx, paintIdx);
-            var trAnimated = false;
-            if (trOpt) |tr| {
+            if (trimForPaint(&dec, &cidx, paintIdx)) |tr| {
                 const tAnimE = dc.anim orelse smAnimArg;
                 const tsX = kfExpr(&trackEvals, allocator, tr.idx, 114, "s", tAnimE);
                 const teX = kfExpr(&trackEvals, allocator, tr.idx, 115, "s", tAnimE);
                 const toX = kfExpr(&trackEvals, allocator, tr.idx, 116, "s", tAnimE);
                 const tmX = kfExpr(&trackEvals, allocator, tr.idx, 117, "s", tAnimE);
                 if (tsX != null or teX != null or toX != null or tmX != null or !isStroke) {
-                    trAnimated = true;
-                    emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, tAnimE);
+                    emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
                     // s/e carry start/end only; offset travels separately so
                     // the runtime can wrap it into [0,1) like ref's
                     // renderOffset before folding (trim_path.cpp).
@@ -10640,14 +10501,30 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     const eE = teX orelse ff(allocator, tr.end);
                     const oE = toX orelse ff(allocator, tr.offset);
                     const mE = tmX orelse std.fmt.allocPrint(allocator, "{d}", .{tr.mode}) catch unreachable;
-                    const targs = allocator.alloc(ast.Arg, 5) catch unreachable;
+                    const targs = allocator.alloc(ast.Arg, 6) catch unreachable;
                     targs[0] = mkArg.f(allocator, "f", frame);
                     targs[1] = mkArg.f(allocator, "s", sE);
                     targs[2] = mkArg.f(allocator, "e", eE);
                     targs[3] = mkArg.f(allocator, "off", oE);
                     targs[4] = mkArg.f(allocator, "m", mE);
+                    targs[5] = mkArg.f(allocator, "fill", if (isStroke) "false" else "true");
                     invs.append(allocator, mkInv.f(allocator, home, "path.trim", targs)) catch unreachable;
+                } else {
+                    // Static strokes can measure their curves once at bake time.
+                    var tv = std.ArrayList(u8).empty;
+                    defer tv.deinit(allocator);
+                    var trimPts = std.ArrayList(V2).empty;
+                    defer trimPts.deinit(allocator);
+                    koru_kr.koru_trim.bake_event.handler(&.{ .request = .{
+                        .verbs = verbs.items, .pts = pts.items, .start = tr.start, .end = tr.end,
+                        .offset = tr.offset, .sync = tr.mode == 2, .fill = false,
+                        .allocator = allocator, .outV = &tv, .outP = &trimPts,
+                    } });
+                    if (tv.items.len == 0) continue;
+                    emitPath.f(&invs, home, frame, allocator, tv.items, trimPts.items, &.{}, "", null);
                 }
+            } else if (shapeTrimmed) {
+                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
 
             if (gradientOf(&dec, paintIdx)) |gi| {
@@ -10867,22 +10744,6 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                         }
                         invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                     } else {
-                        // TrimPath: re-emit the trimmed path before the stroke.
-                        // Animated trims already ran path.trim above.
-                        if (!trAnimated) {
-                            if (trOpt) |tr| {
-                                var tV = std.ArrayList(u8).empty;
-                                defer tV.deinit(allocator);
-                                var tP = std.ArrayList(V2).empty;
-                                defer tP.deinit(allocator);
-                                // ref wraps offset into [0,1) before folding
-                                // (renderOffset = fmod(fmod(offset,1)+1,1));
-                                // off - floor(off) is the same wrap for any off.
-                                const offW = tr.offset - @floor(tr.offset);
-                                trimStraightPath(verbs.items, pts.items, tr.start + offW, tr.end + offW, tr.mode, allocator, &tV, &tP);
-                                if (tV.items.len > 0) emitPath.f(&invs, home, frame, allocator, tV.items, tP.items, &.{}, "", null);
-                            }
-                        }
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
                         const thickE = kfExpr(&trackEvals, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg);
                         const join = propU(paint.props, 49, 0);
@@ -10919,7 +10780,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     args[0] = mkArg.f(allocator, "f", frame);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
                 }
-                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
             if (outerFeathered) {
                 // feather.pop restores the clip mask pushed before the fill.
