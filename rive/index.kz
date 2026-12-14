@@ -3438,9 +3438,8 @@ var g_activeAnim: i64 = -1;
 // is the transient per-call result smActiveAnimIdx fills.
 var g_activeAnims = std.ArrayList(i64){};
 var g_smAnimList = std.ArrayList(i64){};
-// Entry tick (SmLayerRt.trFire) parallel to g_smAnimList: an AnimationState
-// entered on the current advance emits at local time 0 on that frame.
-var g_smAnimEntry = std.ArrayList(i64){};
+// Seconds since entry for the winning layers, parallel to g_smAnimList.
+var g_smAnimSeconds = std.ArrayList(f32){};
 // Per-layer animation timebases, parallel to g_activeAnims: each layer's
 // resolved animation has its own speed/work-area/loop, so local keyframe
 // time differs per layer even at the same host frame. Populated only on
@@ -4971,7 +4970,7 @@ fn smActiveAnimIdx(r: *const Riv, abIdx: usize, frame: i64, onlySm: i64) i64 {
         return -1;
     }
     g_smAnimList.clearRetainingCapacity();
-    g_smAnimEntry.clearRetainingCapacity();
+    g_smAnimSeconds.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     for (r.objects, 0..) |o, smi| {
@@ -15446,6 +15445,12 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
         const plan = rt.plan;
         if (rt.smStart < 0) rt.smStart = tick;
         for (rt.layers, 0..) |*lr, li| {
+            // The entry pose consumes the first emit. Advance before blend
+            // gating, since even a layer that cannot transition keeps playing.
+            // Adding float seconds matches LinearAnimationInstance::advance.
+            // Multiplying an integer tick by dt can select the other tangent
+            // at an exact polygon vertex (follow_path_shapes).
+            if (tick > 0 and (!lr.hasTr or tick - lr.trFire > 1)) lr.seconds += 1.0 / 30.0;
             const base = plan.layerBases[li];
             var entryIdx: i64 = -1;
             for (plan.entryIdxs) |e| {
@@ -15475,6 +15480,7 @@ fn smAdvanceInstance(r: *Riv, st: *InstanceState) void {
                 lr.trFrom = t.from;
                 lr.trDur = smTransDurMs(t);
                 lr.trFire = tick;
+                lr.seconds = 0;
                 lr.trEvent = smFireTrigAt(r, plan, st, rt, t, tick);
                 lr.trEarlyExit = (t.flags & 32) != 0;
                 // PauseOnExit(16)+EnableExitTime(4) from an AnimationState:
@@ -15505,7 +15511,7 @@ fn smLayerBlendT(lr: SmLayerRt, tick: i64) f32 {
 // "transition just fired -> prior state holds" rule).
 fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i64) i64 {
     g_smAnimList.clearRetainingCapacity();
-    g_smAnimEntry.clearRetainingCapacity();
+    g_smAnimSeconds.clearRetainingCapacity();
     g_blendFrom = -1;
     g_blendT = 0;
     g_blendStaticFrom = false;
@@ -15534,7 +15540,7 @@ fn smEmitFromRt(r: *const Riv, st: *const InstanceState, abIdx: usize, onlySm: i
         if (smLayerBlendT(lr, tick) <= 0) continue;
         const aid = plan.stateAnimId[@intCast(lr.cur)];
         g_smAnimList.append(hotHeap, artboardAnimAt(r, abIdx, aid)) catch {};
-        g_smAnimEntry.append(hotHeap, if (lr.hasTr and lr.trFire >= 0) lr.trFire else -1) catch {};
+        g_smAnimSeconds.append(hotHeap, lr.seconds) catch {};
         animId = aid;
         winLi = li;
         haveWin = true;
@@ -15596,19 +15602,14 @@ fn smResolveEmit(r: *const Riv, st: ?*const InstanceState, abIdx: usize, frame: 
     return smActiveAnimIdx(r, abIdx, frame, onlySm);
 }
 
-// Root-collectOps entry clock: smEmitFromRt recorded each winning layer's
-// transition fire tick; the first emit after entry evaluates at local time 0
-// (tick-entry-1), later emits advance normally. Nested kind-95 mounts keep
-// their own nestedAnimTicks timebase and never call this.
-fn smApplyEntryTicks(r: *const Riv, tick: i64) void {
+// Resolve root layers only. Kind-95 mounts use nestedAnimTicks.
+fn smApplyEntryTicks(r: *const Riv) void {
     if (g_activeAnimTicks.items.len > 0 or g_smAnimList.items.len == 0) return;
-    if (g_smAnimEntry.items.len != g_smAnimList.items.len) return;
+    if (g_smAnimSeconds.items.len != g_smAnimList.items.len) return;
     var ticks = std.ArrayList(f32).empty;
     defer ticks.deinit(hotHeap);
-    for (g_smAnimList.items, 0..) |wa, ai| {
-        const entry = g_smAnimEntry.items[ai];
-        const elapsed: i64 = if (entry >= 0) @max(0, tick - entry - 1) else tick;
-        ticks.append(hotHeap, smAnimLocalTicks(r, wa, @as(f32, @floatFromInt(elapsed)))) catch {};
+    for (g_smAnimList.items, g_smAnimSeconds.items) |wa, seconds| {
+        ticks.append(hotHeap, smAnimLocalTicks(r, wa, seconds * 30)) catch {};
     }
     g_activeAnimTicks.appendSlice(hotHeap, ticks.items) catch {};
 }
@@ -15738,7 +15739,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
     g_activeAnim = smResolveEmit(r, drvSt, abIdx, instTick, -1);
     g_smCaller = -1;
     syncActiveAnims();
-    if (instTick >= 0) smApplyEntryTicks(r, instTick);
+    if (instTick >= 0) smApplyEntryTicks(r);
     if (pOn) g_prof.drvsm +%= @as(u64, @intCast(profNow() - ptS));
     if (envOn("RIVE_TRACE_SM")) {
         std.debug.print("sm ab={d} frame={d} activeAnim={d} winners=[", .{ abIdx, instTick, g_activeAnim });
@@ -17011,6 +17012,7 @@ const SmLayerRt = struct {
     trTo: i64 = -1,
     trFrom: i64 = -1,
     trDur: i64 = 0,
+    seconds: f32 = 0,
     trFire: i64 = -1, // tick the transition fired — also the entry tick of trTo's state (exit-time totalTime base)
     trEvent: i64 = -1, // input event frame; -2 state-gated; -1 none
     trEarlyExit: bool = false, // fired transition's EnableEarlyExit flag
