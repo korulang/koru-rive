@@ -10,18 +10,24 @@
 #
 # and librive.a is built without RTTI, so the link needs -fno-rtti.
 #
-# Verified 2026-11-20: the binary this produces is BYTE-IDENTICAL in output to the
-# shipped oracle/dump (same md5 over a fixture dump), so it is the same runtime.
+# The current recorder includes process-local drawable addresses. Strip only
+# those fields when comparing the streams from separate processes.
 #
 # Why it matters: with a working link, a probe can be written against rive-cpp that
 # prints ground truth — LayoutComponent::layoutX/Y/Width/Height, worldTransform, and
 # TransformConstraint::targetTransform — and, with a source patch, a stable drawable
 # id per drawPath (which draw ordering needs).
 #
-# usage: oracle/build-dump.sh [output-path]     default: /tmp/dump-relinked
+# usage: oracle/build-dump.sh [output-path] [--vm-bound]     default: /tmp/dump-relinked
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT="${1:-/tmp/dump-relinked}"
+
+case "${2:-}" in
+  "") source_file=oracle/dump.cpp ;;
+  --vm-bound) source_file=oracle/dump_vmbound.cpp ;;
+  *) echo "usage: $0 [output-path] [--vm-bound]" >&2; exit 2 ;;
+esac
 
 c++ -std=c++17 -O0 -fno-rtti \
   -I rive-cpp/include \
@@ -31,7 +37,7 @@ c++ -std=c++17 -O0 -fno-rtti \
   -I rive-cpp/dependencies/rive-app_harfbuzz_rive_13.1.1/src \
   -I rive-cpp/dependencies/rive-app_harfbuzz_rive_13.1.1 \
   -I rive-cpp/dependencies/Tehreer_SheenBidi_v2.6/Headers \
-  oracle/dump.cpp \
+  "$source_file" \
   rive-cpp/utils/no_op_factory.cpp \
   rive-cpp/src/renderer.cpp \
   rive-cpp/out/debug/librive.a \
@@ -45,5 +51,5 @@ c++ -std=c++17 -O0 -fno-rtti \
   -o "$OUT"
 
 echo "built $OUT"
-echo "sanity: it should dump identically to oracle/dump, e.g."
-echo "  diff <(./oracle/dump FIXTURE 3 0.008335) <($OUT FIXTURE 3 0.008335)"
+echo "For a default-mode comparison with ${source_file%.cpp}, strip drawable addresses"
+echo "from both dumps with sed -E 's/ d=0x[[:xdigit:]]+//g'."

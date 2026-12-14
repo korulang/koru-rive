@@ -1,6 +1,6 @@
 // oracle/dump — emit the golden command-stream for a .riv file.
 //
-// usage: dump <file.riv> [frames] [dt]
+// usage: dump_vmbound <file.riv> [frames] [dt] [--single-advance]
 //   frames: number of advance+draw steps per animation/state machine (default 30)
 //   dt:     seconds per step (default 1/30)
 //
@@ -43,11 +43,12 @@ static std::vector<uint8_t> readFile(const char* path)
 
 int main(int argc, char** argv)
 {
-  if (argc < 2)
+  if (argc < 2 || argc > 5 || (argc == 5 && std::strcmp(argv[4], "--single-advance") != 0))
   {
-    fprintf(stderr, "usage: dump <file.riv> [frames] [dt]\n");
+    fprintf(stderr, "usage: dump_vmbound <file.riv> [frames] [dt] [--single-advance]\n");
     return 2;
   }
+  const bool singleAdvance = argc == 5;
   int frames = argc > 2 ? atoi(argv[2]) : 30;
   float dt = argc > 3 ? (float)atof(argv[3]) : (1.0f / 30.0f);
 
@@ -103,7 +104,12 @@ int main(int argc, char** argv)
       for (int f = 0; f < frames; f++)
       {
         sm->advanceAndApply(dt);
-        inst->advance(dt);
+        // The original recordings also advance the artboard. For nested
+        // list items this can advance their timeline a second time.
+        if (!singleAdvance)
+        {
+          inst->advance(dt);
+        }
         char mark[64];
         snprintf(mark, sizeof(mark), "--- frame %d t=%.4f ---\n", f, (f + 1) * dt);
         renderer.out += mark;

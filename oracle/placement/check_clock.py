@@ -1,0 +1,83 @@
+"""Compare reset_phase C++ geometry with saved browser and Metal bounds."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import authored_parity
+from reset_phase_probe import bounds, load, samples
+
+ASSET = HERE.parents[1] / "rive-cpp/tests/unit_tests/assets/reset_phase.riv"
+
+
+def geometry(binary, single):
+    blocks, names, error = authored_parity.ref_blocks(
+        ASSET, 10, 0.0333333, binary, 30,
+        extra_args=("--single-advance",) if single else ())
+    if error or not names or names[0] != "multi-main":
+        raise ValueError(error or "expected multi-main at index 0")
+    result = {}
+    for (index, name), lines in blocks.items():
+        if index or not name.startswith("frame "):
+            continue
+        tick = int(name.split()[1]) + 1
+        digest = authored_parity.ref_digest(lines)
+        boxes = []
+        for (matrix, color, _), box in zip(digest["keys"], digest["bboxes"], strict=True):
+            if color != "ffc54e81":
+                continue
+            if matrix[:4] != (1, 0, 0, 1) or box != (-15, -15, 15, 15):
+                raise ValueError(f"unexpected reset_phase geometry at tick {tick}")
+            y = matrix[5]
+            boxes.append((max(0, y - 15), y + 15))
+        if len(boxes) != 3:
+            raise ValueError(f"expected three VM-bound circles at tick {tick}")
+        result[tick] = boxes
+    if sorted(result) != list(range(1, 11)):
+        raise ValueError("incomplete C++ frame sequence")
+    return result
+
+
+def observed(path):
+    frame = load(path)
+    if frame.shape != (120, 180, 3):
+        raise ValueError(f"unexpected frame dimensions for {path}")
+    boxes = []
+    for start in (0, 62, 124):
+        b = bounds(frame[:, start:start+62])
+        boxes.append((b["y"][0], b["y"][1] + 1))
+    return boxes
+
+
+def compare(binary, cache):
+    # The top crop cuts through the circle. Compare vertical extent only.
+    # Horizontal placement has its own check in reset_phase_probe.
+    captures = [(t, observed(a), observed(b))
+                for t, a, b in samples({"gate": "reset_phase", "tick": 1}, cache)]
+    if [t for t, _, _ in captures] != [1, 3, 5, 7, 9]:
+        raise ValueError("unexpected sample clock")
+    for single in (True, False):
+        ref = geometry(binary, single)
+        errors = {"browser": [], "metal": []}
+        for tick, browser, metal in captures:
+            for side, cells in (("browser", browser), ("metal", metal)):
+                edges = zip(ref[tick], cells, strict=True)
+                delta = max(abs(a - b) for pair in edges for a, b in zip(*pair, strict=True))
+                errors[side].append(round(delta, 2))
+        print(json.dumps(dict(single_advance=single, max_vertical_error_by_tick=errors)))
+        for side, deltas in errors.items():
+            if single and max(deltas) > 1:
+                raise ValueError(f"{side} missed the single-advance poses")
+            if not single and min(deltas) <= 1:
+                raise ValueError(f"{side} failed to distinguish the extra advance")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--cache", type=Path, required=True)
+    args = parser.parse_args()
+    compare(args.binary.resolve(strict=True), args.cache)

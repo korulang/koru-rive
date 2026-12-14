@@ -14,6 +14,27 @@ The independent layout check is `oracle/probe_yoga.cpp` on
 Using the authored width of 109 centers the nested list item at 54.5
 instead of 31. The three slots start at x = 0, 62 and 124.
 
+## Check the frame clock
+
+With the local rive-cpp debug archives and scoreboard dependencies, run
+
+```sh
+work=$(mktemp -d)
+bash oracle/build-dump.sh "$work/dump_vmbound" --vm-bound
+python3 oracle/placement/check_clock.py "$work/dump_vmbound" --cache DIR
+```
+
+This compares the vertical edges of all three reset_phase circles at ticks
+1, 3, 5, 7 and 9. The C++ recorder binds the default view model. With
+`--single-advance` it advances the state machine once per frame. The saved
+browser and Metal bounds must each be within one pixel of those clipped
+bounds. The digest rounds translations to tenths of a pixel.
+
+The default dump also advances the artboard after the state machine, as
+required to reproduce historical recordings. That second advance moves
+nested rows again on this fixture. The check requires this control to miss
+at every sampled tick. It measures timing and leaves subpixel coverage open.
+
 ## Check clipping independently
 
 Build a copy of `input.kz` in a temporary directory with `koruc input.kz`.

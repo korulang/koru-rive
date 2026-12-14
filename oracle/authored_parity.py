@@ -161,7 +161,7 @@ def golden_draws(path):
         return None
 
 
-def ref_blocks(path, frames, dt, dump_bin, timeout):
+def ref_blocks(path, frames, dt, dump_bin, timeout, *, extra_args=()):
     """Return ({(artboard_position, block_name): lines}, artboards, error).
 
     The dumper prints every ARTBOARD header first, then one stream per
@@ -172,7 +172,7 @@ def ref_blocks(path, frames, dt, dump_bin, timeout):
     this harness's first version). Key on the artboard position as well: a
     "static t=0" marker opens each new artboard's stream.
     """
-    code, out, err = run([dump_bin, path, str(frames), str(dt)], timeout)
+    code, out, err = run([dump_bin, path, str(frames), str(dt), *extra_args], timeout)
     if code != 0 or "Assertion failed" in (out + err):
         msg = (err or out).strip().splitlines()
         return None, None, msg[0] if msg else f"exit {code}"
