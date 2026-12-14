@@ -1,12 +1,12 @@
-"""Compare saved scoreboard samples with Koru's differential runner.
+"""Compare saved scoreboard samples with the Koru Testing differential runner.
 
-From koru-rive, with sibling koru and the scoreboard Python dependencies:
+From koru-rive, with sibling koru-testing and the scoreboard Python dependencies:
   python oracle/replay_samples.py reset_phase
 
 This reads cached PNGs only. The reference is rendered separately per tick.
 A mismatch identifies a sampled frame, not the first divergent simulation step.
 Use --require-pinned to reject older rows without scoring-time frame hashes.
-Exit codes follow scripts/differential.py in Koru.
+Exit codes follow scripts/differential.py in koru-testing.
 """
 import argparse
 import hashlib
@@ -68,15 +68,17 @@ def main():
     parser.add_argument("gate")
     parser.add_argument("--cache", type=Path, default=Path(sb.CACHE))
     parser.add_argument("--board", type=Path, default=Path(__file__).with_name("scoreboard.json"))
-    parser.add_argument("--koru", type=Path, default=Path(__file__).resolve().parents[2] / "koru")
+    parser.add_argument("--koru-testing", "--koru", type=Path,
+                        default=Path(__file__).resolve().parents[2] / "koru-testing",
+                        help="runner checkout (legacy --koru path also accepted)")
     parser.add_argument("--tolerance", type=int, default=16)
     parser.add_argument("--require-pinned", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.tolerance <= 255:
         parser.error("tolerance must be between 0 and 255")
-    scripts = args.koru.resolve() / "scripts"
+    scripts = args.koru_testing.resolve() / "scripts"
     if not (scripts / "differential.py").is_file():
-        parser.error("point --koru to the Koru checkout")
+        raise ValueError("point --koru-testing to the koru-testing checkout")
     sys.path.insert(0, str(scripts))
     import differential
     board = json.loads(args.board.read_text())

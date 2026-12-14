@@ -1,4 +1,4 @@
-"""Run with python oracle/replay_samples_selftest.py and a sibling Koru checkout."""
+"""Run with python oracle/replay_samples_selftest.py and a sibling koru-testing checkout."""
 import json
 from pathlib import Path
 import shutil
@@ -51,6 +51,12 @@ class ReplayTests(unittest.TestCase):
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, code, run.stderr + run.stdout)
         return json.loads(run.stdout)
+
+    def test_runner_checkout(self):
+        root = HERE.parents[1] / "koru-testing"
+        for flag in ("--koru-testing", "--koru"):
+            self.assertEqual(self.replay(0, flag, root)["count"], 5)
+        self.assertIn("--koru-testing", self.replay(2, "--koru-testing", self.root)["reason"])
 
     def test_static_control(self):
         result = self.replay(0)
