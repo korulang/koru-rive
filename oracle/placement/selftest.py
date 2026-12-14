@@ -42,6 +42,20 @@ class Placement(unittest.TestCase):
         self.assertIn("first equal-count mismatch tick=1 y=72 cell=0", report)
         self.assertIn("predicted_error=0 residual_rows=0", report)
 
+    def test_current_layout(self):
+        from check_model import compare_metal
+        for row in self.rows:
+            row[-1] = sum(1 << x for x in range(row[3], row[4]))
+            row[-2] = row[-1].bit_count()
+        self.assertEqual(compare_metal(self.rows)["status"], "match")
+        self.rows[216][-1] <<= 1
+        result = compare_metal(self.rows)
+        self.assertEqual(result["status"], "mismatch")
+        self.assertEqual(result["equal_count_rows"], 1)
+        self.assertEqual(result["xor_pixels"], 2)
+        self.assertEqual(result["first"]["local_x"], [26, 36])
+        self.assertEqual(result["first"]["y"], 72)
+
     def test_outside_short_cell(self):
         row = self.rows[719]
         row[-1] |= 1 << 56

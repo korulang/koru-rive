@@ -2,7 +2,7 @@
 
 Run python3 oracle/placement/check_model.py /path/to/a.out
 with sibling koru. Add --cache DIR to exercise browser spans from reset_phase.
-These checks concern clipping arithmetic. The TSV path compares actual Metal masks.
+Add --metal to compare actual Metal masks at the current layout (dx=0).
 """
 
 import argparse
@@ -39,10 +39,14 @@ def generated():
                     yield dict(lo=lo, hi=hi, width=width, dx=dx)
 
 
-def measured(cache):
+def captures(cache):
     sys.path.insert(0, str(HERE.parent))
     from reset_phase_probe import transcript
-    for tick, y, cell, lo, hi, width, shift, _, _ in transcript(cache):
+    return transcript(cache)
+
+
+def measured(rows):
+    for tick, y, cell, lo, hi, width, shift, _, _ in rows:
         for dx in (0, shift):
             yield dict(lo=lo, hi=hi, width=width, dx=dx), (tick, y, cell)
 
@@ -63,11 +67,36 @@ def check(binary, model, spans, locations=None):
     return 0
 
 
+def compare_metal(rows):
+    # Already checked every browser interval at dx=0 against Koru and Lean.
+    # Compare the exact positions here, including equal-count disagreements.
+    changed = pixels = equal_count = 0
+    first = None
+    for tick, y, cell, lo, hi, width, _, _, metal in rows:
+        browser = sum(1 << x for x in range(lo, hi))
+        diff = browser ^ metal
+        if not diff:
+            continue
+        changed += 1
+        pixels += diff.bit_count()
+        equal_count += browser.bit_count() == metal.bit_count()
+        if first is None:
+            first = dict(tick=tick, y=y, cell=cell, lo=lo, hi=hi, width=width,
+                         browser=browser, metal=metal,
+                         local_x=[x for x in range(width) if diff & (1 << x)])
+    return dict(status="mismatch" if changed else "match", rows=len(rows),
+                changed_rows=changed, xor_pixels=pixels, equal_count_rows=equal_count,
+                first=first)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--metal", action="store_true", help="compare current Metal masks at dx=0")
     args = parser.parse_args()
+    if args.metal and not args.cache:
+        parser.error("--metal requires --cache")
     with TemporaryDirectory() as tmp:
         model = compile_model(Path(tmp))
         spans = list(generated())
@@ -78,13 +107,18 @@ def main():
             return status
         print(f"{len(spans)} generated spans matched")
         if args.cache:
-            spans, locations = zip(*measured(args.cache))
+            rows = captures(args.cache)
+            spans, locations = zip(*measured(rows))
             if len(spans) != 3600 or not any(s["hi"] > s["lo"] for s in spans):
                 raise ValueError("incomplete or empty browser spans")
             status = check(args.binary.resolve(), model, list(spans), locations)
             if status:
                 return status
-            print(f"{len(spans)} browser-derived spans matched")
+            print(f"{len(spans)} browser-derived spans matched the clipping model")
+            if args.metal:
+                report = compare_metal(rows)
+                print(json.dumps(report))
+                return int(report["status"] == "mismatch")
     return 0
 
 

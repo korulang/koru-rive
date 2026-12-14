@@ -32,6 +32,20 @@ x is inside the cell and x minus the shift belongs to the source interval.
 The proof uses mathematical integers. Replay checks the compiled Koru
 calculation for the requested inputs with widths up to 63.
 
+To compare with the actual Metal foreground after checking the arithmetic, run
+
+```sh
+python3 oracle/placement/check_model.py "$work/a.out" --cache DIR --metal
+```
+
+This uses the same decoded rows and the current unshifted layout. Exit 1
+indicates a differing mask. The report counts changed rows and pixels and
+gives the first tick, row, cell and differing local x coordinates. A one-pixel
+shift can preserve the count while changing both ends. The mask uses
+red minus green greater than 16. Check full RGBA separately with
+`oracle/replay_samples.py` because two colors can share a mask bit.
+The model check alone makes no claim about Metal or capture provenance.
+
 For a negative control, return `bits` instead of `bits << @intCast(left)`
 in a scratch build. The reducer isolates a width-two cell, source [0, 1),
 shift +1. The wrong mask is 1. Both independent checks return 2.
