@@ -5445,10 +5445,10 @@ fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
             continue;
         }
         if (curSlot < 0 or curKey < 0 or curKey > 65535) continue;
-        // A discrete ID at frame zero can omit frame and interpolation.
+        // Discrete IDs and booleans at frame zero can omit frame and interpolation.
         if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and
             propByKey(o.props, 70) == null and propByKey(o.props, 122) == null and
-            o.type_key != 142) continue;
+            o.type_key != 142 and o.type_key != 84) continue;
         const gop = g_kfTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curHeader }) catch {};
@@ -13086,7 +13086,12 @@ fn csObjects(r: *const Riv) []const u32 {
     return g_csObjs;
 }
 
-fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) std.ArrayList(usize) {
+fn clipVisible(r: *const Riv, cc: *const RivObj, frame: i64) bool {
+    if (frame >= 0 and hasKeyframed(r, cc.slot, 94)) return keyframedValue(r, cc, 94, frame) != 0;
+    return propB(cc.props, 94, true);
+}
+
+fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, frame: i64, alloc: std.mem.Allocator) std.ArrayList(usize) {
     var want = std.ArrayList(usize).empty;
     for (csObjects(r)) |ci32| {
         const ci: usize = @as(usize, ci32);
@@ -13099,7 +13104,7 @@ fn csListForObj(r: *Riv, objIdx: usize, abIdx: usize, alloc: std.mem.Allocator) 
             if (anc < 0) break;
             anc = r.objects[@intCast(anc)].parent_obj;
         }
-        if (!isClipped) continue;
+        if (!isClipped or !clipVisible(r, cc, frame)) continue;
         const srcId = propU(cc.props, 92, -1);
         if (srcId < 0) continue;
         // (def, slot) -> object is already a per-file map; this was a second
@@ -13242,7 +13247,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         var savedCs = std.ArrayList(usize).empty;
         defer savedCs.deinit(alloc);
         savedCs.appendSlice(alloc, clipStack.items) catch {};
-        var wantCs = csListForObj(r, ti, abIdx, alloc);
+        var wantCs = csListForObj(r, ti, abIdx, frame, alloc);
         defer wantCs.deinit(alloc);
         var csCommon: usize = 0;
         while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
@@ -13695,7 +13700,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // unrelated top-level artboard read a foreign clip source).
         const hostCsBase = g_clipHostStack.items.len;
         {
-            var hostCs = csListForObj(r, ni, abIdx, alloc);
+            var hostCs = csListForObj(r, ni, abIdx, frame, alloc);
             defer hostCs.deinit(alloc);
             g_clipHostStack.appendSlice(hotHeap, hostCs.items) catch {};
         }
@@ -14542,7 +14547,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
                 if (anc < 0) break;
                 anc = r.objects[@intCast(anc)].parent_obj;
             }
-            if (!isClipped) continue;
+            if (!isClipped or !clipVisible(r, cc, frame)) continue;
             const srcId = propU(cc.props, 92, -1);
             if (envOn("RIVE_TRACE_CS")) std.debug.print("cs cand cc={d} srcId={d}\n", .{ ci, srcId });
             if (srcId < 0) continue;
@@ -15982,7 +15987,7 @@ fn collectOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocator) []OpR
                     const rowCsBase = g_clipHostStack.items.len;
                     const ptRCs = if (pOn) profNow() else 0;
                     {
-                        var rowCs = csListForObj(r, li, abIdx, alloc);
+                        var rowCs = csListForObj(r, li, abIdx, frame, alloc);
                         defer rowCs.deinit(alloc);
                         g_clipHostStack.appendSlice(hotHeap, rowCs.items) catch {};
                     }
