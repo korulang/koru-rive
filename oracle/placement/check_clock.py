@@ -31,11 +31,11 @@ def geometry(binary, single):
                 continue
             if matrix[:4] != (1, 0, 0, 1) or box != (-15, -15, 15, 15):
                 raise ValueError(f"unexpected reset_phase geometry at tick {tick}")
-            y = matrix[5]
-            boxes.append((max(0, y - 15), y + 15))
+            x, y = matrix[4:]
+            boxes.append((max(0, y - 15), y + 15, x))
         if len(boxes) != 3:
             raise ValueError(f"expected three VM-bound circles at tick {tick}")
-        result[tick] = boxes
+        result[tick] = sorted(boxes, key=lambda box: box[2])
     if sorted(result) != list(range(1, 11)):
         raise ValueError("incomplete C++ frame sequence")
     return result
@@ -48,13 +48,25 @@ def observed(path):
     boxes = []
     for start in (0, 62, 124):
         b = bounds(frame[:, start:start+62])
-        boxes.append((b["y"][0], b["y"][1] + 1))
+        if len(b["x"]) != 1:
+            raise ValueError(f"split foreground in {path} at column {start}")
+        left, right = b["x"][0]
+        boxes.append((b["y"][0], b["y"][1] + 1, start + (left + right + 1) / 2))
     return boxes
 
 
+def pose_errors(expected, observed, tick, side, single):
+    vertical = 0
+    for cell, ((top, bottom, x), (lo, hi, center)) in enumerate(zip(expected, observed, strict=True)):
+        # Top clipping changes width but leaves a circle symmetric about x.
+        # Inclusive pixel indices place the outer edges at left and right+1.
+        if single and abs(x - center) > 0.5:
+            raise ValueError(f"{side} tick {tick} cell {cell}: expected x={x}, observed {center}")
+        vertical = max(vertical, abs(top - lo), abs(bottom - hi))
+    return vertical
+
+
 def compare(binary, cache):
-    # The top crop cuts through the circle. Compare vertical extent only.
-    # Horizontal placement has its own check in reset_phase_probe.
     captures = [(t, observed(a), observed(b))
                 for t, a, b in samples({"gate": "reset_phase", "tick": 1}, cache)]
     if [t for t, _, _ in captures] != [1, 3, 5, 7, 9]:
@@ -64,8 +76,7 @@ def compare(binary, cache):
         errors = {"browser": [], "metal": []}
         for tick, browser, metal in captures:
             for side, cells in (("browser", browser), ("metal", metal)):
-                edges = zip(ref[tick], cells, strict=True)
-                delta = max(abs(a - b) for pair in edges for a, b in zip(*pair, strict=True))
+                delta = pose_errors(ref[tick], cells, tick, side, single)
                 errors[side].append(round(delta, 2))
         print(json.dumps(dict(single_advance=single, max_vertical_error_by_tick=errors)))
         for side, deltas in errors.items():

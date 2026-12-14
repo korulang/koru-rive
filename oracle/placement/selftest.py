@@ -56,6 +56,23 @@ class Placement(unittest.TestCase):
         self.assertEqual(result["first"]["local_x"], [26, 36])
         self.assertEqual(result["first"]["y"], 72)
 
+    def test_clipped_centers(self):
+        import numpy as np
+        from unittest.mock import patch
+        import check_clock
+        # Both captures could shift together while preserving vertical edges.
+        frame = np.zeros((120, 180, 3), dtype=np.int16)
+        for x in (31, 93, 155):
+            frame[:9, x-14:x+13, 0] = 197
+        ref = [(0, 8.4, x) for x in (31, 93, 155)]
+        with patch.object(check_clock, "load", return_value=frame):
+            cells = check_clock.observed("sample")
+            self.assertAlmostEqual(check_clock.pose_errors(ref, cells, 9, "browser", True), 0.6)
+            frame[:, 62:124] = np.roll(frame[:, 62:124], -1, axis=1)
+            for side in ("browser", "metal"):
+                with self.assertRaisesRegex(ValueError, f"{side} tick 9 cell 1"):
+                    check_clock.pose_errors(ref, check_clock.observed("sample"), 9, side, True)
+
     def test_outside_short_cell(self):
         row = self.rows[719]
         row[-1] |= 1 << 56

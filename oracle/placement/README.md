@@ -30,6 +30,13 @@ This compares the vertical edges of all three reset_phase circles at ticks
 browser and Metal bounds must each be within one pixel of those clipped
 bounds. The digest rounds translations to tenths of a pixel.
 
+Each capture also has to agree with the C++ horizontal center in each slot.
+Clipping the top narrows the visible circle symmetrically. At tick 9 the
+browser covers columns 17 through 43 in the first slot. Its midpoint is
+30.5 using pixel edges, within half a pixel of the recorded 31. Metal covers
+17 through 44. Checking the centers catches a shared horizontal shift.
+Keep the layout check above to catch width errors that preserve the center.
+
 The default dump also advances the artboard after the state machine, as
 required to reproduce historical recordings. That second advance moves
 nested rows again on this fixture. The check requires this control to miss
