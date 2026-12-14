@@ -6,6 +6,7 @@
 #include <fstream>
 #include <memory>
 #include <iostream>
+#include <iomanip>
 using namespace rive;
 int main(int argc,char** argv) {
     if (argc == 1) {
@@ -29,7 +30,20 @@ int main(int argc,char** argv) {
     for (size_t i=0;i<file->artboardCount();++i) {
         auto* artboard=file->artboard(i);
         if (!artboard) return 2;
-        for (auto* obj:artboard->objects()) std::cout<<(obj?obj->coreType():0)<<" ";
+        for (auto* obj:artboard->objects()) {
+            if (!obj) { std::cout<<"0 0 - "; continue; }
+            long parent = -1; std::string name;
+            if (obj->is<Component>()) {
+                auto* c = obj->as<Component>();
+                parent = (long)c->parentId();
+                name = c->name();
+            }
+            std::cout<<obj->coreType()<<" "<<parent<<" ";
+            if (name.empty()) std::cout<<"-";
+            else for (unsigned char ch : name)
+                std::cout<<std::hex<<std::setw(2)<<std::setfill('0')<<(int)ch;
+            std::cout<<std::dec<<" ";
+        }
         std::cout<<"\n";
     }
 }

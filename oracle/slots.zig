@@ -21,8 +21,18 @@ pub fn main() !void {
                 next = 0;
             }
             if (o.slot < next) return error.UnorderedSlot;
-            while (next < o.slot) : (next += 1) try w.writeAll("0 ");
-            try w.print("{d} ", .{o.type_key});
+            while (next < o.slot) : (next += 1) try w.writeAll("0 0 - ");
+            var name: []const u8 = "";
+            for (o.props) |p| {
+                if (p.key == 4) {
+                    switch (p.value) { .bytes => |b| name = b, else => {} }
+                    break;
+                }
+            }
+            try w.print("{d} {d} ", .{ o.type_key, o.parent });
+            if (name.len == 0) try w.writeAll("-") else
+                for (name) |ch| try w.print("{x:0>2}", .{ch});
+            try w.writeByte(' ');
             next += 1;
         }
         if (next != 0) try w.writeByte('\n');

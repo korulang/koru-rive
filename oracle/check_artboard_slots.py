@@ -1,8 +1,8 @@
-"""Compare artboard slot numbers against the vendored Rive C++ release build.
+"""Compare artboard slot types, component names and parent IDs against the vendored Rive C++ release build.
 
 Run from any directory with Python 3.10+, Zig 0.15 and the macOS C++ toolchain.
 Zero in the reference is a null placeholder. It constrains position but gives
-no evidence of the original type. Report such differences separately.
+no evidence of the original type, name or parent. Report such differences separately.
 """
 from collections import Counter
 from pathlib import Path
@@ -15,9 +15,20 @@ ROOT = HERE.parent
 CPP = ROOT / "rive-cpp"
 
 
-def rows(exe, *args):
+def rows(exe, path=None):
+    args = () if path is None else (path,)
     output = subprocess.check_output([exe, *args], text=True, timeout=15)
-    return [list(map(int, line.split())) for line in output.splitlines()]
+    parsed = []
+    for line in output.splitlines():
+        toks = line.split()
+        if path is not None:
+            # "type parent hexname" triples; "-" is the empty name.
+            parsed.append([(int(toks[i]), int(toks[i + 1]),
+                            b"" if toks[i + 2] == "-" else bytes.fromhex(toks[i + 2]))
+                           for i in range(0, len(toks), 3)])
+        else:
+            parsed.append(list(map(int, toks)))
+    return parsed
 
 
 def compare(ref, actual):
@@ -28,13 +39,38 @@ def compare(ref, actual):
         if len(left) != len(right):
             return f"board {board} lengths {len(left)} vs {len(right)}"
         for slot, (x, y) in enumerate(zip(left, right)):
-            if x and x != y:
-                return f"board {board} slot {slot} type {x} vs {y}"
-            nulls |= x != y
+            xt, xp, xn = x
+            yt, yp, yn = y
+            if not xt:
+                # A null constrains the slot index alone. Keep checking later slots.
+                nulls |= yt != 0
+                continue
+            if xt != yt:
+                return f"board {board} slot {slot} type {xt} vs {yt}"
+            # ComponentBase initializes an omitted parentId to zero.
+            if xp != yp and not (xp == 0 and yp == -1):
+                return f"board {board} slot {slot} parent {xp} vs {yp}"
+            if xn != yn:
+                return f"board {board} slot {slot} name {xn!r} vs {yn!r}"
     return "null differences" if nulls else "exact"
 
 
+def check_sensitivity():
+    # An early null must not hide a later swap of two objects of the same type.
+    ref = [[(0, 0, b""), (3, 0, b"star"), (3, 0, b"triangle")]]
+    actual = [[(83, 4, b""), (3, -1, b"star"), (3, 0, b"triangle")]]
+    if compare(ref, actual) != "null differences":
+        raise ValueError("placeholder and absent parent handling")
+    actual[0][1], actual[0][2] = actual[0][2], actual[0][1]
+    if "slot 1 name" not in compare(ref, actual):
+        raise ValueError("same-type swap went undetected")
+    actual[0][1] = (3, 9, b"star")
+    if "slot 1 parent" not in compare(ref, actual):
+        raise ValueError("parent change went undetected")
+
+
 def check(work):
+    check_sensitivity()
     core = (ROOT / "rive/rive_core.zig").read_text()
     live = (ROOT / "rive/index.kz").read_text()
     for fn in ("claimsArtboardSlot", "reservesNullSlot"):
