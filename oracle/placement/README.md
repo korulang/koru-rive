@@ -212,3 +212,28 @@ difference should cover the 100 × 100 panel at tick 3. At tick 4 the two
 runs have identical straight RGB but different opacity. Selecting a saved
 frame isolates the evidence. Reproducing the state requires replay from
 the beginning.
+
+## Check text opacity independently of spacing
+
+Run from the repository root with the browser oracle installed. Each browser
+renders a fresh frame. The Metal capture must come from the same fixture.
+
+```sh
+work=$(mktemp -d)
+export SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/text_effect_opacity_buckets.riv"
+export SPIKE3_AB=Main SPIKE3_FB_W=400 SPIKE3_FB_H=200 SPIKE3_NOVMC=1
+export SPIKE3_FRAME_DIR="$work" SPIKE3_FRAME_COUNT=1 SPIKE3_FRAME_DT=0.0333333
+export SPIKE3_READBACK=frame SPIKE3_OUT_BMP="$work/out.bmp"
+koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames" &&
+  "$work/frames" &&
+  python3 oracle/placement/check_text.py "$work/spike3-frame-0.bmp"
+```
+
+All three renders have an opaque white background. Measure the darkest
+ink in each separated glyph. The lower line must give four 128s followed
+by four 255s. The upper line has a trim effect, so every surviving letter
+must use the maximum opacity. This check leaves trim geometry and letter
+spacing to the full frame comparison. Metal still draws an extra letter.
+The new opacity path handles one static printable ASCII run, one plain
+solid fill and a single percentage range without falloff. Files with
+keyframes or bindings keep their existing rendering path.
