@@ -275,3 +275,24 @@ untrimmed. Its first mismatch was draw 1, verb 0, displaced by 72.723
 pixels. The supported case is a static, single-run solid fill with either
 a trim or one printable ASCII opacity range. Animated ranges and more
 complex modifier stacks remain outside this comparison.
+
+### Replay the trim handlers across phases
+
+Run from the repository root with a built Koru compiler on PATH.
+
+```sh
+work=$(mktemp -d)
+koruc build oracle/placement/trim_phase.kz -o "$work/trim-phase" &&
+  "$work/trim-phase"
+```
+
+The transform calls the retained `bake` handler and embeds the ordered
+paths. The executable calls the retained `trim` handler on the same 20
+requests. A line from (0, 4) to (8, 4) trimmed to its middle half must
+run from (2, 4) to (6, 4). A fill closes that segment. A stroke leaves it
+open. Equal start and end fractions must produce no path in either mode.
+
+Both handlers share the curve algorithm. Comparing them alone missed a
+synchronized fill that emitted a close with no contour. The independent
+line expectation catches that shared error. For a one-sided control, force
+only the runtime handler to use stroke semantics in a scratch copy.
