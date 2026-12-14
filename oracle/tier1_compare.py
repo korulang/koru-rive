@@ -87,7 +87,7 @@ def gold_events(body):
         if s.startswith('clipPath'):
             pts=int(re.search(r'verbs=(\d+)',s).group(1))
             evs.append(('clip',pts)); in_draw=False; continue
-        d=re.match(r'drawPath style=(\d+) color=(\w+) thick=([\d.]+)',s)
+        d=re.match(r'drawPath (?:d=0x[0-9a-fA-F]+ )?style=(\d+) color=(\w+) thick=([\d.]+)',s)
         if d:
             in_draw=True; cur_v=[]
             evs.append(('draw',cur_trans,d.groups()[:3],[]))

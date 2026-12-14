@@ -5446,7 +5446,9 @@ fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
             continue;
         }
         if (curSlot < 0 or curKey < 0 or curKey > 65535) continue;
-        if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and propByKey(o.props, 70) == null) continue;
+        // A discrete ID at frame zero can omit frame and interpolation.
+        if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and
+            propByKey(o.props, 70) == null and propByKey(o.props, 122) == null) continue;
         const gop = g_kfTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curHeader }) catch {};
@@ -7347,7 +7349,7 @@ fn soloActiveObj(r: *const Riv, soloIdx: i64, acid: i64) i64 {
     _ = so;
     return artboardObjAt(r, ab, acid);
 }
-fn objCollapsed(r: *const Riv, idx: usize) bool {
+fn objCollapsed(r: *const Riv, idx: usize, frame: i64) bool {
     const pOn = profOn() and g_profCaoDepth > 0;
     // Iterative parent-walk with a hop bound (mirrors owningArtboard): a
     // malformed parent_obj cycle must not recurse forever -> stack overflow.
@@ -7363,7 +7365,9 @@ fn objCollapsed(r: *const Riv, idx: usize) bool {
         const po = &r.objects[@intCast(p)];
         if (po.type_key == 1) break;
         if (po.type_key == 147 or po.type_key == 110) {
-            const acid = propU(po.props, if (po.type_key == 147) 296 else 273, -1);
+            const acid = if (po.type_key == 147)
+                keyframedIdValue(r, po, 296, frame, propU(po.props, 296, -1))
+            else propU(po.props, 273, -1);
             const member = co.type_key != 42 and co.type_key != 154 and
                 co.type_key != 653 and co.type_key != 668 and
                 !(co.type_key >= 79 and co.type_key <= 83);
@@ -12769,14 +12773,8 @@ fn buildDrawOrder(r: *const Riv, abIdx: usize, frame: i64, alloc: std.mem.Alloca
             continue;
         }
         if (!isDrawableType(o.type_key)) continue;
-        // Solo-mounted NestedArtboards: only the activeComponentId child
-        // renders. componentId is index-1 (Backboard at index 0 is not a
-        // component). Scoped to type-92 children — leaf Solo children
-        // (Shape/Rectangle) keep their normal traversal.
-        if (o.type_key == 92 and o.parent_obj >= 0 and o.parent_obj < r.objects.len and r.objects[@intCast(o.parent_obj)].type_key == 147) {
-            const solo = r.objects[@intCast(o.parent_obj)];
-            if (@as(i64, @intCast(oi)) - 1 != propU(solo.props, 296, -1)) continue;
-        }
+        // A Solo selects by artboard slot, including animated selection.
+        if (o.type_key == 92 and objCollapsed(r, oi, frame)) continue;
         drawables.append(alloc, .{ .obj_idx = oi }) catch {};
         if (o.type_key == 513) {
             var idx = drawables.items.len - 1;
@@ -13621,7 +13619,7 @@ fn emitNestedMountOps(r: *Riv, ni: usize, abIdx: usize, frame: i64, alloc: std.m
         // only the activeComponentId (m_Objects index) child renders;
         // siblings + their subtrees collapse (ref Solo::propagateCollapse —
         // collapsing_elements: main->0, parent->0, child->2492).
-        if (objCollapsed(r, ni)) {
+        if (objCollapsed(r, ni, frame)) {
             if (envOn("RIVE_TRACE_NEST")) std.debug.print("nest collapsed-ancestor ni={d}\n", .{ni});
             out.append(alloc, op0(7)) catch {};
             return;
@@ -14350,7 +14348,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
         // first (reverse file order), alpha from keyframed opacity(18).
         if (so.type_key == 571 or so.type_key == 572) {
             if (owningArtboard(r, si) != abIdx) continue;
-            if (objCollapsed(r, si)) continue;
+            if (objCollapsed(r, si, frame)) continue;
             if ((propU(so.props, 129, 0) & 1) != 0) continue;
             var col: u32 = 0;
             for (r.objects, 0..) |*fl, fi| {
@@ -14379,7 +14377,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             continue;
         }
         if (so.type_key != 3 and so.type_key != 134) continue;
-        if (objCollapsed(r, si)) {
+        if (objCollapsed(r, si, frame)) {
             if (envOn("RIVE_TRACE_SOLO")) std.debug.print("COLLAPSED si={d} tk={d} ab={d}\n", .{ si, so.type_key, abIdx });
             continue;
         }
@@ -14692,6 +14690,8 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             // FUI_nested strokes carry owner=5315 tracks v0=8.0 that ref
             // evaluates to ~7.958 while the static prop reads 2.0.
             const thick = if (isStroke) (if (frame >= 0 and hasKeyframed(r, c.slot, 47)) keyframedValue(r, c, 47, frame) else propF(c.props, 47, 1)) else 0;
+            // Stroke::isVisible requires positive evaluated thickness.
+            if (isStroke and thick <= 0) continue;
             const join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1);
             const cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
             const fr = if (pathFR >= 0) pathFR else if (isStroke) @as(i64, 2) else propU(c.props, 40, 0);
