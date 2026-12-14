@@ -915,7 +915,7 @@ const ChildAnimRef = struct { abObj: usize, mount: i64 = -1, inst: i64 = -1, arg
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
 // buildPath output length the runtime fn must reproduce exactly.
-const VpathSpec = struct { id: usize, closed: bool, verts: []const PV, ptCount: usize, spts: []const V2 };
+const VpathSpec = struct { id: usize, pathIdx: usize, closed: bool, verts: []const PV, ptCount: usize, spts: []const V2 };
 // Animated-pt range inside a draw's concatenated pts array: emitPath swaps
 // literal coords for __vpts_<name> exprs while pp walks [ptStart, +count).
 const APt = struct { ptStart: usize, count: usize, name: []const u8 };
@@ -6580,7 +6580,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 16, 17, 18, 46 => 1.0,
                 else => 0.0,
             };
-            if (propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
+            // Without a state machine, no animation supplies a missing node
+            // transform. Rive omits identity values when serializing a node.
+            if ((!anySm and tr.prop_key >= 13 and tr.prop_key <= 17) or
+                propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
                 break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
             }
             break :blk ff(allocator, core.evalKf(tr, 0.0));
@@ -10040,10 +10043,10 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             var cpts = std.ArrayList(V2).empty;
             defer cpts.deinit(allocator);
             buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
-            if (shapeTrimmed) {
-                const pm = localMat(pc);
-                for (cpts.items) |*pt| pt.* = xformV(pt.*, pm);
-            }
+            // buildPath emits path-local coordinates. Place the finished
+            // contour (including rounded corners) inside its parent shape.
+            const pathMat = localMat(pc);
+            for (cpts.items) |*pt| pt.* = xformV(pt.*, pathMat);
             if (cverbs.items.len > 0) {
                 const ptStart = pts.items.len;
                 verbs.appendSlice(allocator, cverbs.items) catch unreachable;
@@ -10060,7 +10063,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                     if (hasVAnim) {
                         const vid = vpathSpecs.items.len;
                         const vname = std.fmt.allocPrint(allocator, "__vpts_{d}", .{vid}) catch unreachable;
-                        vpathSpecs.append(allocator, .{ .id = vid, .closed = cclosed, .verts = allocator.dupe(PV, cpvs.items) catch unreachable, .ptCount = cpts.items.len, .spts = allocator.dupe(V2, cpts.items) catch unreachable }) catch unreachable;
+                        vpathSpecs.append(allocator, .{ .id = vid, .pathIdx = pci, .closed = cclosed, .verts = allocator.dupe(PV, cpvs.items) catch unreachable, .ptCount = cpts.items.len, .spts = allocator.dupe(V2, cpts.items) catch unreachable }) catch unreachable;
                         apRanges.append(allocator, .{ .ptStart = ptStart, .count = cpts.items.len, .name = vname }) catch unreachable;
                     }
                 }
@@ -11208,7 +11211,12 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 if (spi > 0) vcode.appendSlice(allocator, ", ") catch unreachable;
                 vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, ".{{ {s}, {s} }}", .{ ff(allocator, sp2.x), ff(allocator, sp2.y) }) catch unreachable) catch unreachable;
             }
-            vcode.appendSlice(allocator, "};\n    return buf;\n}\n") catch unreachable;
+            vcode.appendSlice(allocator, "};\n") catch unreachable;
+            // The fallback above already contains placed points. A successful
+            // vertex rebuild is still path-local and needs the same transform.
+            const pm = levelMatExpr(allocator, &dec, &trackEvals, sp.pathIdx, "s", vAnimStr);
+            vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const pm = {s};\n", .{pm}) catch unreachable) catch unreachable;
+            vcode.appendSlice(allocator, "    for (&buf) |*pt| pt.* = .{ pm[0]*pt[0] + pm[2]*pt[1] + pm[4], pm[1]*pt[0] + pm[3]*pt[1] + pm[5] };\n    return buf;\n}\n") catch unreachable;
         }
         const vItem = allocator.create(ast.Item) catch unreachable;
         vItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = vcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };
