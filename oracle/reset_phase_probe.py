@@ -50,7 +50,7 @@ def transcript(cache):
     """Export ordered cell observations for placement/input.kz.
 
     Each row carries tick, y, cell, begin, end, visible width, shift and
-    observed Metal count. Bounds are local to one cell, end exclusive.
+    observed Metal count and mask (bit x is local pixel x). Bounds are local to one cell, end exclusive.
     """
     rows = []
     for tick, ref, metal in samples({"gate": "reset_phase", "tick": 1}, cache):
@@ -63,8 +63,9 @@ def transcript(cache):
                 lo, hi = (int(xs[0]), int(xs[-1]) + 1) if xs.size else (0, 0)
                 if hi - lo != xs.size:
                     raise ValueError(f"split run at tick {tick}, row {y}, cell {cell}")
-                actual = int(b[y, start:start+62].sum())
-                rows.append((tick, y, cell, lo, hi, min(62, 180-start), 23, actual))
+                observed = np.flatnonzero(b[y, start:start+62])
+                mask = sum(1 << int(x) for x in observed)
+                rows.append((tick, y, cell, lo, hi, min(62, 180-start), 23, int(observed.size), mask))
     return rows
 
 

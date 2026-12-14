@@ -13,27 +13,42 @@ python3 oracle/reset_phase_probe.py --tsv > "$work/rows.tsv" &&
   (cd "$work" && koruc input.kz && ./a.out < rows.tsv)
 ```
 
+Run the synthetic controls independently of the saved captures after building.
+
+```sh
+python3 oracle/placement/selftest.py "$work/a.out"
+```
+
 Both producers in the Koru program ask the same resumable effect
-`! probe Span -> i32` how many pixels survive a horizontal translation
-inside a cell. The consumer answers with an interval intersection.
+`! probe Span -> u64` which pixels survive a horizontal translation
+inside a cell. The consumer clips the interval and returns a bit mask.
+Bit x represents local pixel x, with bit zero at the left edge.
 
 * The generated cases enumerate all half-open intervals for widths 1–8
   and shifts from −(width+1) to width+1. Pixel enumeration gives an independent
-  answer. Of 2,472 cases, 330 distinguish an inclusive right edge.
-* Replay compares that answer with measured Metal foreground counts.
+  answer. Of 2,472 cases, 330 distinguish an inclusive right edge and
+  630 catch a run placed flush left with the correct length.
+* Replay compares that answer with measured Metal foreground masks.
   Each row contains tick, y, cell, local begin and exclusive end of the
-  reference run, visible width, horizontal shift, and the Metal count.
-  The reference mask uses red minus green above 16. A split run cannot be
-  represented. Missing, duplicated, or reordered samples invalidate replay.
+  reference run, visible width, horizontal shift, Metal count, and
+  decimal Metal mask. Both masks use red minus green above 16. A split
+  reference run invalidates the input. Metal can have disjoint runs.
+  Replay checks the mask against the width and count before comparing it.
+  Missing, duplicated, or reordered samples invalidate replay.
 
 For the saved samples reviewed against Rive 94a2f9a, tick 1 suggested a
 23-pixel shift and 62-pixel cell spacing. The third cell has 56 visible
 pixels. Summed absolute count error fell from 2,255 to 125. Of 1,800 rows
 including empty rows, 125 still differed by one pixel. The first was tick 1,
-y 44, cell 0, with 14 predicted and 15 measured. This is a diagnostic, so
+y 44, cell 0, with 14 predicted and 15 measured.
+
+Another 10 rows matched in count but differed in position. At tick 1,
+y 72, cell 0, the model predicted [49, 59) and Metal showed [50, 60).
+In total, 135 rows differed at 145 foreground pixel positions across five
+frames. This is a diagnostic, so
 the program returns 1 for any remaining mismatch and 0 for agreement.
 Malformed input or a failed property check stops the program with a diagnostic.
 
-Equal counts can hide different positions or colors. Keep the original
+Equal foreground masks can hide different colors. Keep the original
 pixel comparison. The model fits saved data and does not identify the
 renderer code responsible for the difference.
