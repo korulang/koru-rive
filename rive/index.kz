@@ -5447,7 +5447,8 @@ fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
         if (curSlot < 0 or curKey < 0 or curKey > 65535) continue;
         // A discrete ID at frame zero can omit frame and interpolation.
         if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and
-            propByKey(o.props, 70) == null and propByKey(o.props, 122) == null) continue;
+            propByKey(o.props, 70) == null and propByKey(o.props, 122) == null and
+            o.type_key != 142) continue;
         const gop = g_kfTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curHeader }) catch {};
@@ -10878,7 +10879,12 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         if (p.key == 272) styleId = switch (p.value) { .uint => |u| @intCast(u), else => -1 };
     }
     const bt = boundRunTextM(r, runIdx, alloc);
-    if (bt) |b| { text = b; textOwned = true; }
+    if (bt) |b| {
+        text = b;
+        textOwned = true;
+    } else if (discreteKeyframe(r, run.slot, 268, frame, true)) |key| {
+        text = if (propByKey(key.props, 280)) |v| switch (v) { .bytes => |raw| raw, else => "" } else "";
+    }
     if (envOn("RIVE_TRACE_TXT") and textIdx == 1495) std.debug.print("TXT ti={d} ri={d} style={d} bound={} len={d} text='{s}'\n", .{ textIdx, runIdx, styleId, bt != null, text.len, text });
     const sres = textStyleResolveM(r, textIdx, styleId);
     const styleIdx = sres.styleIdx;
@@ -10958,6 +10964,8 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     var cps = std.ArrayList(u32).empty;
     var cpsLine = std.ArrayList(i64).empty;
     defer cps.deinit(alloc); defer cpsLine.deinit(alloc);
+    const utf8 = std.unicode.Utf8View.init(text) catch return false;
+    var codepoints = utf8.iterator();
     var droppedTail = false;
     if (t_sizing == 2 and t_box_w > 0 and t_box_h > 0) {
         // Text.wrapValue (683): 0=wrap 1=noWrap; Text.wordBreakValue
@@ -10972,7 +10980,13 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         var advs = std.ArrayList(f64).empty;
         defer chars.deinit(alloc); defer advs.deinit(alloc);
         var prevGidW: ?u32 = null;
-        for (text) |b| {
+        while (codepoints.nextCodepoint()) |b| {
+            if (b == 0x2028 or b == 10) {
+                chars.append(alloc, 10) catch return false;
+                advs.append(alloc, 0) catch return false;
+                prevGidW = null;
+                continue;
+            }
             if (b < 0x20) continue;
             const gid = cmapGlyph(font, b);
             var a = @as(f64, hmtxAdvance(font, gid)) * scale;
@@ -10996,6 +11010,15 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         var line: i64 = 0;
         var i: usize = 0;
         wrap: while (i < chars.items.len) {
+            if (chars.items[i] == 10) {
+                // Retain a zero-width control so the advance and codepoint arrays stay aligned.
+                cps.append(alloc, 10) catch return false;
+                cpsLine.append(alloc, line) catch return false;
+                line += 1;
+                lx = 0;
+                i += 1;
+                continue;
+            }
             var j = i;
             var wend = i;
             if (breakAll) {
@@ -11004,7 +11027,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             } else if (chars.items[i] == 0x20) {
                 while (j < chars.items.len and chars.items[j] == 0x20) j += 1;
             } else {
-                while (wend < chars.items.len and chars.items[wend] != 0x20) wend += 1;
+                while (wend < chars.items.len and chars.items[wend] != 0x20 and chars.items[wend] != 10) wend += 1;
                 j = wend;
                 while (j < chars.items.len and chars.items[j] == 0x20) j += 1;
             }
@@ -11067,7 +11090,12 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
             }
         }
     } else {
-        for (text) |b| { cps.append(alloc, b) catch {}; cpsLine.append(alloc, 0) catch {}; }
+        var line: i64 = 0;
+        while (codepoints.nextCodepoint()) |b| {
+            if (b == 0x2028 or b == 10) { line += 1; continue; }
+            cps.append(alloc, b) catch return false;
+            cpsLine.append(alloc, line) catch return false;
+        }
     }
 
     if (envOn("RIVE_TRACE_TV")) {
@@ -12660,9 +12688,15 @@ fn computeScrubOverrides(r: *const Riv, abIdx: i64, frame: i64) void {
 
 // Ambient id-track evaluation — pre-store body (see keyframedValueAmbient).
 fn keyframedIdValueAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, fallback: i64) i64 {
-    if (frame < 0) return fallback;
+    const k = discreteKeyframe(r, objSlot, propKey, frame, false) orelse return fallback;
+    return propU(k.props, 122, -1);
+}
+
+// IDs and strings hold the last key on the winning animation layer.
+fn discreteKeyframe(r: *const Riv, objSlot: i64, propKey: u16, frame: i64, comptime stringKey: bool) ?*const RivObj {
+    if (frame < 0) return null;
     const t: f32 = if (g_nestedTicks >= 0) g_nestedTicks else @floatFromInt(frame);
-    var kf = std.ArrayList(struct { f: f32, v: i64, own: i64 }).empty;
+    var kf = std.ArrayList(struct { f: f32, v: usize, own: i64 }).empty;
     defer kf.deinit(hotHeap);
     if (kfTracksFor(r).get(.{ .slot = objSlot, .key = propKey })) |cand| {
         for (cand.items) |tr| {
@@ -12674,15 +12708,17 @@ fn keyframedIdValueAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64
                 const kfOwn0 = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
                 if (kfOwn0 < 0 or animArtboard(r, @as(usize, @intCast(kfOwn0))) != g_kfScopeAb) continue;
             }
-            if (propByKey(o.props, 70) == null and propByKey(o.props, 122) == null) continue;
-            const val = propU(o.props, 122, -1);
+            if (stringKey) {
+                if (o.type_key != 142) continue;
+            } else if (propByKey(o.props, 70) == null and propByKey(o.props, 122) == null) continue;
+            const val = oi;
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
             const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
             kf.append(hotHeap, .{ .f = fTicks, .v = val, .own = kfOwner }) catch {};
         }
     }
-    if (kf.items.len == 0) return fallback;
+    if (kf.items.len == 0) return null;
     if (g_activeAnims.items.len > 1) {
         var winOwn: i64 = -1;
         var winPos: usize = 0;
@@ -12717,7 +12753,7 @@ fn keyframedIdValueAmbient(r: *const Riv, objSlot: i64, propKey: u16, frame: i64
     for (kf.items) |k| {
         if (k.f <= tEff) res = k.v else break;
     }
-    return res;
+    return &r.objects[res];
 }
 
 const DrawItem = struct {
