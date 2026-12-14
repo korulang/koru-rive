@@ -330,3 +330,16 @@ contours and curved cuts. The last asset has an empty range and must stay
 white. The limits count pixels whose largest channel difference exceeds
 16 against each browser separately. Browser disagreement is printed for
 context and never widens a limit.
+
+### Isolate stroke cap and join settings
+
+Run `python3 oracle/placement/check_strokes.py` with the same browser and
+Metal setup. It builds three versions of the same trimmed path in temporary
+directories. The authored version has miter joins and butt caps. Two copies
+set properties 49 and 48 to round/round and bevel/square.
+
+For each pair, mark where the white stroke gained or lost pixels. Check
+that Metal reproduces at least 80% of the changes both browsers agree on,
+in the same direction. Limit changes outside both browser masks as well.
+The previous renderer treated every vertex as round. That produces zero
+changes across the three Metal frames and fails the first pair.

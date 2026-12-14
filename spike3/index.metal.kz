@@ -1684,7 +1684,39 @@ fn renderStrokeVertices(r: f64, g: f64, b: f64, a: f64, grad: ?GradDraw, blend: 
     }
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
 }
-fn buildStrokeGeometry(thickness: f64) bool {
+const StrokeVec = @Vector(2, f64);
+
+fn strokeCap(p: StrokeVec, outward: StrokeVec, half: f64, cap: i64) void {
+    switch (cap) {
+        1 => strokeDisc(p[0], p[1], half),
+        2 => {
+            const tip = p + outward * @as(StrokeVec, @splat(half));
+            strokeQuad(p[0], p[1], tip[0], tip[1], half);
+        },
+        else => {}, // Butt caps end with the edge quad.
+    }
+}
+
+fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i64) void {
+    if (join == 1) return strokeDisc(p[0], p[1], half);
+    const turn = prev[0] * next[1] - prev[1] * next[0];
+    if (@abs(turn) < 1e-9) return;
+    // Connect the outside edge normals. The inside quads already overlap.
+    const side: f64 = if (turn > 0) half else -half;
+    const a = StrokeVec{ prev[1] * side, -prev[0] * side };
+    const b = StrokeVec{ next[1] * side, -next[0] * side };
+    const u = p + a;
+    const v = p + b;
+    strokeTri(p[0], p[1], u[0], u[1], v[0], v[1]);
+    const denom = 1.0 + @reduce(.Add, prev * next);
+    // Rive bevels when cos(turnAngle/2) < 1/4. Its square is denom/2.
+    if (join == 0 and denom >= 0.125) {
+        const tip = p + (a + b) / @as(StrokeVec, @splat(denom));
+        strokeTri(u[0], u[1], tip[0], tip[1], v[0], v[1]);
+    }
+}
+
+fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) bool {
     flattenCurrentPath();
     path_painted = true;
     if (thickness <= 0 or flat_pts.items.len < 4) return false;
@@ -1696,6 +1728,10 @@ fn buildStrokeGeometry(thickness: f64) bool {
         const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
         if (nc >= 2) {
             const edges = if (closed) nc else nc - 1;
+            var first: ?StrokeVec = null;
+            var last: StrokeVec = undefined;
+            var startPt: StrokeVec = undefined;
+            var endPt: StrokeVec = undefined;
             var i: usize = 0;
             while (i < edges) : (i += 1) {
                 const j = (i + 1) % nc;
@@ -1707,33 +1743,45 @@ fn buildStrokeGeometry(thickness: f64) bool {
                 const ay = m[1] * lax + m[3] * lay + m[5];
                 const bx = m[0] * lbx + m[2] * lby + m[4];
                 const by = m[1] * lbx + m[3] * lby + m[5];
+                const delta = StrokeVec{ bx - ax, by - ay };
+                const len = @sqrt(@reduce(.Add, delta * delta));
+                if (len <= 1e-9) continue;
+                const dir = delta / @as(StrokeVec, @splat(len));
+                if (first == null) {
+                    first = dir;
+                    startPt = .{ ax, ay };
+                } else {
+                    strokeJoin(.{ ax, ay }, last, dir, half, join);
+                }
                 strokeQuad(ax, ay, bx, by, half);
+                last = dir;
+                endPt = .{ bx, by };
             }
-            var jv: usize = 0;
-            while (jv < nc) : (jv += 1) {
-                const lx = flat_pts.items[(base + jv) * 2];
-                const ly = flat_pts.items[(base + jv) * 2 + 1];
-                const x = m[0] * lx + m[2] * ly + m[4];
-                const y = m[1] * lx + m[3] * ly + m[5];
-                strokeDisc(x, y, half);
+            if (first) |dir| {
+                if (closed) {
+                    strokeJoin(startPt, last, dir, half, join);
+                } else {
+                    strokeCap(startPt, -dir, half, cap);
+                    strokeCap(endPt, last, half, cap);
+                }
             }
         }
         base += nc;
     }
     return true;
 }
-fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, blend: u8, amt: f64) void {
-    if (!buildStrokeGeometry(thickness)) return;
+fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
+    if (!buildStrokeGeometry(thickness, join, cap)) return;
     renderStrokeVertices(r, g, b, a, null, blend, amt);
 }
-fn drawStrokeGradientPath(gd: GradDraw, thickness: f64) void {
+fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) void {
     if (gd.stops.len < 5) {
         flattenCurrentPath();
         path_painted = true;
         resetPath();
         return;
     }
-    if (!buildStrokeGeometry(thickness)) return;
+    if (!buildStrokeGeometry(thickness, join, cap)) return;
     renderStrokeVertices(0, 0, 0, 0, gd, gd.blend, gd.amt);
 }
 
@@ -1879,12 +1927,12 @@ fn trimCurrentPath(start: f64, end: f64, offset: f64, mode: f64, fill: bool) voi
 
 ~pub tor draw.stroke { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64 }
 ~proc draw.stroke|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness }) catch {};
         return;
     }
-    drawStrokePath(r, g, b, a, thickness, 3, 0);
+    drawStrokePath(r, g, b, a, thickness, join, cap, 3, 0);
 }
 
 ~pub tor draw.fillGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64 }
@@ -1899,12 +1947,12 @@ fn trimCurrentPath(start: f64, end: f64, offset: f64, mode: f64, fill: bool) voi
 
 ~pub tor draw.strokeGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
 ~proc draw.strokeGradient|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 10, .a = @floatFromInt(kind), .b = opacity, .c = thickness }) catch {};
         return;
     }
-    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness);
+    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness, join, cap);
 }
 
 ~pub tor draw.fillAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64 }
@@ -1925,7 +1973,7 @@ fn trimCurrentPath(start: f64, end: f64, offset: f64, mode: f64, fill: bool) voi
 
 ~pub tor draw.strokeAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
 ~proc draw.strokeAngularGradient|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 12, .a = opacity, .b = thickness }) catch {};
         return;
@@ -1936,7 +1984,7 @@ fn trimCurrentPath(start: f64, end: f64, offset: f64, mode: f64, fill: bool) voi
         resetPath();
         return;
     }
-    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops }, thickness);
+    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops }, thickness, join, cap);
 }
 
 // ---- draw.image: data-URI decode -> CGImage -> RGBA8 texture, cached ------
@@ -2222,12 +2270,12 @@ fn blendU8(blend: i64) u8 {
 
 ~pub tor draw.strokeBlend { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: i64, amt: f64 }
 ~proc draw.strokeBlend|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawStrokePath(r, g, b, a, thickness, blendU8(blend), amt);
+    drawStrokePath(r, g, b, a, thickness, join, cap, blendU8(blend), amt);
 }
 
 ~pub tor draw.fillGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64, blend: i64, amt: f64 }
@@ -2242,12 +2290,12 @@ fn blendU8(blend: i64) u8 {
 
 ~pub tor draw.strokeGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
 ~proc draw.strokeGradientBlend|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 10, .a = @floatFromInt(kind), .b = opacity, .c = thickness, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
     }
-    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness);
+    drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness, join, cap);
 }
 
 ~pub tor draw.fillAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64, blend: i64, amt: f64 }
@@ -2268,7 +2316,7 @@ fn blendU8(blend: i64) u8 {
 
 ~pub tor draw.strokeAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
 ~proc draw.strokeAngularGradientBlend|zig {
-    _ = f; _ = join; _ = cap;
+    _ = f;
     if (checkCpuRecord()) {
         rec_ops.append(std.heap.page_allocator, .{ .kind = 12, .a = opacity, .b = thickness, .blend = blendU8(blend), .amt = amt }) catch {};
         return;
@@ -2279,7 +2327,7 @@ fn blendU8(blend: i64) u8 {
         resetPath();
         return;
     }
-    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness);
+    drawStrokeGradientPath(.{ .kind = 2, .opacity = opacity, .tx = tx, .ty = ty, .rot = rot, .scx = scx, .scy = scy, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness, join, cap);
 }
 
 ~pub tor draw.imageBlend { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64, blend: i64, amt: f64 }
