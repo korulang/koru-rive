@@ -6488,8 +6488,8 @@ const PMRes = struct { pos: V2, tan: V2, total: f32 };
 
 // Segment-table port of rive-cpp ContourMeasure (contour_measure.cpp):
 // each cubic flattens to n=Wang's-formula chords (cumDist = chord sums,
-// tol=0.1 -> invTolerance=10 -> lengthTermPow2<3>=0.5625*100=56.25, matching
-// rive-cpp PathMeasure(path,0.1f)); getPosTan lerps t across sub-segments
+// tolerance 0.5 for FollowPathConstraint and its list subclass, 0.1 for
+// TextFollowPathModifier). getPosTan lerps t across sub-segments
 // then evaluates the cubic analytically.
 const PSeg = struct { dist: f32, pt: u32, td: u32, kind: u8 }; // kind 0=line 1=cubic; td=Dot30 t
 const K_MAX_DOT30: u32 = (1 << 30) - 1;
@@ -6497,12 +6497,12 @@ const K_INV_D30: f32 = 1.0 / @as(f32, @floatFromInt(K_MAX_DOT30));
 fn segT(s: PSeg) f32 { return @as(f32, @floatFromInt(s.td)) * K_INV_D30; }
 fn toDot30(x: f32) u32 { return @intFromFloat(x * @as(f32, @floatFromInt(@as(u64, 1) << 30))); }
 
-fn wangCubicN(p0: V2, p1: V2, p2: V2, p3: V2) u32 {
+fn wangCubicN(p0: V2, p1: V2, p2: V2, p3: V2, comptime tolerance: f32) u32 {
     const v0x = p0.x - 2 * p1.x + p2.x;
     const v0y = p0.y - 2 * p1.y + p2.y;
     const v1x = p1.x - 2 * p2.x + p3.x;
     const v1y = p1.y - 2 * p2.y + p3.y;
-    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * 56.25;
+    const m = @max(v0x * v0x + v0y * v0y, v1x * v1x + v1y * v1y) * (0.5625 * (1 / tolerance) * (1 / tolerance));
     const n = @ceil(@ceil(@sqrt(@sqrt(m))));
     return @intFromFloat(@min(n, 100));
 }
@@ -6570,7 +6570,7 @@ fn cubicPowerTan(p0: V2, p1: V2, p2: V2, p3: V2, t: f32) V2 {
 // segment table once instead of N times.
 const PMBuilt = struct { pts: []const V2, segs: []const PSeg, total: f32, p0: V2 };
 
-fn buildMeasure(alloc: std.mem.Allocator, verbs: []const u8, wpts: []const V2) PMBuilt {
+fn buildMeasure(alloc: std.mem.Allocator, verbs: []const u8, wpts: []const V2, comptime tolerance: f32) PMBuilt {
     var segs = std.ArrayList(PSeg).empty;
     var dist: f32 = 0;
     var p: usize = 0;      // next unconsumed point index
@@ -6597,7 +6597,7 @@ fn buildMeasure(alloc: std.mem.Allocator, verbs: []const u8, wpts: []const V2) P
             4 => { // cubic — c1,c2,end at p..p+2, start at p-1
                 if (p >= 1 and p + 2 < pts.len) {
                     const a = pts[p - 1]; const c1 = pts[p]; const c2 = pts[p + 1]; const e = pts[p + 2];
-                    const n = wangCubicN(a, c1, c2, e);
+                    const n = wangCubicN(a, c1, c2, e, tolerance);
                     if (n > 0) { // contour_measure: n==0 emits NO segments
                         const dt: f32 = 1 / @as(f32, @floatFromInt(n));
                         var prev = a;
@@ -6659,7 +6659,7 @@ fn measureFrom(pb: PMBuilt, frac: f32) PMRes {
 
 fn pathMeasureAt(verbs: []const u8, pts: []const V2, frac: f32) PMRes {
     const alloc = hotHeap;
-    const b = buildMeasure(alloc, verbs, pts);
+    const b = buildMeasure(alloc, verbs, pts, 0.5);
     defer {
         if (b.pts.len > 0) alloc.free(@constCast(b.pts));
         if (b.segs.len > 0) alloc.free(@constCast(b.segs));
@@ -10426,7 +10426,7 @@ fn listFollowPathWorld(r: *const Riv, loIdx: usize, rowIdx: usize, count: usize,
             if (g_lfpBuilt.pts.len > 0) alloc.free(@constCast(g_lfpBuilt.pts));
             if (g_lfpBuilt.segs.len > 0) alloc.free(@constCast(g_lfpBuilt.segs));
         }
-        g_lfpBuilt = buildMeasure(alloc, streams.verbs, wpts.items);
+        g_lfpBuilt = buildMeasure(alloc, streams.verbs, wpts.items, 0.5);
         g_lfpChord = chord;
         g_lfpKey = ckey; g_lfpTgt = tgtIdx; g_lfpFrame = frame; g_lfpOk = true;
     }
@@ -11131,7 +11131,7 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
         for (streams.pts, 0..) |p, pi2| fpWpts[pi2] = matApply(rel, p);
         if (fpBuilt.segs.len > 0) alloc.free(@constCast(fpBuilt.segs));
         if (fpBuilt.pts.len > 0) alloc.free(@constCast(fpBuilt.pts));
-        fpBuilt = buildMeasure(alloc, fpVerbs, fpWpts);
+        fpBuilt = buildMeasure(alloc, fpVerbs, fpWpts, 0.1);
         fpTotal = @floatCast(fpBuilt.total);
         if (envOn("RIVE_TRACE_FP")) {
             std.debug.print("FPATH ti={d} total={d:.4} nv={d} np={d} start={d:.4} end={d:.4} off={d:.4} str={d:.4} orient={d} radial={d} tw={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} tt={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3} rel={d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}\n", .{ textIdx, fpTotal, fpVerbs.len, fpWpts.len, propF(mo.props, 783, 0), propF(mo.props, 784, 1), propF(mo.props, 786, 0), propF(mo.props, 785, 1), propU(mo.props, 782, 1), propU(mo.props, 779, 0), tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tt[0], tt[1], tt[2], tt[3], tt[4], tt[5], rel[0], rel[1], rel[2], rel[3], rel[4], rel[5] });

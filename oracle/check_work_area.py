@@ -17,7 +17,8 @@ from tier1_compare import events_match, gold_events, our_events, parse_ops
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "rive-cpp/tests/unit_tests/assets"
-FIXTURES = ("bad_skin", "solo_test", "data_bind_solo")
+FIXTURES = ("bad_skin", "solo_test", "data_bind_solo", "follow_path",
+            "follow_path_solos", "follow_path_with_0_opacity")
 
 
 def check(path, name, recording):
