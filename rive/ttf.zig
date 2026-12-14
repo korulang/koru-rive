@@ -2,6 +2,7 @@
 // simple glyphs (compound glyphs and CFF/OTTO outlines are out of scope for
 // now). Big-endian per the TTF spec.
 const std = @import("std");
+const Kerning = @import("kerning.zig").Kerning;
 
 pub const Pt = struct { x: f32, y: f32, on: bool };
 
@@ -18,6 +19,7 @@ pub const Font = struct {
     descent: i16,
     line_gap: i16,
     long_loca: bool,
+    kerning: ?Kerning = null,
 };
 
 fn u16be(d: []const u8, o: usize) u16 {
@@ -41,6 +43,7 @@ pub fn parse(data: []const u8) ?Font {
     var cmap_off: ?usize = null;
     var loca_off: ?usize = null;
     var glyf_off: ?usize = null;
+    var kerning: ?Kerning = null;
     var hmtx_off: ?usize = null;
     var i: usize = 0;
     while (i < num_tables) : (i += 1) {
@@ -48,6 +51,10 @@ pub fn parse(data: []const u8) ?Font {
         if (rec + 16 > data.len) break;
         const tag = data[rec..rec + 4];
         const off: usize = @intCast(u32be(data, rec + 8));
+        if (std.mem.eql(u8, tag, "GPOS")) {
+            const size: usize = u32be(data, rec + 12);
+            if (off <= data.len and size <= data.len - off) kerning = Kerning.init(data[off..][0..size]);
+        }
         if (std.mem.eql(u8, tag, "head")) head_off = off;
         if (std.mem.eql(u8, tag, "maxp")) maxp_off = off;
         if (std.mem.eql(u8, tag, "hhea")) hhea_off = off;
@@ -60,6 +67,7 @@ pub fn parse(data: []const u8) ?Font {
     const mo = maxp_off orelse return null;
     return .{
         .data = data,
+        .kerning = kerning,
         .num_glyphs = u16be(data, mo + 4),
         .units_per_em = u16be(data, ho + 18),
         .cmap_off = cmap_off orelse return null,
@@ -124,6 +132,16 @@ pub fn advance(font: *const Font, gid: u16) f32 {
     if (font.num_hmetrics == 0) return 0;
     const n = @min(gid, font.num_hmetrics - 1);
     return @floatFromInt(u16be(d, font.hmtx_off + @as(usize, n) * 4));
+}
+
+// Measure and draw with the same pair advance, even across paint buckets.
+pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) f32 {
+    const base = advance(font, gid);
+    const kern = font.kerning orelse return base;
+    if (index + 1 >= bytes.len or !std.ascii.isPrint(bytes[index]) or !std.ascii.isPrint(bytes[index + 1])) return base;
+    const next = glyphIndex(font, bytes[index + 1]) orelse return base;
+    if (gid == 0 or next == 0) return base;
+    return base + @as(f32, @floatFromInt(kern.adjust(gid, next)));
 }
 
 pub fn glyphRange(font: *const Font, gid: u16) ?struct { start: usize, end: usize } {
@@ -233,4 +251,39 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
         start = end + 1;
     }
     return .{ .contours = out };
+}
+
+fn checkAdvances(asset: []const u8, text: []const u8, expected: []const u16) !void {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, asset, 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    try std.testing.expectEqual(text.len, expected.len);
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            const font = parse(prop.value.bytes) orelse continue;
+            for (text, expected, 0..) |byte, width, index| {
+                const gid = glyphIndex(&font, byte) orelse return error.MissingGlyph;
+                try std.testing.expectEqual(@as(f32, @floatFromInt(width)), runAdvance(&font, gid, text, index));
+            }
+            return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
+}
+
+test "default Latin GPOS advances agree with HarfBuzz on embedded faces" {
+    // hb-shape -O json --no-glyph-names on the first embedded TrueType face.
+    const assets = "rive-cpp/tests/unit_tests/assets/";
+    const buckets = assets ++ "text_effect_opacity_buckets.riv";
+    try checkAdvances(buckets, "afafafaf", &.{ 1588, 972, 1588, 972, 1588, 972, 1588, 1016 });
+    // 'r' is in the first subtable, but these pairs require the next one.
+    try checkAdvances(buckets, "rcrdrerfrort", &.{ 1000, 1572, 1000, 1748, 1000, 1640, 1144, 1016, 1000, 1680, 1144, 1024 });
+    try checkAdvances(assets ++ "new_text.riv", "Text Run", &.{ 555, 499, 494, 361, 330, 722, 585, 619 });
+    try checkAdvances(assets ++ "new_text.riv", "here is ", &.{ 607, 499, 456, 499, 330, 305, 403, 330 });
+    try checkAdvances(assets ++ "text_language.riv", "New Artboard", &.{ 749, 474, 767, 206, 585, 425, 328, 516, 524, 554, 397, 560 });
 }

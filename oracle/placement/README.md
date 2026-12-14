@@ -213,7 +213,7 @@ runs have identical straight RGB but different opacity. Selecting a saved
 frame isolates the evidence. Reproducing the state requires replay from
 the beginning.
 
-## Check text opacity and trim independently of spacing
+## Check text opacity, trim and spacing
 
 Run from the repository root with the browser oracle installed. Each browser
 renders a fresh frame. The Metal capture must come from the same fixture.
@@ -235,8 +235,16 @@ by four 255s. The upper line has a trim effect, so every surviving letter
 must use the maximum opacity. The seventh letter is a partial repeat
 of the fifth. Its ink mass relative to the fifth measured 0.56 in both
 browsers and Metal. Check a broad interval to distinguish a partial letter
-from a complete or missing one. Letter spacing still differs by up to two
-pixels in this fixture. Keep the full frame comparison alongside this check.
+from a complete or missing one. The check compares each glyph’s horizontal bounds against
+each browser. The unkerned build first diverged on the third letter.
+Keep the full frame comparison alongside this check. Raster coverage
+can differ inside matching bounds.
+
+Run `zig test rive/ttf.zig` from the repository root to check the advances
+of three embedded faces against HarfBuzz samples. The parser reads the
+default Latin GPOS kern feature for printable ASCII, including extension
+lookups and explicit and class-based pairs. Legacy kern tables, variation
+deltas, substitutions and general text shaping remain outside this check.
 The new opacity path handles one static printable ASCII run, one plain
 solid fill and a single percentage range without falloff. Files with
 keyframes or bindings keep their existing rendering path.

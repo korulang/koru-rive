@@ -1,4 +1,4 @@
-"""Compare text opacity per glyph, independently of the remaining spacing errors."""
+"""Compare glyph opacity, trim and horizontal bounds against both browser renderers."""
 
 from pathlib import Path
 import sys
@@ -28,6 +28,7 @@ def ink(path):
     def row(y):
         peaks = []
         mass = []
+        bounds = []
         blank = True
         for x in range(image.width):
             column = r.crop((x, y, x + 1, y + 100))
@@ -36,15 +37,17 @@ def ink(path):
                 if blank:
                     peaks.append(0)
                     mass.append(0)
+                    bounds.append([x, x])
+                bounds[-1][1] = x + 1
                 mass[-1] += sum(255 - v for v in column.tobytes())
                 peaks[-1] = max(peaks[-1], darkness)
             blank = darkness <= 10
-        return peaks, mass
+        return peaks, mass, bounds
     return row(0), row(100)
 
 
 def check(path):
-    (effect, mass), (plain, _) = ink(path)
+    (effect, mass, upper), (plain, _, lower) = ink(path)
     print(path.name, "effect", effect, "plain", plain)
     if len(effect) != 7:
         raise ValueError("expected six full letters and part of the seventh")
@@ -57,6 +60,7 @@ def check(path):
     expected = [128] * 4 + [255] * 4
     if plain != expected:
         raise ValueError("expected four half-opacity glyphs followed by four opaque glyphs")
+    return upper, lower
 
 
 if __name__ == "__main__":
@@ -69,10 +73,14 @@ if __name__ == "__main__":
 
     manifest = json.loads(Path(backend.MANIFEST).read_text())
     spec, = (row for row in manifest if row["gate"] == "text_effect_opacity_buckets")
+    actual = check(args.metal)
     with TemporaryDirectory() as cache:
         for mod in backend.MODS:
             path = backend.render(spec, mod, cache=cache)
             if path is None:
                 raise ValueError(f"{mod} capture failed")
-            check(Path(path))
-    check(args.metal)
+            reference = check(Path(path))
+            for label, left, right in zip(("trim", "plain"), actual, reference):
+                for i, (metal, browser) in enumerate(zip(left, right, strict=True)):
+                    if metal != browser:
+                        raise ValueError(f"{label} glyph {i} bounds {metal} differ from {mod} {browser}")
