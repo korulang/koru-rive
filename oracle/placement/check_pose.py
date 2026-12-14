@@ -49,10 +49,14 @@ def check(gate, frame, testing):
                         rgba = image.convert("RGBA")
                         pixel = rgba.getpixel((491, 400))
                         antenna = rgba.getpixel((229, 308))
+                        underside = rgba.getpixel((593, 617))
                     if pixel != (34, 36, 60, 255):
                         raise ValueError(f"{path} missing window fill: {pixel}")
                     if antenna != (178, 131, 89, 255):
                         raise ValueError(f"{path} misplaced antenna: {antenna}")
+                    # The dark parent gradient covers the orange child.
+                    if max(underside[:3]) > 25 or underside[3] != 255:
+                        raise ValueError(f"{path} exposed child paint: {underside}")
             if changed > LIMITS[gate]:
                 raise ValueError(f"{gate} exceeds {LIMITS[gate]} against {mod}: {diff}")
 

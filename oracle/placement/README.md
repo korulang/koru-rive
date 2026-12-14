@@ -444,6 +444,16 @@ koruc build oracle/placement/skin_phase.kz -o "$work/skin-phase" &&
   "$work/skin-phase"
 ```
 
+### Check parent and child paint order
+
+Run `python3 oracle/placement/check_order.py` with the same browser and
+Metal setup. It builds a 96 by 64 artboard in a temporary directory.
+The orange child extends to the right of its teal parent. The parent
+must cover the 16 by 40 overlap. The check compares all 3,200 painted
+pixels with the expected colors in each renderer. Reversing the order
+changes 640 pixels. On the car, the same mistake exposes orange at
+(593, 617) under the front bumper.
+
 ### Compare a static rig across three participants
 
 Run from the Rive root with a sibling `koru-testing` checkout. The scene
