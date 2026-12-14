@@ -1,0 +1,91 @@
+// One observable for generated intervals and measured scanlines.
+// Source pixels occupy [lo, hi). Translation is clipped to [0, width).
+const std = @import("std");
+pub const Span = struct { lo: i32, hi: i32, width: i32, dx: i32 };
+
+~tor clipped { s: Span } -> i32
+~proc clipped|zig {
+    return @max(0, @min(s.width, s.hi + s.dx) - @max(0, s.lo + s.dx));
+}
+
+~pub tor exercise {}
+! probe Span -> i32
+| done usize
+~proc exercise|zig {
+    var checked: usize = 0;
+    var mutants: usize = 0;
+    for (1..9) |w| {
+        for (0..w+1) |lo| {
+            for (lo..w+1) |hi| {
+                for (0..2*w+3) |i| {
+                    const width: i32 = @intCast(w);
+                    const dx = @as(i32, @intCast(i)) - width - 1;
+                    const s = Span{ .lo = @intCast(lo), .hi = @intCast(hi), .width = width, .dx = dx };
+                    var count: i32 = 0;
+                    var inclusive: i32 = 0;
+                    for (lo..hi) |x| {
+                        const dest = @as(i32, @intCast(x)) + dx;
+                        if (dest >= 0 and dest < width) count += 1;
+                        if (dest >= 0 and dest <= width) inclusive += 1;
+                    }
+                    const got = probe(s);
+                    if (got != count) @panic("clipping property failed");
+                    if (got != inclusive) mutants += 1;
+                    checked += 1;
+                }
+            }
+        }
+    }
+    if (checked != 2472 or mutants != 330) @panic("unexpected property coverage");
+    std.debug.print("generated={d} mutant_hits={d}\n", .{checked, mutants});
+    return .{ .done = checked };
+}
+
+~pub tor replay {}
+! probe Span -> i32
+| done usize
+~proc replay|zig {
+    var buf: [131072]u8 = undefined;
+    const len = std.fs.File.stdin().readAll(&buf) catch @panic("cannot read transcript");
+    if (len == buf.len) @panic("transcript too large");
+    var lines = std.mem.splitScalar(u8, buf[0..len], '\n');
+    var visible: usize = 0;
+    var row: usize = 0;
+    var raw: usize = 0;
+    var predicted: usize = 0;
+    var different: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 and lines.peek() == null) break;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        var v: [8]i32 = undefined;
+        for (&v) |*field| {
+            field.* = std.fmt.parseInt(i32, fields.next() orelse @panic("missing field"), 10) catch @panic("invalid integer");
+        }
+        if (fields.next() != null or row >= 1800 or v[0] != 1 + 2 * (row / 360) or
+            v[1] != (row / 3) % 120 or v[2] != row % 3) @panic("unexpected sample order");
+        const s = Span{ .lo = v[3], .hi = v[4], .width = v[5], .dx = v[6] };
+        const actual = v[7];
+        if (s.width != @as(i32, if (v[2] == 2) 56 else 62) or s.lo < 0 or s.hi < s.lo or
+            s.hi > s.width or s.dx != 23 or actual < 0 or actual > s.width) @panic("invalid span");
+        if (s.hi != s.lo) visible += 1;
+        const got = probe(s);
+        raw += @abs(s.hi - s.lo - actual);
+        predicted += @abs(got - actual);
+        if (got != actual) {
+            if (different == 0) std.debug.print("first residual tick={d} y={d} cell={d} predicted={d} observed={d}\n", .{v[0],v[1],v[2],got,actual});
+            different += 1;
+        }
+        row += 1;
+    }
+    if (visible == 0) @panic("empty reference");
+    if (row != 1800) @panic("incomplete transcript");
+    std.debug.print("rows={d} raw_error={d} predicted_error={d} residual_rows={d}\n", .{row,raw,predicted,different});
+    if (different != 0) std.process.exit(1);
+    return .{ .done = row };
+}
+
+~exercise()
+! probe s -> clipped(s)
+| done _ |> replay()
+    ! probe s -> clipped(s)
+    | done _ |> _

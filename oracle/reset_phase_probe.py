@@ -4,6 +4,7 @@ Run from koru-rive with python oracle/reset_phase_probe.py. The measurement
 uses the scoreboard's RGB motion statistic. The counterfactual changes only
 the coordinates used for counting foreground pixels. It writes no images.
 """
+import argparse
 import json
 from pathlib import Path
 
@@ -45,6 +46,28 @@ def predict(reference, shift, pitch):
     return base
 
 
+def transcript(cache):
+    """Export ordered cell observations for placement/input.kz.
+
+    Each row carries tick, y, cell, begin, end, visible width, shift and
+    observed Metal count. Bounds are local to one cell, end exclusive.
+    """
+    rows = []
+    for tick, ref, metal in samples({"gate": "reset_phase", "tick": 1}, cache):
+        a, b = foreground(load(ref)), foreground(load(metal))
+        if a.shape != (120, 180) or a.shape != b.shape:
+            raise ValueError("unexpected dimensions")
+        for y in range(120):
+            for cell, start in enumerate(range(0, 180, 62)):
+                xs = np.flatnonzero(a[y, start:start+62])
+                lo, hi = (int(xs[0]), int(xs[-1]) + 1) if xs.size else (0, 0)
+                if hi - lo != xs.size:
+                    raise ValueError(f"split run at tick {tick}, row {y}, cell {cell}")
+                actual = int(b[y, start:start+62].sum())
+                rows.append((tick, y, cell, lo, hi, min(62, 180-start), 23, actual))
+    return rows
+
+
 def measure(cache):
     pairs = list(samples({"gate": "reset_phase", "tick": 1}, cache))
     ref, ours = [np.stack([load(p) for p in paths]) for paths in list(zip(*pairs))[1:]]
@@ -69,4 +92,12 @@ def measure(cache):
 
 
 if __name__ == "__main__":
-    print(json.dumps(measure(Path(sb.CACHE)), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tsv", action="store_true", help="emit placement/input.kz observations")
+    parser.add_argument("--cache", type=Path, default=Path(sb.CACHE))
+    args = parser.parse_args()
+    if args.tsv:
+        for row in transcript(args.cache):
+            print(*row, sep="\t")
+    else:
+        print(json.dumps(measure(args.cache), indent=2))
