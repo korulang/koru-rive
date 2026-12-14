@@ -14,9 +14,9 @@ import backend_consensus as backend
 from cellify import read_bmp
 
 # Visible differences above 16 on either black or white. The car still
-# differs on the cab and wheels. Keep a ceiling per fixture, not a claim
+# differs around the wheels. Keep a ceiling per fixture, not a claim
 # of exact agreement or a budget shared across images.
-LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 24000}
+LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 8500, "clip_anim_nodes": 400}
 
 
 def check(gate, frame, testing):
@@ -41,6 +41,14 @@ def check(gate, frame, testing):
             diff = differential.frame(png, ref, 16)
             changed = diff["changed"] if diff else 0
             print(gate, mod, changed, "visible pixels above 16", flush=True)
+            if gate == "off_road_car":
+                # The window also clips another shape. Its own navy fill
+                # must still cover the orange body at this interior pixel.
+                for path in (png, ref):
+                    with Image.open(path) as image:
+                        pixel = image.convert("RGBA").getpixel((491, 400))
+                    if pixel != (34, 36, 60, 255):
+                        raise ValueError(f"{path} missing window fill: {pixel}")
             if changed > LIMITS[gate]:
                 raise ValueError(f"{gate} exceeds {LIMITS[gate]} against {mod}: {diff}")
 

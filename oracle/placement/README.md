@@ -407,23 +407,27 @@ check_initial_pose() (
   set -e
   work=$(mktemp -d)
   export SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/$1.riv"
-  export SPIKE3_AB='New Artboard' SPIKE3_FB_W="$2" SPIKE3_FB_H="$3" SPIKE3_NOVMC=1
+  export SPIKE3_AB="${4:-New Artboard}" SPIKE3_FB_W="$2" SPIKE3_FB_H="$3" SPIKE3_NOVMC=1
   export SPIKE3_FRAME_DIR="$work" SPIKE3_FRAME_COUNT=1 SPIKE3_FRAME_DT=0.0333333
   export SPIKE3_READBACK=frame SPIKE3_OUT_BMP="$work/out.bmp"
   koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames"
   "$work/frames"
-  python3 oracle/placement/check_pose.py "$1" "$work/spike3-frame-0.bmp"
+  python3 oracle/placement/check_pose.py "${5:-$1}" "$work/spike3-frame-0.bmp"
 )
 check_initial_pose fix_rectangle 493 474
 check_initial_pose juice 1080 1080
 check_initial_pose off_road_car 1000 1000
+check_initial_pose animated_clipping 500 500 main-nodes clip_anim_nodes
 ```
 
 The rectangle checks static child placement. The straw on the glass
 checks placement after rebuilding animated vertices. The glass and car
 also have unplayed tracks whose first keys differ from the default node
 transform. These bounds cover the first advance only. The car still has
-visible differences around the wheels and cab.
+visible differences around the wheels. The navy window at (491, 400)
+must remain visible even though it also acts as a clipping source.
+The animated clipping control has two sources with hidden fills. Their
+geometry must still clip the scene without adding visible paint.
 
 ### Compare the same alpha across six participants
 
