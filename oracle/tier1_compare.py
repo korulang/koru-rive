@@ -103,32 +103,55 @@ def gold_events(body):
         else: out.append((e[0],))
     return out
 
-def close(a,b,eps=0.02): return len(a)==len(b) and all(abs(x-y)<=eps for x,y in zip(a,b))
+def numeric_difference(field, names, expected, actual):
+    if len(expected) != len(actual):
+        return field + ".length", len(expected), len(actual)
+    for name, left, right in zip(names, expected, actual):
+        if not abs(left - right) <= 0.02:
+            return field + "." + name, left, right
 
-def events_match(g,o):
-    if len(g)!=len(o): return False
-    for ge,oe in zip(g,o):
-        if ge[0]!=oe[0]: return False
-        if ge[0]=='draw':
-            gt,ot=ge[1],oe[1]
-            if (gt is None)!=(ot is None): return False
-            if gt and ot and not close(gt,ot): return False
-            gs,os_=ge[2],oe[3] if len(oe)>3 else oe[2]
-            # golden style tuple (style,color,thick) vs ours (style,color,thick)
-            if gs and os_:
-                if gs[0]!=os_[0] or gs[1].lower()!=os_[1].lower() or abs(float(gs[2])-float(os_[2]))>0.02: return False
-            gv,ov=ge[3],oe[2]
-            if len(gv)!=len(ov): return False
-            for (gverb,gc),(overb,oc) in zip(gv,ov):
-                if gverb!=overb: return False
-                if len(gc)==0: continue  # golden tail-suppressed endpoint (V <verb> bare)
-                # golden suppresses trailing coords on tail segments too
-                # (last cubic drops its end point): prefix-compare what exists
-                if gverb==5: continue
-                if not close(gc, oc[:len(gc)]): return False
-        elif ge[0]=='clip':
-            if ge[2] != (oe[1] if len(oe)>1 else None): return False
-    return True
+
+def event_difference(ge, oe):
+    """Return the first differing field, reference value and candidate value."""
+    if ge[0] != oe[0]:
+        return "kind", ge[0], oe[0]
+    if ge[0] == "clip":
+        if ge[2] != oe[1]:
+            return "clip.verbs", ge[2], oe[1]
+        return None
+    gt, ot = ge[1], oe[1]
+    if (gt is None) != (ot is None):
+        return "transform", gt, ot
+    if gt is not None:
+        diff = numeric_difference("transform", ("xx", "xy", "yx", "yy", "tx", "ty"), gt, ot)
+        if diff:
+            return diff
+    gs, os_ = ge[2], oe[3]
+    if gs is None or os_ is None:
+        return "paint", gs, os_
+    if gs[0] != os_[0]:
+        return "paint.style", gs[0], os_[0]
+    if gs[1].lower() != os_[1].lower():
+        return "paint.color", gs[1], os_[1]
+    if not abs(float(gs[2]) - float(os_[2])) <= 0.02:
+        return "paint.thickness", gs[2], os_[2]
+    gv, ov = ge[3], oe[2]
+    if len(gv) != len(ov):
+        return "path.verbs", len(gv), len(ov)
+    for index, ((gverb, gc), (overb, oc)) in enumerate(zip(gv, ov)):
+        if gverb != overb:
+            return f"path[{index}].verb", gverb, overb
+        # C++ can suppress trailing endpoints. Only compare recorded coordinates.
+        if gverb == 5 or not gc:
+            continue
+        diff = numeric_difference(f"path[{index}]", ("x1", "y1", "x2", "y2", "x3", "y3"),
+                                  gc, oc[:len(gc)])
+        if diff:
+            return diff
+
+
+def events_match(g, o):
+    return len(g) == len(o) and all(event_difference(a, b) is None for a, b in zip(g, o))
 
 def compare_fixture(n, gdir='oracle/goldens/corpus', odir=None):
     gpath=f'{gdir}/{n}.txt'

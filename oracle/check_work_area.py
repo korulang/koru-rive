@@ -13,7 +13,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from tier1_compare import events_match, gold_events, our_events, parse_ops
+from tier1_compare import event_difference, gold_events, our_events, parse_ops
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE.parent / "rive-cpp/tests/unit_tests/assets"
@@ -36,6 +36,7 @@ def check(path, name, recording):
         if len(parts) != 91 or section.count("--- sm") != 1:
             raise ValueError(f"{name} {board} expected one 30-frame recording")
         first = Counter()
+        example = None
         poses = set()
         for i in range(30):
             index, seconds, body = parts[1 + 3*i:4 + 3*i]
@@ -48,14 +49,20 @@ def check(path, name, recording):
             if name == "bad_skin" and len(actual) > 3:
                 poses.add(actual[3][1])
             for n, (left, right) in enumerate(zip(ref, actual), 1):
-                if not events_match([left], [right]):
+                diff = event_difference(left, right)
+                if diff:
+                    example = example or (i, n, *diff)
                     first[n] += 1
                     break
             else:
                 if len(ref) != len(actual):
-                    first[min(len(ref), len(actual)) + 1] += 1
+                    n = min(len(ref), len(actual)) + 1
+                    example = example or (i, n, "event_count", len(ref), len(actual))
+                    first[n] += 1
         print(f"{name} [{board}] {30 - sum(first.values())}/30 frames agree")
         if first:
+            frame, event, field, expected_value, observed = example
+            print(f"Frame {frame} event {event} {field} C++={expected_value} Koru={observed}")
             print(f"First differing event counts {dict(first)}")
             passed = False
         if name == "bad_skin" and len(poses) != 30:
