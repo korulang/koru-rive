@@ -418,6 +418,7 @@ check_initial_pose fix_rectangle 493 474
 check_initial_pose juice 1080 1080
 check_initial_pose off_road_car 1000 1000
 check_initial_pose animated_clipping 500 500 main-nodes clip_anim_nodes
+check_initial_pose clip_tests 500 500 Hidden-Path-Visible-Path clip
 ```
 
 The rectangle checks static child placement. The straw on the glass
@@ -428,6 +429,10 @@ visible differences around the wheels. The navy window at (491, 400)
 must remain visible even though it also acts as a clipping source.
 The animated clipping control has two sources with hidden fills. Their
 geometry must still clip the scene without adding visible paint.
+The last control mixes a visible contour and a hidden contour. Only the
+visible contour contributes to the mask. The car has two visible window
+contours in one mask. Dropping the second removes the reflection at
+(492, 381) while leaving the navy fill at (491, 400) intact.
 
 The car antenna must pass through (229, 308). The C++ recording places
 the deformed endpoint near (-31.5063, -177.3359) in local coordinates.

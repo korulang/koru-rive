@@ -16,7 +16,7 @@ from cellify import read_bmp
 # Visible differences above 16 on either black or white. The car still
 # differs around the wheels. Keep a ceiling per fixture, not a claim
 # of exact agreement or a budget shared across images.
-LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 5500, "clip_anim_nodes": 400}
+LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 5000, "clip_anim_nodes": 400, "clip": 200}
 
 
 def check(gate, frame, testing):
@@ -50,6 +50,7 @@ def check(gate, frame, testing):
                         pixel = rgba.getpixel((491, 400))
                         antenna = rgba.getpixel((229, 308))
                         underside = rgba.getpixel((593, 617))
+                        reflection = rgba.getpixel((492, 381))
                     if pixel != (34, 36, 60, 255):
                         raise ValueError(f"{path} missing window fill: {pixel}")
                     if antenna != (178, 131, 89, 255):
@@ -57,6 +58,9 @@ def check(gate, frame, testing):
                     # The dark parent gradient covers the orange child.
                     if max(underside[:3]) > 25 or underside[3] != 255:
                         raise ValueError(f"{path} exposed child paint: {underside}")
+                    # The second contour clips the reflection on the left pane.
+                    if any(abs(x-y) > 2 for x, y in zip(reflection, (69, 70, 91, 255), strict=True)):
+                        raise ValueError(f"{path} missing window reflection: {reflection}")
             if changed > LIMITS[gate]:
                 raise ValueError(f"{gate} exceeds {LIMITS[gate]} against {mod}: {diff}")
 

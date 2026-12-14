@@ -4357,33 +4357,42 @@ fn isAncestorOrSelf(dec: *const core.Decoded, idx: usize, anc: usize) bool {
     }
     return false;
 }
-// Build a shape's closed path into verbs+pts (LOCAL space). Reused by the
-// draw walk and clip-source building. Returns false if no path.
+fn isClipContour(key: u64) bool {
+    return switch (key) {
+        4, 7, 8, 16, 51, 52 => true,
+        else => false,
+    };
+}
+
+// One clip mask can contain several disjoint contours. Emit one path
+// with multiple moves, so the contours share a fill rule.
 fn buildShapePath(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) bool {
-    var pathIdx: ?usize = null;
-    for (dec.objects, 0..) |*c, ci| {
-        if (c.parent_obj == @as(i64, @intCast(shapeIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
-            pathIdx = ci;
-            break;
-        }
+    const before = verbs.items.len;
+    for (cidx.get(@intCast(shapeIdx))) |pi| {
+        if (!isClipContour(dec.objects[pi].type_key)) continue;
+        appendClipContour(dec, cidx, shapeIdx, pi, alloc, verbs, pts);
     }
-    const pi = pathIdx orelse return false;
+    return verbs.items.len > before;
+}
+
+fn appendClipContour(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: usize, pi: usize, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2)) void {
     const pathObj = &dec.objects[pi];
     // Path.pathFlags(128) bit0 = hidden contour — a clip source must not join
     // hidden contours into its region (clip_tests "Hidden-Path-Visible-Path").
-    if ((propU(pathObj.props, 128, 0) & 1) != 0) return false;
+    if ((propU(pathObj.props, 128, 0) & 1) != 0) return;
     var pvs = std.ArrayList(PV).empty;
     defer pvs.deinit(alloc);
     var closed = true;
     if (pathObj.type_key == 16) {
         closed = propB(pathObj.props, 32, false);
-        for (dec.objects, 0..) |*c, ci| {
-            if (c.parent_obj == @as(i64, @intCast(pi)) and isVertexType(c.type_key)) {
+        for (cidx.get(@intCast(pi))) |ci| {
+            const c = &dec.objects[ci];
+            if (isVertexType(c.type_key)) {
                 pvs.append(alloc, fileVert(c, ci)) catch unreachable;
             }
         }
     } else {
-        if (!synthParametric(pathObj, &pvs, alloc, layoutPathSizeOverride(dec, cidx, shapeIdx, pi))) return false;
+        if (!synthParametric(pathObj, &pvs, alloc, layoutPathSizeOverride(dec, cidx, shapeIdx, pi))) return;
     }
     // Path-child local transform (x/y/rot/scale, props 13-17): synthParametric
     // and fileVert emit vertices in the path object's own space, but the
@@ -4396,19 +4405,16 @@ fn buildShapePath(dec: *const core.Decoded, cidx: *const ChildIndex, shapeIdx: u
         pv.out_p = xformV(pv.out_p, pm);
     }
     buildPath(pvs.items, closed, verbs, pts, alloc);
-    return true;
 }
-// True when a clip source's path object is flagged a hidden contour
-// (Path.pathFlags key128 bit0). A fully-hidden clip source has an EMPTY clip
-// region — clipped content must mask to nothing, not render unclipped
-// (clip_tests Empty-Shape / One-Clipping-Shape-Visible-One-Hidden -> blank).
-fn clipSrcHidden(dec: *const core.Decoded, srcIdx: usize) bool {
-    for (dec.objects) |*c| {
-        if (c.parent_obj == @as(i64, @intCast(srcIdx)) and (c.type_key == 4 or c.type_key == 7 or c.type_key == 8 or c.type_key == 16 or c.type_key == 51 or c.type_key == 52)) {
-            return (propU(c.props, 128, 0) & 1) != 0;
-        }
+fn clipSrcHidden(dec: *const core.Decoded, cidx: *const ChildIndex, srcIdx: usize) bool {
+    var has_contour = false;
+    for (cidx.get(@intCast(srcIdx))) |ci| {
+        const c = &dec.objects[ci];
+        if (!isClipContour(c.type_key)) continue;
+        has_contour = true;
+        if ((propU(c.props, 128, 0) & 1) == 0) return false;
     }
-    return false;
+    return has_contour;
 }
 // Transform all points by Mat2 [a,b,c,d,tx,ty].
 fn xformPts(pts: *std.ArrayList(V2), m: Mat2) void {
@@ -9230,7 +9236,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
         var fullyClipped = false;
         for (wantCs.items) |wci| {
             if (clipSourceIdx(&dec, wci)) |srcIdx| {
-                if (clipSrcHidden(&dec, srcIdx)) { fullyClipped = true; break; }
+                if (clipSrcHidden(&dec, &cidx, srcIdx)) { fullyClipped = true; break; }
             }
         }
         if (fullyClipped) continue;
