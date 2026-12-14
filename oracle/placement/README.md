@@ -386,3 +386,11 @@ of the Metal BMP and compares the full RGBA frame with Canvas and WebGL.
   python3 oracle/placement/check_solid.py "$work/spike3-frame-0.bmp"
 )
 ```
+
+For an overlap check, repeat the build above with `juice.riv`,
+`SPIKE3_AB='New Artboard'` and width and height 1080. Pass `--juice`
+to `check_solid.py`. The check disables each of the two matching fills
+and then both in temporary assets for Canvas and WebGL. Around (584, 398)
+the backdrop (46, 210, 182) changes to (80, 218, 197) with either fill
+and (108, 224, 209) with both. The original Metal frame must match the
+two-layer patch. This does not check the rest of the pose or straw.

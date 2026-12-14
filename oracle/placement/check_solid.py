@@ -1,5 +1,6 @@
-"""Check the half-transparent ellipse on clipping_and_draw_order's child artboard."""
+"""Check isolated and overlapping translucent solids against the browser renderers."""
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -46,5 +47,48 @@ def check(frame):
                 raise ValueError(f"{mod} exceeds ellipse edge tolerance")
 
 
+def check_overlap(frame):
+    """Verify the contribution of each matching wheel fill in juice.riv."""
+    spec, = (row for row in json.loads(Path(backend.MANIFEST).read_text()) if row["gate"] == "juice")
+    raw = Path(backend.sb.resolve_riv(spec["riv"])).read_bytes()
+    color = bytes.fromhex("fffada33")  # 0x33dafaff, little endian
+    parts = raw.split(color)
+    if len(parts) != 3:
+        raise ValueError("expected exactly two matching fills")
+    # This patch is interior to both fills. Eliminate each in turn to
+    # distinguish real overlap from an accidental backdrop color match.
+    box = (582, 396, 587, 401)
+    expected = [(108, 224, 209), (80, 218, 197), (80, 218, 197), (46, 210, 182)]
+    def verify(image, mode, name):
+        if image.size != (1080, 1080):
+            raise ValueError(f"{name} unexpected image size {image.size}")
+        patch = np.array(image.crop(box).convert("RGB"), dtype=np.int16)
+        if np.abs(patch - expected[mode]).max() > 2:
+            raise ValueError(f"{name} disabled mask {mode} center {patch[2, 2]} expected {expected[mode]}")
+
+    with TemporaryDirectory() as cache:
+        for mode in range(4):
+            data = parts[0]
+            for index, tail in enumerate(parts[1:]):
+                data += (color[:3] + b"\0" if mode & (1 << index) else color) + tail
+            asset = Path(cache) / f"juice-{mode}.riv"
+            asset.write_bytes(data)
+            for mod in ("rive_canvas", "rive_webgl"):
+                png = backend.render(dict(spec, riv=str(asset)), mod, cache=cache)
+                if png is None:
+                    raise ValueError(f"{mod} capture failed")
+                with Image.open(png) as image:
+                    verify(image, mode, mod)
+    with Image.open(frame) as image:
+        verify(image, 0, "Metal")
+
+
 if __name__ == "__main__":
-    check(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("frame", type=Path)
+    parser.add_argument("--juice", action="store_true", help="check the overlapping fills in juice.riv")
+    args = parser.parse_args()
+    if args.juice:
+        check_overlap(args.frame)
+    else:
+        check(args.frame)
