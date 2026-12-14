@@ -92,13 +92,36 @@ def measure(cache):
                 reference_bounds=list(map(bounds, ref)), metal_bounds=list(map(bounds, ours)))
 
 
+def placement_failures(report):
+    """The three rows should center their contents in 62px slots."""
+    failures = []
+    for tick, ref, metal in zip(report["ticks"], report["reference_bounds"],
+                                report["metal_bounds"], strict=True):
+        if len(ref["x"]) != 3:
+            raise ValueError(f"expected three reference shapes at tick {tick}")
+        # Pin the first pose independently of agreement between renderers.
+        if tick == 1 and ref["x"] != [[16, 45], [78, 107], [140, 169]]:
+            raise ValueError("unexpected initial reference placement")
+        # Allow a one-pixel antialiasing difference on moving edges.
+        if (len(metal["x"]) != 3 or
+                np.max(np.abs(np.subtract(ref["x"], metal["x"]))) > (0 if tick == 1 else 1)):
+            failures.append(dict(tick=tick, expected=ref["x"], observed=metal["x"]))
+    return failures
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tsv", action="store_true", help="emit placement/input.kz observations")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tsv", action="store_true", help="emit historical +23px placement hypothesis")
+    mode.add_argument("--check-layout", action="store_true", help="check horizontal foreground bounds")
     parser.add_argument("--cache", type=Path, default=Path(sb.CACHE))
     args = parser.parse_args()
     if args.tsv:
         for row in transcript(args.cache):
             print(*row, sep="\t")
+    elif args.check_layout:
+        failures = placement_failures(measure(args.cache))
+        print(json.dumps(dict(horizontal_mismatches=failures)))
+        raise SystemExit(int(bool(failures)))
     else:
         print(json.dumps(measure(args.cache), indent=2))

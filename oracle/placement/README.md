@@ -1,5 +1,24 @@
 # Check a placement hypothesis against Rive observations
 
+## Check the current layout
+
+Run `python3 oracle/reset_phase_probe.py --check-layout --cache DIR` on
+matched browser and Metal samples from the scoreboard. Check the capture
+revision first. The default shared cache can still contain older renders.
+The command checks horizontal bounds at ticks 1, 3, 5, 7 and 9. The first
+pose must match exactly. Later edges allow one pixel of raster variation.
+Exit 1 reports a placement mismatch. Keep the full color comparison too.
+
+The independent layout check is `oracle/probe_yoga.cpp` on
+`reset_phase.riv`, artboard `main`. Layout component 3 fills 62 × 116.
+Using the authored width of 109 centers the nested list item at 54.5
+instead of 31. The three slots start at x = 0, 62 and 124.
+
+## Replay the historical 23-pixel shift
+
+The TSV experiment below keeps its original hypothesis so it can explain
+the old captures. A fixed renderer should disagree with that hypothesis.
+
 Run from koru-rive with a sibling Koru checkout and the saved reset_phase
 captures. Use a Python environment with Pillow and NumPy. The first command
 should report a mismatch (exit 1) on the December 13 samples. Exit 2 means
