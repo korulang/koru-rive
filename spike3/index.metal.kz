@@ -105,6 +105,7 @@ var mtl_fnG: MTLId = null;
 var mtl_fnClip: MTLId = null;
 var mtl_ds_write: MTLId = null;
 var mtl_ds_test: MTLId = null;
+var mtl_ds_odd: MTLId = null;
 var mtl_ds_test_reset: MTLId = null;
 var mtl_ds_always: MTLId = null;
 var mtl_fnV: MTLId = null;
@@ -551,12 +552,14 @@ fn mtlEnsure() bool {
     // is exactly SVG's default fill-rule — glyph counters stay holes.
     mtl_ds_write = makeDS(6, 7, 7, 0xFF, 0xFF);
     // Stencil test: pass where winding != reference (0); never write.
+    // Signed winding and crossing count have the same low bit.
+    mtl_ds_odd = makeDS(0, 0, 5, 1, 0);
     mtl_ds_test = makeDS(0, 0, 5, 0xFF, 0);
     // Stencil test + reset: pass where winding != reference (0); write 0 on pass.
     mtl_ds_test_reset = makeDS(1, 1, 5, 0xFF, 0xFF);
     // Neutral state for strokes: always pass, never write.
     mtl_ds_always = makeDS(0, 0, 7, 0xFF, 0);
-    if (mtl_ds_write == null or mtl_ds_test == null or mtl_ds_test_reset == null or mtl_ds_always == null) return false;
+    if (mtl_ds_write == null or mtl_ds_odd == null or mtl_ds_test == null or mtl_ds_test_reset == null or mtl_ds_always == null) return false;
     // Textured pipeline for draw.image — same pixel format/blend/stencil
     // contract as makePipe, buffer-fetch verts, texture(0)+sampler(0).
     {
@@ -1313,7 +1316,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     return ctex;
 }
 
-fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool) void {
+fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
     const parent = clipBound();
@@ -1376,7 +1379,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool) void {
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_clip);
-    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_test);
+    mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), if (evenOdd) mtl_ds_odd else mtl_ds_test);
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
@@ -1387,8 +1390,13 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool) void {
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
 }
 
-fn clipPush(verbs: []f64, pts: []f64) void {
-    clipPushImpl(verbs, pts, false);
+fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool) void {
+    if (std.posix.getenv("SPIKE3_TRACE_CLIP") != null) std.debug.print("CLIP_PUSH verbs={d} pts={d} first={d:.1},{d:.1}\n", .{ verbs.len, pts.len, if (pts.len > 0) pts[0] else 0, if (pts.len > 1) pts[1] else 0 });
+    if (checkCpuRecord()) {
+        rec_ops.append(std.heap.page_allocator, .{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len), .c = if (evenOdd) 1 else 0 }) catch {};
+        return;
+    }
+    clipPushImpl(verbs, pts, false, evenOdd);
 }
 
 fn clipPushLocal(verbs: []f64, pts: []f64) void {
@@ -1397,7 +1405,7 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
         clip_depth += 1;
         return;
     }
-    clipPushImpl(verbs, pts, true);
+    clipPushImpl(verbs, pts, true, false);
 }
 
 fn clipPop() void {
@@ -2353,12 +2361,13 @@ fn blendU8(blend: i64) u8 {
 ~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
 ~proc clip.push|zig {
     _ = f;
-    if (std.posix.getenv("SPIKE3_TRACE_CLIP") != null) std.debug.print("CLIP_PUSH verbs={d} pts={d} first={d:.1},{d:.1}\n", .{ verbs.len, pts.len, if (pts.len > 0) pts[0] else 0, if (pts.len > 1) pts[1] else 0 });
-    if (checkCpuRecord()) {
-        rec_ops.append(std.heap.page_allocator, .{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len) }) catch {};
-        return;
-    }
-    clipPush(verbs, pts);
+    clipPush(verbs, pts, false);
+}
+
+~pub tor clip.pushEvenOdd { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushEvenOdd|zig {
+    _ = f;
+    clipPush(verbs, pts, true);
 }
 
 ~pub tor clip.pushLocal { f: i64, verbs: []f64, pts: []f64 }

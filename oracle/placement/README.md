@@ -508,3 +508,13 @@ in Metal, Canvas and WebGL. A historical Metal build forced 128 to 255.
 The JSON mismatch reports each participant's value, the artboard, tick
 and sample coordinates. A match concerns that observation only. Run
 `check_solid.py` as well to compare the full RGBA frame.
+
+### Compound clip winding
+
+Run `python3 oracle/placement/check_winding.py` with the same setup.
+Two nested rectangles wind in the same direction. Only property 93 on
+the ClippingShape changes. Nonzero fills both rectangles and even-odd
+cuts a 32 by 24 hole. Each renderer must match the expected RGB values
+at all 6,144 pixels for each rule. Ignoring the rule changes 768 pixels.
+This checks static clips and leaves feather masks and clockwise fills
+outside the comparison.
