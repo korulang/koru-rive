@@ -46,7 +46,7 @@ def compare(row, cache, runner, tolerance, *, require_pinned=False):
                 raise ValueError(f"unexpected dimensions for {path}")
 
     def observe(ticks):
-        return [runner.frame(*pairs[t], tolerance) for t in ticks]
+        return runner.observe_frames((pairs[t] for t in ticks), tolerance)
 
     result = runner.replay(list(pairs), observe)
     motion = {}

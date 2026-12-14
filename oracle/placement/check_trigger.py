@@ -40,7 +40,7 @@ def capture(binary, directory, transcript):
 
 def compare(left, right):
     def observe(ticks):
-        return [differential.frame(left[t], right[t], 0) for t in ticks]
+        return differential.observe_frames(((left[t], right[t]) for t in ticks), 0)
     return differential.replay(TICKS, observe)
 
 
