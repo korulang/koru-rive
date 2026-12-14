@@ -444,6 +444,37 @@ koruc build oracle/placement/skin_phase.kz -o "$work/skin-phase" &&
   "$work/skin-phase"
 ```
 
+### Compare a static rig across three participants
+
+Run from the Rive root with a sibling `koru-testing` checkout. The scene
+compiler writes `spike3.svg` in its working directory. Use a clean worktree
+if that file contains a capture you want to keep.
+
+```sh
+(
+  set -e
+  work=$(mktemp -d)
+  export SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/complex_ik_dependency.riv"
+  export SPIKE3_AB="New Artboard" SPIKE3_FB_W=500 SPIKE3_FB_H=500 SPIKE3_NOVMC=1
+  export SPIKE3_FRAME_DIR="$work" SPIKE3_FRAME_COUNT=1 SPIKE3_FRAME_DT=0.0333333
+  export SPIKE3_READBACK=frame SPIKE3_OUT_BMP="$work/out.bmp"
+  koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames"
+  "$work/frames"
+  koruc build oracle/placement/rig.k -o "$work/rig"
+  "$work/rig" >"$work/ops" 2>&1
+  python3 oracle/placement/check_rig.py spike3.svg "$work/ops"
+)
+```
+
+The compiler calls the live inverse kinematics solver for a static rig.
+The independent C++ recording has the same pose at rest and on all 30
+frames. Compare the transform and each local vertex at the precision
+printed by the live operation dump. The C++ and compiled coordinates also
+have to agree within 0.0002. The SVG must retain the 500 by 500 viewport,
+opaque background and two-draw structure. The old compiled path disagrees at
+vertex 0, with (-55.0, -144.7) instead of (26.7, -149.5). This check
+covers geometry before rasterization. It does not exercise animated rigs.
+
 ### Compare the same alpha across six participants
 
 Use the Metal BMP from the isolated child ellipse above and a sibling

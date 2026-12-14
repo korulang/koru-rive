@@ -14,6 +14,7 @@
 ~import std/build
 ~import kr/trim
 ~import kr/skin
+~import kr/rive
 
 const std = @import("std");
 const core = @import("rive/rive_core.zig");
@@ -5263,12 +5264,56 @@ fn bindMatrix(props: []const core.Prop, base: u16) Mat2 {
         propF(props, base + 4, 0), propF(props, base + 5, 0) };
 }
 
-fn staticSkin(dec: *const core.Decoded, cidx: *const ChildIndex, path: usize, alloc: std.mem.Allocator) ?StaticSkin {
+// Animation and binding records may have no parent. Their position in
+// the object stream determines which artboard owns them.
+const RigPose = struct {
+    root: usize,
+    constrained: []bool,
+    worlds: []const ?Mat2 = &.{},
+
+    fn world(self: RigPose, dec: *const core.Decoded, ab: usize, idx: usize) ?Mat2 {
+        if (!self.constrained[ab]) return worldMat(dec, idx);
+        if (ab != self.root or idx >= self.worlds.len) return null;
+        return self.worlds[idx];
+    }
+};
+
+fn initialRig(dec: *const core.Decoded, bytes: []const u8, ab: usize, alloc: std.mem.Allocator) RigPose {
+    var pose = RigPose{ .root = ab, .constrained = alloc.alloc(bool, dec.objects.len) catch unreachable };
+    @memset(pose.constrained, false);
+    var current: ?usize = null;
+    var dynamic = false;
+    var skin = false;
+    for (dec.objects, 0..) |o, i| {
+        if (o.type_key == 1) current = i;
+        if (o.type_key == 81) {
+            if (current) |owner| pose.constrained[owner] = true;
+        }
+        if (current != ab) continue;
+        switch (o.type_key) {
+            31, 53, 61, 98, 446, 447 => dynamic = true,
+            43 => skin = true,
+            else => {},
+        }
+    }
+    // Only the selected root is filled. Never substitute authored worlds
+    // for an unsolved chain in a nested or animated artboard.
+    if (dynamic or !pose.constrained[ab] or !skin) return pose;
+    const worlds = alloc.alloc(?Mat2, dec.objects.len) catch unreachable;
+    @memset(worlds, null);
+    if (!koru_kr.koru_rive.initialpose_event.handler(&.{ .request = .{
+        .bytes = bytes, .ab = ab, .worlds = worlds,
+    } })) @panic("cannot resolve static rig");
+    pose.worlds = worlds;
+    return pose;
+}
+
+fn staticSkin(dec: *const core.Decoded, cidx: *const ChildIndex, path: usize, alloc: std.mem.Allocator, pose: RigPose) ?StaticSkin {
     for (cidx.get(@intCast(path))) |si| {
         const skin = dec.objects[si];
         if (skin.type_key != 43) continue;
         const ab = owningArtboard(dec, path) orelse return null;
-        const inverse = matInverse(worldMat(dec, path)) orelse return null;
+        const inverse = matInverse(pose.world(dec, ab, path) orelse return null) orelse return null;
         var bones = std.ArrayList(f32).empty;
         defer bones.deinit(alloc);
         bones.appendSlice(alloc, &.{ 1, 0, 0, 1, 0, 0 }) catch unreachable;
@@ -5280,7 +5325,7 @@ fn staticSkin(dec: *const core.Decoded, cidx: *const ChildIndex, path: usize, al
             for (dec.objects, 0..) |bone, bi| {
                 if (bone.type_key != 40 and bone.type_key != 41) continue;
                 if (bone.slot != id or owningArtboard(dec, bi) != ab) continue;
-                const delta = matMul(worldMat(dec, bi), inv);
+                const delta = matMul(pose.world(dec, ab, bi) orelse return null, inv);
                 bones.appendSlice(alloc, &delta) catch unreachable;
                 break;
             } else return null;
@@ -6461,6 +6506,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
     for (childSms.items) |cs| {
         childNestVals.append(allocator, if (cs.mount >= 0) nestValByMount.get(@intCast(cs.mount)) orelse std.ArrayList(NestVal).empty else std.ArrayList(NestVal).empty) catch {};
     }
+    const initialPose = initialRig(&dec, bytes, ab, allocator);
     const anySm = smIdx != null or childSms.items.len > 0;
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
@@ -10101,7 +10147,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             } else {
                 if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
             }
-            const skinned = if (!anySm and pc.type_key == 16) staticSkin(&dec, &cidx, pci, allocator) else null;
+            const skinned = if (!anySm and pc.type_key == 16) staticSkin(&dec, &cidx, pci, allocator, initialPose) else null;
             if (skinned) |skin| {
                 defer allocator.free(skin.bones);
                 for (cpvs.items) |*pv| skin.deform(&dec, &cidx, pv);

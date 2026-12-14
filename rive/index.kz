@@ -1377,6 +1377,10 @@ fn decodeImpl(path: []const u8) ?*Riv {
     const file = std.fs.cwd().openFile(path, .{}) catch return null;
     defer file.close();
     const bytes = file.readToEndAlloc(hotHeap, 64 * 1024 * 1024) catch return null;
+    return decodeOwned(bytes);
+}
+
+fn decodeOwned(bytes: []u8) ?*Riv {
     var pos: usize = 0;
 
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "RIVE")) {
@@ -1719,7 +1723,9 @@ fn skinBoneTransforms(r: *const Riv, skinIdx: usize, frame: i64, alloc: std.mem.
 }
 
 fn weightDeformPoint(bt: []const f32, skinBind: Mat2, px: f32, py: f32, indices: u32, values: u32) V2 {
-    const m = koru_kr.koru_skin.blend_event.handler(&.{ .weights = .{ .bones = bt, .indices = indices, .values = values } });
+    const skin = koru_kr.koru_skin;
+    const blend = if (@hasDecl(skin, "blend_event")) skin.blend_event else skin.bake_event;
+    const m = blend.handler(&.{ .weights = .{ .bones = bt, .indices = indices, .values = values } });
     const sp = matApply(skinBind, .{ .x = px, .y = py });
     return matApply(m, sp);
 }
@@ -11514,6 +11520,25 @@ fn dumpGraph(r: *Riv) void {
 }
 
 // ---- Koru surface ---------------------------------------------------------
+
+// For static rigs, the scene compiler needs the same post-constraint
+// worlds as a live draw. Keep the decoded graph in the compiler process.
+// Only the final matrices cross the handler boundary.
+pub const InitialPose = struct { bytes: []const u8, ab: usize, worlds: []?[6]f32 };
+~[comptime|retain]pub tor initialpose { request: InitialPose } -> bool
+~proc initialpose|zig {
+    const bytes = hotHeap.dupe(u8, request.bytes) catch return false;
+    const r = decodeOwned(bytes) orelse return false;
+    const root = request.ab;
+    if (r.objects.len != request.worlds.len or root >= r.objects.len or r.objects[root].type_key != 1) return false;
+    buildInstanceTree(r);
+    shadowFillCurrent(r, root, 1);
+    const st = findInstanceState(r, currentInstancePath(r, root), root) orelse return false;
+    for (st.slab, 0..) |cell, i| {
+        if ((cell.flags & 1) != 0) request.worlds[st.slab_base + i] = cell.world;
+    }
+    return true;
+}
 
 ~pub tor open { path: string }
 | loaded *Riv<loaded!>
