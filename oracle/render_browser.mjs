@@ -308,21 +308,17 @@ try {
   await browser.close(); server.close();
   process.exit(5);
 }
-if (stats.maxA === 0 || stats.nonEmpty === 0) {
-  // blank-aware scoring (t10f): write the blank frame BEFORE refusing so the
-  // scoreboard can measure blank-vs-blank parity and blank-vs-ink divergence
-  // instead of treating every blank reference as an oracle failure. Exit 3
-  // remains the blank signal; the png on disk is the legitimate reference.
-  fs.writeFileSync(out, buf);
-  console.error(`BLANK RENDER: ${mod} tick=${tick} size=${W}x${H} ab=${AB} sm=${SM} alphaMax=${stats.maxA}`);
-  await browser.close(); server.close();
-  process.exit(3);
-}
+// Even a blank capture needs the input log. A missed trigger and a
+// successfully rendered transparent frame can otherwise look identical.
 fs.writeFileSync(out, buf);
 const bound = await page.evaluate(() => window.__bound || false);
 const smLog = await page.evaluate(() => window.__smLog || []).catch(() => []);
 const cbCounts = await page.evaluate(() => window.__cbCounts || []).catch(() => []);
 console.log(JSON.stringify({ mod, version: versions[mod], tick, size: `${W}x${H}`, out, ab: AB, sm: SM, bound, viaScreenshot: viaShot, alphaMax: stats.maxA, nonEmptyPx: stats.nonEmpty, smLog, cbCounts, errors: errors.slice(0, 2) }));
+const blank = stats.maxA === 0 || stats.nonEmpty === 0;
+if (blank) {
+  console.error(`BLANK RENDER: ${mod} tick=${tick} size=${W}x${H} ab=${AB} sm=${SM} alphaMax=${stats.maxA}`);
+}
 await browser.close();
 server.close();
-process.exit(0);
+process.exit(blank ? 3 : 0);

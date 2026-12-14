@@ -22,6 +22,7 @@ means unmeasured to consensus_for(), the list just makes the gap visible.
     /tmp/sbvenv/bin/python oracle/backend_consensus.py --check    # verify cached
 """
 import hashlib, json, os, subprocess, sys, time
+from tempfile import TemporaryDirectory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -42,14 +43,21 @@ import scoreboard as sb  # noqa: E402  (resolve_riv, run, ORACLE paths)
 
 def spec_env(spec):
     env = dict(os.environ, RIVE_FIXTURE=sb.resolve_riv(spec["riv"]))
+    for name in ("RIVE_INPUTS", "RIVE_VM", "RIVE_VM_INST", "BIND_VM"):
+        env.pop(name, None)
     if spec.get("bind_vm"):
         env["BIND_VM"] = "1"
     if spec.get("vm_name"):
         env["RIVE_VM"] = spec["vm_name"]
     if spec.get("vm_inst") is not None:
         env["RIVE_VM_INST"] = str(spec["vm_inst"])
-    if spec.get("inputs"):
-        env["RIVE_INPUTS"] = spec["inputs"]
+    # Recompute for this transcript even when the caller copied a scored row.
+    schedule = sb.schedule_envs({k: v for k, v in spec.items() if k != "_sched"})
+    if any(event["kind"] not in ("sm.set", "sm.fire", "vm.fire")
+           for event in schedule["canon"] or ()):
+        raise ValueError("browser cannot replay pointer events")
+    if schedule["ref"]:
+        env["RIVE_INPUTS"] = schedule["ref"]
     return env
 
 
@@ -60,20 +68,28 @@ def render(spec, mod, *, cache=None):
     # An older capture can reflect a different clock even for the same spec.
     with open(os.path.join(ORACLE, "render_browser.mjs"), "rb") as source:
         renderer = source.read()
+    env = spec_env(spec)
     key = hashlib.sha1(renderer + json.dumps({k: spec.get(k) for k in
-        ("riv", "ab", "w", "h", "tick", "sm", "bind_vm", "vm_name", "vm_inst", "inputs")},
+        ("riv", "ab", "w", "h", "tick", "sm", "bind_vm", "vm_name", "vm_inst", "inputs", "input_events")},
         sort_keys=True).encode()).hexdigest()[:12]
     out = f"{cache}/{spec['gate']}_{key}_{mod}.png"
     if os.path.exists(out):
         return out
     os.makedirs(cache, exist_ok=True)
-    args = ["node", "render_browser.mjs", mod, str(spec.get("tick", 1)), out,
-            f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else [])
-    r = sb.run(args, cwd=ORACLE, env=spec_env(spec), timeout=300)
-    # exit 0 = content, exit 3 = blank guard wrote the frame anyway — both are
-    # legitimate reference outputs for a *backend-agreement* measurement.
-    if r.returncode in (0, 3) and os.path.exists(out):
-        return out
+    # Publish only after checking input delivery. Otherwise a rejected or
+    # interrupted capture can be a cache hit on the next run.
+    with TemporaryDirectory(dir=cache) as tmp:
+        capture = os.path.join(tmp, "frame.png")
+        args = ["node", "render_browser.mjs", mod, str(spec.get("tick", 1)), capture,
+                f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else [])
+        r = sb.run(args, cwd=ORACLE, env=env, timeout=300)
+        if r.returncode in (0, 3) and os.path.exists(capture):
+            errors = sb._ref_input_errors(r.stdout)
+            if "RIVE_INPUTS" in env and errors != []:
+                print(f"  INPUT-FAIL {spec['gate']}:{mod}: {errors or 'missing input log'}")
+                return None
+            os.replace(capture, out)
+            return out
     print(f"  RENDER-FAIL {spec['gate']}:{mod} rc={r.returncode} {(r.stderr or r.stdout)[-160:]}")
     return None
 
