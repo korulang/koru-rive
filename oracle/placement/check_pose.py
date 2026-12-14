@@ -16,7 +16,7 @@ from cellify import read_bmp
 # Visible differences above 16 on either black or white. The car still
 # differs around the wheels. Keep a ceiling per fixture, not a claim
 # of exact agreement or a budget shared across images.
-LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 8500, "clip_anim_nodes": 400}
+LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 5500, "clip_anim_nodes": 400}
 
 
 def check(gate, frame, testing):
@@ -46,9 +46,13 @@ def check(gate, frame, testing):
                 # must still cover the orange body at this interior pixel.
                 for path in (png, ref):
                     with Image.open(path) as image:
-                        pixel = image.convert("RGBA").getpixel((491, 400))
+                        rgba = image.convert("RGBA")
+                        pixel = rgba.getpixel((491, 400))
+                        antenna = rgba.getpixel((229, 308))
                     if pixel != (34, 36, 60, 255):
                         raise ValueError(f"{path} missing window fill: {pixel}")
+                    if antenna != (178, 131, 89, 255):
+                        raise ValueError(f"{path} misplaced antenna: {antenna}")
             if changed > LIMITS[gate]:
                 raise ValueError(f"{gate} exceeds {LIMITS[gate]} against {mod}: {diff}")
 

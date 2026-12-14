@@ -429,6 +429,21 @@ must remain visible even though it also acts as a clipping source.
 The animated clipping control has two sources with hidden fills. Their
 geometry must still clip the scene without adding visible paint.
 
+The car antenna must pass through (229, 308). The C++ recording places
+the deformed endpoint near (-31.5063, -177.3359) in local coordinates.
+The Metal compiler applies the authored bone transforms for points paths
+without a state machine. This check covers the initial pose only.
+
+Run the packed bone weights through both Koru phases from the repo root.
+The test checks four cases against expected matrices as well as comparing
+the runtime and compiler results with each other.
+
+```sh
+work=$(mktemp -d)
+koruc build oracle/placement/skin_phase.kz -o "$work/skin-phase" &&
+  "$work/skin-phase"
+```
+
 ### Compare the same alpha across six participants
 
 Use the Metal BMP from the isolated child ellipse above and a sibling

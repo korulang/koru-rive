@@ -1,0 +1,55 @@
+// Both phases must use the same packed lanes. Known translations also
+// catch a shared byte order or normalization mistake.
+~import std/compiler
+~import kr/skin
+const std = @import("std");
+const skin = koru_kr.koru_skin;
+
+fn observeWeights(comptime driver: type, alloc: std.mem.Allocator) []const u8 {
+    const bones = [_]f32{
+        1, 0, 0, 1, 0, 0,
+        1, 0, 0, 1, 255, 0,
+        1, 0, 0, 1, 0, 255,
+        1, 0, 0, 1, -255, 255,
+    };
+    var history = std.ArrayList(u8).empty;
+    const out = history.writer(alloc);
+    for ([_][2]u32{
+        .{ 0, 255 }, .{ 1, 255 }, .{ 0x0102, 0x7f80 }, .{ 0x03020100, 0x4030206f },
+    }) |pair| {
+        const result = driver.handler(&.{ .weights = .{ .bones = &bones, .indices = pair[0], .values = pair[1] } });
+        for (result) |v| {
+            const rounded = @round(v);
+            if (@abs(v - rounded) > 0.0001) @panic("fractional matrix entry");
+            out.print("{d},", .{@as(i32, @intFromFloat(rounded))}) catch unreachable;
+        }
+    }
+    return history.items;
+}
+
+~[comptime|transform]pub tor observe {
+    item: *const std/compiler:Item, allocator: std.mem.Allocator
+} -> SiteResult
+~proc observe|zig {
+    const ast = @import("ast");
+    const flow = if (item.* == .flow) &item.flow else return .{};
+    if (@hasDecl(skin, "blend_event")) @panic("runtime handler in compiler");
+    const baked = observeWeights(skin.bake_event, allocator);
+    const code = std.fmt.allocPrint(allocator, "const recorded = \"{s}\";", .{baked}) catch unreachable;
+    return .{ .replacement = ast.Item{ .inline_code = .{
+        .code = code, .location = flow.location, .module = flow.module,
+    } } };
+}
+
+~tor verify {}
+~proc verify|zig {
+    if (@hasDecl(skin, "bake_event")) @panic("compiler handler in runtime");
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const live = observeWeights(skin.blend_event, arena.allocator());
+    const expected = "1,0,0,1,0,0,1,0,0,1,255,0,1,0,0,1,127,128,1,0,0,1,-32,112,";
+    if (!std.mem.eql(u8, live, recorded)) @panic("skin phase discrepancy");
+    if (!std.mem.eql(u8, live, expected)) @panic("unexpected skin matrix");
+}
+~observe()
+~verify()

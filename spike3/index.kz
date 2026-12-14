@@ -13,6 +13,7 @@
 
 ~import std/build
 ~import kr/trim
+~import kr/skin
 
 const std = @import("std");
 const core = @import("rive/rive_core.zig");
@@ -5228,6 +5229,68 @@ fn vertOut(v: *const core.RivObj) V2 {
         else => p,
     };
 }
+// Evaluate skinned points in an unplayed scene. Animated poses require the
+// final runtime bone matrices and must not be frozen at compile time.
+const StaticSkin = struct {
+    bind: Mat2,
+    inversePath: Mat2,
+    bones: []const f32,
+
+    fn point(self: StaticSkin, p: V2, props: []const core.Prop, key: u16) V2 {
+        const indices: u32 = @truncate(propU(props, key + 1, 1));
+        const weights: u32 = @truncate(propU(props, key, 255));
+        const m = koru_kr.koru_skin.bake_event.handler(&.{ .weights = .{ .bones = self.bones, .indices = indices, .values = weights } });
+        return xformV(xformV(xformV(p, self.bind), m), self.inversePath);
+    }
+
+    fn deform(self: StaticSkin, dec: *const core.Decoded, cidx: *const ChildIndex, pv: *PV) void {
+        for (cidx.get(@intCast(pv.vobj))) |wi| {
+            const weight = dec.objects[wi];
+            if (weight.type_key != 45 and weight.type_key != 46) continue;
+            pv.pos = self.point(pv.pos, weight.props, 102);
+            if (pv.is_cubic) {
+                pv.in_p = self.point(pv.in_p, weight.props, 110);
+                pv.out_p = self.point(pv.out_p, weight.props, 112);
+            }
+            return;
+        }
+    }
+};
+
+fn bindMatrix(props: []const core.Prop, base: u16) Mat2 {
+    return .{ propF(props, base, 1), propF(props, base + 2, 0),
+        propF(props, base + 1, 0), propF(props, base + 3, 1),
+        propF(props, base + 4, 0), propF(props, base + 5, 0) };
+}
+
+fn staticSkin(dec: *const core.Decoded, cidx: *const ChildIndex, path: usize, alloc: std.mem.Allocator) ?StaticSkin {
+    for (cidx.get(@intCast(path))) |si| {
+        const skin = dec.objects[si];
+        if (skin.type_key != 43) continue;
+        const ab = owningArtboard(dec, path) orelse return null;
+        const inverse = matInverse(worldMat(dec, path)) orelse return null;
+        var bones = std.ArrayList(f32).empty;
+        defer bones.deinit(alloc);
+        bones.appendSlice(alloc, &.{ 1, 0, 0, 1, 0, 0 }) catch unreachable;
+        for (cidx.get(@intCast(si))) |ti| {
+            const tendon = dec.objects[ti];
+            if (tendon.type_key != 44) continue;
+            const id = propU(tendon.props, 95, 0);
+            const inv = matInverse(bindMatrix(tendon.props, 96)) orelse return null;
+            for (dec.objects, 0..) |bone, bi| {
+                if (bone.type_key != 40 and bone.type_key != 41) continue;
+                if (bone.slot != id or owningArtboard(dec, bi) != ab) continue;
+                const delta = matMul(worldMat(dec, bi), inv);
+                bones.appendSlice(alloc, &delta) catch unreachable;
+                break;
+            } else return null;
+        }
+        return .{ .bind = bindMatrix(skin.props, 104), .inversePath = inverse,
+            .bones = bones.toOwnedSlice(alloc) catch unreachable };
+    }
+    return null;
+}
+
 fn fileVert(v: *const core.RivObj, vidx: usize) PV {
     return .{ .is_cubic = isCubicType(v.type_key), .pos = vertPos(v), .in_p = vertIn(v), .out_p = vertOut(v), .radius = propF(v.props, 26, 0), .vobj = @intCast(vidx), .vtype = v.type_key };
 }
@@ -10038,6 +10101,11 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
             } else {
                 if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
             }
+            const skinned = if (!anySm and pc.type_key == 16) staticSkin(&dec, &cidx, pci, allocator) else null;
+            if (skinned) |skin| {
+                defer allocator.free(skin.bones);
+                for (cpvs.items) |*pv| skin.deform(&dec, &cidx, pv);
+            }
             var cverbs = std.ArrayList(u8).empty;
             defer cverbs.deinit(allocator);
             var cpts = std.ArrayList(V2).empty;
@@ -10052,7 +10120,7 @@ fn findTextColor(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: usi
                 verbs.appendSlice(allocator, cverbs.items) catch unreachable;
                 pts.appendSlice(allocator, cpts.items) catch unreachable;
                 anyPath = true;
-                if (!shapeTrimmed and cpts.items.len > 0) {
+                if (skinned == null and !shapeTrimmed and cpts.items.len > 0) {
                     var hasVAnim = false;
                     for (cpvs.items) |pv| {
                         if (vertHasAnim(&trackEvals, pv.vobj, pv.vtype)) {
