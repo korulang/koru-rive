@@ -182,3 +182,33 @@ The modes must differ at edges and agree exactly elsewhere. An edge pixel
 has both foreground and background in its clipped 3×3 neighborhood in
 the four-sample image. This test catches a blank single-sample readback
 and a switch that leaves four-sample rendering enabled in both runs.
+
+## Check trigger delivery and opacity
+
+Use the same browser packages as the live clock check, a sibling Koru
+checkout for `scripts/differential.py`, and Metal. Run from the Rive root.
+
+```sh
+python3 oracle/backend_consensus_selftest.py
+work=$(mktemp -d)
+SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/reverse_state_freeze.riv" \
+SPIKE3_AB=Artboard SPIKE3_VM_NAME=Panel SPIKE3_FB_W=200 SPIKE3_FB_H=200 \
+SPIKE3_FRAME_COUNT=10 SPIKE3_FRAME_DT=0.0333333 SPIKE3_FRAME_DIR="$work" \
+  koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames" &&
+  python3 oracle/placement/check_trigger.py "$work/frames"
+```
+
+The first check fires `show` after advance 1, removes it, then names a
+missing trigger. Both browser backends must distinguish a rendered fade, a
+transparent frame and a failed delivery. A failed delivery cannot be cached
+as a blank reference.
+
+The second check reads the fourth byte of each Metal pixel as alpha, using
+the layout of `writeBmp` in `spike3/index.metal.kz`. It compares visible
+colors over black and white at every tick with zero tolerance. Advancing
+the state machine consumes the trigger at tick 2. The first visible step
+at tick 3 has alpha 34. A second Metal run fires one tick late. Its first
+difference should cover the 100 × 100 panel at tick 3. At tick 4 the two
+runs have identical straight RGB but different opacity. Selecting a saved
+frame isolates the evidence. Reproducing the state requires replay from
+the beginning.
