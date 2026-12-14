@@ -518,3 +518,9 @@ cuts a 32 by 24 hole. Each renderer must match the expected RGB values
 at all 6,144 pixels for each rule. Ignoring the rule changes 768 pixels.
 This checks static clips and leaves feather masks and clockwise fills
 outside the comparison.
+
+The group case points the clip at a Node containing two Shapes. One
+Shape sits under a second translated Node. The mask must preserve both
+24 by 32 rectangles with the gap between them. Skipping the group
+fills 4,608 extra pixels. This fixture uses static transforms and plain
+paths. It does not exercise animation, collapse or path effects.
