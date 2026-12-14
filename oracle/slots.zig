@@ -21,7 +21,7 @@ pub fn main() !void {
                 next = 0;
             }
             if (o.slot < next) return error.UnorderedSlot;
-            while (next < o.slot) : (next += 1) try w.writeAll("0 0 - ");
+            while (next < o.slot) : (next += 1) try w.writeAll("0 0 -1 - ");
             var name: []const u8 = "";
             for (o.props) |p| {
                 if (p.key == 4) {
@@ -29,7 +29,13 @@ pub fn main() !void {
                     break;
                 }
             }
-            try w.print("{d} {d} ", .{ o.type_key, o.parent });
+            // NestedArtboard, NestedArtboardLeaf, NestedArtboardLayout.
+            // An absent target is kEmptyId in the runtime format. Zero is valid.
+            const target: i64 = switch (o.type_key) {
+                92, 451, 452 => @intCast(core.propUK(o.props, 197, 0xffffffff)),
+                else => -1,
+            };
+            try w.print("{d} {d} {d} ", .{ o.type_key, o.parent, target });
             if (name.len == 0) try w.writeAll("-") else
                 for (name) |ch| try w.print("{x:0>2}", .{ch});
             try w.writeByte(' ');

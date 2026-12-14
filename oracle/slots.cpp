@@ -1,4 +1,5 @@
 #include "rive/file.hpp"
+#include "rive/nested_artboard.hpp"
 #include "rive/artboard.hpp"
 #include "rive/generated/core_registry.hpp"
 #include "rive/importers/import_stack.hpp"
@@ -31,14 +32,17 @@ int main(int argc,char** argv) {
         auto* artboard=file->artboard(i);
         if (!artboard) return 2;
         for (auto* obj:artboard->objects()) {
-            if (!obj) { std::cout<<"0 0 - "; continue; }
+            if (!obj) { std::cout<<"0 0 -1 - "; continue; }
             long parent = -1; std::string name;
             if (obj->is<Component>()) {
                 auto* c = obj->as<Component>();
                 parent = (long)c->parentId();
                 name = c->name();
             }
-            std::cout<<obj->coreType()<<" "<<parent<<" ";
+            long target = -1;
+            if (obj->is<NestedArtboard>())
+                target = (long)obj->as<NestedArtboard>()->artboardId();
+            std::cout<<obj->coreType()<<" "<<parent<<" "<<target<<" ";
             if (name.empty()) std::cout<<"-";
             else for (unsigned char ch : name)
                 std::cout<<std::hex<<std::setw(2)<<std::setfill('0')<<(int)ch;
