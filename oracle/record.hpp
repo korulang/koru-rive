@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -121,19 +122,19 @@ public:
     rewind();
     auto verbs = raw.verbs();
     auto points = raw.points();
-    size_t p = 0;
     for (auto v : verbs)
     {
       rec.verbs.push_back((int)v);
-      // path_verb_to_point_count gives points-per-verb (move/line=1, quad=2,
-      // cubic=3, close=0); each point is an x,y pair.
-      int nf = (int)rive::path_verb_to_point_count(v) * 2;
-      for (int i = 0; i < nf && p + 1 < points.size(); i++)
-      {
-        rec.pts.push_back(points[p].x);
-        rec.pts.push_back(points[p].y);
-        p++;
-      }
+    }
+    // RawPath::points stores Vec2D pairs. Historical dumps treated the
+    // count as a float count and omitted the last pair. Preserve archived
+    // comparisons unless the caller requests a complete recording.
+    const bool full = std::getenv("RIVE_RECORD_FULL_POINTS") != nullptr;
+    const size_t count = points.size() - (!full && points.size() > 0 ? 1 : 0);
+    for (size_t i = 0; i < count; ++i)
+    {
+      rec.pts.push_back(points[i].x);
+      rec.pts.push_back(points[i].y);
     }
   }
 };

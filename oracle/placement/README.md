@@ -264,9 +264,10 @@ bash oracle/build-dump.sh "$work/ref" &&
 On this fixture the recorder selects Main by ordinal 0. The live probe
 uses its object index 3. Both produce the white background, the opaque
 and half-opacity parts of the lower row, then the trimmed upper row.
-Compare every path verb in order, the fill colors, the translations and
-each recorded coordinate within a quarter pixel. The recorder omits the
-last endpoint before each final close. The largest observed difference
+Compare every path verb in order, the fill colors, winding mode, translations
+and each coordinate within a quarter pixel. The probe requests
+`RIVE_RECORD_FULL_POINTS=1` so the recorder includes each final endpoint.
+Archived captures omit that endpoint. The largest observed difference
 was 0.2004 pixels at the trim cut. Use the browser check above for pixels.
 
 The original live path merged both lower draws and left the upper row
