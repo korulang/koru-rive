@@ -248,3 +248,29 @@ deltas, substitutions and general text shaping remain outside this check.
 The new opacity path handles one static printable ASCII run, one plain
 solid fill and a single percentage range without falloff. Files with
 keyframes or bindings keep their existing rendering path.
+
+### Compare live text operations before rasterization
+
+Run the live Koru probe twice on the same loaded scene to exercise the
+geometry cache. Build the C++ reference recorder and run the check from
+the repository root with the sibling Koru compiler on PATH.
+
+```sh
+work=$(mktemp -d)
+bash oracle/build-dump.sh "$work/ref" &&
+  python3 oracle/placement/check_text_ops.py "$work/ref"
+```
+
+On this fixture the recorder selects Main by ordinal 0. The live probe
+uses its object index 3. Both produce the white background, the opaque
+and half-opacity parts of the lower row, then the trimmed upper row.
+Compare every path verb in order, the fill colors, the translations and
+each recorded coordinate within a quarter pixel. The recorder omits the
+last endpoint before each final close. The largest observed difference
+was 0.2004 pixels at the trim cut. Use the browser check above for pixels.
+
+The original live path merged both lower draws and left the upper row
+untrimmed. Its first mismatch was draw 1, verb 0, displaced by 72.723
+pixels. The supported case is a static, single-run solid fill with either
+a trim or one printable ASCII opacity range. Animated ranges and more
+complex modifier stacks remain outside this comparison.

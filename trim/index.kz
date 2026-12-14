@@ -239,7 +239,7 @@ fn trimContourCubic(tc: TContour, d0: f32, d1: f32, alloc: std.mem.Allocator) Tr
     return .{ .v = tv.toOwnedSlice(alloc) catch &.{}, .p = tp.toOwnedSlice(alloc) catch &.{} };
 }
 
-fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool, alloc: std.mem.Allocator, tverbs: *std.ArrayList(u8), tpts: *std.ArrayList(V2)) void {
+fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool, fill: bool, alloc: std.mem.Allocator, tverbs: *std.ArrayList(u8), tpts: *std.ArrayList(V2)) void {
     const contours = parseTrimContours(verbs, pts, alloc);
     defer {
         for (contours) |tc| alloc.free(tc.segs);
@@ -295,7 +295,7 @@ fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offse
                 if (head.p.len > 0) alloc.free(head.p);
             }
             // ref: close() when start==0 && end==1 && contour closed
-            if (tc.v5closed and start == 0 and end == 1) {
+            if (fill or (tc.v5closed and start == 0 and end == 1)) {
                 tverbs.append(alloc, 5) catch {};
             }
         }
@@ -385,7 +385,7 @@ fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offse
         if (out.p.len > 0) alloc.free(out.p);
         // ref: close() when segment covers the whole closed contour
         // (startLength==0 && endLength-startLength>=contourLength && isClosed)
-        if (tc.v5closed and a <= 0.001 and segB.items[si2] >= len - 0.001) {
+        if (fill or (tc.v5closed and a <= 0.001 and segB.items[si2] >= len - 0.001)) {
             tverbs.append(alloc, 5) catch {};
         }
         prevCi = ci;
@@ -404,8 +404,10 @@ pub const Request = struct {
     verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool,
     allocator: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2),
 
+    // Fill paints close partial contours too. Strokes leave the cut open.
+    fill: bool = false,
     pub fn apply(self: Request) void {
-        trimPathVerbs(self.verbs, self.pts, self.start, self.end, self.offset, self.sync, self.allocator, self.outV, self.outP);
+        trimPathVerbs(self.verbs, self.pts, self.start, self.end, self.offset, self.sync, self.fill, self.allocator, self.outV, self.outP);
     }
 };
 

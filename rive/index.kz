@@ -10770,7 +10770,63 @@ fn textStyleResolveM(r: *const Riv, textIdx: usize, styleId: i64) TextStyleRes {
     return res;
 }
 
-fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, nextRun: i64, advOut: *f64) bool {
+// Resolve a static single-run fill. A trim consumes the complete path
+// before drawing, so it takes priority over per-glyph opacity.
+const TextEffect = union(enum) {
+    trim: usize,
+    fade: struct { start: f32, end: f32, opacity: f32 },
+};
+
+fn textEffect(r: *const Riv, ti: usize, ri: usize) ?TextEffect {
+    var style: ?usize = null;
+    var group: ?usize = null;
+    for (childrenOf(r, @intCast(ti))) |ci| switch (r.objects[ci].type_key) {
+        137 => if (style != null) return null else { style = ci; },
+        159 => if (group != null) return null else { group = ci; },
+        else => {},
+    };
+    const paints = childrenOf(r, @intCast(style orelse return null));
+    if (paints.len != 1 or r.objects[paints[0]].type_key != 20) return null;
+    const children = childrenOf(r, paints[0]);
+    var trim: ?usize = null;
+    var solid = false;
+    for (children) |ci| switch (r.objects[ci].type_key) {
+        18 => if (solid) return null else { solid = true; },
+        47 => if (trim != null) return null else { trim = ci; },
+        else => return null,
+    };
+    if (!solid or (trim == null and group == null)) return null;
+    for (r.objects) |obj| switch (obj.type_key) {
+        25, 446, 447, 643 => return null,
+        else => {},
+    };
+    if (trim) |idx| {
+        const mode = propU(r.objects[idx].props, 117, 0);
+        if (mode != 1 and mode != 2) return null;
+        return .{ .trim = idx };
+    }
+    const gp = r.objects[group.?].props;
+    if (propU(gp, 335, 0) != (32 | 64)) return null;
+    const opacity = propF(gp, 324, 1);
+    if (!(opacity >= 0 and opacity < 1)) return null;
+    const ranges = childrenOf(r, @intCast(group.?));
+    if (ranges.len != 1) return null;
+    const range = &r.objects[ranges[0]];
+    if (range.type_key != 158 or childrenOf(r, ranges[0]).len != 0) return null;
+    for (range.props) |pr| switch (pr.key) {
+        4, 5, 327, 336 => {},
+        else => return null,
+    };
+    for (r.objects[ri].props) |pr| {
+        if (pr.key != 268 or pr.value != .bytes) continue;
+        for (pr.value.bytes) |byte| if (!std.ascii.isPrint(byte)) return null;
+        const count: f32 = @floatFromInt(pr.value.bytes.len);
+        return .{ .fade = .{ .start = count * propF(range.props, 327, 0), .end = count * propF(range.props, 336, 1), .opacity = opacity } };
+    }
+    return null;
+}
+
+fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Allocator, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), textColor: *u32, textFillRule: *i64, runOverride: i64, nextRun: i64, advOut: *f64, effect: ?TextEffect, faded: bool) bool {
     // A Text holds one or more TextValueRun children, each with its own style
     // and text; rive draws one path PER RUN. runOverride selects one run;
     // -1 falls back to the first (callers that still want one draw).
@@ -11109,6 +11165,13 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
     tk = psHashI(tk, @as(i64, @intCast(textIdx)));
     tk = psHashI(tk, @as(i64, @intCast(runIdx)));
     tk = psHashI(tk, runOverride);
+    const split = effect != null and effect.? == .fade;
+    if (split) {
+        const f = effect.?.fade;
+        tk = psHashI(tk, @as(u32, @bitCast(f.start)));
+        tk = psHashI(tk, @as(u32, @bitCast(f.end)));
+        tk = psHashI(tk, if (faded) 1 else 0);
+    }
     tk = psHashI(tk, @as(i64, @intCast(@as(u32, @bitCast(fontSize)))));
     tk = psHashI(tk, @as(i64, @intCast(@as(u32, @bitCast(letterSpacing)))));
     tk = psHashI(tk, @as(i64, @intCast(@intFromPtr(font.ptr))));
@@ -11287,6 +11350,15 @@ fn textDrawPath(r: *const Riv, textIdx: usize, frame: i64, alloc: std.mem.Alloca
                 std.debug.print("\n", .{});
             }
         }
+        // Keep the full advance for both passes, including skipped letters.
+        if (split) {
+            const f = effect.?.fade;
+            const middle = @as(f32, @floatFromInt(fpAdvIdx)) - 0.5;
+            if ((f.start <= middle and middle <= f.end) != faded) {
+                verbs.items.len = fpVM;
+                pts.items.len = fpPM;
+            }
+        }
         pen += @as(f64, hmtxAdvance(font, gid)) * scale + @as(f64, letterSpacing) * scale;
         if (fpActive and envOn("RIVE_TRACE_ADV")) std.debug.print("ADV ti={d} gid={d} adv={d:.4}\n", .{ textIdx, gid, pen - penStart });
     }
@@ -11372,7 +11444,7 @@ fn emitTextDraw(r: *const Riv, textIdx: usize, frame: i64) void {
     var textColor: u32 = 0xFF313131;
     var textFillRule: i64 = 2;
     var adv0: f64 = 0;
-    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, -1, &adv0)) return;
+    if (!textDrawPath(r, textIdx, frame, alloc, &verbs, &pts, &textColor, &textFillRule, -1, -1, &adv0, null, false)) return;
 // golden text convention: only the FINAL drawing segment of the whole
 // path drops its terminal point (closed contours keep theirs — the close
 // verb draws the return). Suppress exactly that one.
@@ -13113,6 +13185,9 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
         // command the first time that style gains a path (text.cpp:1039) —
         // consecutive TextValueRuns sharing styleId are ONE drawPath, not
         // one per run. data_viz's '30'+'%' pairs are exactly that.
+        const effect = if (runIdxs.items.len == 1) textEffect(r, ti, runIdxs.items[0]) else null;
+        const split = effect != null and effect.? == .fade;
+        var faded = false;
         var gi: usize = 0;
         while (gi < runIdxs.items.len) {
             const sid0 = textRunStyleId(r, runIdxs.items[gi]);
@@ -13142,7 +13217,7 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                 var rfr: i64 = 2;
                 var radv: f64 = 0;
                 const ptTP = if (profOn()) profNow() else 0;
-                const tdpOk = textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), nextRun, &radv);
+                const tdpOk = textDrawPath(r, ti, frame, alloc, &rv, &rp, &rcolor, &rfr, @intCast(ri), nextRun, &radv, effect, faded);
                 if (profOn()) g_prof.dtxP +%= @as(u64, @intCast(profNow() - ptTP));
                 if (envOn("RIVE_TRACE_TXT")) {
                     var hh: u64 = 1469598103934665603;
@@ -13182,8 +13257,32 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                     for (gpts.items) |*p| p.x += @floatCast(gax);
                 }
             }
-            if (top < 1) {
-                const ta: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((gcolor >> 24) & 0xFF)) * @max(top, 0)))));
+            if (effect) |fx| {
+                if (fx == .trim) {
+                    const props = r.objects[fx.trim].props;
+                    const start = propF(props, 114, 0);
+                    const end = propF(props, 115, 0);
+                    const offset = propF(props, 116, 0);
+                    if (start != 0 or end != 1 or offset != 0) {
+                        var tv = std.ArrayList(u8).empty;
+                        var tp = std.ArrayList(V2).empty;
+                        koru_kr.koru_trim.trim_event.handler(&.{ .request = .{
+                            .verbs = gverbs.items, .pts = gpts.items, .start = start, .end = end,
+                            .offset = offset, .sync = propU(props, 117, 0) == 2, .fill = true, .allocator = alloc, .outV = &tv, .outP = &tp,
+                        } });
+                        gverbs.deinit(alloc); gpts.deinit(alloc);
+                        gverbs = tv; gpts = tp;
+                    }
+                }
+            }
+            const opacity = if (faded) top * effect.?.fade.opacity else top;
+            // Only the single-run fade revisits the group. Emit unaffected
+            // contours first, then the selected ones at reduced opacity.
+            const runCount = gj - gi;
+            if (split and !faded) faded = true else gi = gj;
+            if (effect != null and gverbs.items.len == 0) continue;
+            if (opacity < 1) {
+                const ta: u32 = @intFromFloat(@round(@max(0, @min(255, @as(f32, @floatFromInt((gcolor >> 24) & 0xFF)) * @max(opacity, 0)))));
                 gcolor = (gcolor & 0x00FFFFFF) | (ta << 24);
             }
             out.append(alloc, op0(0)) catch {};
@@ -13199,12 +13298,11 @@ fn emitTextDrawableOps(r: *Riv, ti: usize, frame: i64, abIdx: usize, alloc: std.
                 vp += np;
             }
             var pm = op0(6); pm.a = w[0]; pm.b = w[1]; pm.c = w[2]; pm.d = w[3]; pm.e = w[4]; pm.g = w[5]; out.append(alloc, pm) catch {};
-            if (envOn("RIVE_TRACE_DRAW")) std.debug.print("TXT obj={d} runs={d} color={x}\n", .{ ti, gj - gi, gcolor });
+            if (envOn("RIVE_TRACE_DRAW")) std.debug.print("TXT obj={d} runs={d} color={x}\n", .{ ti, runCount, gcolor });
             var dr = op0(8); dr.style = 1; dr.color = gcolor; dr.join = -1; dr.cap = -1; dr.eo = if (gfr == 1) 1 else 0;
             if (envOn("RIVE_TAG")) { dr.x1 = @floatFromInt(r.objects[@intCast(ti)].type_key); dr.y1 = @floatFromInt(@as(i64, @intCast(ti))); }
             out.append(alloc, dr) catch {};
             out.append(alloc, op0(7)) catch {};
-            gi = gj;
         }
         // emptyClips suppression — same rule as the shape pass: clip ops
         // only stand if this text drawable produced a drawPath.
