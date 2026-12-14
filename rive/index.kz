@@ -1449,25 +1449,15 @@ fn decodeOwned(bytes: []u8) ?*Riv {
     }
     // ---- object-id resolution (post-pass: forward refs exist —
     // SolidColor obj[6] parentIds Fill obj[9] which streams LATER) ----
-    // Object ids — parentId, KeyedObject.objectId, styleId, and the
-    // keyframe-owner slot — number the objects in each artboard's
-    // component tree in stream order: artboard = id 0, then each
-    // parented object (parentId >= 0) claims the next id. Flat
-    // metadata — DataBind(446/447), animations, keyframes, unparented
-    // ViewModels — has parentId=-1 and claims NO id position.
-    // focus_collapsing proves the exclusion: SolidColor obj[24]
-    // parentId=32 must land on Fill obj[56]; only works when
-    // DataBindContext obj[36] (parentId=-1) doesn't consume a slot.
-    // Pure stream-offset (i - owner) lands it on LayoutComponentStyle
-    // obj[55] — off by one. fix_rectangle proves parented
-    // non-components (BindableProperty) DO claim ids.
+    // Resolve references after assigning artboard slots. In bad_skin,
+    // ContourMeshVertex and Skin still occupy slots without a parentId.
     {
         var slot_of = hotHeap.alloc(i64, objects.items.len) catch unreachable;
         defer hotHeap.free(slot_of);
         @memset(slot_of, -1);
         var artboards = std.ArrayList(usize).empty;
         defer artboards.deinit(hotHeap);
-        var member_maps = std.ArrayList(std.ArrayList(usize)).empty;
+        var member_maps = std.ArrayList(std.ArrayList(i64)).empty;
         defer {
             for (member_maps.items) |*m| m.deinit(hotHeap);
             member_maps.deinit(hotHeap);
@@ -1475,14 +1465,18 @@ fn decodeOwned(bytes: []u8) ?*Riv {
         for (objects.items, 0..) |o, i| {
             if (o.type_key == 1) {
                 artboards.append(hotHeap, i) catch {};
-                var m = std.ArrayList(usize).empty;
-                m.append(hotHeap, i) catch {};
+                var m = std.ArrayList(i64).empty;
+                m.append(hotHeap, @intCast(i)) catch {};
                 member_maps.append(hotHeap, m) catch {};
                 slot_of[i] = 0;
-            } else if (o.parent >= 0 and member_maps.items.len > 0) {
-                const k: i64 = @intCast(member_maps.items[member_maps.items.len - 1].items.len);
-                member_maps.items[member_maps.items.len - 1].append(hotHeap, i) catch {};
-                slot_of[i] = k;
+            } else if (member_maps.items.len > 0) {
+                const slots = &member_maps.items[member_maps.items.len - 1];
+                if (claimsArtboardSlot(o.type_key, o.parent)) {
+                    slot_of[i] = @intCast(slots.items.len);
+                    slots.append(hotHeap, @intCast(i)) catch return null;
+                } else if (reservesNullSlot(o.type_key, o.type_name, o.parent)) {
+                    slots.append(hotHeap, -1) catch return null;
+                }
             }
         }
         for (objects.items, 0..) |*o, i| {
@@ -1605,6 +1599,34 @@ fn dumpPaths(r: *Riv) void {
     }
 }
 
+
+// Rive numbers objects by claimsArtboardSlot, independently of parent
+// presence. Artboards start a new slot list. Script inputs need a nonzero
+// parentId. See oracle/check_artboard_slots.py for the C++ registry probe.
+fn claimsArtboardSlot(key: u64, parent: i64) bool {
+    return switch (key) {
+        2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20,
+        22, 24, 28, 34, 35, 40, 41, 42, 43, 44, 45, 46,
+        47, 48, 49, 51, 52, 81, 82, 83, 87, 88, 89, 92,
+        95, 96, 98, 100, 108, 109, 110, 111, 113, 122, 123, 124,
+        127, 128, 129, 130, 131, 134, 135, 136, 137, 138, 144, 147,
+        148, 154, 158, 159, 162, 163, 164, 165, 174, 407, 409, 420,
+        426, 428, 432, 433, 437, 441, 442, 444, 449, 451, 452, 491,
+        493, 494, 495, 501, 506, 507, 508, 513, 521, 522, 533, 547,
+        548, 559, 566, 569, 571, 572, 573, 574, 575, 586, 587, 592,
+        599, 603, 606, 613, 616, 619, 625, 637, 640, 644, 645, 648,
+        653, 663, 664, 668, 670, 972, 974, 1035, 1039, 1044, 1057, 1058,
+        1066, 1068, 1069, 1089, 1101 => true,
+        611, 612, 618, 621, 626, 627, 631 => parent > 0,
+        else => false,
+    };
+}
+
+// Legacy parented records without a factory entry reserve a null position.
+// Key 9 has a schema name but is abstract in CoreRegistry.
+fn reservesNullSlot(key: u64, name: ?[:0]const u8, parent: i64) bool {
+    return parent >= 0 and (key == 9 or name == null);
+}
 
 const node_type_keys = [_]u64{1,2,3,4,7,8,12,13,15,16,38,39,40,41,51,52,92,100,110,134,147,409,451,452,508,513,559,569,570,571,572,574,575,603,619,620,637};
 

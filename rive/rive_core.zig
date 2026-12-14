@@ -1071,32 +1071,32 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1137, .field = 0, .name = "StateMachineListener.listenerFlags" },
 };
 
-const comp_type_keys = [_]u64{1,2,3,4,5,6,7,8,10,11,12,13,14,15,16,17,18,19,20,21,22,24,28,34,35,36,38,39,40,41,42,43,44,45,46,47,48,49,51,52,79,80,81,82,83,85,86,87,88,89,90,91,92,93,95,96,97,98,100,107,108,109,110,111,112,113,121,122,123,124,127,128,129,130,131,134,135,136,137,138,139,144,147,148,154,158,159,160,161,162,163,164,165,167,174,407,409,420,426,428,432,433,437,441,442,444,449,451,452,491,492,493,494,495,501,506,507,508,513,520,521,522,523,524,525,533,546,547,548,559,565,566,569,570,571,572,573,574,575,586,587,592,599,603,606,611,612,613,616,618,619,620,621,625,626,627,631,637,640,644,645,648,653,668,972,1035,1039,1044,1056,1057,1058,1066,1068,1069,1089,1100,1101};
-
-fn isComponentType(key: u64) bool {
-    var lo: usize = 0;
-    var hi: usize = comp_type_keys.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (comp_type_keys[mid] < key) lo = mid + 1 else hi = mid;
-    }
-    return lo < comp_type_keys.len and comp_type_keys[lo] == key;
+// Rive numbers objects by claimsArtboardSlot, independently of parent
+// presence. Artboards start a new slot list. Script inputs need a nonzero
+// parentId. See oracle/check_artboard_slots.py for the C++ registry probe.
+fn claimsArtboardSlot(key: u64, parent: i64) bool {
+    return switch (key) {
+        2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20,
+        22, 24, 28, 34, 35, 40, 41, 42, 43, 44, 45, 46,
+        47, 48, 49, 51, 52, 81, 82, 83, 87, 88, 89, 92,
+        95, 96, 98, 100, 108, 109, 110, 111, 113, 122, 123, 124,
+        127, 128, 129, 130, 131, 134, 135, 136, 137, 138, 144, 147,
+        148, 154, 158, 159, 162, 163, 164, 165, 174, 407, 409, 420,
+        426, 428, 432, 433, 437, 441, 442, 444, 449, 451, 452, 491,
+        493, 494, 495, 501, 506, 507, 508, 513, 521, 522, 533, 547,
+        548, 559, 566, 569, 571, 572, 573, 574, 575, 586, 587, 592,
+        599, 603, 606, 613, 616, 619, 625, 637, 640, 644, 645, 648,
+        653, 663, 664, 668, 670, 972, 974, 1035, 1039, 1044, 1057, 1058,
+        1066, 1068, 1069, 1089, 1101 => true,
+        611, 612, 618, 621, 626, 627, 631 => parent > 0,
+        else => false,
+    };
 }
 
-// BindableProperty(9) takes an artboard slot iff its owner is a Component —
-// the exporter numbers it as an artboard child only then (same rule as
-// ScriptInput::takesArtboardSlot). parentId indexes the owner's slot in the
-// final map; parents precede children in stream order, so the partial map
-// built so far resolves it.
-fn bindableClaimsSlot(objects: []const RivObj, slot_maps: []std.ArrayList(usize), artboards: []const usize, o: *const RivObj) bool {
-    if (o.type_key != 9 or o.parent < 0 or artboards.len == 0) return false;
-    const li = artboards.len - 1;
-    if (li >= slot_maps.len) return false;
-    const smap = slot_maps[li].items;
-    if (o.parent >= @as(i64, @intCast(smap.len))) return false;
-    const pidx = smap[@intCast(o.parent)];
-    if (pidx >= objects.len) return false;
-    return isComponentType(objects[pidx].type_key);
+// Legacy parented records without a factory entry reserve a null position.
+// Key 9 has a schema name but is abstract in CoreRegistry.
+fn reservesNullSlot(key: u64, name: ?[:0]const u8, parent: i64) bool {
+    return parent >= 0 and (key == 9 or name == null);
 }
 
 fn typeName(key: u64) ?[:0]const u8 {
@@ -1270,7 +1270,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     defer cur.deinit(allocator);
     var artboards = std.ArrayList(usize).empty;
     defer artboards.deinit(allocator);
-    var slot_maps = std.ArrayList(std.ArrayList(usize)).empty;
+    var slot_maps = std.ArrayList(std.ArrayList(i64)).empty;
     defer {
         for (slot_maps.items) |*m| m.deinit(allocator);
         slot_maps.deinit(allocator);
@@ -1280,20 +1280,23 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
             cur.clearRetainingCapacity();
             cur.append(allocator, i) catch return null;
             artboards.append(allocator, i) catch return null;
-            var m = std.ArrayList(usize).empty;
-            m.append(allocator, i) catch return null;
+            var m = std.ArrayList(i64).empty;
+            m.append(allocator, @intCast(i)) catch return null;
             slot_maps.append(allocator, m) catch return null;
             slot_of[i] = 0;
-        } else if (isComponentType(o.type_key) or bindableClaimsSlot(objects.items, slot_maps.items, artboards.items, o)) {
-            const li = artboards.items.len -| 1;
-            if (li < slot_maps.items.len) {
-                slot_maps.items[li].append(allocator, i) catch return null;
-                slot_of[i] = @intCast(slot_maps.items[li].items.len - 1);
+        } else if (slot_maps.items.len > 0) {
+            const slots = &slot_maps.items[slot_maps.items.len - 1];
+            if (claimsArtboardSlot(o.type_key, o.parent)) {
+                slot_of[i] = @intCast(slots.items.len);
+                slots.append(allocator, @intCast(i)) catch return null;
+            } else if (reservesNullSlot(o.type_key, o.type_name, o.parent)) {
+                slots.append(allocator, -1) catch return null;
             }
         }
     }
     for (objects.items, 0..) |*o, i| { o.slot = slot_of[i]; }
     for (objects.items, 0..) |*o, i| {
+        if (artboards.items.len == 0 or i < artboards.items[0]) continue;
         var owner: usize = 0;
         for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
         var mi: usize = 0;
@@ -1305,6 +1308,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     }
     for (objects.items, 0..) |*o, i| {
         if (o.style_obj < 0) continue;
+        if (artboards.items.len == 0 or i < artboards.items[0]) continue;
         var owner: usize = 0;
         for (artboards.items) |ab| { if (ab <= i) owner = ab else break; }
         var mi: usize = 0;
@@ -1341,36 +1345,6 @@ fn propFK(props: []const Prop, key: u16, default: f32) f32 {
 fn propUK(props: []const Prop, key: u16, default: u64) u64 {
     if (propByKeyK(props, key)) |v| return switch (v) { .uint => |u| u, else => default };
     return default;
-}
-
-// Artboard object-list (m_Objects) membership — rive-cpp file.cpp numbers
-// interpolatorId/parentId-style ids by stream order over objects whose
-// claimsArtboardSlot() is true: every Component, the Artboard itself,
-// KeyFrameInterpolator subtypes, ScriptAsset, UserInput subtypes,
-// ScriptInput* and ScrollPhysics. Non-claimants (KeyedObject/KeyedProperty/
-// KeyFrame*, DataBind(Context), animations, SM states/transitions/listeners,
-// ViewModel internals, DataConverters) consume no id.
-const claimant_type_keys = [_]u64{
-    1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 18, 19, 20, 22, 24, 28, 34, 35, 40, 41,
-    42, 43, 44, 45, 46, 47, 48, 49, 51, 81, 82, 83, 87, 88, 89, 92, 95, 96,
-    98, 100, 108, 109, 110, 111, 113, 122, 123, 124, 127, 128, 129, 130, 131,
-    134, 135, 136, 137, 138, 139, 144, 147, 148, 154, 158, 159, 162, 163, 164,
-    165, 174, 175, 407, 409, 420, 426, 428, 432, 433, 437, 441, 442, 444, 449,
-    451, 452, 491, 493, 494, 495, 501, 506, 507, 508, 513, 521, 522, 523, 524,
-    525, 529, 533, 547, 548, 559, 566, 569, 571, 572, 573, 574, 575, 586, 587,
-    592, 599, 603, 606, 611, 612, 613, 616, 618, 619, 621, 625, 626, 627, 631,
-    637, 640, 644, 645, 648, 653, 663, 664, 668, 670, 972, 974, 1035, 1039,
-    1044, 1057, 1058, 1066, 1068, 1069, 1089, 1101,
-};
-
-fn claimsArtboardSlot(type_key: u64) bool {
-    var lo: usize = 0;
-    var hi: usize = claimant_type_keys.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (claimant_type_keys[mid] < type_key) lo = mid + 1 else hi = mid;
-    }
-    return lo < claimant_type_keys.len and claimant_type_keys[lo] == type_key;
 }
 
 pub const Ease = struct {
@@ -1428,24 +1402,12 @@ fn buildObjectClaims(allocator: std.mem.Allocator, dec: *const Decoded) ObjectCl
         owner[i] = curAnim;
         if (!isKfCluster(o.type_key, o.type_name)) curAnim = -1;
     }
-    // Unknown type keys (not in the rive registry — our type_name lookup
-    // misses the same set C++'s factory does) take a NULL slot via
-    // ArtboardImporter::readNullObject -> addComponent(nullptr), but only
-    // outside animation bodies, where the KeyedPropertyImporter stand-in
-    // swallows them first (approximated by owner[] == -1).
-    var curClaim: i64 = 0;
-    var claimAb: i64 = -1;
+    // Interpolator IDs and parent IDs address the same artboard list.
+    // Reuse the decoded slots, including gaps left by null imports.
     var claimMap = std.AutoHashMap(ClaimKey, usize).init(allocator);
     for (dec.objects, 0..) |*o, i| {
-        const ab = artboard[i];
-        if (ab != claimAb) { curClaim = 0; claimAb = ab; }
-        if (ab < 0) continue;
-        if (claimsArtboardSlot(o.type_key)) {
-            claimMap.put(.{ .ab = ab, .slot = curClaim }, i) catch {};
-            curClaim += 1;
-        } else if (o.type_name == null and owner[i] < 0) {
-            curClaim += 1; // null slot: consumes an index, maps to nothing
-        }
+        if (o.slot < 0 or artboard[i] < 0) continue;
+        claimMap.put(.{ .ab = artboard[i], .slot = o.slot }, i) catch {};
     }
     return .{ .artboard = artboard, .owner = owner, .claimMap = claimMap };
 }

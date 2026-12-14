@@ -1,0 +1,35 @@
+#include "rive/file.hpp"
+#include "rive/artboard.hpp"
+#include "rive/generated/core_registry.hpp"
+#include "rive/importers/import_stack.hpp"
+#include "utils/no_op_factory.hpp"
+#include <fstream>
+#include <memory>
+#include <iostream>
+using namespace rive;
+int main(int argc,char** argv) {
+    if (argc == 1) {
+        ImportStack stack;
+        for (int key=1;key<=65535;++key) {
+            std::unique_ptr<Core> obj(CoreRegistry::makeCoreInstance(key));
+            if (!obj) continue;
+            bool before=obj->claimsArtboardSlot(stack);
+            if (obj->is<Component>()) obj->as<Component>()->parentId(1);
+            std::cout<<key<<" "<<before<<" "<<obj->claimsArtboardSlot(stack)<<"\n";
+        }
+        return 0;
+    }
+    std::ifstream stream(argv[1],std::ios::binary);
+    if (!stream) return 2;
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(stream)),{});
+    NoOpFactory factory;
+    ImportResult status;
+    auto file=File::import(bytes,&factory,&status);
+    if (!file || status!=ImportResult::success) return 1;
+    for (size_t i=0;i<file->artboardCount();++i) {
+        auto* artboard=file->artboard(i);
+        if (!artboard) return 2;
+        for (auto* obj:artboard->objects()) std::cout<<(obj?obj->coreType():0)<<" ";
+        std::cout<<"\n";
+    }
+}
