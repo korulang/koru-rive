@@ -13,8 +13,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
-import { PNG } from 'pngjs';
+import { createRequire } from 'node:module';
 
 const [mod, tickArg, out, sizeArg, abArg, smArg] = process.argv.slice(2);
 const tick = parseInt(tickArg, 10);
@@ -24,7 +23,10 @@ const tick = parseInt(tickArg, 10);
 const [wArg, hArg] = (sizeArg || '500').split('x');
 const W = parseInt(wArg, 10);
 const H = parseInt(hArg || wArg, 10);
-const ROOT = '/tmp/rive_oracle';
+const ROOT = path.resolve(process.env.RIVE_ORACLE_ROOT || '/tmp/rive_oracle');
+const require = createRequire(path.join(ROOT, 'package.json'));
+const { chromium } = require('playwright-core');
+const { PNG } = require('pngjs');
 const EXPECTED = process.env.RIVE_EXPECT || '2.37.0';
 const versions = {};
 for (const m of ['rive_canvas', 'rive_webgl']) {
@@ -221,7 +223,12 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
           } catch (e) { window.__smLog.push('ERR:' + ev.name + ':' + e.message); }
         }
         if (tick > cur) window.__pump(tick - cur);
-        r.draw(); window.__redraw = () => r.draw(); res('ok');
+        // A capture redraw stays at the last pumped timestamp. Rive computes
+        // elapsed time from draw(time). Omitting time feeds NaN to advance
+        // and WebGL returns the first reset_phase pose at every sampled tick.
+        window.__redraw = () => r.draw(window.__fakeNow);
+        window.__redraw();
+        res('ok');
       },
       onLoadError: (e) => rej(new Error(JSON.stringify(e))),
     });

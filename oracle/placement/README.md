@@ -24,6 +24,23 @@ bash oracle/build-dump.sh "$work/dump_vmbound" --vm-bound
 python3 oracle/placement/check_clock.py "$work/dump_vmbound" --cache DIR
 ```
 
+For a live browser check, run the same command with `--live-browser` in
+place of `--cache DIR`. It captures Canvas and WebGL in a temporary directory
+and checks each against the same C++ clock. It needs Chrome and the pinned
+web runtimes. To keep the packages separate from `/tmp/rive_oracle`, use
+
+```sh
+export RIVE_ORACLE_ROOT="$(mktemp -d)"
+npm install --prefix "$RIVE_ORACLE_ROOT" --ignore-scripts playwright-core@1.65.2 pngjs@7.0.0 \
+  rive_canvas@npm:@rive-app/canvas@2.37.0 rive_webgl@npm:@rive-app/webgl@2.37.0
+python3 oracle/placement/check_clock.py "$work/dump_vmbound" --live-browser
+```
+
+Calling `draw()` without the simulated timestamp repeated the first WebGL
+pose at all five ticks on this fixture. The tick 9 vertical error was 64.6
+pixels. Passing the last pumped timestamp kept the five Canvas PNGs
+byte-identical and brought both browsers within 0.6 pixels at every tick.
+
 This compares the vertical edges of all three reset_phase circles at ticks
 1, 3, 5, 7 and 9. The C++ recorder binds the default view model. With
 `--single-advance` it advances the state machine once per frame. The saved

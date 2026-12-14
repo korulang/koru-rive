@@ -1,8 +1,9 @@
-"""Compare reset_phase C++ geometry with saved browser and Metal bounds."""
+"""Compare reset_phase C++ geometry with recorded or live bounds."""
 
 import argparse
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -66,16 +67,35 @@ def pose_errors(expected, observed, tick, side, single):
     return vertical
 
 
+def live_browser():
+    import backend_consensus as backend
+
+    manifest = json.loads(Path(backend.MANIFEST).read_text())
+    spec, = (row for row in manifest if row["gate"] == "reset_phase")
+    with TemporaryDirectory() as cache:
+        for tick in (1, 3, 5, 7, 9):
+            cells = {}
+            for mod in backend.MODS:
+                path = backend.render(dict(spec, tick=tick), mod, cache=cache)
+                if path is None:
+                    raise ValueError(f"{mod} failed to render tick {tick}")
+                cells[mod] = observed(path)
+            yield tick, cells
+
+
 def compare(binary, cache):
-    captures = [(t, observed(a), observed(b))
-                for t, a, b in samples({"gate": "reset_phase", "tick": 1}, cache)]
-    if [t for t, _, _ in captures] != [1, 3, 5, 7, 9]:
+    if cache is None:
+        captures = list(live_browser())
+    else:
+        captures = [(t, dict(browser=observed(a), metal=observed(b)))
+                    for t, a, b in samples({"gate": "reset_phase", "tick": 1}, cache)]
+    if [t for t, _ in captures] != [1, 3, 5, 7, 9]:
         raise ValueError("unexpected sample clock")
     for single in (True, False):
         ref = geometry(binary, single)
-        errors = {"browser": [], "metal": []}
-        for tick, browser, metal in captures:
-            for side, cells in (("browser", browser), ("metal", metal)):
+        errors = {side: [] for side in captures[0][1]}
+        for tick, sides in captures:
+            for side, cells in sides.items():
                 delta = pose_errors(ref[tick], cells, tick, side, single)
                 errors[side].append(round(delta, 2))
         print(json.dumps(dict(single_advance=single, max_vertical_error_by_tick=errors)))
@@ -89,6 +109,8 @@ def compare(binary, cache):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--cache", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--cache", type=Path)
+    source.add_argument("--live-browser", action="store_true", help="render fresh Canvas and WebGL frames")
     args = parser.parse_args()
     compare(args.binary.resolve(strict=True), args.cache)

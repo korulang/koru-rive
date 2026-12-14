@@ -53,15 +53,20 @@ def spec_env(spec):
     return env
 
 
-def render(spec, mod):
+def render(spec, mod, *, cache=None):
     """-> png path or None. Cached per spec+mod; blank-ref (exit 3) still yields a PNG."""
-    key = hashlib.sha1(json.dumps({k: spec.get(k) for k in
+    if cache is None:
+        cache = CACHE
+    # An older capture can reflect a different clock even for the same spec.
+    with open(os.path.join(ORACLE, "render_browser.mjs"), "rb") as source:
+        renderer = source.read()
+    key = hashlib.sha1(renderer + json.dumps({k: spec.get(k) for k in
         ("riv", "ab", "w", "h", "tick", "sm", "bind_vm", "vm_name", "vm_inst", "inputs")},
         sort_keys=True).encode()).hexdigest()[:12]
-    out = f"{CACHE}/{spec['gate']}_{key}_{mod}.png"
+    out = f"{cache}/{spec['gate']}_{key}_{mod}.png"
     if os.path.exists(out):
         return out
-    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(cache, exist_ok=True)
     args = ["node", "render_browser.mjs", mod, str(spec.get("tick", 1)), out,
             f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else [])
     r = sb.run(args, cwd=ORACLE, env=spec_env(spec), timeout=300)
