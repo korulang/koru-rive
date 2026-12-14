@@ -14,6 +14,35 @@ The independent layout check is `oracle/probe_yoga.cpp` on
 Using the authored width of 109 centers the nested list item at 54.5
 instead of 31. The three slots start at x = 0, 62 and 124.
 
+## Check clipping independently
+
+Build a copy of `input.kz` in a temporary directory with `koruc input.kz`.
+With a sibling Koru checkout, Lean 4.25.0 and its C compiler, run
+
+```sh
+python3 oracle/placement/check_model.py "$work/a.out"
+python3 oracle/placement/check_model.py "$work/a.out" --cache DIR
+```
+
+The first command runs the 2,472 generated intervals. The second adds the
+1,800 reference spans at both dx = 0 and dx = 23. It needs NumPy and Pillow.
+The runner sends the same JSON objects to the Koru probe, a pixel loop and
+the [Lean model](Clipping.lean). Lean proves that bit x is set exactly when
+x is inside the cell and x minus the shift belongs to the source interval.
+The proof uses mathematical integers. Replay checks the compiled Koru
+calculation for the requested inputs with widths up to 63.
+
+For a negative control, return `bits` instead of `bits << @intCast(left)`
+in a scratch build. The reducer isolates a width-two cell, source [0, 1),
+shift +1. The wrong mask is 1. Both independent checks return 2.
+Each answer contains one pixel.
+
+These checks cover the geometry of the model. The actual Metal observations
+enter the TSV comparison below. For newly scored rows, use
+`python3 oracle/replay_samples.py reset_phase --cache DIR --require-pinned`
+to require the same ten PNGs that supplied the score. A digest pins bytes,
+so check the rendering revision separately.
+
 ## Replay the historical 23-pixel shift
 
 The TSV experiment below keeps its original hypothesis so it can explain

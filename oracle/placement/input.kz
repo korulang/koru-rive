@@ -16,6 +16,24 @@ pub const Span = struct { lo: i32, hi: i32, width: i32, dx: i32 };
 ! probe Span -> u64
 | done usize
 ~proc exercise|zig {
+    // Replay one interval per request through the same resumable probe.
+    if (std.posix.getenv("KORU_REPLAY")) |raw| {
+        const requests = std.json.parseFromSliceLeaky([]const Span, std.heap.page_allocator, raw, .{}) catch std.process.exit(2);
+        for (requests) |s| {
+            if (s.width < 1 or s.width > 63 or s.lo < 0 or s.hi < s.lo or s.hi > s.width or
+                s.dx < -64 or s.dx > 64) std.process.exit(2);
+            var pixels: u64 = 0;
+            for (0..@intCast(s.width)) |x| {
+                const src = @as(i32, @intCast(x)) - s.dx;
+                if (src >= s.lo and src < s.hi) pixels |= @as(u64, 1) << @intCast(x);
+            }
+            const actual = probe(s);
+            var buf: [64]u8 = undefined;
+            const pair = std.fmt.bufPrint(&buf, "[{d},{d}]\n", .{actual, pixels}) catch unreachable;
+            std.fs.File.stdout().writeAll(pair) catch std.process.exit(2);
+        }
+        std.process.exit(0);
+    }
     var checked: usize = 0;
     var mutants: usize = 0;
     var misplaced: usize = 0;
