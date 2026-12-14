@@ -6,21 +6,32 @@ Usage: tier1_compare.py <fixture> [<fixture>...]  (run from koru-rive root)
 """
 import re, os, sys
 
-def parse_ops(path):
-    abs_={}; frames={}; cur=None
-    for line in open(path,errors='replace'):
-        m=re.match(r"AB idx=(\d+) name='(.*)'",line)
-        if m: abs_[m.group(2)]=int(m.group(1)); continue
-        m=re.match(r'=== ab (\d+) fr (\d+) ===',line)
-        if m: cur=(int(m.group(1)),int(m.group(2))); frames[cur]=[]; continue
-        # static preamble block (ref dump.cpp pass 1) — captured under a
-        # 'static' key so it can't bleed into the previous artboard's last
-        # frame; not compared against golden frame sections.
-        m=re.match(r'=== ab (\d+) static ===',line)
-        if m: cur=(int(m.group(1)),'static'); frames[cur]=[]; continue
-        if cur and line.startswith('OP k='):
-            frames[cur].append(line.strip())
-    return abs_,frames
+def parse_ops(path, *, strict=False):
+    boards, frames = {}, {}
+    cur = None
+    with open(path, errors="strict" if strict else "replace") as lines:
+        for line in lines:
+            board = re.match(r"AB idx=(\d+) name='(.*)'", line)
+            if board:
+                index, name = int(board[1]), board[2]
+                if strict and (name in boards or index in boards.values()):
+                    raise ValueError(f"duplicate artboard {index} {name}")
+                boards[name] = index
+                cur = None
+                continue
+            # Separate the static pose so it cannot bleed into the last frame.
+            marker = re.match(r"=== ab (\d+) (?:fr (\d+)|static) ===", line)
+            if marker:
+                cur = (int(marker[1]), int(marker[2]) if marker[2] else "static")
+                if strict and cur in frames:
+                    raise ValueError(f"duplicate sample {cur}")
+                frames[cur] = []
+            elif line.startswith("OP k="):
+                if cur is not None:
+                    frames[cur].append(line.strip())
+                elif strict:
+                    raise ValueError("operation outside a sample")
+    return boards, frames
 
 def numlist(s): return [float(x) for x in re.findall(r'[-+]?\d+\.?\d*(?:e[-+]?\d+)?',s)]
 

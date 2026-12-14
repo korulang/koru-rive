@@ -23,44 +23,63 @@ FIXTURES = ("bad_skin", "solo_test", "data_bind_solo", "follow_path",
             "animation_reset_cases", "quantize_test", "looping_timeline_events", "transition_actions")
 
 
-def check(path, name, recording):
-    boards, frames = parse_ops(path)
-    names = re.findall(r"^ARTBOARD \d+ name=(.*)$", recording, re.MULTILINE)
-    sections = recording.split("--- static t=0 ---")[1:]
-    if not names or names != list(boards) or len(names) != len(sections):
-        raise ValueError(f"{name} artboards differ: {names} vs {list(boards)}")
+def candidate_frames(path):
+    boards, frames = parse_ops(path, strict=True)
     expected = {(board, i) for board in boards.values() for i in ["static", *range(30)]}
-    if set(frames) != expected:
-        raise ValueError(f"{name} expected static pose and 30 frames per artboard")
-    passed = True
+    if not boards or len(set(boards.values())) != len(boards) or set(frames) != expected:
+        raise ValueError(f"{path} expected static pose and 30 frames per artboard")
+    return {board: [our_events(frames[index, i]) for i in range(30)]
+            for board, index in boards.items()}
+
+
+def reference_frames(recording):
+    names = re.findall(r"^ARTBOARD (?:[0-9]+) name=(.*)$", recording, re.MULTILINE)
+    sections = recording.split("--- static t=0 ---")[1:]
+    if not names or len(names) != len(set(names)) or len(names) != len(sections):
+        raise ValueError("expected distinct C++ artboards with static sections")
+    frames = {}
     for board, section in zip(names, sections, strict=True):
         parts = re.split(r"--- frame (\d+) t=([\d.]+) ---", section)
         if len(parts) != 91 or section.count("--- sm") != 1:
-            raise ValueError(f"{name} {board} expected one 30-frame recording")
-        first = Counter()
-        example = None
-        poses = set()
+            raise ValueError(f"{board} expected one 30-frame recording")
+        frames[board] = []
         for i in range(30):
             index, seconds, body = parts[1 + 3*i:4 + 3*i]
             if int(index) != i or abs(float(seconds) - (i + 1) / 30) > 0.00005:
                 raise ValueError(f"unexpected C++ timestamp at frame {i}")
             ref = gold_events(body)
-            actual = our_events(frames[boards[board], i])
             if not ref or len(ref) != body.count("drawPath ") + body.count("clipPath "):
-                raise ValueError(f"{name} {board} incomplete C++ frame {i}")
+                raise ValueError(f"{board} incomplete C++ frame {i}")
+            frames[board].append(ref)
+    return frames
+
+
+def frame_difference(ref, actual):
+    for n, (left, right) in enumerate(zip(ref, actual), 1):
+        diff = event_difference(left, right)
+        if diff:
+            return (n, *diff)
+    if len(ref) != len(actual):
+        return min(len(ref), len(actual)) + 1, "event_count", len(ref), len(actual)
+
+
+def check(path, name, recording):
+    reference = reference_frames(recording)
+    candidate = candidate_frames(path)
+    if list(reference) != list(candidate):
+        raise ValueError(f"{name} artboards differ: {list(reference)} vs {list(candidate)}")
+    passed = True
+    for board, frames in reference.items():
+        first = Counter()
+        example = None
+        poses = set()
+        for i, (ref, actual) in enumerate(zip(frames, candidate[board], strict=True)):
             if name == "bad_skin" and len(actual) > 3:
                 poses.add(actual[3][1])
-            for n, (left, right) in enumerate(zip(ref, actual), 1):
-                diff = event_difference(left, right)
-                if diff:
-                    example = example or (i, n, *diff)
-                    first[n] += 1
-                    break
-            else:
-                if len(ref) != len(actual):
-                    n = min(len(ref), len(actual)) + 1
-                    example = example or (i, n, "event_count", len(ref), len(actual))
-                    first[n] += 1
+            diff = frame_difference(ref, actual)
+            if diff:
+                example = example or (i, *diff)
+                first[diff[0]] += 1
         print(f"{name} [{board}] {30 - sum(first.values())}/30 frames agree")
         if first:
             frame, event, field, expected_value, observed = example
