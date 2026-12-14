@@ -540,24 +540,15 @@ fn solidColorIdx(dec: *const core.Decoded, paintIdx: usize) ?usize {
 
 // SolidColor child of a Fill/Stroke -> 0xAARRGGBB color. Rive's
 // SolidColorBase default m_ColorValue is 0xFF747474 (gray) — a present
-// SolidColor without a color prop uses it, not black. The oracle renders
-// solid fills opaque except at zero alpha: partial colorValue alpha is NOT
-// applied as coverage (clipping_and_draw_order's 0x80EB3500 ellipse composites
-// to (235,54,0), not 50% over black), but rive-cpp culls a mutator whose
-// effective alpha is zero. Preserve zero for that visibility decision and mask
-// nonzero alpha to 0xFF here. Node/paint opacity (prop 18/46) still multiplies
-// on top downstream.
-fn solidPaintColor(c: u32) u32 {
-    if (((c >> 24) & 0xFF) == 0) return c;
-    return c | 0xFF000000;
-}
-
+// SolidColor without a color prop uses it, not black.
+// Keep the stored alpha. SolidColor::renderOpacityChanged multiplies it
+// by render opacity. Straight RGB readback alone hides this distinction.
 fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
     // 1. SolidColor child of the paint (the common parent-child form).
     for (cidx.get(@intCast(paintIdx))) |oi| {
         const o = &dec.objects[oi];
         if (o.type_key == 18) {
-            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| solidPaintColor(c), else => 0xFF747474 };
+            if (propByKey(o.props, 37)) |v| return switch (v) { .color => |c| c, else => 0xFF747474 };
             return 0xFF747474;
         }
     }
@@ -567,7 +558,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
     while (j < dec.objects.len) : (j += 1) {
         const c = &dec.objects[j];
         if (c.type_key == 18) {
-            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
+            if (propByKey(c.props, 37)) |v| return switch (v) { .color => |col| col, else => 0xFF747474 };
             return 0xFF747474;
         }
         if (c.type_key == 20 or c.type_key == 24 or c.type_key == 3) break;
@@ -584,7 +575,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
             const c2 = &dec.objects[j2];
             if (c2.parent_obj == shapeIdx) continue; // shape's own geometry
             if (c2.type_key == 18) {
-                if (propByKey(c2.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
+                if (propByKey(c2.props, 37)) |v| return switch (v) { .color => |col| col, else => 0xFF747474 };
                 return 0xFF747474;
             }
             if (c2.type_key == 3 or c2.type_key == 2 or c2.type_key == 20 or c2.type_key == 24) break;
@@ -602,7 +593,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
             const c3 = &dec.objects[j3];
             if (c3.type_key == 20 or c3.type_key == 24) continue;
             if (c3.type_key == 18 and c3.parent_obj < 0) {
-                if (propByKey(c3.props, 37)) |v| return switch (v) { .color => |col| solidPaintColor(col), else => 0xFF747474 };
+                if (propByKey(c3.props, 37)) |v| return switch (v) { .color => |col| col, else => 0xFF747474 };
                 continue; // SC without k37: keep scanning for a colored one
             }
             break;
@@ -619,7 +610,7 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
 fn paintColorBound(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
     const sc = solidColorIdx(dec, paintIdx) orelse return paintColor(dec, cidx, paintIdx);
     const ab = owningArtboard(dec, sc) orelse return paintColor(dec, cidx, paintIdx);
-    if (boundColorSpike(dec, sc, 37, -1, ab)) |bc| return solidPaintColor(bc);
+    if (boundColorSpike(dec, sc, 37, -1, ab)) |bc| return bc;
     return paintColor(dec, cidx, paintIdx);
 }
 

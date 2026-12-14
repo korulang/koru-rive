@@ -364,3 +364,25 @@ For the geometry comparison, omit a line or cubic only if every coordinate
 of every control and endpoint lies within 0.001 px of the previous point
 in the recorded data. Freezing trim values at the authored defaults fails
 the first frame. The browser check above covers the same four seam ticks.
+
+### Check solid paint alpha
+
+The child artboard in `clipping_and_draw_order.riv` draws a single orange
+ellipse over transparency. Its interior alpha must be 128. Straight RGB
+alone makes the opaque and half-transparent versions look almost identical.
+Use the same browser setup as the trim checks. The checker reads byte four
+of the Metal BMP and compares the full RGBA frame with Canvas and WebGL.
+
+```sh
+(
+  set -e
+  work=$(mktemp -d)
+  export SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/clipping_and_draw_order.riv"
+  export SPIKE3_AB=child SPIKE3_FB_W=786 SPIKE3_FB_H=786 SPIKE3_NOVMC=1
+  export SPIKE3_FRAME_DIR="$work" SPIKE3_FRAME_COUNT=1 SPIKE3_FRAME_DT=0.0333333
+  export SPIKE3_READBACK=frame SPIKE3_OUT_BMP="$work/out.bmp"
+  koruc build bench-frames.kz --build=metal -O ReleaseFast -o "$work/frames"
+  "$work/frames"
+  python3 oracle/placement/check_solid.py "$work/spike3-frame-0.bmp"
+)
+```
