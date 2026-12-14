@@ -7,9 +7,25 @@ import sys
 import tempfile
 import unittest
 
+import numpy as np
 from PIL import Image
+from reset_phase_probe import edge_profile
 
 HERE = Path(__file__).resolve().parent
+
+
+class EdgeTests(unittest.TestCase):
+    def test_only_reference_defines_edges(self):
+        ref = np.zeros((9, 9, 3), dtype=np.int16)
+        ref[:5, 2:7, 0] = 100
+        actual = ref.copy()
+        actual[4, 4, 0] += 17  # silhouette
+        actual[5, 7, 0] += 18  # diagonally adjacent
+        actual[0, 4, 0] += 19  # interior, clipped at top
+        actual[8, 4, 0] += 20  # background, no wrap from top
+        actual[2, 4, 0] += 16  # exactly at tolerance
+        self.assertEqual(edge_profile(ref, actual), dict(
+            edge_over_16=2, off_edge_over_16=2, max_off_edge=20, max_delta=20))
 
 
 class ReplayTests(unittest.TestCase):

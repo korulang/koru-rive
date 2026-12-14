@@ -69,6 +69,21 @@ def transcript(cache):
     return rows
 
 
+def edge_profile(reference, metal):
+    """Classify RGB errors using only the reference silhouette."""
+    mask = foreground(reference)
+    # Repeat the nearest pixel at the frame boundary. A shape clipped at
+    # the top must not create an edge at the bottom or along the crop.
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(mask, 1, mode="edge"), (3, 3))
+    edge = windows.any(axis=(-2, -1)) & ~windows.all(axis=(-2, -1))
+    delta = np.abs(reference - metal).max(axis=-1)
+    return dict(edge_over_16=int(((delta > 16) & edge).sum()),
+                off_edge_over_16=int(((delta > 16) & ~edge).sum()),
+                max_off_edge=int(delta[~edge].max(initial=0)),
+                max_delta=int(delta.max()))
+
+
 def measure(cache):
     pairs = list(samples({"gate": "reset_phase", "tick": 1}, cache))
     ref, ours = [np.stack([load(p) for p in paths]) for paths in list(zip(*pairs))[1:]]
@@ -88,6 +103,7 @@ def measure(cache):
                     pixels_over_16=(np.abs(array - ours).max(axis=3) > 16).sum(axis=(1, 2)).tolist())
 
     return dict(ticks=[t for t, _, _ in pairs], shift=shift, pitch=pitch,
+                residuals=[edge_profile(a, b) for a, b in zip(ref, ours, strict=True)],
                 reference=stats(ref), metal=stats(ours), predicted=stats(predicted),
                 reference_bounds=list(map(bounds, ref)), metal_bounds=list(map(bounds, ours)))
 
