@@ -24,6 +24,10 @@ def capture(*argv, env=None):
 
 def reference(log):
     lines = log.split("--- static t=0 ---", 1)[1].split("---", 1)[0]
+    return reference_frame(lines)
+
+
+def reference_frame(lines):
     draws = []
     transform = None
     for line in map(str.strip, lines.splitlines()):
@@ -87,17 +91,21 @@ def check(ref, actual):
     print(f"Two identical runs, four matching draws, largest coordinate error {peak:.4f}px")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("recorder", type=Path)
-    args = parser.parse_args()
+def replay(source, asset):
     with TemporaryDirectory() as work:
         target = Path(work)
         config = json.loads((ROOT / "koru.json").read_text())
         config["paths"] = {k: str((ROOT / v).resolve()) for k, v in config["paths"].items()}
         (target / "koru.json").write_text(json.dumps(config))
-        source = Path(__file__).with_name("text_ops.k")
         (target / source.name).write_bytes(source.read_bytes())
         subprocess.run(["koruc", source.name], cwd=target, check=True)
-        env = dict(os.environ, RIVE_RECORD_FULL_POINTS="1")
-        check(capture(args.recorder.resolve(), ASSET, "1", env=env), capture(target / "a.out", ASSET))
+        return capture(target / "a.out", asset)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recorder", type=Path)
+    args = parser.parse_args()
+    env = dict(os.environ, RIVE_RECORD_FULL_POINTS="1")
+    check(capture(args.recorder.resolve(), ASSET, "1", env=env),
+          replay(Path(__file__).with_name("text_ops.k"), ASSET))

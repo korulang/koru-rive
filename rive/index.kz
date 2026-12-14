@@ -14654,7 +14654,7 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             const join = if (isStroke) propU(c.props, 49, 999) else @as(i64, -1);
             const cap = if (isStroke) propU(c.props, 48, 999) else @as(i64, -1);
             const fr = if (pathFR >= 0) pathFR else if (isStroke) @as(i64, 2) else propU(c.props, 40, 0);
-            // TrimPath(47) stroke effect: child of this paint trims the
+            // TrimPath(47) paint effect: child of this paint trims the
             // path to [start,end] fractions of arc length (+offset).
             var tverbs = std.ArrayList(u8).empty;
             var tpts = std.ArrayList(V2).empty;
@@ -14666,28 +14666,30 @@ fn collectArtboardOps(r: *Riv, abIdx: usize, frame: i64, alloc: std.mem.Allocato
             var iVerbs = std.ArrayList(u8).empty;
             var iPts = std.ArrayList(V2).empty;
             defer iVerbs.deinit(alloc); defer iPts.deinit(alloc);
-            if (isStroke) {
-                for (childrenOf(r, @as(i64, @intCast(pi)))) |tp32| {
-                    const tp = &r.objects[@intCast(tp32)];
-                    if (tp.type_key != 47) continue;
-                    const tmode = propU(tp.props, 117, 1);
-                    if (envOn("RIVE_TRACE_FP")) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, propF(tp.props, 114, 0), propF(tp.props, 115, 0), propF(tp.props, 116, 0), tmode });
-                    const tstart: f32 = @floatCast(propF(tp.props, 114, 0));
-                    const tend: f32 = @floatCast(propF(tp.props, 115, 0));
-                    const toff: f32 = @floatCast(propF(tp.props, 116, 0));
-                    // identity trim: emit the original cubic verbs — flattening
-                    // to 0.25-tol lines loses verb parity (curve-guide draw5).
-                    // end defaults to 0 like ref's m_End — an absent end trims
-                    // to empty, not full (trim.riv: modeValue-only TrimPath).
-                    if (tstart != 0 or tend != 1 or toff != 0) {
-                        koru_kr.koru_trim.trim_event.handler(&.{ .request = .{
-                            .verbs = verbs.items, .pts = pts.items, .start = tstart, .end = tend,
-                            .offset = toff, .sync = tmode == 2, .allocator = alloc, .outV = &tverbs, .outP = &tpts,
-                        } });
-                        useVerbs = tverbs.items; usePts = tpts.items;
-                    }
-                    break;
+            for (childrenOf(r, @as(i64, @intCast(pi)))) |tp32| {
+                const tp = &r.objects[@intCast(tp32)];
+                if (tp.type_key != 47) continue;
+                const tmode = if (frame >= 0 and hasKeyframed(r, tp.slot, 117))
+                    keyframedValue(r, tp, 117, frame)
+                else
+                    @as(f32, @floatFromInt(propU(tp.props, 117, 0)));
+                if (tmode != 1 and tmode != 2) break;
+                const tstart = propFAnim(r, tp, 114, 0, frame);
+                const tend = propFAnim(r, tp, 115, 0, frame);
+                const toff = propFAnim(r, tp, 116, 0, frame);
+                if (envOn("RIVE_TRACE_FP")) std.debug.print("TRIM pi={d} tp={d} start={d:.4} end={d:.4} off={d:.4} mode={d}\n", .{ pi, tp.slot, tstart, tend, toff, tmode });
+                // identity trim: emit the original cubic verbs — flattening
+                // to 0.25-tol lines loses verb parity (curve-guide draw5).
+                // end defaults to 0 like ref's m_End — an absent end trims
+                // to empty, not full (trim.riv: modeValue-only TrimPath).
+                if (tstart != 0 or tend != 1 or toff != 0) {
+                    koru_kr.koru_trim.trim_event.handler(&.{ .request = .{
+                        .verbs = verbs.items, .pts = pts.items, .start = tstart, .end = tend,
+                        .offset = toff, .sync = tmode == 2, .fill = !isStroke, .allocator = alloc, .outV = &tverbs, .outP = &tpts,
+                    } });
+                    useVerbs = tverbs.items; usePts = tpts.items;
                 }
+                break;
             }
             // Inner Feather(533): ref clips the paint to the shape's own
             // path before drawing the feathered inner path

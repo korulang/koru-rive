@@ -343,3 +343,24 @@ that Metal reproduces at least 80% of the changes both browsers agree on,
 in the same direction. Limit changes outside both browser masks as well.
 The previous renderer treated every vertex as round. That produces zero
 changes across the three Metal frames and fails the first pair.
+
+### Replay animated fills against the C++ recorder
+
+```sh
+work=$(mktemp -d)
+bash oracle/build-dump.sh "$work/dump" &&
+  python3 oracle/placement/check_trim_ops.py "$work/dump"
+```
+
+Two live replays of `fill_trim_path` must agree over all 60 frames.
+Compare the three nonempty fills with the C++ recorder after each advance.
+Check the transform, fill, ordered verbs and every control point within
+0.1 px. C++ also records a trailing empty fill which opsdump omits.
+
+The recorder and live dump have different coordinate precision. On ticks
+7, 13, 22 and 28 the synchronized fill can split a segment at a vertex.
+The checker reports raw verb differences there and rejects them elsewhere.
+For the geometry comparison, omit a line or cubic only if every coordinate
+of every control and endpoint lies within 0.001 px of the previous point
+in the recorded data. Freezing trim values at the authored defaults fails
+the first frame. The browser check above covers the same four seam ticks.
