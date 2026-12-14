@@ -10,15 +10,18 @@ fn observeCuts(comptime driver: type, alloc: std.mem.Allocator) []const u8 {
     const out = history.writer(alloc);
     for ([_]bool{ false, true }) |sync| {
         for ([_]bool{ false, true }) |fill| {
-            for ([_]f32{ 0, 0.25, 0.5, 0.75, 1 }) |start| {
+            for ([_]f32{ 0, 0.25, 0.5, 0.75, 1, 1.25 }) |start| {
                 var verbs = std.ArrayList(u8).empty;
                 var points = std.ArrayList(path.V2).empty;
                 defer verbs.deinit(alloc);
                 defer points.deinit(alloc);
-                const end = if (start == 0.25) @as(f32, 0.75) else start;
+                // With overshoot the window is [2, 2.25] after offset.
+                // The initial tail is empty and the wrapped head starts at 0.
+                if (start > 1 and !sync) continue;
+                const end: f32 = if (start > 1) 1.5 else if (start == 0.25) 0.75 else start;
                 driver.handler(&.{ .request = .{
                     .verbs = &.{ 0, 1 }, .pts = &.{ .{ .x = 0, .y = 4 }, .{ .x = 8, .y = 4 } },
-                    .start = start, .end = end, .offset = 0, .sync = sync, .fill = fill,
+                    .start = start, .end = end, .offset = if (start > 1) 0.75 else 0, .sync = sync, .fill = fill,
                     .allocator = alloc, .outV = &verbs, .outP = &points,
                 } });
                 // Record the complete ordered path, including empty cuts.
@@ -53,7 +56,7 @@ fn observeCuts(comptime driver: type, alloc: std.mem.Allocator) []const u8 {
     const live = observeCuts(path.trim_event, arena.allocator());
     const stroke = ";01(2,4)(6,4);;;;";
     const fill = ";015(2,4)(6,4);;;;";
-    const expected = (stroke ++ fill) ** 2;
+    const expected = stroke ++ fill ++ stroke ++ "01(0,4)(2,4);" ++ fill ++ "015(0,4)(2,4);";
     if (!std.mem.eql(u8, live, recorded)) @panic("trim phase discrepancy");
     if (!std.mem.eql(u8, live, expected)) {
         std.debug.print("observed {s}\n", .{live});

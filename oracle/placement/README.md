@@ -287,10 +287,12 @@ koruc build oracle/placement/trim_phase.kz -o "$work/trim-phase" &&
 ```
 
 The transform calls the retained `bake` handler and embeds the ordered
-paths. The executable calls the retained `trim` handler on the same 20
+paths. The executable calls the retained `trim` handler on the same 22
 requests. A line from (0, 4) to (8, 4) trimmed to its middle half must
 run from (2, 4) to (6, 4). A fill closes that segment. A stroke leaves it
 open. Equal start and end fractions must produce no path in either mode.
+Two synchronized overshoot cases start with an empty tail. The wrapped
+head must still run from (0, 4) to (2, 4), even with no previous point.
 
 Both handlers share the curve algorithm. Comparing them alone missed a
 synchronized fill that emitted a close with no contour. The independent
