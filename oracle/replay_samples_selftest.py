@@ -6,10 +6,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 from reset_phase_probe import edge_profile
+import replay_samples as replay
 
 HERE = Path(__file__).resolve().parent
 
@@ -41,17 +43,43 @@ class ReplayTests(unittest.TestCase):
         for name in ("ref", "reft3", "reft5", "reft7", "reft9", "f0", "f2", "f4", "f6", "f8"):
             shutil.copyfile(source, self.root / f"fixture_{name}.png")
 
-    def replay(self, code):
+    def replay(self, code, *flags):
         board = self.root / "board.json"
         board.write_text(json.dumps({"gates": [self.row]}))
         run = subprocess.run([sys.executable, HERE / "replay_samples.py", "fixture",
-                              "--board", board, "--cache", self.root],
+                              "--board", board, "--cache", self.root, *flags],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, code, run.stderr + run.stdout)
         return json.loads(run.stdout)
 
     def test_static_control(self):
-        self.assertEqual(self.replay(0)["count"], 5)
+        result = self.replay(0)
+        self.assertEqual(result["count"], 5)
+        self.assertFalse(result["pinned"])
+        self.assertIn("no frame hashes", self.replay(2, "--require-pinned")["reason"])
+
+    def test_reversal_preserves_motion_but_changes_identity(self):
+        pairs = list(replay.samples(self.row, self.root))
+        refs = [a for _, a, _ in pairs]
+        ours = [b for _, _, b in pairs]
+        for i, path in enumerate(refs):
+            Image.new("RGB", (8, 8), (50*i, 0, 0)).save(path)
+            shutil.copyfile(path, ours[-1-i])
+        self.row.update(w=8, h=8)
+        sb = replay.sb
+        with (
+            patch.object(sb, "build_frames", return_value=(ours, {})),
+            patch.object(sb, "ref_series", return_value=(refs, None)),
+        ):
+            _, terms = sb._motion_term_inner({}, "fixture", "fixture_ours.png")
+        self.row["frame_sha256"] = terms.pop("frame_sha256")
+        self.row["terms"] = terms
+        self.assertTrue(self.replay(1, "--require-pinned")["pinned"])
+        for a, b in zip(refs, ours):
+            shutil.copyfile(a, b)
+        self.assertIn("hashes differ", self.replay(2)["reason"])
+        del self.row["frame_sha256"]
+        self.assertEqual(self.replay(0)["status"], "match")
 
     def test_other_static_tick_requires_real_tick_one(self):
         self.row["tick"] = 3

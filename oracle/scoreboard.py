@@ -740,12 +740,21 @@ def ref_series(spec, tag, have_tick1, rep=0):
     return out, None
 
 
-def motion_mag(png_paths):
+def motion_mag(png_paths, *, hashes=None):
     """mean per-pixel max-channel |diff| across consecutive frames (0-255)."""
+    from io import BytesIO
     mags = []
     prev = None
     for p in png_paths:
-        a = np.asarray(Image.open(p).convert("RGB")).astype(np.int16)
+        # Hash the bytes actually decoded, even if another run replaces p.
+        source = p
+        if hashes is not None:
+            with open(p, "rb") as stream:
+                data = stream.read()
+            hashes[os.path.basename(p)] = hashlib.sha256(data).hexdigest()
+            source = BytesIO(data)
+        with Image.open(source) as image:
+            a = np.asarray(image.convert("RGB")).astype(np.int16)
         if prev is not None:
             mags.append(float(np.abs(a - prev).max(axis=2).mean()))
         prev = a
@@ -767,14 +776,15 @@ def _motion_term_inner(spec, tag, ours_png):
     if ours_frames is None:
         return None, perf
     have1 = os.path.exists(ours_png.replace("_ours", "_ref"))
-    om = motion_mag(ours_frames)
+    hashes = {}
+    om = motion_mag(ours_frames, hashes=hashes)
     eps = 0.5  # mean abs diff in 0-255 units; below = static
     rms = []
     for rep in range(REF_REPS):
         refs, err = ref_series(spec, tag, have1, rep=rep)
         if err:
             return None, {"error": err, **(perf or {})}
-        rms.append(motion_mag(refs))
+        rms.append(motion_mag(refs, hashes=hashes if rep == 0 else None))
         # early exit: both sides static on rep0 — no need for more reps
         if rep == 0 and rms[0] < eps and om < eps:
             break
@@ -783,7 +793,8 @@ def _motion_term_inner(spec, tag, ours_png):
         m_err = 0.0 if om < eps else 1.0
     else:
         m_err = float(np.clip(abs(1.0 - om / rm), 0, 1))
-    return m_err, {"ours_motion": round(om, 3), "ref_motion": round(rm, 3),
+    return m_err, {"frame_sha256": hashes,
+                   "ours_motion": round(om, 3), "ref_motion": round(rm, 3),
                    "ref_motion_runs": [round(x, 3) for x in rms], **(perf or {})}
 
 
@@ -1036,6 +1047,7 @@ def main():
                         dist = d_static  # keep 4-term mean honest on motion failure
                     else:
                         terms["motion_ratio_err"] = round(m_err, 5)
+                        row["frame_sha256"] = m_det.pop("frame_sha256")
                         terms.update({k: v for k, v in m_det.items()
                                       if k not in ("compile_seconds", "ms_per_frame", "frames_run_seconds")})
                         # d_static = mean(4 static terms, motion=0) = sum4/5

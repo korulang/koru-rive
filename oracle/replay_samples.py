@@ -5,6 +5,7 @@ From koru-rive, with sibling koru and the scoreboard Python dependencies:
 
 This reads cached PNGs only. The reference is rendered separately per tick.
 A mismatch identifies a sampled frame, not the first divergent simulation step.
+Use --require-pinned to reject older rows without scoring-time frame hashes.
 Exit codes follow scripts/differential.py in Koru.
 """
 import argparse
@@ -24,7 +25,7 @@ def samples(row, cache):
         yield tick, cache / f"{tag}_{suffix}.png", cache / f"{tag}_f{index}.png"
 
 
-def compare(row, cache, runner, tolerance):
+def compare(row, cache, runner, tolerance, *, require_pinned=False):
     if row.get("status") != "scored" or row.get("vacuous"):
         raise ValueError("expected a scored, non-vacuous gate")
     pairs = dict((t, (a, b)) for t, a, b in samples(row, cache))
@@ -34,6 +35,11 @@ def compare(row, cache, runner, tolerance):
         return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 
     before = hashes()
+    pinned = "frame_sha256" in row
+    if pinned and row["frame_sha256"] != before:
+        raise ValueError("capture hashes differ from the scored frames")
+    if require_pinned and not pinned:
+        raise ValueError("no frame hashes recorded at scoring time")
     for path in paths:
         with sb.Image.open(path, formats=["PNG"]) as image:
             if image.size != (row["w"], row["h"]):
@@ -54,7 +60,7 @@ def compare(row, cache, runner, tolerance):
     if hashes() != before:
         raise ValueError("captures changed during comparison")
     return dict(result, gate=row["gate"], tolerance=tolerance, ticks=list(pairs),
-                interval_motion=motion, sha256=before)
+                interval_motion=motion, sha256=before, pinned=pinned)
 
 
 def main():
@@ -64,6 +70,7 @@ def main():
     parser.add_argument("--board", type=Path, default=Path(__file__).with_name("scoreboard.json"))
     parser.add_argument("--koru", type=Path, default=Path(__file__).resolve().parents[2] / "koru")
     parser.add_argument("--tolerance", type=int, default=16)
+    parser.add_argument("--require-pinned", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.tolerance <= 255:
         parser.error("tolerance must be between 0 and 255")
@@ -77,7 +84,8 @@ def main():
     if len(rows) != 1:
         parser.error(f"expected one row for {args.gate}, got {len(rows)}")
     row = rows[0]
-    result = compare(row, args.cache, differential, args.tolerance)
+    result = compare(row, args.cache, differential, args.tolerance,
+                     require_pinned=args.require_pinned)
     print(json.dumps(result, indent=2))
     return {"match": 0, "mismatch": 1, "inconclusive": 3}[result["status"]]
 
