@@ -71,3 +71,26 @@ Malformed input or a failed property check stops the program with a diagnostic.
 Equal foreground masks can hide different colors. Keep the original
 pixel comparison. The model fits saved data and does not identify the
 renderer code responsible for the difference.
+
+## Compare Metal sampling modes
+
+On macOS with Metal, build once from the repo root. The check uses fresh
+directories for each run. It compares the same ten advances with one and
+four samples per pixel. The default render is the control for this test.
+The browser comparison above remains a separate check.
+
+```sh
+work=$(mktemp -d)
+SPIKE3_RIV="$PWD/rive-cpp/tests/unit_tests/assets/reset_phase.riv" \
+SPIKE3_AB=multi-main SPIKE3_VM_NAME=multi-main SPIKE3_LIST_ROWS=1 \
+SPIKE3_FB_W=180 SPIKE3_FB_H=120 SPIKE3_FRAME_COUNT=10 SPIKE3_FRAME_DT=0.0333333 \
+SPIKE3_FRAME_DIR="$work" koruc build bench-frames.kz --build=metal \
+  -O ReleaseFast -o "$work/frames" &&
+  python3 oracle/placement/check_sampling.py "$work/frames"
+```
+
+The red channel at one sample must contain background, fill and bars.
+The modes must differ at edges and agree exactly elsewhere. An edge pixel
+has both foreground and background in its clipped 3×3 neighborhood in
+the four-sample image. This test catches a blank single-sample readback
+and a switch that leaves four-sample rendering enabled in both runs.

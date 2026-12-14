@@ -638,11 +638,14 @@ fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
-    mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), color_tex);
-    if (MSAA_SAMPLES > 1) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
+    // Readback and clip sampling always use resolve_tex. With one sample
+    // there is no resolve step, so render directly into that texture.
+    const multi = MSAA_SAMPLES > 1;
+    mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), if (multi) color_tex else resolve_tex);
+    if (multi) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
     mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), load_action);
-    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 3));
+    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), if (multi) @as(u64, 3) else @as(u64, 1));
     const satt = mtlSend(MTLId, rpd, mtlSel("stencilAttachment"));
     mtlSend1(void, MTLId, satt, mtlSel("setTexture:"), stencil_tex);
     mtlSend1(void, u64, satt, mtlSel("setLoadAction:"), @as(u64, 2));
