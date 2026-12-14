@@ -424,3 +424,22 @@ checks placement after rebuilding animated vertices. The glass and car
 also have unplayed tracks whose first keys differ from the default node
 transform. These bounds cover the first advance only. The car still has
 visible differences around the wheels and cab.
+
+### Compare the same alpha across six participants
+
+Use the Metal BMP from the isolated child ellipse above and a sibling
+`koru-testing` checkout at the revision with named experiments. This
+requires the C, Zig and Lean toolchains from its coverage example.
+Run from the Rive root with the frame path from the earlier build.
+
+```sh
+python3 oracle/placement/check_alpha.py /path/to/spike3-frame-0.bmp
+```
+
+The program checks the fixture's paint, builds the three arithmetic
+implementations and captures both browsers. It compares the source-over
+result for one layer on transparent black with the alpha at (300, 300)
+in Metal, Canvas and WebGL. A historical Metal build forced 128 to 255.
+The JSON mismatch reports each participant's value, the artboard, tick
+and sample coordinates. A match concerns that observation only. Run
+`check_solid.py` as well to compare the full RGBA frame.
