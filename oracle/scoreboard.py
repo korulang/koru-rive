@@ -49,7 +49,14 @@ KORU = "/Users/larsde/src/koru-rive"
 ASSETS = os.path.join(KORU, "rive-cpp/tests/unit_tests/assets")
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
 ORACLE = os.path.join(ROOT, "oracle")
-CACHE = "/tmp/koru-compare/scoreboard"
+# /tmp/koru-compare is shared across worktrees — key the cache dir per
+# checkout root so concurrent scoreboard runs in different worktrees
+# can't tear each other's tag-keyed artifacts ({tag}_ours.png,
+# {tag}_ref.png, {tag}_f*.png, compile_times.json). Content-keyed exes
+# (gate_*/frames_* + .spec.json stamps) are safe either way — their keys
+# already carry src_hash() — but per-checkout dirs also keep koruc's
+# output-dir build lock from serializing exe builds across lanes.
+CACHE = f"/tmp/koru-compare/scoreboard-{hashlib.sha1(os.path.realpath(ROOT).encode()).hexdigest()[:12]}"
 THUMBS = "/tmp/campaign_thumbs"
 PY = sys.executable  # must be the dsh python (PIL+numpy)
 sys.path.insert(0, ORACLE)
