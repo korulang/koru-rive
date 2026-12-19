@@ -1205,6 +1205,41 @@ pub const Decoded = struct {
     ver_minor: u64 = 0,
 };
 
+// Wire inspection must remain possible for malformed fixtures. Scene
+// admission additionally applies Drawable::onAddedDirty's enum check.
+// Drawable property 23 is distinct from ShapePaint's inheritable 747.
+pub fn validateDrawableBlends(dec: *const Decoded) error{InvalidDrawableBlendMode}!void {
+    for (dec.objects) |obj| {
+        for (obj.props) |prop| {
+            if (prop.key != 23) continue;
+            switch (prop.value.uint) {
+                3, 12, 14...28 => {},
+                else => return error.InvalidDrawableBlendMode,
+            }
+        }
+    }
+}
+
+test "drawable import rejects solar-system's malformed blend without excluding additive" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{ "solar-system.riv", "additive_blendmode_test.riv" }, 0..) |file, i| {
+        const name = try std.fs.path.join(alloc, &.{ "rive-cpp/tests/unit_tests/assets", file });
+        const bytes = try std.fs.cwd().readFileAlloc(alloc, name, 1024 * 1024);
+        const dec = decode(alloc, bytes) orelse return error.Decode;
+        if (i == 0) {
+            try std.testing.expectError(error.InvalidDrawableBlendMode, validateDrawableBlends(&dec));
+            for (dec.objects) |obj| {
+                for (obj.props) |*prop| {
+                    if (prop.key == 23 and prop.value.uint == 5) prop.value.uint = 3;
+                }
+            }
+        }
+        try validateDrawableBlends(&dec);
+    }
+}
+
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     var pos: usize = 0;
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "RIVE")) return null;
@@ -1358,7 +1393,18 @@ pub const KfKey = struct {
     interp: u8,   // 0=hold, 1=linear, 3=cubic (ease)
     ease: ?Ease,  // resolved cubic ease, baked at extraction
 };
+pub fn quantizeFps(props: []const Prop) f64 {
+    const flag = propByKeyK(props, 376) orelse return 0;
+    if (flag != .boolean or !flag.boolean) return 0;
+    return if (propByKeyK(props, 56)) |v| switch (v) {
+        .uint => |u| @floatFromInt(u),
+        .dbl => |d| d,
+        else => 60,
+    } else 60;
+}
+
 pub const KfTrack = struct {
+    quantize_fps: f64 = 0, // zero preserves continuous playback
     ab: i64,        // owning animation's artboard (scopes slot/key)
     obj_slot: u64,
     prop_key: u16,
@@ -1602,10 +1648,25 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         const is_value_kf = switch (o.type_key) { 29, 30, 37, 50, 84, 142, 450, 1067 => true, else => false };
         if (!is_value_kf) continue;
         const frame = propUK(o.props, 67, 0);
-        const interp: u8 = @intCast(propUK(o.props, 68, 0));
+        const interp: u8 = if (o.type_key == 450 and !interpolatesUint(curKey))
+            0
+        else
+            @intCast(propUK(o.props, 68, 0));
         const has_iid = propByKeyK(o.props, 69) != null;
         const iid = propUK(o.props, 69, 0);
-        const value: f64 = if (propByKeyK(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else if (propByKeyK(o.props, 122)) |v| switch (v) { .uint => |x| @floatFromInt(x), .dbl => |x| x, else => 0 } else 0;
+        // KeyFrameBool stores true in 181 and omits the default false.
+        const value: f64 = if (o.type_key == 450)
+            @floatFromInt(propUK(o.props, 631, 0))
+        else if (propByKeyK(o.props, 70)) |v| switch (v) {
+            .dbl => |x| x, else => 0,
+        } else if (propByKeyK(o.props, 122)) |v| switch (v) {
+            .uint => |x| @floatFromInt(x), .dbl => |x| x, else => 0,
+        } else if (propByKeyK(o.props, 181)) |v| switch (v) {
+            .boolean => |b| if (b) 1 else 0,
+            .uint => |x| @floatFromInt(x),
+            .dbl => |x| x,
+            else => 0,
+        } else 0;
         const fps: f64 = if (curOwner >= 0 and curOwner < n) blk: {
             const ao = &dec.objects[@intCast(curOwner)];
             break :blk if (propByKeyK(ao.props, 56)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
@@ -1648,10 +1709,12 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         const animIdx = entry.key_ptr.owner;
         var speed: f64 = 1.0;
         var loop: u8 = 1;
+        var quantize_fps: f64 = 0;
         var wStart: f64 = 0.0;
         var wSpan: f64 = 0.0;
         if (animIdx >= 0 and animIdx < n) {
             const ao = &dec.objects[@intCast(animIdx)];
+            quantize_fps = quantizeFps(ao.props);
             speed = propFK(ao.props, 58, 1.0);
             loop = @intCast(propUK(ao.props, 59, 0));
             // rive-cpp LinearAnimationInstance: m_time starts at
@@ -1680,13 +1743,27 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         // duration = last keyframe tick (max frame·30/fps); explicit
         // duration(57)/work-area(60-62) is a later refinement.
         const duration = keys.items[keys.items.len - 1].frame;
-        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .start = wStart, .span = wSpan, .owner = animIdx }) catch {};
+        out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .start = wStart, .span = wSpan, .quantize_fps = quantize_fps, .owner = animIdx }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
 }
 
+// CoreRegistry::isInterpolatableUint opts in color channels and additive
+// amounts. Other uint properties represent discrete modes, masks or IDs.
+fn interpolatesUint(property: u16) bool {
+    return switch (property) {
+        118, 136, 210, 218, 450, 452 => true,
+        else => false,
+    };
+}
+
 // Generic evaluator over a baked track. clock is in ticks (30/sec).
 pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
+    const value = evalScalar(track, clock);
+    return if (interpolatesUint(track.prop_key)) @round(@max(0, value)) else value;
+}
+
+fn evalScalar(track: *const KfTrack, clock: f64) f64 {
     const ks = track.keys;
     if (ks.len == 0) return 0;
     // apply speed, then loop/clamp into the work range
@@ -1726,6 +1803,11 @@ pub fn evalKf(track: *const KfTrack, clock: f64) f64 {
             },
             else => {},
         }
+    }
+    // LinearAnimation::apply samples whole authored frames after looping.
+    // Keep the state machine clock continuous for transitions and mixing.
+    if (track.quantize_fps > 0) {
+        t = @floor(t * track.quantize_fps / 30.0) * 30.0 / track.quantize_fps;
     }
     if (t <= ks[0].frame) return ks[0].value;
     if (t >= ks[ks.len - 1].frame) return ks[ks.len - 1].value;
@@ -2550,4 +2632,64 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .abc_op = abcOpA,
         .abc_val = abcValA,
     };
+}
+
+test "quantized playback holds authored poses without retiming continuous tracks" {
+    var keys = [_]KfKey{
+        .{ .frame = 0, .value = 0, .interp = 1, .ease = null },
+        .{ .frame = 30, .value = 300, .interp = 1, .ease = null },
+    };
+    var track = KfTrack{
+        .ab = 0, .obj_slot = 0, .prop_key = 13, .keys = &keys,
+        .speed = 1, .loop = 0, .duration = 30,
+    };
+    try std.testing.expectEqual(@as(f64, 50), evalKf(&track, 5));
+    track.quantize_fps = quantizeFps(&.{
+        .{ .key = 56, .name = "fps", .field = 0, .value = .{ .uint = 5 } },
+        .{ .key = 376, .name = "quantize", .field = 4, .value = .{ .boolean = true } },
+    });
+    try std.testing.expectEqual(@as(f64, 0), evalKf(&track, 5.999));
+    try std.testing.expectEqual(@as(f64, 60), evalKf(&track, 6));
+    try std.testing.expectEqual(@as(f64, 60), evalKf(&track, 11));
+    track.speed = 2;
+    track.loop = 1;
+    track.start = 6;
+    track.span = 12;
+    try std.testing.expectEqual(@as(f64, 120), evalKf(&track, 3));
+    try std.testing.expectEqual(@as(f64, 60), evalKf(&track, 6));
+}
+
+test "uint tracks read omitted zero and explicit 631, hold enums and round channels" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/additive_blendmode_test.riv", 1024 * 1024);
+    const dec = decode(alloc, bytes) orelse return error.Decode;
+    // Drive the same serialized keys through the additive, color and
+    // discrete text properties used by keyframe_uint_interpolation_test.cpp.
+    var header: ?*Prop = null;
+    for (dec.objects) |o| {
+        if (o.type_key != 26) continue;
+        for (o.props) |*prop| {
+            if (prop.key == 53 and prop.value.uint == 450) header = prop;
+        }
+    }
+    const property = header orelse return error.NoProperty;
+    for ([_]u16{ 450, 452, 118, 136, 210, 218, 1027 }) |key| {
+        property.value.uint = key;
+        for (extractTracks(alloc, &dec)) |tr| {
+            if (tr.prop_key != key) continue;
+            try std.testing.expectEqual(0, evalKf(&tr, 0));
+            try std.testing.expectEqual(255, evalKf(&tr, 30));
+            if (key == 1027) {
+                try std.testing.expectEqual(0, evalKf(&tr, 29));
+            } else {
+                try std.testing.expectEqual(9, evalKf(&tr, 1));
+                try std.testing.expectEqual(128, evalKf(&tr, 15));
+                tr.keys[1].value = 3;
+                try std.testing.expectEqual(2, evalKf(&tr, 15));
+            }
+            break;
+        } else return error.NoTrack;
+    }
 }

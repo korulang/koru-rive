@@ -15,7 +15,7 @@ from check_work_area import (ASSETS, HERE, FIXTURES, candidate_frames,
                              reference_frames, frame_difference)
 
 PANEL = sorted(set(FIXTURES) | set("""
-animated_clipping component_list_follow_path component_list_follow_path_distance
+component_list_follow_path component_list_follow_path_distance
 hello_world layout_animation_transition_test nested_artboard_quantize_and_speed
 new_text rotation_constraint rotation_constraint_wrap state_machine_transition
 state_transition_fire_trigger text_follow_path_shape_length text_stroke_test

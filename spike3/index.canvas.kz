@@ -1,0 +1,144 @@
+// Native macOS host. The scene remains an ordinary render-verb stream.
+// Sample the premultiplied resolve in the host pass. Oshun owns presentation.
+~import libs/canvas
+
+var canvasPipe: MTLId = null;
+var canvasReader: MTLId = null;
+
+fn prepareCanvas() void {
+    if (canvasPipe != null) return;
+    texture_output = true;
+    if (!mtlEnsure()) @panic("Rive Metal initialization failed");
+    var err: MTLId = null;
+    const lib = loadMetalLibrary(@embedFile("rive-canvas.metallib"));
+    if (lib == null) @panic("Rive presentation shader failed");
+    defer mtlSend(void, lib, mtlSel("release"));
+    const vert = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("sceneVertex"));
+    const frag = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("scenePixel"));
+    defer mtlSend(void, vert, mtlSel("release"));
+    defer mtlSend(void, frag, mtlSel("release"));
+    const desc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+    defer mtlSend(void, desc, mtlSel("release"));
+    mtlSend1(void, MTLId, desc, mtlSel("setVertexFunction:"), vert);
+    mtlSend1(void, MTLId, desc, mtlSel("setFragmentFunction:"), frag);
+    const atts = mtlSend(MTLId, desc, mtlSel("colorAttachments"));
+    const att = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), 0);
+    mtlSend1(void, u64, att, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
+    mtlSend1(void, bool, att, mtlSel("setBlendingEnabled:"), true);
+    mtlSend1(void, u64, att, mtlSel("setSourceRGBBlendFactor:"), 1);
+    mtlSend1(void, u64, att, mtlSel("setSourceAlphaBlendFactor:"), 1);
+    mtlSend1(void, u64, att, mtlSel("setDestinationRGBBlendFactor:"), 5);
+    mtlSend1(void, u64, att, mtlSel("setDestinationAlphaBlendFactor:"), 5);
+    canvasPipe = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
+    if (canvasPipe == null) @panic("Rive presentation pipeline failed");
+}
+
+// One resolved texture, one reader. Wait for the previous host frame before
+// overwriting it, even when the next draw belongs to another window/queue.
+~pub tor canvas.prepare {}
+~proc canvas.prepare|zig {
+    prepareCanvas();
+    if (canvasReader) |cmd| {
+        mtlSend(void, cmd, mtlSel("waitUntilCompleted"));
+        mtlSend(void, cmd, mtlSel("release"));
+        canvasReader = null;
+    }
+}
+
+// The mask follows the resolved scene (including clips and animated opacity).
+// Keep storage between frames. Round the padding up so breathing/scaling
+// doesn't cause a texture allocation for every change in blur radius.
+const ShadowMasks = struct {
+    width: u64 = 0,
+    height: u64 = 0,
+    tmp: MTLId = null,
+    result: MTLId = null,
+
+    fn resize(self: *ShadowMasks, w: u64, h: u64) void {
+        if (self.width == w and self.height == h) return;
+        const desc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, w, h, false);
+        mtlSend1(void, u64, desc, mtlSel("setUsage:"), 5);
+        mtlSend1(void, u64, desc, mtlSel("setStorageMode:"), 2);
+        for ([_]*MTLId{ &self.tmp, &self.result }) |slot| {
+            if (slot.* != null) mtlSend(void, slot.*, mtlSel("release"));
+            slot.* = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), desc);
+            if (slot.* == null) @panic("shadow mask allocation failed");
+        }
+        self.width = w;
+        self.height = h;
+    }
+
+    fn blur(self: *ShadowMasks, texture: MTLId, width: u64, height: u64, sigma: f64) void {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const radius: u64 = @intFromFloat(@ceil(sigma * 3));
+        const pad = @max(80, std.mem.alignForward(u64, radius, 16));
+        self.resize(width + 2*pad, height + 2*pad);
+        const origin: f32 = @floatFromInt(pad);
+        const r: f32 = @floatFromInt(radius);
+        const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+        encodeCoverageBlur(cb, texture, self.tmp, clip_full_tex, .{ 1, 0, @floatCast(sigma), r, 0, 1, origin, origin });
+        encodeCoverageBlur(cb, self.tmp, self.result, clip_full_tex, .{ 0, 1, @floatCast(sigma), r, 0, 1, 0, 0 });
+        mtlSend(void, cb, mtlSel("commit"));
+        // The host encoder belongs to a different Metal queue.
+        mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+    }
+};
+var shadowMasks: ShadowMasks = .{};
+
+fn canvasQuad(enc: MTLId, texture: MTLId, rect: [4]f32, tint: [4]f32) void {
+    canvasCrop(enc, texture, rect, tint, .{ 0, 0, 1, 1 });
+}
+
+fn canvasCrop(enc: MTLId, texture: MTLId, rect: [4]f32, tint: [4]f32, crop: [4]f32) void {
+    mtlSend3(void, *const [4]f32, u64, u64, enc, mtlSel("setVertexBytes:length:atIndex:"), &crop, @sizeOf([4]f32), 1);
+    mtlSend3(void, *const [4]f32, u64, u64, enc, mtlSel("setVertexBytes:length:atIndex:"), &rect, @sizeOf([4]f32), 0);
+    mtlSend3(void, *const [4]f32, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), &tint, @sizeOf([4]f32), 0);
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), texture, 0);
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), 4, 0, 4);
+}
+
+// Raw backdrop for the Rive host, independent of Oshun's lens material.
+// The caller asks for desktop.sample once before drawing. No recording
+// permission is touched by ordinary transparent scene presentation.
+~pub tor canvas.desktop { f: *libs/canvas:Frame<frame>, x: f64, y: f64, w: f64, h: f64 }
+~proc canvas.desktop|zig {
+    const sample = f.desktop orelse return;
+    if (f.device != mtl_dev or canvasPipe == null) @panic("canvas.prepare required before canvas.desktop");
+    f.flushInstances();
+    mtlSend1(void, MTLId, f.encoder, mtlSel("setRenderPipelineState:"), canvasPipe);
+    canvasCrop(f.encoder, sample.texture, .{
+        @floatCast(w / f.vp_w), @floatCast(h / f.vp_h),
+        @floatCast((2*x+w) / f.vp_w - 1), @floatCast(1 - (2*y+h) / f.vp_h),
+    }, .{ 1, 1, 1, 1 }, sample.crop);
+    mtlSend1(void, MTLId, f.encoder, mtlSel("setRenderPipelineState:"), f.pso);
+}
+
+~pub tor canvas.present { f: *libs/canvas:Frame<frame>, scale: f64 }
+~canvas.present = canvas.present-shadow(f, scale, dx: 0.0, dy: 0.0, sigma: 0.0, r: 0.0, g: 0.0, b: 0.0, opacity: 0.0)
+
+// Offsets and Gaussian sigma are in host points, positive y down. RGB and
+// opacity are straight [0,1]. The caller reserves space in the viewport.
+~pub tor canvas.present-shadow { f: *libs/canvas:Frame<frame>, scale: f64, dx: f64, dy: f64, sigma: f64, r: f64, g: f64, b: f64, opacity: f64 }
+~proc canvas.present-shadow|zig {
+    if (f.device != mtl_dev or fb_tex == null or canvasReader != null) @panic("invalid Rive canvas handoff");
+    const w: f64 = @floatFromInt(FB_W);
+    const h: f64 = @floatFromInt(FB_H);
+    const fit = @min(f.vp_w / w, f.vp_h / h) * scale;
+    if (fit <= 0) return;
+    f.flushInstances();
+    mtlSend1(void, MTLId, f.encoder, mtlSel("setRenderPipelineState:"), canvasPipe);
+    if (opacity > 0) {
+        shadowMasks.blur(fb_tex, FB_W, FB_H, @max(0, sigma) / fit);
+        const mw: f64 = @floatFromInt(shadowMasks.width);
+        const mh: f64 = @floatFromInt(shadowMasks.height);
+        const a = @min(1.0, opacity);
+        canvasQuad(f.encoder, shadowMasks.result, .{
+            @floatCast(mw * fit / f.vp_w), @floatCast(mh * fit / f.vp_h),
+            @floatCast(2 * dx / f.vp_w), @floatCast(-2 * dy / f.vp_h),
+        }, .{ @floatCast(r*a), @floatCast(g*a), @floatCast(b*a), @floatCast(a) });
+    }
+    canvasQuad(f.encoder, fb_tex, .{ @floatCast(w * fit / f.vp_w), @floatCast(h * fit / f.vp_h), 0, 0 }, .{ 1, 1, 1, 1 });
+    mtlSend1(void, MTLId, f.encoder, mtlSel("setRenderPipelineState:"), f.pso);
+    canvasReader = mtlSend(MTLId, f.cmd, mtlSel("retain"));
+}

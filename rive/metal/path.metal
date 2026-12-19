@@ -1,0 +1,163 @@
+#include <metal_stdlib>
+using namespace metal;
+struct Vtx { packed_float2 pos; packed_float4 col; };
+struct VOut { float4 pos [[position]]; float4 col; };
+vertex VOut mtlVert(uint vid [[vertex_id]], constant Vtx* verts [[buffer(0)]]) {
+    Vtx v = verts[vid];
+    VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o;
+}
+static inline float clipCoverage(texture2d<float> t, float2 p) {
+    int2 sz = int2(t.get_width(0), t.get_height(0));
+    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    return t.read(uint2(uv)).a;
+}
+fragment float4 mtlFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]]) {
+    return float4(in.col.rgb, in.col.a * clipCoverage(clipTex, in.pos.xy));
+}
+fragment float4 mtlClipFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]]) {
+    float c = clipCoverage(clipTex, in.pos.xy);
+    return float4(c, c, c, c);
+}
+struct GradParams { float4 inv0; float4 inv1; float4 grad; float4 misc; };
+fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+    float clip = clipCoverage(clipTex, in.pos.xy);
+    float2 f = in.pos.xy;
+    float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
+                      gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
+    float t;
+    if (gp->inv1.z < 0.5) {
+        float2 d = gp->grad.zw - gp->grad.xy;
+        float l2 = dot(d, d);
+        t = l2 > 1e-12 ? dot(l - gp->grad.xy, d) / l2 : 0.0;
+    } else if (gp->inv1.z < 1.5) {
+        float r = length(gp->grad.zw - gp->grad.xy);
+        t = r > 1e-9 ? length(l - gp->grad.xy) / r : 0.0;
+    } else {
+        t = atan2(l.y, l.x) / 6.28318530718;
+        t -= floor(t);
+    }
+    t = clamp(t, 0.0, 1.0);
+    int n = int(gp->inv1.w + 0.5);
+    if (n <= 0) return float4(0.0);
+    int i = 0;
+    while (i + 1 < n && stops[(i + 1) * 5 + 4] < t) i += 1;
+    float4 c0 = float4(stops[i * 5 + 0], stops[i * 5 + 1], stops[i * 5 + 2], stops[i * 5 + 3]);
+    if (i + 1 >= n) return float4(c0.rgb, c0.a * gp->misc.x * clip);
+    float4 c1 = float4(stops[(i + 1) * 5 + 0], stops[(i + 1) * 5 + 1], stops[(i + 1) * 5 + 2], stops[(i + 1) * 5 + 3]);
+    float pi = stops[i * 5 + 4];
+    float pj = stops[(i + 1) * 5 + 4];
+    float u = pj > pi ? clamp((t - pi) / (pj - pi), 0.0, 1.0) : 0.0;
+    float4 c = mix(c0, c1, u);
+    return float4(c.rgb, c.a * gp->misc.x * clip);
+}
+
+// ---- programmable blending (LEG 2) -------------------------------------
+// W3C compositing-1: Cs' = (1-aB)Cs + aB*B(Cb,Cs) applied in place, then
+// src-over. dst arrives premultiplied via [[color(0)]]; cs/aS are straight.
+// mode = rive BlendMode (blend_mode.hpp): 12 additive (PLS semantics:
+// srcOver whose dst attenuation uses aS*(1-amt) while src adds at full
+// premul), 14..28 the W3C separable + HSL modes, anything else -> srcOver.
+struct BlendParams { uint mode; float amt; };
+static float blendLumC(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
+static float3 blendClipC(float3 c) {
+    float l = blendLumC(c);
+    float n = min(c.r, min(c.g, c.b));
+    float x = max(c.r, max(c.g, c.b));
+    if (n < 0.0) c = l + (c - l) * (l / (l - n));
+    if (x > 1.0) c = l + (c - l) * ((1.0 - l) / (x - l));
+    return c;
+}
+static float3 blendSetLum(float3 c, float l) { return blendClipC(c + (l - blendLumC(c))); }
+static float3 blendSetSat(float3 c, float s) {
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    if (mx > mn) c = (c - mn) * (s / (mx - mn));
+    return c;
+}
+static float blendSatC(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+static float blendSoftD(float x) { return x <= 0.25 ? x * ((16.0 * x - 12.0) * x + 3.0) : sqrt(x); }
+static float blendHardF(float cb, float cs) { return cs <= 0.5 ? 2.0 * cb * cs : cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0); }
+static float blendOverF(float cb, float cs) { return cb <= 0.5 ? 2.0 * cb * cs : cs + (2.0 * cb - 1.0) - cs * (2.0 * cb - 1.0); }
+static float blendDodgeF(float cb, float cs) {
+    if (cb == 0.0) return 0.0;
+    if (cs == 1.0) return 1.0;
+    return min(1.0, cb / (1.0 - cs));
+}
+static float blendBurnF(float cb, float cs) {
+    if (cb == 1.0) return 1.0;
+    if (cs == 0.0) return 0.0;
+    return 1.0 - min(1.0, (1.0 - cb) / cs);
+}
+static float blendSoftF(float cb, float cs) {
+    if (cs <= 0.5) return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    return cb + (2.0 * cs - 1.0) * (blendSoftD(cb) - cb);
+}
+static float3 blendB(uint mode, float3 cb, float3 cs) {
+    float3 r = cs;
+    if (mode == 14u) r = cb + cs - cb * cs;
+    else if (mode == 15u) r = float3(blendOverF(cb.r, cs.r), blendOverF(cb.g, cs.g), blendOverF(cb.b, cs.b));
+    else if (mode == 16u) r = min(cb, cs);
+    else if (mode == 17u) r = max(cb, cs);
+    else if (mode == 18u) r = float3(blendDodgeF(cb.r, cs.r), blendDodgeF(cb.g, cs.g), blendDodgeF(cb.b, cs.b));
+    else if (mode == 19u) r = float3(blendBurnF(cb.r, cs.r), blendBurnF(cb.g, cs.g), blendBurnF(cb.b, cs.b));
+    else if (mode == 20u) r = float3(blendHardF(cb.r, cs.r), blendHardF(cb.g, cs.g), blendHardF(cb.b, cs.b));
+    else if (mode == 21u) r = float3(blendSoftF(cb.r, cs.r), blendSoftF(cb.g, cs.g), blendSoftF(cb.b, cs.b));
+    else if (mode == 22u) r = abs(cb - cs);
+    else if (mode == 23u) r = cb + cs - 2.0 * cb * cs;
+    else if (mode == 24u) r = cb * cs;
+    else if (mode == 25u) r = blendSetLum(blendSetSat(cs, blendSatC(cb)), blendLumC(cb));
+    else if (mode == 26u) r = blendSetLum(blendSetSat(cb, blendSatC(cs)), blendLumC(cb));
+    else if (mode == 27u) r = blendSetLum(cs, blendLumC(cb));
+    else if (mode == 28u) r = blendSetLum(cb, blendLumC(cs));
+    return r;
+}
+static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
+    if (bp.mode == 12u) {
+        float ae = aS * (1.0 - bp.amt);
+        return float4(cs * aS + dst.rgb * (1.0 - ae), ae + dst.a * (1.0 - ae));
+    }
+    float aB = dst.a;
+    float3 cb = aB > 0.000001 ? dst.rgb / aB : float3(0.0);
+    float3 b = blendB(bp.mode, cb, cs);
+    float3 co = aS * (1.0 - aB) * cs + aS * aB * b + (1.0 - aS) * aB * cb;
+    return float4(co, aS + aB * (1.0 - aS));
+}
+fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant BlendParams* bp [[buffer(0)]], float4 dst [[color(0)]]) {
+    float aS = in.col.a * clipCoverage(clipTex, in.pos.xy);
+    return blendCompose(*bp, in.col.rgb, aS, dst);
+}
+fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+    float clip = clipCoverage(clipTex, in.pos.xy);
+    float2 f = in.pos.xy;
+    float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
+                      gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
+    float t;
+    if (gp->inv1.z < 0.5) {
+        float2 d = gp->grad.zw - gp->grad.xy;
+        float l2 = dot(d, d);
+        t = l2 > 1e-12 ? dot(l - gp->grad.xy, d) / l2 : 0.0;
+    } else if (gp->inv1.z < 1.5) {
+        float r = length(gp->grad.zw - gp->grad.xy);
+        t = r > 1e-9 ? length(l - gp->grad.xy) / r : 0.0;
+    } else {
+        t = atan2(l.y, l.x) / 6.28318530718;
+        t -= floor(t);
+    }
+    t = clamp(t, 0.0, 1.0);
+    int n = int(gp->inv1.w + 0.5);
+    if (n <= 0) return dst;
+    int i = 0;
+    while (i + 1 < n && stops[(i + 1) * 5 + 4] < t) i += 1;
+    float4 c0 = float4(stops[i * 5 + 0], stops[i * 5 + 1], stops[i * 5 + 2], stops[i * 5 + 3]);
+    if (i + 1 >= n) {
+        float4 c = float4(c0.rgb, c0.a * gp->misc.x * clip);
+        return blendCompose(*bp, c.rgb, c.a, dst);
+    }
+    float4 c1 = float4(stops[(i + 1) * 5 + 0], stops[(i + 1) * 5 + 1], stops[(i + 1) * 5 + 2], stops[(i + 1) * 5 + 3]);
+    float pi = stops[i * 5 + 4];
+    float pj = stops[(i + 1) * 5 + 4];
+    float u = pj > pi ? clamp((t - pi) / (pj - pi), 0.0, 1.0) : 0.0;
+    float4 c = mix(c0, c1, u);
+    float4 cs = float4(c.rgb, c.a * gp->misc.x * clip);
+    return blendCompose(*bp, cs.rgb, cs.a, dst);
+}

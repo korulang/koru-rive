@@ -7,8 +7,8 @@ produced by the harness means anything.
 
   1. version pin       a wrong expected version must be REFUSED (exit 4), not
                        silently rendered with a different runtime
-  2. blank guard       a genuinely empty frame must be REJECTED (exit 3) and
-                       must not leave a file behind
+  2. blank guard       an empty render must report exit 3 with transparent
+                       pixels. A failed load must report exit 5 without pixels
   3. determinism       the same render twice must be byte-identical
   4. cross-backend     two independent renderers must agree on a known fixture
                        (their disagreement is the noise floor, not a verdict)
@@ -24,6 +24,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -33,21 +36,18 @@ FIX = os.path.join(REPO, "rive-cpp/tests/unit_tests/assets")
 CLFP = os.path.join(FIX, "component_list_follow_path.riv")
 DSM = os.path.join(FIX, "component_list_default_state_machine.riv")
 
-A = "/tmp/vh_canvas_t1.png"
-B = "/tmp/vh_webgl_t1.png"
-A2 = "/tmp/vh_canvas_t1_2.png"
-AMIS = "/tmp/vh_canvas_t2.png"
-REF = "/tmp/vh_ref_t1.png"
-
-
 def run(cmd, env=None, timeout=240):
     e = dict(os.environ)
+    for key in ("RIVE_INPUTS", "BIND_VM", "RIVE_VM", "RIVE_VM_INST", "RIVE_EXPECT"):
+        e.pop(key, None)
     if env:
         e.update(env)
     return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=timeout)
 
 
-def main():
+def main(folder):
+    A, B, A2, AMIS = [os.path.join(folder, name) for name in
+                      ("canvas_t1.png", "webgl_t1.png", "second_t1.png", "canvas_t2.png")]
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -64,18 +64,24 @@ def main():
     step("render_runs", r.returncode == 0, (r.stdout or r.stderr).strip().splitlines()[-1][:160])
 
     # 1. version pin must refuse a wrong version
-    r = run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", "/tmp/vh_never.png", "500", "Main", "State Machine 1"],
+    r = run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", os.path.join(folder, "never.png"), "500", "Main", "State Machine 1"],
             env={"RIVE_FIXTURE": CLFP, "RIVE_EXPECT": "9.9.9"})
     step("version_pin_refuses", r.returncode == 4, "exit=%d" % r.returncode)
 
-    # 2. blank guard must reject an empty frame and write nothing
-    never = "/tmp/vh_blank.png"
-    if os.path.exists(never):
-        os.remove(never)
-    r = run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", never, "200", "Main", "Main Machine"],
+    # A blank frame is legitimate. A failed load produces no reference.
+    blank = os.path.join(folder, "blank.png")
+    r = run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", blank, "200", "Main", "Main Machine"],
             env={"RIVE_FIXTURE": DSM})
-    step("blank_guard_rejects", r.returncode == 3 and not os.path.exists(never),
-         "exit=%d file_written=%s" % (r.returncode, os.path.exists(never)))
+    transparent = False
+    if r.returncode == 3 and os.path.exists(blank):
+        with Image.open(blank) as frame:
+            transparent = frame.size == (200, 200) and frame.convert("RGBA").getchannel("A").getextrema() == (0, 0)
+    step("blank_frame", transparent, f"exit={r.returncode} transparent={transparent}")
+    invalid = os.path.join(folder, "invalid.png")
+    r = run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", invalid, "1024x768", "Artboard"],
+            env={"RIVE_FIXTURE": os.path.join(FIX, "solar-system.riv")})
+    step("load_error", r.returncode == 5 and '"type":"loaderror"' in r.stderr and not os.path.exists(invalid),
+         f"exit={r.returncode} file_written={os.path.exists(invalid)}")
 
     # 3. determinism
     run([NODE, "oracle/render_browser.mjs", "rive_canvas", "1", A2, "500", "Main", "State Machine 1"],
@@ -96,20 +102,10 @@ def main():
     r = run([PY, "oracle/band.py", "--a", A, "--b", B, "--ours", AMIS, "--inset", "2"])
     step("pairing_refuses_mismatch", r.returncode == 2, "exit=%d" % r.returncode)
 
-    # 5. check-level selftest (needs a deterministic node-side reference)
-    if not os.path.exists(REF):
-        r = run([NODE, "oracle/render_ref.mjs", CLFP, "Main", "1", REF, "500"])
-        if r.returncode != 0:
-            step("check_selftest", False, "could not build reference: " + r.stderr.strip()[:160])
-            REF_READY = False
-        else:
-            REF_READY = True
-    else:
-        REF_READY = True
-    if REF_READY:
-        r = run([PY, "oracle/selftest.py", "--ref", REF, "--inset", "2"])
-        step("check_selftest", r.returncode == 0,
-             (r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())[:160])
+    # Exercise the mutation matrix with this run's pinned browser pixels.
+    r = run([PY, "oracle/selftest.py", "--ref", A, "--inset", "2"])
+    step("check_selftest", r.returncode == 0,
+         (r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())[:160])
 
     # 6. verdict-level selftest
     r = run([PY, "oracle/band_selftest.py", "--a", A, "--b", B, "--inset", "2"])
@@ -130,4 +126,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory() as work:
+        main(work)

@@ -1,0 +1,1097 @@
+//! Native scene storage and statically selected drawing operations.
+const std = @import("std");
+pub const gpu = @import("script_gpu.zig");
+const Buffer = struct { data: []u8, usage: enum { uniform, vertex }, written: usize = 0 };
+const Canvas = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    clear: [4]f64 = @splat(0),
+    phase: enum { idle, pass, drawn, finished, saved, transformed, image, done } = .idle,
+    pipeline: ?*gpu.Pipeline = null,
+    textured: bool = false,
+    uniform: ?*Buffer = null,
+    vertex: ?*Buffer = null,
+    draw: ?gpu.Draw = null,
+};
+const Alloc = std.mem.Allocator;
+pub const Err = error{ Invalid, Unsupported, Limit, OutOfMemory };
+const Str = []const u8;
+pub const Point = [2]f64;
+const Transform = [6]f64;
+const identity: Transform = .{ 1, 0, 0, 1, 0, 0 };
+const Gradient = struct {
+    start: Point = .{ 0, 0 },
+    end: Point = .{ 0, 0 },
+    radial: bool = false,
+    stops: []const f64 = &.{},
+};
+pub const Command = union(enum) { move: Point, line: Point, cubic: [3]Point, close };
+const Path = struct {
+    commands: std.ArrayList(Command) = .empty,
+    last_move: Point = .{ 0, 0 },
+    current: ?Point = null,
+
+    fn control(p: Point, q: Point) Point {
+        return .{ (p[0] + 2 * q[0]) / 3, (p[1] + 2 * q[1]) / 3 };
+    }
+
+    fn append(p: *Path, a: Alloc, cmd: Command) Err!void {
+        switch (cmd) {
+            .move => |point| {
+                p.last_move = point;
+                p.current = point;
+            },
+            .close => {
+                if (p.current == null) return;
+                p.current = null;
+            },
+            .line, .cubic => {
+                // RawPath resumes at the previous contour origin after close.
+                if (p.current == null) try p.append(a, .{ .move = p.last_move });
+                p.current = if (cmd == .line) cmd.line else cmd.cubic[2];
+            },
+        }
+        try p.commands.append(a, cmd);
+    }
+};
+const Cap = enum { butt, round, square };
+const Join = enum { miter, round, bevel };
+pub const Stroke = struct {
+    commands: []const Command = &.{},
+    transform: Transform = identity,
+    stroke: bool = false,
+    color: u32 = 0xff000000,
+    thickness: f64 = 1,
+    feather: f64 = 0,
+    cap: Cap = .butt,
+    join: Join = .miter,
+    gradient: *const Gradient = &.{},
+
+    fn property(p: *Stroke, key: Str, v: Value) Err!void {
+        if (eq(key, "style")) {
+            const style = try v.str();
+            p.stroke = if (eq(style, "stroke")) true else if (eq(style, "fill")) false else return error.Unsupported;
+        } else if (eq(key, "color")) {
+            p.color = try v.uint();
+        } else if (eq(key, "thickness")) {
+            p.thickness = try v.n();
+        } else if (eq(key, "feather")) {
+            p.feather = try v.n();
+        } else if (eq(key, "cap")) {
+            p.cap = std.meta.stringToEnum(Cap, try v.str()) orelse return error.Unsupported;
+        } else if (eq(key, "join")) {
+            p.join = std.meta.stringToEnum(Join, try v.str()) orelse return error.Unsupported;
+        } else if (eq(key, "gradient")) {
+            p.gradient = if (v == .gradient) v.gradient else if (v == .nil) &.{} else return error.Invalid;
+        } else return error.Unsupported;
+    }
+
+    fn fromTable(v: Value) Err!Stroke {
+        var paint = Stroke{};
+        var it = (try v.tab()).fields.iterator();
+        while (it.next()) |entry| try paint.property(entry.key_ptr.*, entry.value_ptr.*);
+        return paint;
+    }
+};
+pub const Input = struct { name: Str, boolean: ?bool = null, value: f64 = 0, artboard: ?Point = null, board: ?*const BackgroundBoard = null };
+
+// Immutable templates for local artboards with a single solid background.
+// A script may instantiate one in draw() every frame without retaining memory.
+pub const BackgroundBoard = struct {
+    id: usize,
+    name: Str,
+    size: Point,
+    color: u32,
+
+    pub fn channel(self: *const BackgroundBoard, comptime shift: u5) f64 {
+        return @as(f64, @floatFromInt((self.color >> shift) & 255)) / 255;
+    }
+};
+
+pub const Placement = struct { transform: Transform, ticks: f64, board: ?*const BackgroundBoard = null };
+
+const Source = struct {
+    entered: bool = false,
+    board: ?*const BackgroundBoard = null,
+    size: Point = .{ 0, 0 },
+    frame_origin: bool = false,
+    ticks: f64 = 0,
+    phase: enum { idle, frame, saved, drawn, restored, ready } = .idle,
+};
+
+// The compiler checks each imported symbol. No name or callable value
+// is passed at runtime, including on unoptimized builds.
+pub const Builtin = enum {
+    @"Color.blue",
+    @"Color.green",
+    @"Color.red",
+    @"Color.rgb",
+    @"Color.rgba",
+    @"GPUBindGroup.new",
+    @"GPUBuffer.new",
+    @"GPUPipeline.new",
+    @"Gradient.linear",
+    @"Gradient.radial",
+    @"Mat2D.withTranslation",
+    close,
+    lineTo,
+    quadTo,
+    ImageSampler,
+    @"Mat2D.withScale",
+    @"Paint.with",
+    @"Path.new",
+    @"Vector.xy",
+    beginRenderPass,
+    @"buffer.create",
+    @"buffer.writef32",
+    cubicTo,
+    draw,
+    drawImage,
+    drawPath,
+    finish,
+    getBindGroupLayout,
+    gpuCanvas,
+    instance,
+    advance,
+    canvas,
+    beginFrame,
+    endFrame,
+    view,
+    late,
+    @"GPUSampler.new",
+    @"math.abs",
+    @"math.clamp",
+    @"math.cos",
+    @"math.floor",
+    @"math.max",
+    @"math.min",
+    @"math.sin",
+    @"math.sqrt",
+    moveTo,
+    print,
+    reset,
+    resize,
+    restore,
+    save,
+    setBindGroup,
+    setPipeline,
+    setVertexBuffer,
+    shader,
+    @"table.insert",
+    transform,
+    write,
+};
+fn eq(x: Str, y: Str) bool {
+    return std.mem.eql(u8, x, y);
+}
+pub fn num(n: f64) Value {
+    return .{ .number = n };
+}
+fn at(values: []const Value, i: usize) Err!Value {
+    if (i >= values.len) return error.Invalid;
+    return values[i];
+}
+const Table = struct {
+    temporary: bool = false,
+    fields: std.StringHashMapUnmanaged(Value) = .empty,
+    array: std.ArrayList(Value) = .empty,
+
+    fn put(t: *Table, a: Alloc, i: usize, v: Value) Err!void {
+        if (i == 0 or i > 65536) return error.Limit;
+        if (i > t.array.items.len) try t.array.appendNTimes(a, .nil, i - t.array.items.len);
+        t.array.items[i - 1] = v;
+    }
+};
+pub const Value = union(enum) {
+    nil,
+    boolean: bool,
+    number: f64,
+    string: Str,
+
+    vector: Point,
+    table: *Table,
+
+    path: *Path,
+    paint: *Stroke,
+    translation: Point,
+    scale: Point,
+    gradient: *const Gradient,
+    renderer,
+    context,
+    image,
+    sampler,
+    pass,
+    layout,
+    event: Point,
+    shader: *const gpu.Shader,
+    bytes: []u8,
+    buffer: *Buffer,
+    canvas: *Canvas,
+    pipeline: *gpu.Pipeline,
+    group: struct { buffer: *Buffer, textured: bool },
+    board: *const BackgroundBoard,
+    static_child: *const BackgroundBoard,
+    artboard: Point,
+    child: *Source,
+    source_canvas,
+    source_image,
+    source_renderer,
+    view,
+    gpu_sampler,
+
+    pub fn n(v: Value) Err!f64 {
+        if (v != .number or !std.math.isFinite(v.number)) return error.Invalid;
+        return v.number;
+    }
+    pub fn uint(v: Value) Err!u32 {
+        const x = try v.n();
+        if (x < 0 or x > 4294967295) return error.Invalid;
+        return @intFromFloat(x);
+    }
+    fn str(v: Value) Err!Str {
+        if (v != .string) return error.Invalid;
+        return v.string;
+    }
+    fn pt(v: Value) Err!Point {
+        if (v != .vector or !std.math.isFinite(v.vector[0]) or !std.math.isFinite(v.vector[1])) return error.Invalid;
+        return v.vector;
+    }
+    fn tab(v: Value) Err!*Table {
+        if (v != .table) return error.Invalid;
+        return v.table;
+    }
+    pub fn length(v: Value) Err!Value {
+        const items = (try v.tab()).array.items;
+        var len = items.len;
+        while (len > 0 and items[len - 1] == .nil) len -= 1;
+        return num(@floatFromInt(len));
+    }
+    pub fn truth(v: Value) bool {
+        return v != .nil and (v != .boolean or v.boolean);
+    }
+    pub fn field(v: Value, comptime key: Str) Err!Value {
+        if (v == .paint) {
+            const paint = v.paint;
+            if (eq(key, "style")) return .{ .string = if (paint.stroke) "stroke" else "fill" };
+            if (eq(key, "color")) return num(@floatFromInt(paint.color));
+            if (eq(key, "feather")) return num(paint.feather);
+            if (eq(key, "thickness")) return num(paint.thickness);
+            if (eq(key, "cap")) return .{ .string = @tagName(paint.cap) };
+            if (eq(key, "join")) return .{ .string = @tagName(paint.join) };
+            if (eq(key, "gradient")) return if (paint.gradient.stops.len == 0) .nil else .{ .gradient = paint.gradient };
+            return error.Unsupported;
+        }
+        if (v == .event and eq(key, "position")) return .{ .vector = v.event };
+        if (v == .board or v == .static_child) {
+            const size = if (v == .board) v.board.size else v.static_child.size;
+            if (eq(key, "width")) return num(size[0]);
+            if (eq(key, "height")) return num(size[1]);
+        }
+        if (v == .child) {
+            if (eq(key, "width")) return num(v.child.size[0]);
+            if (eq(key, "height")) return num(v.child.size[1]);
+        }
+        if (v == .source_canvas and eq(key, "image")) return .source_image;
+        if (v == .canvas) {
+            if (eq(key, "width")) return num(@floatFromInt(v.canvas.width));
+            if (eq(key, "height")) return num(@floatFromInt(v.canvas.height));
+            if (eq(key, "image")) return .image;
+            if (eq(key, "format")) return .{ .string = "rgba8unorm" };
+            return error.Unsupported;
+        }
+        if (v == .vector) {
+            if (eq(key, "x")) return num(v.vector[0]);
+            if (eq(key, "y")) return num(v.vector[1]);
+            return error.Unsupported;
+        }
+        return (try v.tab()).fields.get(key) orelse .nil;
+    }
+    pub fn get(v: Value, i: usize) Err!Value {
+        const xs = (try v.tab()).array.items;
+        return if (i > 0 and i <= xs.len) xs[i - 1] else .nil;
+    }
+};
+pub const Instance = struct {
+    shaders: []const gpu.Shader = &.{},
+    canvas: Canvas = .{},
+    source: Source = .{},
+    pending: ?gpu.Draw = null,
+    saved_clock: f64 = 0,
+    scratch: ?std.heap.FixedBufferAllocator = null,
+    in_frame: bool = false,
+
+    results: [3]Value = @splat(.nil),
+    memory: []u8,
+    heap: std.heap.FixedBufferAllocator,
+
+    state: Value = .nil,
+    dirty: bool = true,
+    paint_dirty: bool = true,
+    drawing: bool = false,
+    active: bool = true,
+    // Compare against the last authored value, independent of script writes.
+    inputs: std.StringHashMapUnmanaged(f64) = .empty,
+    remaining_iterations: usize = 2_000_000,
+    placements: std.ArrayList(Placement) = .empty,
+    strokes: std.ArrayList(Stroke) = .empty,
+    commands: std.ArrayList(Command) = .empty,
+    transform: Transform = identity,
+    saves: std.ArrayList(Transform) = .empty,
+    captures: []Value = &.{},
+
+    // Per-call descriptor tables and upload buffers have a separate arena.
+    // Persistent table backing storage always stays on the instance heap.
+    fn tempAllocator(self: *Instance) Alloc {
+        return if (self.in_frame) self.scratch.?.allocator() else self.heap.allocator();
+    }
+    fn writeAllocator(self: *Instance, t: *Table, value: Value) Err!Alloc {
+        if (t.temporary) return self.tempAllocator();
+        if (self.in_frame) switch (value) {
+            .table => |child| if (child.temporary) return error.Unsupported,
+            .bytes => |data| if (self.scratch.?.ownsSlice(data)) return error.Unsupported,
+            else => {},
+        };
+        return self.heap.allocator();
+    }
+
+    pub fn create(shaders: []const gpu.Shader, comptime captures: usize) Err!*Instance {
+        const alloc = std.heap.page_allocator;
+        const self = try alloc.create(Instance);
+        errdefer alloc.destroy(self);
+        const memory = try alloc.alloc(u8, 4 * 1024 * 1024);
+        errdefer alloc.free(memory);
+        self.* = .{ .shaders = shaders, .captures = undefined, .memory = memory, .heap = std.heap.FixedBufferAllocator.init(memory) };
+        if (shaders.len != 0) {
+            const boundary = memory.len - 512 * 1024;
+            self.heap = std.heap.FixedBufferAllocator.init(memory[0..boundary]);
+            self.scratch = std.heap.FixedBufferAllocator.init(memory[boundary..]);
+        }
+
+        self.captures = try self.heap.allocator().alloc(Value, captures);
+        @memset(self.captures, .nil);
+        return self;
+    }
+    pub fn destroy(self: *Instance) void {
+        std.heap.page_allocator.free(self.memory);
+        std.heap.page_allocator.destroy(self);
+    }
+
+    pub fn bind(self: *Instance, comptime input: Input) Err!void {
+        if (input.boolean) |b| return self.set(self.state, input.name, .{ .boolean = b });
+        if (input.board) |board| return self.set(self.state, input.name, .{ .board = board });
+        if (input.artboard) |size| return self.set(self.state, input.name, .{ .artboard = size });
+        try self.inputs.put(self.heap.allocator(), input.name, input.value);
+        try self.set(self.state, input.name, num(input.value));
+    }
+    pub fn booleanChanged(self: *Instance, comptime key: Str, value: bool) Err!void {
+        const previous = try self.state.field(key);
+        if (previous != .boolean) return error.Invalid;
+        if (previous.boolean == value) return;
+        try self.set(self.state, key, .{ .boolean = value });
+        self.paint_dirty = true;
+        self.dirty = true;
+    }
+
+    pub fn selectBoard(self: *Instance, comptime key: Str, boards: []const BackgroundBoard, name: Str) Err!void {
+        for (boards) |*board| {
+            if (!eq(name, board.name)) continue;
+            const old = try self.state.field(key);
+            if (old == .board and old.board == board) return;
+            try self.set(self.state, key, .{ .board = board });
+            self.paint_dirty = true;
+            self.dirty = true;
+            self.active = true;
+            return;
+        }
+        return error.Unsupported;
+    }
+
+    pub fn inputChanged(self: *Instance, comptime key: Str, value: f64) Err!void {
+        const previous = self.inputs.getPtr(key) orelse return error.Invalid;
+        if (previous.* == value) return;
+        try self.set(self.state, key, num(value));
+        previous.* = value;
+        self.paint_dirty = true;
+        self.dirty = true;
+        self.active = true;
+    }
+    pub fn begin(self: *Instance) void {
+        if (self.scratch) |*scratch| {
+            scratch.reset();
+            self.in_frame = true;
+        }
+        self.remaining_iterations = 2_000_000;
+    }
+    pub fn iteration(self: *Instance) Err!void {
+        if (self.remaining_iterations == 0) return error.Limit;
+        self.remaining_iterations -= 1;
+    }
+    pub fn newTable(self: *Instance) Err!Value {
+        const t = try self.tempAllocator().create(Table);
+        t.* = .{ .temporary = self.in_frame };
+        return .{ .table = t };
+    }
+    pub fn put(self: *Instance, v: Value, i: usize, val: Value) Err!void {
+        const t = try v.tab();
+        try t.put(try self.writeAllocator(t, val), i, val);
+    }
+    pub fn set(self: *Instance, v: Value, comptime key: Str, val: Value) Err!void {
+        if (v == .paint) return v.paint.property(key, val);
+        if (v == .child and eq(key, "frameOrigin") and val == .boolean) {
+            v.child.frame_origin = val.boolean;
+            return;
+        }
+        const t = try v.tab();
+        try t.fields.put(try self.writeAllocator(t, val), key, val);
+    }
+    pub fn finishGpu(self: *Instance) Err!?gpu.Draw {
+        if (self.canvas.phase == .idle) return null;
+        if (self.canvas.phase != .done) return error.Invalid;
+        const packet = self.canvas.draw orelse return error.Invalid;
+        try packet.validate();
+        return packet;
+    }
+
+    pub fn beginPaths(self: *Instance) void {
+        self.commands.clearRetainingCapacity();
+        self.strokes.clearRetainingCapacity();
+        self.placements.clearRetainingCapacity();
+        self.saves.clearRetainingCapacity();
+        self.transform = identity;
+    }
+
+    pub fn finishPaths(self: *Instance) []const Stroke {
+        // Rebase snapshots after the last possible buffer growth.
+        var offset: usize = 0;
+        for (self.strokes.items) |*s| {
+            s.commands = self.commands.items[offset..][0..s.commands.len];
+            offset += s.commands.len;
+        }
+        return self.strokes.items;
+    }
+    pub fn native(self: *Instance, comptime name: Builtin, args: []const Value) Err!Value {
+        const a = self.heap.allocator();
+        const x = if (args.len > 0) args[0] else Value.nil;
+        const y = if (args.len > 1) args[1] else Value.nil;
+        const z = if (args.len > 2) args[2] else Value.nil;
+        if (name == .late) return .nil;
+        if (name == .print) {
+            std.debug.print("{s}\n", .{try x.str()});
+            return .nil;
+        }
+        if (name == .@"math.min") return num(@min(try x.n(), try y.n()));
+        if (name == .@"math.max") return num(@max(try x.n(), try y.n()));
+        if (name == .@"math.clamp") return num(@max(try y.n(), @min(try x.n(), try z.n())));
+        if (name == .@"math.sqrt") return num(@sqrt(try x.n()));
+        if (name == .@"math.sin") return num(@sin(try x.n()));
+        if (name == .@"math.cos") return num(@cos(try x.n()));
+        if (name == .@"math.floor") return num(@floor(try x.n()));
+        if (name == .@"math.abs") return num(@abs(try x.n()));
+        if (name == .@"Vector.xy") return .{ .vector = .{ @as(f32, @floatCast(try x.n())), @as(f32, @floatCast(try y.n())) } };
+        if (name == .@"table.insert") {
+            if (args.len != 2) return error.Unsupported;
+            const len: usize = @intFromFloat(try (try x.length()).n());
+            try self.put(x, len + 1, y);
+            return .nil;
+        }
+        if (name == .@"Color.rgb" or name == .@"Color.rgba") {
+            const alpha: u32 = if (name == .@"Color.rgb") 255 else try (try at(args, 3)).uint();
+            return num(@floatFromInt((alpha << 24) | ((try x.uint()) << 16) | ((try y.uint()) << 8) | try z.uint()));
+        }
+        if (name == .@"Color.red") return num(@floatFromInt(((try x.uint()) >> 16) & 255));
+        if (name == .@"Color.green") return num(@floatFromInt(((try x.uint()) >> 8) & 255));
+        if (name == .@"Color.blue") return num(@floatFromInt((try x.uint()) & 255));
+        if (name == .@"Gradient.linear" or name == .@"Gradient.radial") {
+            const items = (try z.tab()).array.items;
+            if (items.len < 2 or items.len > 64) return error.Limit;
+            const g = try a.create(Gradient);
+            const start = try x.pt();
+            const radial = name == .@"Gradient.radial";
+            const stops = try a.alloc(f64, items.len * 5);
+            g.* = .{ .start = start, .end = if (radial) .{ start[0] + try y.n(), start[1] } else try y.pt(), .radial = radial, .stops = stops };
+            for (items, 0..) |stop, i| {
+                const color = try (try stop.field("color")).uint();
+                inline for (.{ 16, 8, 0, 24 }, 0..) |shift, j| stops[5 * i + j] = @as(f64, @floatFromInt((color >> shift) & 255)) / 255;
+                stops[5 * i + 4] = try (try stop.field("position")).n();
+            }
+            return .{ .gradient = g };
+        }
+        if (name == .@"Paint.with") {
+            const paint = try a.create(Stroke);
+            paint.* = try Stroke.fromTable(x);
+            return .{ .paint = paint };
+        }
+        if (name == .@"Mat2D.withTranslation" or name == .@"Mat2D.withScale") {
+            const scale = name == .@"Mat2D.withScale";
+            const point: Point = if (x == .vector) try x.pt() else .{ try x.n(), if (scale and y == .nil) try x.n() else try y.n() };
+            return if (scale) .{ .scale = point } else .{ .translation = point };
+        }
+        if (name == .@"Path.new") {
+            const p = try a.create(Path);
+            p.* = .{};
+            return .{ .path = p };
+        }
+        if (x == .path) {
+            const p = x.path;
+            switch (name) {
+                .reset => {
+                    p.commands.clearRetainingCapacity();
+                    p.last_move = .{ 0, 0 };
+                    p.current = null;
+                },
+                .moveTo => try p.append(a, .{ .move = try y.pt() }),
+                .lineTo => try p.append(a, .{ .line = try y.pt() }),
+                .close => try p.append(a, .close),
+                .quadTo => {
+                    const q = try y.pt();
+                    const end = try z.pt();
+                    try p.append(a, .{ .cubic = .{ Path.control(p.current orelse p.last_move, q), Path.control(end, q), end } });
+                },
+                .cubicTo => try p.append(a, .{ .cubic = .{ try y.pt(), try z.pt(), try (try at(args, 3)).pt() } }),
+                else => return error.Unsupported,
+            }
+            return .nil;
+        }
+        if (name == .drawPath and x == .renderer and y == .path) {
+            var draw = if (z == .paint) z.paint.* else return error.Invalid;
+            draw.commands = y.path.commands.items;
+            draw.transform = self.transform;
+            try self.commands.appendSlice(a, draw.commands);
+            try self.strokes.append(a, draw);
+            return .nil;
+        }
+        if (x == .board and name == .instance) {
+            // Instances retained from init enter on their first advance.
+            // Immediate draw-time instances share the immutable descriptor.
+            if (self.drawing) return .{ .static_child = x.board };
+            const child = try a.create(Source);
+            child.* = .{ .size = x.board.size, .board = x.board };
+            return .{ .child = child };
+        }
+        if (x == .static_child) {
+            if (name == .advance) {
+                _ = try y.n();
+                return .{ .boolean = false };
+            }
+            if (name == .draw and y == .renderer) {
+                try self.placements.append(a, .{ .transform = self.transform, .ticks = 0, .board = x.static_child });
+                return .nil;
+            }
+        }
+        if (self.shaders.len == 0 and x == .artboard and name == .instance) {
+            const child = try a.create(Source);
+            child.* = .{ .size = x.artboard };
+            return .{ .child = child };
+        }
+        if (self.shaders.len == 0 and x == .child) {
+            const child = x.child;
+            if (name == .advance) {
+                const dt = try y.n();
+                if (child.board != null) {
+                    child.entered = true;
+                    return .{ .boolean = false };
+                }
+                // Entry takes the first advance. The looping state starts at time zero.
+                if (child.entered) child.ticks += 30 * dt else child.entered = dt != 0;
+                return .{ .boolean = child.entered };
+            }
+            if (name == .draw and y == .renderer and !child.frame_origin) {
+                if (child.entered) try self.placements.append(a, .{ .transform = self.transform, .ticks = child.ticks, .board = child.board });
+                return .nil;
+            }
+        }
+        if (x == .renderer and self.shaders.len == 0) {
+            switch (name) {
+                .save => try self.saves.append(a, self.transform),
+                .restore => self.transform = self.saves.pop() orelse return error.Invalid,
+                .transform => {
+                    const t = &self.transform;
+                    switch (y) {
+                        .translation => |d| {
+                            t[4] += t[0] * d[0] + t[2] * d[1];
+                            t[5] += t[1] * d[0] + t[3] * d[1];
+                        },
+                        .scale => |d| {
+                            for (0..4) |i| t[i] *= d[i / 2];
+                        },
+                        else => return error.Invalid,
+                    }
+                },
+                else => return error.Unsupported,
+            }
+            return .nil;
+        }
+        if (self.shaders.len != 0) return self.gpuNative(name, args);
+        return error.Unsupported;
+    }
+    fn one(v: Value) Err!Value {
+        const items = (try v.tab()).array.items;
+        if (items.len != 1) return error.Unsupported;
+        return items[0];
+    }
+    fn expect(v: Value, comptime key: Str, want: Str) Err!void {
+        if (!eq(try (try v.field(key)).str(), want)) return error.Unsupported;
+    }
+    const Stage = struct { shader: *const gpu.Shader, entry: Str };
+    fn stage(desc: Value, kind: u8) Err!Stage {
+        const mod = if (desc == .shader) desc else try desc.field("module");
+        if (mod != .shader) return error.Unsupported;
+        const key = if (desc == .shader) Value.nil else try desc.field("entryPoint");
+        const entry = mod.shader.resolve(kind, if (key == .nil) null else try key.str()) catch return error.Unsupported;
+        return .{ .shader = mod.shader, .entry = entry };
+    }
+    fn gpuNative(self: *Instance, comptime name: Builtin, args: []const Value) Err!Value {
+        const a = self.heap.allocator();
+        const x = if (args.len > 0) args[0] else Value.nil;
+        const y = if (args.len > 1) args[1] else Value.nil;
+        const z = if (args.len > 2) args[2] else Value.nil;
+        const c = &self.canvas;
+        const src = &self.source;
+        if (x == .artboard and name == .instance) {
+            if (src.size[0] != 0) return error.Unsupported;
+            src.size = x.artboard;
+            return .{ .child = src };
+        }
+        if (x == .child and name == .advance) {
+            src.ticks += 30 * try y.n();
+            return .nil;
+        }
+        if (x == .context and name == .canvas) {
+            if (try (try y.field("width")).n() != src.size[0] or try (try y.field("height")).n() != src.size[1]) return error.Unsupported;
+            return .source_canvas;
+        }
+        if (x == .source_canvas and name == .beginFrame and src.phase == .idle) {
+            if (try (try y.field("clearColor")).uint() != 0) return error.Unsupported;
+            src.phase = .frame;
+            return .source_renderer;
+        }
+        if (x == .source_renderer and name == .save and src.phase == .frame) {
+            src.phase = .saved;
+            return .nil;
+        }
+        if (x == .child and name == .draw and y == .source_renderer and src.phase == .saved and src.frame_origin) {
+            src.phase = .drawn;
+            return .nil;
+        }
+        if (x == .source_renderer and name == .restore and src.phase == .drawn) {
+            src.phase = .restored;
+            return .nil;
+        }
+        if (x == .source_canvas and name == .endFrame and src.phase == .restored) {
+            src.phase = .ready;
+            return .nil;
+        }
+        if (x == .source_image and name == .view and src.phase == .ready) return .view;
+        if (name == .@"GPUSampler.new") {
+            try expect(x, "min", "linear");
+            try expect(x, "mag", "linear");
+            try expect(x, "wrapU", "clamp-to-edge");
+            try expect(x, "wrapV", "clamp-to-edge");
+            return .gpu_sampler;
+        }
+        if (name == .@"buffer.create" or name == .@"GPUBuffer.new") {
+            const cpu = name == .@"buffer.create";
+            const size = try (if (cpu) x else try x.field("size")).uint();
+            if (size == 0 or size > 65536) return error.Limit;
+            const data = try (if (cpu) self.tempAllocator() else a).alloc(u8, size);
+            @memset(data, 0);
+            if (cpu) return .{ .bytes = data };
+            const usage = try (try x.field("usage")).str();
+            const buf = try a.create(Buffer);
+            buf.* = .{ .data = data, .usage = if (eq(usage, "uniform")) .uniform else if (eq(usage, "vertex")) .vertex else return error.Unsupported };
+            const initial = try x.field("data");
+            if (initial != .nil) {
+                if (initial != .bytes or initial.bytes.len != size) return error.Invalid;
+                @memcpy(buf.data, initial.bytes);
+                buf.written = size;
+            }
+            return .{ .buffer = buf };
+        }
+        if (name == .@"buffer.writef32" and x == .bytes) {
+            const offset = try y.uint();
+            if (offset > x.bytes.len or x.bytes.len - offset < 4) return error.Invalid;
+            const value: f32 = @floatCast(try z.n());
+            std.mem.writeInt(u32, x.bytes[offset..][0..4], @bitCast(value), .little);
+            return .nil;
+        }
+        if (name == .write and x == .buffer and y == .bytes) {
+            if (args.len != 2 and (args.len != 5 or try z.uint() != 0 or try args[3].uint() != 0)) return error.Unsupported;
+            const len = if (args.len == 2) y.bytes.len else try args[4].uint();
+            if (len > x.buffer.data.len or len > y.bytes.len) return error.Invalid;
+            @memcpy(x.buffer.data[0..len], y.bytes[0..len]);
+            x.buffer.written = len;
+            return .nil;
+        }
+        if (x == .context and name == .shader) {
+            for (self.shaders) |*shader| if (eq(try y.str(), shader.name)) return .{ .shader = shader };
+            return error.Unsupported;
+        }
+        if (x == .context and name == .gpuCanvas) {
+            if (y != .nil) {
+                c.width = try (try y.field("width")).uint();
+                c.height = try (try y.field("height")).uint();
+            }
+            return .{ .canvas = c };
+        }
+        if (x == .canvas and name == .resize) {
+            c.width = try y.uint();
+            c.height = try z.uint();
+            return .nil;
+        }
+        if (name == .@"GPUPipeline.new") {
+            const vs = try stage(try x.field("vertex"), 0);
+            const fragment = try x.field("fragment");
+            const fs = try stage(if (fragment == .nil) .{ .shader = vs.shader } else fragment, 1);
+            const layouts = try x.field("vertexLayout");
+            const instanced = (try layouts.tab()).array.items.len != 0;
+            const topology = try x.field("topology");
+            const strip = topology != .nil and eq(try topology.str(), "triangle-strip");
+            if (topology != .nil and !strip and !eq(try topology.str(), "triangle-list")) return error.Unsupported;
+            if (strip) {
+                const layout = try one(layouts);
+                if (try (try layout.field("stride")).uint() != 16 or try layout.field("stepMode") != .nil) return error.Unsupported;
+                const attrs = (try (try layout.field("attributes")).tab()).array.items;
+                if (attrs.len != 2) return error.Unsupported;
+                for (attrs, 0..) |attr, i| {
+                    try expect(attr, "format", "float32x2");
+                    if (try (try attr.field("slot")).uint() != i or try (try attr.field("offset")).uint() != 8 * i) return error.Unsupported;
+                }
+            } else if (instanced) {
+                const layout = try one(layouts);
+                try expect(layout, "stepMode", "instance");
+                const attr = try one(try layout.field("attributes"));
+                try expect(attr, "format", "float32x4");
+                if (try (try layout.field("stride")).uint() != 16 or try (try attr.field("slot")).uint() != 0 or try (try attr.field("offset")).uint() != 0) return error.Unsupported;
+            }
+            const target = try one(try x.field("colorTargets"));
+            try expect(target, "format", "rgba8unorm");
+            const blend = try target.field("blend");
+            if (blend != .nil) {
+                inline for ([_]Str{ "srcColor", "dstColor", "srcAlpha", "dstAlpha" }) |k| try expect(blend, k, "one");
+                try expect(blend, "colorOp", "add");
+                try expect(blend, "alphaOp", "add");
+            }
+            const pipe = try a.create(gpu.Pipeline);
+            pipe.* = .{ .shader = vs.shader, .fragment = fs.shader, .vertex_entry = vs.entry, .fragment_entry = fs.entry, .layout = if (strip) .strip_float2_uv else if (instanced) .instance_float4 else .none, .blend = if (blend != .nil) .additive else .replace };
+            return .{ .pipeline = pipe };
+        }
+        if (x == .pipeline and name == .getBindGroupLayout and try y.uint() == 0) return .layout;
+        if (name == .@"GPUBindGroup.new" and try x.field("layout") == .layout) {
+            const ubo = try one(try x.field("ubos"));
+            const buf = try ubo.field("buffer");
+            if (try (try ubo.field("slot")).uint() != 0 or buf != .buffer or buf.buffer.usage != .uniform) return error.Unsupported;
+            const textures = try x.field("textures");
+            const samplers = try x.field("samplers");
+            if (textures != .nil or samplers != .nil) {
+                const tex = try one(textures);
+                const sampler = try one(samplers);
+                if (try (try tex.field("slot")).uint() != 1 or try tex.field("view") != .view or try (try sampler.field("slot")).uint() != 2 or try sampler.field("sampler") != .gpu_sampler) return error.Unsupported;
+            }
+            return .{ .group = .{ .buffer = buf.buffer, .textured = textures != .nil } };
+        }
+        if (x == .canvas and name == .beginRenderPass and c.phase == .idle) {
+            const color = try one(try y.field("color"));
+            try expect(color, "loadOp", "clear");
+            try expect(color, "storeOp", "store");
+            const clear = try color.field("clearColor");
+            for (&c.clear, 1..) |*channel, i| channel.* = try (try clear.get(i)).n();
+            c.phase = .pass;
+            return .pass;
+        }
+        if (x == .pass and c.phase == .pass) {
+            if (name == .setPipeline and y == .pipeline) c.pipeline = y.pipeline else if (name == .setBindGroup and z == .group and try y.uint() == 0) {
+                c.uniform = z.group.buffer;
+                c.textured = z.group.textured;
+            } else if (name == .setVertexBuffer and z == .buffer and z.buffer.usage == .vertex and try y.uint() == 0) c.vertex = z.buffer else if (name == .draw and args.len <= 3) {
+                const pipeline = c.pipeline orelse return error.Invalid;
+                if (c.textured != (pipeline.layout == .strip_float2_uv)) return error.Invalid;
+                if (c.textured) {
+                    if (src.phase != .ready or src.size[0] != @as(f64, @floatFromInt(c.width)) or src.size[1] != @as(f64, @floatFromInt(c.height))) return error.Invalid;
+                    src.phase = .idle;
+                }
+                const uniform = if (c.uniform) |u| u.data[0..u.written] else &.{};
+                c.draw = .{ .clear = c.clear, .pipeline = pipeline.*, .width = c.width, .height = c.height, .uniform = uniform, .instances = if (c.vertex) |v| v.data[0..v.written] else &.{}, .vertices = try y.uint(), .count = if (args.len == 3) try z.uint() else 1, .scale = .{ 1, 1 }, .opacity = 1 };
+                c.phase = .drawn;
+            } else return error.Unsupported;
+            return .nil;
+        }
+        if (name == .ImageSampler and eq(try x.str(), "clamp") and eq(try y.str(), "clamp") and eq(try z.str(), "bilinear")) return .sampler;
+        if (x == .pass and name == .finish and c.phase == .drawn) c.phase = .finished else if (x == .renderer and name == .save and c.phase == .finished) c.phase = .saved else if (x == .renderer and name == .transform and c.phase == .saved) {
+            c.draw.?.scale = if (y == .scale) y.scale else return error.Invalid;
+            c.phase = .transformed;
+        } else if (x == .renderer and name == .drawImage and (c.phase == .transformed or c.phase == .finished) and y == .image and z == .sampler and args.len == 5 and eq(try args[3].str(), "srcOver")) {
+            c.draw.?.opacity = try args[4].n();
+            c.phase = if (c.phase == .finished) .done else .image;
+        } else if (x == .renderer and name == .restore and c.phase == .image) c.phase = .done else return error.Unsupported;
+        return .nil;
+    }
+};
+
+test "drawPath snapshots a reused path and preserves stop alpha" {
+    var bytes: [8192]u8 = undefined;
+    var self = Instance{ .memory = &bytes, .heap = std.heap.FixedBufferAllocator.init(&bytes) };
+    const a = self.heap.allocator();
+    var stops = Table{};
+    var stop = Table{};
+    try stop.fields.put(a, "color", try self.native(.@"Color.rgba", &.{ num(9), num(7), num(2), num(127.9) }));
+    try stop.fields.put(a, "position", num(0));
+    try stops.put(a, 1, .{ .table = &stop });
+    try stops.put(a, 2, .{ .table = &stop });
+    const zero = Value{ .vector = .{ 0, 0 } };
+    const dest = Value{ .vector = .{ 30, 10 } };
+    const gradient = try self.native(.@"Gradient.linear", &.{ zero, dest, .{ .table = &stops } });
+    var paint = Table{};
+    try paint.fields.put(a, "gradient", gradient);
+    try paint.fields.put(a, "style", .{ .string = "stroke" });
+    try paint.fields.put(a, "cap", .{ .string = "round" });
+    try paint.fields.put(a, "join", .{ .string = "round" });
+    try paint.fields.put(a, "thickness", num(2));
+    const path = try self.native(.@"Path.new", &.{});
+    _ = try self.native(.moveTo, &.{ path, zero });
+    _ = try self.native(.cubicTo, &.{ path, zero, dest, dest });
+    const brush = try self.native(.@"Paint.with", &.{.{ .table = &paint }});
+    _ = try self.native(.drawPath, &.{ .renderer, path, brush });
+    _ = try self.native(.reset, &.{path});
+    _ = try self.native(.moveTo, &.{ path, dest });
+    _ = try self.native(.cubicTo, &.{ path, dest, zero, zero });
+    const previous = try brush.field("gradient");
+    const radial = try self.native(.@"Gradient.radial", &.{ dest, num(40), .{ .table = &stops } });
+    try self.set(brush, "gradient", radial);
+    _ = try self.native(.drawPath, &.{ .renderer, path, brush });
+    const draws = self.finishPaths();
+    try std.testing.expect(!previous.gradient.radial and !draws[0].gradient.radial and draws[1].gradient.radial);
+    try std.testing.expectEqual(Point{ 70, 10 }, draws[1].gradient.end);
+    try std.testing.expectEqual(dest.vector, draws[0].commands[1].cubic[2]);
+    try std.testing.expectEqual(@as(f64, 127.0 / 255.0), self.strokes.items[0].gradient.stops[3]);
+}
+
+test "per-frame uploads are reusable and cannot escape to persistent state" {
+    var bytes: [1024]u8 = undefined;
+    var self = Instance{
+        .memory = &bytes,
+        .heap = std.heap.FixedBufferAllocator.init(bytes[0..512]),
+        .scratch = std.heap.FixedBufferAllocator.init(bytes[512..]),
+        .in_frame = true,
+    };
+    var state = Table{};
+    var local = Table{ .temporary = true };
+    try std.testing.expectError(error.Unsupported, self.writeAllocator(&state, .{ .table = &local }));
+    for (0..1000) |i| {
+        self.scratch.?.reset();
+        const upload = try self.gpuNative(.@"buffer.create", &.{num(16)});
+        _ = try self.gpuNative(.@"buffer.writef32", &.{ upload, num(4), num(@floatFromInt(i)) });
+        try std.testing.expectError(error.Unsupported, self.writeAllocator(&state, upload));
+        try std.testing.expectEqual(@as(usize, 0), self.heap.end_index);
+    }
+}
+
+test "bare and explicit shader arguments resolve the requested stage" {
+    const module = gpu.Shader{ .name = "color", .metallib = "", .entries = "\x01\x01\x00a\x02\x00f1\x01\x01\x00b\x02\x00f2" };
+    const bare = Value{ .shader = &module };
+    try std.testing.expectEqualStrings("f1", (try Instance.stage(bare, 1)).entry);
+    try std.testing.expectError(error.Unsupported, Instance.stage(bare, 0));
+    var desc = Table{};
+    defer desc.fields.deinit(std.testing.allocator);
+    try desc.fields.put(std.testing.allocator, "module", bare);
+    try desc.fields.put(std.testing.allocator, "entryPoint", .{ .string = "b" });
+    try std.testing.expectEqualStrings("f2", (try Instance.stage(.{ .table = &desc }, 1)).entry);
+}
+
+pub fn packColor(rgba: [4]f64) f64 {
+    var result: u32 = 0;
+    for (rgba, [_]u5{ 16, 8, 0, 24 }) |channel, shift| {
+        const v: u32 = @intFromFloat(@round(std.math.clamp(channel, 0, 1) * 255));
+        result |= v << shift;
+    }
+    return @floatFromInt(result);
+}
+
+test "authored input changes wake callbacks without overwriting local writes on every tick" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.newTable();
+    try s.bind(.{ .name = "blue", .value = 1 });
+    try s.set(s.state, "blue", num(0));
+    s.dirty = false;
+    s.active = false;
+    try s.inputChanged("blue", 1);
+    try std.testing.expect(!s.dirty and !s.active);
+    try std.testing.expectEqual(0, try (try s.state.field("blue")).n());
+    try s.inputChanged("blue", 0.5);
+    try std.testing.expect(s.dirty and s.active);
+    try std.testing.expectEqual(0.5, try (try s.state.field("blue")).n());
+    try std.testing.expectEqual(0x80FF4000, packColor(.{ 1, 0.25, 0, 0.5 }));
+}
+
+test "a source view requires a completed child frame" {
+    var bytes: [4096]u8 = undefined;
+    var s = Instance{ .memory = &bytes, .heap = std.heap.FixedBufferAllocator.init(&bytes) };
+    const child = try s.gpuNative(.instance, &.{.{ .artboard = .{ 175, 175 } }});
+    try s.set(child, "frameOrigin", .{ .boolean = true });
+    _ = try s.gpuNative(.advance, &.{ child, num(0.4) });
+    try std.testing.expectEqual(12, s.source.ticks);
+    const desc = try s.newTable();
+    try s.set(desc, "clearColor", num(0));
+    const renderer = try s.gpuNative(.beginFrame, &.{ .source_canvas, desc });
+    _ = try s.gpuNative(.save, &.{renderer});
+    try std.testing.expectError(error.Unsupported, s.gpuNative(.view, &.{.source_image}));
+    try std.testing.expectError(error.Unsupported, s.gpuNative(.restore, &.{renderer}));
+    _ = try s.gpuNative(.draw, &.{ child, renderer });
+    _ = try s.gpuNative(.restore, &.{renderer});
+    _ = try s.gpuNative(.endFrame, &.{.source_canvas});
+    try std.testing.expect(try s.gpuNative(.view, &.{.source_image}) == .view);
+}
+
+test "drawPath retains independent transforms and paint across multiple contours and frames" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    const path = try s.native(.@"Path.new", &.{});
+    const desc = try s.newTable();
+    try s.set(desc, "color", num(0x80ff0010));
+    const paint = try s.native(.@"Paint.with", &.{desc});
+    try s.set(desc, "color", num(0));
+    const origin = Value{ .vector = .{ 3, 6 } };
+    const end = Value{ .vector = .{ 12, 18 } };
+    const translation = try s.native(.@"Mat2D.withTranslation", &.{origin});
+    const scale = try s.native(.@"Mat2D.withScale", &.{num(2)});
+    var used: usize = 0;
+    for (0..120) |i| {
+        s.beginPaths();
+        _ = try s.native(.reset, &.{path});
+        try s.set(paint, "style", .{ .string = "fill" });
+        try s.set(paint, "feather", num(15));
+        _ = try s.native(.drawPath, &.{ .renderer, path, paint });
+        _ = try s.native(.moveTo, &.{ path, origin });
+        _ = try s.native(.lineTo, &.{ path, end });
+        _ = try s.native(.close, &.{path});
+        _ = try s.native(.close, &.{path});
+        _ = try s.native(.quadTo, &.{ path, end, origin });
+        _ = try s.native(.save, &.{Value.renderer});
+        _ = try s.native(.transform, &.{ .renderer, scale });
+        _ = try s.native(.transform, &.{ .renderer, translation });
+        _ = try s.native(.drawPath, &.{ .renderer, path, paint });
+        _ = try s.native(.restore, &.{Value.renderer});
+        try s.set(paint, "style", .{ .string = "stroke" });
+        try s.set(paint, "feather", num(0));
+        try s.set(paint, "cap", .{ .string = "square" });
+        try s.set(paint, "join", .{ .string = "bevel" });
+        _ = try s.native(.drawPath, &.{ .renderer, path, paint });
+        const draws = s.finishPaths();
+        try std.testing.expectEqual(3, draws.len);
+        try std.testing.expectEqual(0, draws[0].commands.len);
+        try std.testing.expectEqual(0x80ff0010, draws[1].color);
+        try std.testing.expectEqual(15, draws[1].feather);
+        try std.testing.expectEqual(0, draws[2].feather);
+        try std.testing.expect(!draws[1].stroke and draws[2].stroke);
+        try std.testing.expectEqual(Transform{ 2, 0, 0, 2, 6, 12 }, draws[1].transform);
+        try std.testing.expectEqual(identity, draws[2].transform);
+        try std.testing.expect(draws[2].cap == .square and draws[2].join == .bevel);
+        const commands = draws[1].commands;
+        try std.testing.expectEqual(5, commands.len);
+        try std.testing.expect(commands[2] == .close);
+        try std.testing.expectEqual(origin.vector, commands[3].move);
+        try std.testing.expectEqual([3]Point{ .{ 9, 14 }, .{ 9, 14 }, origin.vector }, commands[4].cubic);
+        if (i == 0) used = s.heap.end_index;
+        try std.testing.expectEqual(used, s.heap.end_index);
+    }
+    try std.testing.expectError(error.Invalid, s.native(.restore, &.{Value.renderer}));
+}
+
+test "table.insert appends after the logical length, reuses trailing nil slots, and rejects wrong arity and scratch escapes" {
+    var bytes: [1024]u8 = undefined;
+    var self = Instance{
+        .memory = &bytes,
+        .heap = std.heap.FixedBufferAllocator.init(bytes[0..512]),
+        .scratch = std.heap.FixedBufferAllocator.init(bytes[512..]),
+        .in_frame = true,
+    };
+    var list = Table{};
+    const t = Value{ .table = &list };
+    _ = try self.native(.@"table.insert", &.{ t, num(1) });
+    _ = try self.native(.@"table.insert", &.{ t, num(2) });
+    try std.testing.expectEqual(@as(f64, 1), try (try t.get(1)).n());
+    try std.testing.expectEqual(@as(f64, 2), try (try t.get(2)).n());
+    try std.testing.expectEqual(@as(f64, 2), try (try t.length()).n());
+    try self.put(t, 2, .nil);
+    _ = try self.native(.@"table.insert", &.{ t, num(3) });
+    try std.testing.expectEqual(@as(f64, 3), try (try t.get(2)).n());
+    try std.testing.expectEqual(Value.nil, try t.get(3));
+    try std.testing.expectEqual(@as(f64, 2), try (try t.length()).n());
+    try std.testing.expectError(error.Unsupported, self.native(.@"table.insert", &.{t}));
+    try std.testing.expectError(error.Unsupported, self.native(.@"table.insert", &.{ t, num(4), num(5) }));
+    const upload = try self.gpuNative(.@"buffer.create", &.{num(16)});
+    try std.testing.expectError(error.Unsupported, self.native(.@"table.insert", &.{ t, upload }));
+    try std.testing.expectEqual(@as(f64, 2), try (try t.length()).n());
+}
+
+test "script children enter independently and draw immutable poses without growing each frame" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    const board = Value{ .artboard = .{ 30, 20 } };
+    const first = try s.native(.instance, &.{board});
+    const second = try s.native(.instance, &.{board});
+    try std.testing.expect(first.child != second.child);
+    s.beginPaths();
+    _ = try s.native(.advance, &.{ first, num(0) });
+    _ = try s.native(.draw, &.{ first, .renderer });
+    try std.testing.expectEqual(0, s.placements.items.len);
+    _ = try s.native(.advance, &.{ first, num(0.1) });
+    _ = try s.native(.advance, &.{ first, num(0.5) });
+    _ = try s.native(.advance, &.{ second, num(0.25) });
+    var used: usize = 0;
+    for (0..100) |i| {
+        s.beginPaths();
+        _ = try s.native(.save, &.{.renderer});
+        _ = try s.native(.transform, &.{ .renderer, .{ .translation = .{ 20, 11 } } });
+        _ = try s.native(.draw, &.{ first, .renderer });
+        _ = try s.native(.restore, &.{.renderer});
+        _ = try s.native(.draw, &.{ second, .renderer });
+        _ = try s.native(.advance, &.{ first, num(0.5) });
+        const poses = s.placements.items;
+        try std.testing.expectEqual(2, poses.len);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(15 * (i + 1))), poses[0].ticks);
+        try std.testing.expectEqual(20, poses[0].transform[4]);
+        try std.testing.expectEqual(0, poses[1].ticks);
+        try std.testing.expectEqual(identity, poses[1].transform);
+        if (i == 0) used = s.heap.end_index;
+        try std.testing.expectEqual(used, s.heap.end_index);
+    }
+    try s.set(first, "frameOrigin", .{ .boolean = true });
+    try std.testing.expectError(error.Unsupported, s.native(.draw, &.{ first, .renderer }));
+}
+
+test "local artboard writes preserve existing instances and reuse draw storage" {
+    const boards = comptime [_]BackgroundBoard{
+        .{ .id = 1, .name = "left", .size = .{ 13, 17 }, .color = 0xff224466 },
+        .{ .id = 2, .name = "right", .size = .{ 29, 37 }, .color = 0x88ff9900 },
+    };
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.newTable();
+    try s.bind(.{ .name = "panel", .board = &boards[0] });
+    const old = try s.native(.instance, &.{try s.state.field("panel")});
+    s.dirty = false;
+    s.active = false;
+    try s.selectBoard("panel", &boards, "left");
+    try std.testing.expect(!s.dirty and !s.active);
+    try s.selectBoard("panel", &boards, "right");
+    try std.testing.expect(s.dirty and s.active);
+    try std.testing.expectError(error.Unsupported, s.selectBoard("panel", &boards, "unknown"));
+    _ = try s.native(.draw, &.{ old, .renderer });
+    try std.testing.expectEqual(0, s.placements.items.len);
+    _ = try s.native(.advance, &.{ old, num(0) });
+    s.drawing = true;
+    var used: usize = 0;
+    for (0..1000) |i| {
+        s.beginPaths();
+        const fresh = try s.native(.instance, &.{try s.state.field("panel")});
+        _ = try s.native(.advance, &.{ fresh, num(0) });
+        _ = try s.native(.draw, &.{ old, .renderer });
+        _ = try s.native(.draw, &.{ fresh, .renderer });
+        try std.testing.expectEqual(1, s.placements.items[0].board.?.id);
+        try std.testing.expectEqual(2, s.placements.items[1].board.?.id);
+        try std.testing.expectEqual(29, try (try fresh.field("width")).n());
+        if (i == 0) used = s.heap.end_index;
+        try std.testing.expectEqual(used, s.heap.end_index);
+    }
+}

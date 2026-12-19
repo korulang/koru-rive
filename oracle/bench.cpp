@@ -36,7 +36,8 @@
 // else first animation). View model: bound the way
 // tests/bench/artboard_frame_bench.cpp does —
 // createDefaultViewModelInstance + bindViewModelInstance on both the
-// artboard and the scene.
+// artboard and the scene. Set BENCH_NO_VM for fixtures whose browser
+// and compiled player both leave the default view model unbound.
 
 #include <algorithm>
 #include <chrono>
@@ -719,7 +720,8 @@ int main(int argc, char** argv)
          inst->animationCount());
 
   // Player-style VM binding (artboard_frame_bench.cpp instantiate()).
-  auto vm = file->createDefaultViewModelInstance(inst.get());
+  auto vm = getenv("BENCH_NO_VM") ? nullptr :
+      file->createDefaultViewModelInstance(inst.get());
   if (vm != nullptr)
   {
     inst->bindViewModelInstance(vm);

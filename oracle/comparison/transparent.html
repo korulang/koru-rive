@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ball Agent · Transparent playback</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#faf8ff;--muted:#bab6c9;--accent:#dbc5ff;--surface:#211e2b;--wall:url("__ASSETS__/wallpaper.jpg")}
+body{margin:0;background:var(--surface);color:var(--ink);font:15px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+header,nav,footer,.group{display:flex;align-items:center;gap:16px}
+header,footer{justify-content:space-between;flex-wrap:wrap}
+header,nav,footer{padding:14px clamp(14px,3vw,54px)}
+h1{font-size:21px;letter-spacing:-.6px;margin:0;font-weight:580}
+h1 span,footer,output{color:var(--muted);font-weight:400}
+button,select{background:#393545;color:inherit;border:0;font:inherit;border-radius:7px;padding:7px 12px;cursor:pointer}
+button:hover,select:hover{background:#514b62}
+:focus-visible{outline:3px solid var(--accent);outline-offset:-3px}
+main{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;height:max(490px,calc(100dvh - 176px));gap:1px;background:#625e70}
+figure{margin:0;position:relative;display:grid;place-items:center;overflow:hidden;background:#000;cursor:zoom-in}
+figure img{position:absolute;width:100%;height:100%;object-fit:contain;pointer-events:none}
+figcaption{position:absolute;top:14px;left:20px;font-size:14px;font-weight:540;color:white;text-shadow:0 1px 5px #0008}
+#light{background:white}
+#light figcaption{color:#262333;text-shadow:none}
+#wall,#koice{background:var(--wall) center/cover,linear-gradient(120deg,#233d6a,#fa8849)}
+#koice:before{content:"";position:absolute;inset:0;background:#17113370;backdrop-filter:blur(12px)}
+#koice{background-position:bottom}
+.pill{display:flex;align-items:center;gap:12px;position:relative;border:1px solid #ffffff24;background:#120f1ccc;box-shadow:0 12px 40px #120f1c40,inset 0 1px 1px #ffffff12;padding:5px 22px 5px 6px;border-radius:24px;backdrop-filter:blur(20px)}
+.pill img{width:100px;height:86px;position:static;object-fit:cover}
+.pill strong{display:block;font-size:19px;font-weight:520}
+.pill small{color:#bcb6ce}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#66f299;margin-right:6px}
+main.focus{grid-template-columns:1fr;grid-template-rows:1fr}
+main.focus figure{display:none;cursor:zoom-out}
+main.focus figure.chosen{display:grid}
+main.focus .pill{transform:scale(1.35)}
+nav{gap:18px;padding-bottom:6px}
+#play{background:var(--accent);color:#211e2b;min-width:86px;font-weight:550}
+input[type=range]{appearance:none;height:4px;background:#797588;border-radius:4px}
+input[type=range]::-webkit-slider-thumb{appearance:none;background:var(--accent);height:15px;width:15px;border-radius:50%}
+input{flex:1;min-width:50px;accent-color:var(--accent);cursor:pointer}
+output{font-variant-numeric:tabular-nums;white-space:nowrap;min-width:72px}
+footer{font-size:13px;gap:8px}
+a{color:var(--accent);text-underline-offset:3px}
+@media(max-width:720px){
+header,.group{gap:9px}header,nav{padding:10px}
+h1{font-size:17px}button,select{font-size:13px;padding:7px 9px}
+main{height:65dvh;min-height:420px}figure>img{width:min(160%,100dvh);height:100%}
+figcaption{font-size:12px;left:9px;top:7px}
+.pill,.pill img{min-width:0}.pill{padding:3px 12px 3px 2px;gap:0;border-radius:15px}
+.pill img{width:56px;height:50px}.pill strong{font-size:13px}.pill small{font-size:10px}
+nav{gap:8px}#play{min-width:60px}output{font-size:12px;min-width:53px}
+}
+</style>
+<header><h1>Ball Agent <span> / Transparency</span></h1>
+<div class="group">
+<select id="source" aria-label="Renderer"><option value="metal">Koru Metal</option><option value="canvas">Rive Canvas</option><option value="webgl">Rive WebGL2</option></select>
+<button id="back">Choose wallpaper</button><input type="file" id="file" accept="image/*" hidden>
+</div></header>
+<main>
+<figure tabindex="0" role="button"><img alt=""><figcaption>Black</figcaption></figure>
+<figure id="light" tabindex="0" role="button"><img alt=""><figcaption>White</figcaption></figure>
+<figure id="wall" tabindex="0" role="button"><img alt=""><figcaption>Wallpaper</figcaption></figure>
+<figure id="koice" tabindex="0" role="button"><div class="pill"><img alt=""><div><small><i class="dot"></i>KOICE</small><strong>Listening</strong></div></div><figcaption>KOICE mockup</figcaption></figure>
+</main>
+<nav><button id="play">Play</button><input type="range" aria-label="Frame" min="1" max="__TICKS__" value="1" id="tick"><output for="tick"></output>
+<select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value=".5">½×</option><option value=".25">¼×</option></select></nav>
+<footer><span>4 seconds at 30 fps · Click a view to expand · Space to pause · ← → to step</span>
+<a id="save" download>Save transparent PNG</a>
+<a href="https://rive.app/marketplace/29102-55233-ball-agent/">Ball Agent by alelondz.motion</a></footer>
+<script>
+const find=q=>document.querySelector(q),main=find('main'),tick=find('#tick'),play=find('#play'),src=find('#source')
+const count=Number(tick.max),pictures=[...document.images],save=find('#save')
+let frames=[],playing=false,base=0,start=0,wallpaper
+function show(n){
+  tick.value=n
+  for(const image of pictures) image.src=frames[n-1].src
+  save.href=frames[n-1].src
+  find('output').value=n+' / '+count
+}
+function load(){
+  frames=Array.from({length:count},(_,i)=>{
+    const image=new Image()
+    image.src='__ASSETS__/'+src.value+'-'+(i+1)+'.png'
+    return image
+  })
+  show(+tick.value)
+}
+function toggle(on){
+  playing=on
+  play.textContent=on?'Pause':'Play'
+  base=+tick.value-1
+  start=performance.now()
+}
+function render(now){
+  if(playing){
+    const n=1+(base+Math.floor(Math.max(0,now-start)*.03*Number(find('#speed').value)))%count
+    if(n!==+tick.value && frames[n-1].complete)show(n)
+  }
+  requestAnimationFrame(render)
+}
+play.onclick=()=>toggle(!playing)
+tick.oninput=()=>{toggle(false);show(+tick.value)}
+src.onchange=load
+find('#speed').onchange=()=>toggle(playing)
+find('#back').onclick=()=>find('#file').click()
+find('#file').onchange=e=>{
+  const file=e.target.files[0]
+  if(!file)return
+  if(wallpaper)URL.revokeObjectURL(wallpaper)
+  wallpaper=URL.createObjectURL(file)
+  document.documentElement.style.setProperty('--wall','url("'+wallpaper+'")')
+}
+for(const figure of document.querySelectorAll('figure')){
+  figure.onclick=()=>{
+    main.classList.toggle('focus')
+    figure.classList.toggle('chosen',main.classList.contains('focus'))
+    if(!main.classList.contains('focus'))main.querySelectorAll('.chosen').forEach(f=>f.classList.remove('chosen'))
+  }
+  figure.onkeydown=e=>{if(e.key==='Enter')figure.click()}
+}
+document.onkeydown=e=>{
+  if(e.key==='Escape' && main.classList.contains('focus'))find('.chosen').click()
+  if(e.target.matches('select,button,a') || (e.target.matches('input') && e.code!=='Space'))return
+  if(e.code==='Space'){e.preventDefault();toggle(!playing)}
+  if(['ArrowLeft','ArrowRight'].includes(e.key)){
+    e.preventDefault();toggle(false);show(1+(+tick.value-1+count+(e.key==='ArrowLeft'?-1:1))%count)
+  }
+}
+load()
+toggle(!matchMedia('(prefers-reduced-motion: reduce)').matches)
+requestAnimationFrame(render)
+</script>
+</html>

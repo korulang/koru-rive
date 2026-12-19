@@ -42,15 +42,7 @@ import scoreboard as sb  # noqa: E402  (resolve_riv, run, ORACLE paths)
 
 
 def spec_env(spec):
-    env = dict(os.environ, RIVE_FIXTURE=sb.resolve_riv(spec["riv"]))
-    for name in ("RIVE_INPUTS", "RIVE_VM", "RIVE_VM_INST", "BIND_VM"):
-        env.pop(name, None)
-    if spec.get("bind_vm"):
-        env["BIND_VM"] = "1"
-    if spec.get("vm_name"):
-        env["RIVE_VM"] = spec["vm_name"]
-    if spec.get("vm_inst") is not None:
-        env["RIVE_VM_INST"] = str(spec["vm_inst"])
+    env = sb.browser_env(spec)
     # Recompute for this transcript even when the caller copied a scored row.
     schedule = sb.schedule_envs({k: v for k, v in spec.items() if k != "_sched"})
     if any(event["kind"] not in ("sm.set", "sm.fire", "vm.fire")
@@ -69,7 +61,7 @@ def render(spec, mod, *, cache=None):
     with open(os.path.join(ORACLE, "render_browser.mjs"), "rb") as source:
         renderer = source.read()
     env = spec_env(spec)
-    key = hashlib.sha1(renderer + json.dumps({k: spec.get(k) for k in
+    key = hashlib.sha1(renderer + env.get("RIVE_EXPECT", "2.37.0").encode() + json.dumps({k: spec.get(k) for k in
         ("riv", "ab", "w", "h", "tick", "sm", "bind_vm", "vm_name", "vm_inst", "inputs", "input_events")},
         sort_keys=True).encode()).hexdigest()[:12]
     out = f"{cache}/{spec['gate']}_{key}_{mod}.png"
@@ -81,7 +73,7 @@ def render(spec, mod, *, cache=None):
     with TemporaryDirectory(dir=cache) as tmp:
         capture = os.path.join(tmp, "frame.png")
         args = ["node", "render_browser.mjs", mod, str(spec.get("tick", 1)), capture,
-                f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else [])
+                f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") is not None else [])
         r = sb.run(args, cwd=ORACLE, env=env, timeout=300)
         if r.returncode in (0, 3) and os.path.exists(capture):
             errors = sb._ref_input_errors(r.stdout)
@@ -111,7 +103,7 @@ def measure(spec):
     if frac is None:
         return {"frac_gt16": None, "verdict": "size-mismatch",
                 "ticks": [spec.get("tick", 1)], "gates": [spec["gate"]]}
-    return {"frac_gt16": round(frac, 6),
+    return {"browser_version": spec.get("browser_version", "2.37.0"), "frac_gt16": round(frac, 6),
             "verdict": "agree" if frac <= AGREEMENT_GT16 else "disagree",
             "ticks": [spec.get("tick", 1)], "gates": [spec["gate"]]}
 
@@ -153,7 +145,7 @@ def main():
         spec = by_gate[g]
         key = f"{spec['riv']}|{spec['ab']}"
         old = cons.get(key, {})
-        if old.get("frac_gt16") is not None:
+        if old.get("frac_gt16") is not None and old.get("browser_version", "2.37.0") == spec.get("browser_version", "2.37.0"):
             # already witnessed — possibly at a richer tick set than this
             # spec carries. Coverage extension fills gaps; it does not
             # re-measure (drift is webgl_bridge/check.py's job). Merge the

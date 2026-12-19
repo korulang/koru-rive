@@ -399,13 +399,69 @@ fn trimPathVerbs(verbs: []const u8, pts: []const V2, start: f32, end: f32, offse
     }
 }
 
+// PathDasher measures the entire path, including disconnected contours.
+// Each dash begins with a move except across the seam of one closed path.
+fn dashWindow(req: Request, contours: []const TContour, start: f32, end: f32, join: bool) void {
+    var base: f32 = 0;
+    for (contours) |tc| {
+        const len = contourLen(tc);
+        if (base >= end) break;
+        if (base + len > start) {
+            const piece = trimContourCubic(tc, @max(0, start - base), @min(len, end - base), req.allocator);
+            defer req.allocator.free(piece.v);
+            defer req.allocator.free(piece.p);
+            const skip: usize = @intFromBool(join and piece.v.len > 0);
+            req.outV.appendSlice(req.allocator, piece.v[skip..]) catch @panic("dash verbs");
+            req.outP.appendSlice(req.allocator, piece.p[skip..]) catch @panic("dash points");
+        }
+        base += len;
+    }
+}
+
+fn dashPath(req: Request, spec: []const f64) void {
+    if (spec.len == 0 or spec.len % 2 != 0) return;
+    const contours = parseTrimContours(req.verbs, req.pts, req.allocator);
+    defer {
+        for (contours) |tc| req.allocator.free(tc.segs);
+        req.allocator.free(contours);
+    }
+    var total: f32 = 0;
+    for (contours) |tc| total += contourLen(tc);
+    if (!(total > 0) or !std.math.isFinite(total)) return;
+    const closed = contours.len == 1 and contours[0].closed;
+    var pos = if (req.dashOffsetPercent) @mod(req.offset, 1.0) * total else @mod(req.offset, total);
+    var used: f32 = 0;
+    var draw = true;
+    while (used < total) {
+        const previous = used;
+        for (0..spec.len / 2) |i| {
+            const raw: f32 = @floatCast(spec[2*i]);
+            const length = std.math.clamp(if (spec[2*i+1] != 0) raw * total else raw, 0, total);
+            const end = pos + length;
+            if (draw and length > 0) {
+                const n = req.outV.items.len;
+                dashWindow(req, contours, pos, @min(end, total), false);
+                if (end > total) dashWindow(req, contours, 0, end - total, closed and req.outV.items.len > n);
+            }
+            pos = if (end > total) end - total else end;
+            used += length;
+            draw = !draw;
+            if (used >= total) break;
+        }
+        if (!(used > previous)) break;
+    }
+}
+
 pub const Request = struct {
+    dash: ?[]const f64 = null,
+    dashOffsetPercent: bool = false,
     verbs: []const u8, pts: []const V2, start: f32, end: f32, offset: f32, sync: bool,
     allocator: std.mem.Allocator, outV: *std.ArrayList(u8), outP: *std.ArrayList(V2),
 
     // Fill paints close partial contours too. Strokes leave the cut open.
     fill: bool = false,
     pub fn apply(self: Request) void {
+        if (self.dash) |spec| return dashPath(self, spec);
         trimPathVerbs(self.verbs, self.pts, self.start, self.end, self.offset, self.sync, self.fill, self.allocator, self.outV, self.outP);
     }
 };

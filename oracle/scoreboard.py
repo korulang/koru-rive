@@ -19,21 +19,22 @@ reference: node oracle/render_browser.mjs rive_canvas <tick> WxH <artboard>
 Writes oracle/scoreboard.json pinned to git rev + koruc binary hash, plus
 per-gate thumbs into /tmp/campaign_thumbs/{gate}.png for gen_campaign_dist.py.
 """
+from tempfile import TemporaryDirectory
 import glob, hashlib, json, math, os, re, shutil, subprocess, sys, time
 
 REV = subprocess.run(["git","rev-parse","--short","HEAD"], cwd=os.path.dirname(os.path.abspath(__file__))+"/..", capture_output=True, text=True).stdout.strip() or "unknown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _SRC_HASH = None
-def src_hash():
-    """Content hash of the renderer sources (spike3/ + rive/) — cache keys must
+def src_hash(*, refresh=False):
+    """Content hash of the renderer sources — cache keys must
     see lane worktree/branch edits that git HEAD cannot (uncommitted or
     unpushed renderer work). Computed once per process."""
     global _SRC_HASH
-    if _SRC_HASH is not None:
+    if _SRC_HASH is not None and not refresh:
         return _SRC_HASH
     h = hashlib.sha1()
-    for d in ("spike3", "rive"):
+    for d in ("spike3", "rive", "skin", "trim"):
         base = os.path.join(ROOT, d)
         for dp, _, fns in os.walk(base):
             for fn in sorted(fns):
@@ -188,7 +189,17 @@ def dist_terms(ours_png, ref_png):
     }
 
 
-def build_ours(spec, tag):
+def _metal_rgba(bmp):
+    # Our 32-bit BI_RGB readback contains straight BGRA, bottom-up.
+    # Pillow otherwise treats the fourth byte as padding and drops fades.
+    with Image.open(bmp) as image:
+        size = image.size
+    with open(bmp, "rb") as src:
+        src.seek(54)
+        return Image.frombytes("RGBA", size, src.read(), "raw", "BGRA", 0, -1)
+
+
+def build_ours(spec, tag, *, workdir=None):
     """-> (png_path, error). Cached binary per (riv,ab,w,h,tick)."""
     riv = resolve_riv(spec["riv"])
     if not os.path.exists(riv):
@@ -221,7 +232,8 @@ def build_ours(spec, tag):
     # stays out of this key exactly as before. `mesh` is a bake-time
     # SPIKE3_MESH gate (type-109 Mesh draws are emission-gated) — it joins
     # the key like novmc/vn.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}|{src_hash()}".encode()).hexdigest()[:12]
+    backdrop = "|transparent" if spec.get("transparent") else ""
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -232,8 +244,8 @@ def build_ours(spec, tag):
     if not (os.path.exists(exe) and (_json_read(stamp) or {}).get("spec") == spec_id):
         if os.path.exists(exe):
             os.unlink(exe)
-        # Gate source must live at repo root for `kr/`+`rive/` resolution.
-        kz = os.path.join(ROOT, f".gate_{key}.kz")
+        # An isolated project supplies its own koru.json and rive/ link.
+        kz = os.path.join(workdir or ROOT, f".gate_{key}.kz")
         if n_adv:
             chain = " |> ".join(
                 f"kr/spike3:advance(s, dt: {repr(1.0 / 30.0)})" for _ in range(n_adv))
@@ -244,10 +256,14 @@ def build_ours(spec, tag):
             open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
         env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
+        if spec.get("transparent"):
+            env["SPIKE3_TRANSPARENT"] = "1"
         if _lr(spec):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
+        if spec.get("vm_inst") is not None:
+            env["SPIKE3_VM_INST"] = str(spec["vm_inst"])
         if spec.get("vm_name"):
             env["SPIKE3_VM_NAME"] = spec["vm_name"]  # ours-side bound-VM pick (koruc build time)
         if spec.get("mesh"):
@@ -264,9 +280,11 @@ def build_ours(spec, tag):
             # advance uses the 6-decimal dt baked into GATE_KZ.
             dt_str = repr(1.0 / 30.0) if n_adv else f"{tick / 30.0:.6f}"
             env["SPIKE3_CLOCK_DT"] = repr(float(dt_str) * 30.0)
-        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
+        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env, cwd=workdir or ROOT)
         os.unlink(kz)
         if r.returncode != 0:
+            if "invalid drawable blend mode" in (r.stderr + r.stdout):
+                return None, "build: invalid drawable blend mode"
             return None, "build: " + (r.stderr or r.stdout)[-300:]
         _json_write(stamp, {"spec": spec_id})
     # pid suffix: CACHE is shared across worktrees — same-tag concurrent
@@ -288,7 +306,7 @@ def build_ours(spec, tag):
     ref_sched = schedule_envs(spec)["ref"]
     if ref_sched:
         run_env["RIVE_INPUTS"] = ref_sched
-    r = run([exe], env=run_env, timeout=300)
+    r = run([exe], env=run_env, timeout=300, cwd=workdir or ROOT)
     if r.returncode != 0 or not os.path.exists(bmp):
         # Self-heal: a stamped exe that can't run (flaky-emission bad binary,
         # env drift) is dropped so the next call rebuilds — same treatment as
@@ -299,7 +317,7 @@ def build_ours(spec, tag):
             except OSError:
                 pass
         return None, "run: " + (r.stderr or r.stdout)[-300:]
-    im = Image.open(bmp).convert("RGB")
+    im = _metal_rgba(bmp) if spec.get("transparent") else Image.open(bmp).convert("RGB")
     if im.size != (w, h):
         im = im.resize((w, h), Image.NEAREST)
     im.save(ours_png)
@@ -313,40 +331,51 @@ def build_ours(spec, tag):
     return ours_png, None
 
 
-def render_ref(spec, tag):
-    riv = resolve_riv(spec["riv"])
-    w, h, tick = spec["w"], spec["h"], spec.get("tick", 1)
-    ref_png = f"{CACHE}/{tag}_ref.png"
-    env = _env(RIVE_FIXTURE=riv)
+def browser_env(spec):
+    env = _env(RIVE_FIXTURE=resolve_riv(spec["riv"]))
+    for name in ("RIVE_INPUTS", "RIVE_VM", "RIVE_VM_INST", "BIND_VM"):
+        env.pop(name, None)
+    if spec.get("browser_version"):
+        env["RIVE_EXPECT"] = spec["browser_version"]
     if spec.get("bind_vm"):
         env["BIND_VM"] = "1"
     if spec.get("vm_name"):
         env["RIVE_VM"] = spec["vm_name"]
     if spec.get("vm_inst") is not None:
         env["RIVE_VM_INST"] = str(spec["vm_inst"])
-    ref_sched = schedule_envs(spec)["ref"]
-    if ref_sched:
-        env["RIVE_INPUTS"] = ref_sched
-    last = ""
+    return env
+
+
+def capture_reference(spec, tick, destination):
+    env = browser_env(spec)
+    schedule = schedule_envs(spec)["ref"]
+    if schedule:
+        env["RIVE_INPUTS"] = schedule
     for attempt in range(3):
-        r = run(["node", "render_browser.mjs", "rive_canvas", str(tick), ref_png,
-                 f"{w}x{h}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
-        if r.returncode == 0 and os.path.exists(ref_png) and _png_ok(ref_png):
-            # Hard-error unknown SM input names: the harness logs MISSING:/ERR:
-            # into smLog instead of failing — surface it as a gate failure.
-            missing = _ref_input_errors(r.stdout)
-            if missing:
-                return None, "input_events: " + "; ".join(missing[:3])
-            return ref_png, None
-        # blank-aware scoring (t10f): exit 3 is the blank-render signal and the
-        # harness writes the blank frame before refusing — a blank reference is
-        # legitimate content for clip-test fixtures, so accept it and let
-        # dist_terms measure blank-vs-blank parity / blank-vs-ink divergence.
-        if r.returncode == 3 and os.path.exists(ref_png) and _png_ok(ref_png):
-            return ref_png, "blank-ref"
-        last = (r.stderr or r.stdout)[-300:]
-        time.sleep(2)
+        # Never interpret a previous capture as the output of this attempt.
+        with TemporaryDirectory(dir=os.path.dirname(destination)) as folder:
+            frame = os.path.join(folder, "frame.png")
+            args = ["node", "render_browser.mjs", "rive_canvas", str(tick), frame,
+                    f"{spec['w']}x{spec['h']}", spec["ab"]]
+            if spec.get("sm") is not None:
+                args.append(spec["sm"])
+            r = run(args, cwd=ORACLE, env=env, timeout=300)
+            if r.returncode in (0, 3) and _png_ok(frame):
+                missing = _ref_input_errors(r.stdout)
+                if missing or (schedule and missing is None):
+                    return None, "input_events: " + ("; ".join(missing[:3]) if missing else "missing input log")
+                os.replace(frame, destination)
+                return destination, "blank-ref" if r.returncode == 3 else None
+            last = (r.stderr or r.stdout)[:400]
+            if r.returncode == 5 and ('"type":"loaderror"' in last or "Script initialization failed" in last):
+                break
+        if attempt < 2:
+            time.sleep(2)
     return None, "ref: " + last
+
+
+def render_ref(spec, tag):
+    return capture_reference(spec, spec.get("tick", 1), f"{CACHE}/{tag}_ref.png")
 
 
 FRAMES_KZ = """// scoreboard frames gate — bench-frames driver, env-timed.
@@ -527,7 +556,7 @@ def _ie_key(spec):
 def _ref_input_errors(stdout):
     """Parse render_browser.mjs trailing JSON; return MISSING:/ERR: smLog
     entries (unknown SM input names applied by the schedule), or None when
-    no JSON was emitted (blank-ref exit 3 path writes no summary)."""
+    no JSON was emitted."""
     for line in reversed((stdout or "").strip().splitlines()):
         line = line.strip()
         if not line.startswith("{"):
@@ -574,7 +603,7 @@ def _json_read(path):
         return None
 
 
-def build_frames(spec, tag):
+def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, playback=None, no_blur=False):
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
@@ -586,7 +615,8 @@ def build_frames(spec, tag):
     # Ours output now depends on the full canonical transcript (RIVE_INPUTS
     # pass-through carries vm.fire/sm.fire/bool-set), not just the
     # SPIKE3_INPUTS subset — key on the canonical hash.
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}|{src_hash()}".encode()).hexdigest()[:12]
+    backdrop = "|transparent" if spec.get("transparent") else ""
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -606,23 +636,27 @@ def build_frames(spec, tag):
         if os.path.exists(exe):
             os.unlink(exe)
         # Gate source must live at repo root for `kr/`+`rive/` resolution.
-        kz = os.path.join(ROOT, "bench-frames.kz")
+        kz = os.path.join(workdir or ROOT, "bench-frames.kz")
         if not os.path.exists(kz):
             open(kz, "w").write(FRAMES_KZ)
         env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
-                   SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
+                   SPIKE3_FRAME_DT=repr(1.0 / 30.0), SPIKE3_FRAME_COUNT=str(frame_count),
                    SPIKE3_FRAME_DIR=fdir)
+        if spec.get("transparent"):
+            env["SPIKE3_TRANSPARENT"] = "1"
         if _lr(spec):
             env["SPIKE3_LIST_ROWS"] = "1"  # scene emission reads it at koruc build time
         if novmc:
             env["SPIKE3_NOVMC"] = "1"
+        if spec.get("vm_inst") is not None:
+            env["SPIKE3_VM_INST"] = str(spec["vm_inst"])
         if spec.get("vm_name"):
             env["SPIKE3_VM_NAME"] = spec["vm_name"]
         if spec.get("mesh"):
             env["SPIKE3_MESH"] = "1"
         t0 = time.time()
-        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env)
+        r = run([KORUC, "build", kz, "--build=metal", "-O", "ReleaseFast", "-o", exe], env=env, cwd=workdir or ROOT)
         if r.returncode != 0:
             return None, {"error": "frames build: " + (r.stderr or r.stdout)[-300:]}
         _json_write(stamp, {"spec": spec_id})
@@ -633,17 +667,23 @@ def build_frames(spec, tag):
         except Exception:
             pass
     env = _env(SPIKE3_READBACK="frame",
-               SPIKE3_FRAME_DT="0.0333333", SPIKE3_FRAME_COUNT="10",
+               SPIKE3_FRAME_DT=repr(1.0 / 30.0), SPIKE3_FRAME_COUNT=str(frame_count),
                SPIKE3_FRAME_DIR=fdir, SPIKE3_TRACE="1",
                SPIKE3_OUT_BMP=f"{fdir}/.src.bmp")
     if _lr(spec):
         env["SPIKE3_LIST_ROWS"] = "1"
+    # A playback suite can replay multiple input sequences through the
+    # same compiled scene. Only the running executable sees the override.
+    if no_blur:
+        env["SPIKE3_NO_BLUR"] = "1"
+    if playback is not None:
+        ours_sched = playback["ours"]
     if ours_sched:
         env["SPIKE3_INPUTS"] = ours_sched
     # Same RIVE_INPUTS pass-through as build_ours: the frames exe's
     # __advanceSm prologue consumes the shared grammar (vm:name@t fires
     # land here for real — SPIKE3_INPUTS cannot express them).
-    ref_sched = schedule_envs(spec)["ref"]
+    ref_sched = (playback if playback is not None else schedule_envs(spec))["ref"]
     if ref_sched:
         env["RIVE_INPUTS"] = ref_sched
     t0 = time.time()
@@ -652,21 +692,24 @@ def build_frames(spec, tag):
     for stale in glob.glob(f"{fdir}/spike3-frame-*.bmp"):
         os.unlink(stale)
     try:
-        r = run([exe], env=env, timeout=300)
+        r = run([exe], env=env, timeout=300, cwd=workdir or ROOT)
     except OSError:
         r = None
     run_s = time.time() - t0
-    ms_per_frame = round(run_s * 1000.0 / 10.0, 2)
+    ms_per_frame = round(run_s * 1000.0 / frame_count, 2)
     paths = []
     missing = None
-    for i, _ in MOTION_PAIRS:
+    for i in range(frame_count) if all_frames else (i for i, _ in MOTION_PAIRS):
         bmp = f"{fdir}/spike3-frame-{i}.bmp"
         if not os.path.exists(bmp):
             missing = bmp
             break
         png = f"{CACHE}/{tag}_f{i}.png"
         try:
-            Image.open(bmp).convert("RGB").save(png)
+            if all_frames or spec.get("transparent"):
+                _metal_rgba(bmp).save(png)
+            else:
+                Image.open(bmp).convert("RGB").save(png)
         except Exception as e:
             return None, {"error": f"frames bmp decode: {e}"}
         if not _png_ok(png):
@@ -686,6 +729,7 @@ def build_frames(spec, tag):
     # extracted. rmtree keeps the shared cache from accumulating them.
     shutil.rmtree(fdir, ignore_errors=True)
     return paths, {"compile_seconds": compile_s, "ms_per_frame": ms_per_frame,
+                   **({"trace": r.stderr, "executable": exe} if all_frames and r else {}),
                    "frames_run_seconds": round(run_s, 2),
                    "_sm_sig": parse_ours_sm(r.stderr or "") if r else {}}
 
@@ -714,35 +758,9 @@ def ref_series(spec, tag, have_tick1, rep=0):
             out.append(f"{CACHE}/{tag}_ref.png")
             continue
         p = f"{CACHE}/{tag}_reft{t}_r{rep}.png" if rep else f"{CACHE}/{tag}_reft{t}.png"
-        riv = resolve_riv(spec["riv"])
-        env = _env(RIVE_FIXTURE=riv)
-        if spec.get("bind_vm"):
-            env["BIND_VM"] = "1"
-        if spec.get("vm_name"):
-            env["RIVE_VM"] = spec["vm_name"]
-        if spec.get("vm_inst") is not None:
-            env["RIVE_VM_INST"] = str(spec["vm_inst"])
-        ref_sched = schedule_envs(spec)["ref"]
-        if ref_sched:
-            env["RIVE_INPUTS"] = ref_sched
-        ok = False
-        for _ in range(3):
-            r = run(["node", "render_browser.mjs", "rive_canvas", str(t), p,
-                     f"{spec['w']}x{spec['h']}", spec["ab"]] + ([spec["sm"]] if spec.get("sm") else []), cwd=ORACLE, env=env, timeout=300)
-            if r.returncode == 0 and os.path.exists(p) and _png_ok(p):
-                missing = _ref_input_errors(r.stdout)
-                if missing:
-                    return None, "input_events: " + "; ".join(missing[:3])
-                ok = True
-                break
-            # blank-aware: exit 3 still writes the blank frame — a blank tick
-            # is legitimate series content, not a render failure.
-            if r.returncode == 3 and os.path.exists(p) and _png_ok(p):
-                ok = True
-                break
-            time.sleep(2)
-        if not ok:
-            return None, f"ref tick{t}: " + (r.stderr or r.stdout)[-200:]
+        frame, error = capture_reference(spec, t, p)
+        if frame is None:
+            return None, f"ref tick{t}: {error}"
         out.append(p)
     return out, None
 
@@ -905,6 +923,8 @@ GREEN_DIST = 0.02  # parity credit threshold: non-vacuous rows under this are gr
 def normalize_row(row, spec):
     """Vacuity refusal: holes are never scored-green. status enum:
     scored / measurement-hole / compile-fail / oracle-fail / refused."""
+    if row.get("status") == "expected-rejection":
+        return row
     if spec.get("refused"):
         row["status"] = "refused"
         row["reason"] = spec.get("refuse_reason", "manifest refused")
@@ -945,7 +965,7 @@ AMBIGUOUS_GT16 = 0.01  # backend disagreement above this => raster-dist is ambig
 
 def consensus_for(spec):
     c = CONSENSUS.get(f"{spec['riv']}|{spec['ab']}") or CONSENSUS.get(spec["riv"])
-    if not c:
+    if not c or c.get("browser_version", "2.37.0") != spec.get("browser_version", "2.37.0"):
         return {"backend_consensus": "unmeasured", "oracle_ambiguous": None}
     frac = c.get("frac_gt16")
     return {"backend_consensus": c.get("verdict", "?"),
@@ -955,7 +975,7 @@ def consensus_for(spec):
 
 def summarize(rows):
     c = {"scored_green": 0, "scored_red": 0, "measurement_holes": 0,
-         "uniform_fill": 0, "refused": 0, "compile_fail": 0, "oracle_fail": 0}
+         "uniform_fill": 0, "refused": 0, "expected_rejection": 0, "compile_fail": 0, "oracle_fail": 0}
     for g in rows:
         st = g.get("status")
         if st == "scored":
@@ -1017,6 +1037,10 @@ def main():
             continue
         row = {"gate": tag, "riv": spec["riv"], "ab": spec["ab"],
                "w": spec["w"], "h": spec["h"], "tick": spec.get("tick", 1)}
+        if spec.get("advances") is not None:
+            row["advances"] = spec["advances"]
+        if spec.get("browser_version"):
+            row["browser_version"] = spec["browser_version"]
         if spec.get("note"):
             row["note"] = spec["note"]
         try:
@@ -1033,7 +1057,13 @@ def main():
             ours_png, err = None, f"input_events: {sched_err}"
         else:
             ours_png, err = build_ours(spec, tag)
-        if err:
+        if spec.get("expected_import_error"):
+            expected = "build: " + spec["expected_import_error"]
+            if err == expected:
+                row.update(dist=1.0, status="expected-rejection", reason=err)
+            else:
+                row.update(dist=1.0, status="fail", error=err or "build: accepted malformed input")
+        elif err:
             row.update(dist=1.0, status="fail", error=err)
         else:
             ref_png, err = render_ref(spec, tag)
@@ -1091,8 +1121,10 @@ def main():
               + (f"  ({row.get('error','')[:80]})" if row["status"] not in ("scored","measurement-hole") else ""),
               flush=True)
 
+    generated_at = time.strftime("%Y-%m-%dT%H:%M:%S")
     out = {
-        "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "generated": generated_at,
+        "updated": generated_at,
         "git_rev": rev,
         "koruc_sha": koruc_sha,
         "koruc": KORUC,
@@ -1115,13 +1147,17 @@ def main():
             by_gate = {g["gate"]: g for g in sb["gates"]}
             for row in rows:
                 if row["gate"] in by_gate:
-                    by_gate[row["gate"]].update(row)
-                    if row.get("status") in ("ok", "scored", "measurement-hole", "uniform-fill"):
-                        by_gate[row["gate"]].pop("error", None)
+                    # Replace the complete observation. A rejection cannot
+                    # inherit an older PNG, distance terms or browser error.
+                    by_gate[row["gate"]] = row
                 else:
                     sb["gates"].append(row)
             sb["git_rev"] = rev
             sb["koruc_sha"] = koruc_sha
+            # --only refreshes selected rows, not the whole board. Keep
+            # `generated` as the last full-board run and track partial edits
+            # separately so the board's top-level freshness is not stale.
+            sb["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             sb["gates"] = [by_gate.get(g["gate"], g) for g in sb["gates"]]
             sb["summary"] = summarize(sb["gates"])
             json.dump(sb, open(sb_path, "w"), indent=1)

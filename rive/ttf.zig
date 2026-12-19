@@ -19,6 +19,7 @@ pub const Font = struct {
     descent: i16,
     line_gap: i16,
     long_loca: bool,
+    weight: ?Weight = null,
     kerning: ?Kerning = null,
 };
 
@@ -50,7 +51,7 @@ pub fn parse(data: []const u8) ?Font {
     while (i < num_tables) : (i += 1) {
         const rec = 12 + i * 16;
         if (rec + 16 > data.len) break;
-        const tag = data[rec..rec + 4];
+        const tag = data[rec .. rec + 4];
         const off: usize = @intCast(u32be(data, rec + 8));
         const positioning = std.mem.eql(u8, tag, "GPOS");
         if (positioning or std.mem.eql(u8, tag, "kern")) {
@@ -130,11 +131,181 @@ pub fn glyphIndex(font: *const Font, cp: u21) ?u16 {
     return null;
 }
 
+// Compile a single active wght axis. Other axes stay at their defaults.
+// The font slices borrow the decoded asset and never enter the player.
+const Weight = struct { axis: usize, coordinate: f32, gvar: []const u8 };
+
+fn tableBytes(data: []const u8, tag: *const [4]u8) ?[]const u8 {
+    for (0..u16be(data, 4)) |i| {
+        const p = 12 + i * 16;
+        if (p + 16 > data.len) break;
+        if (!std.mem.eql(u8, data[p..][0..4], tag)) continue;
+        const offset: usize = u32be(data, p + 8);
+        const len: usize = u32be(data, p + 12);
+        if (offset + len <= data.len) return data[offset..][0..len];
+    }
+    return null;
+}
+
+fn fixed16(d: []const u8, p: usize) f32 {
+    return @as(f32, @floatFromInt(@as(i32, @bitCast(u32be(d, p))))) / 65536;
+}
+fn fixed14(d: []const u8, p: usize) f32 {
+    return @as(f32, @floatFromInt(i16be(d, p))) / 16384;
+}
+
+fn mapCoordinate(d: []const u8, axis: usize, value: f32) f32 {
+    var p: usize = 8;
+    for (0..u16be(d, 6)) |i| {
+        const count: usize = u16be(d, p);
+        p += 2;
+        if (p + count * 4 > d.len) return value;
+        if (i == axis and count > 1) {
+            for (1..count) |j| {
+                const q = p + j * 4;
+                const a = fixed14(d, q - 4);
+                const b = fixed14(d, q);
+                if (a <= value and value <= b and b > a)
+                    return std.math.lerp(fixed14(d, q - 2), fixed14(d, q + 2), (value - a) / (b - a));
+            }
+        }
+        p += count * 4;
+    }
+    return value;
+}
+
+pub fn setWeight(font: *Font, value: f32) void {
+    font.weight = null;
+    const f = tableBytes(font.data, "fvar") orelse return;
+    const g = tableBytes(font.data, "gvar") orelse return;
+    const axes: usize = u16be(f, 8);
+    if (axes != u16be(g, 4) or axes > 64) return;
+    for (0..axes) |axis| {
+        const p = @as(usize, u16be(f, 4)) + axis * u16be(f, 10);
+        if (p + 16 > f.len or !std.mem.eql(u8, f[p..][0..4], "wght")) continue;
+        const base = fixed16(f, p + 8);
+        const limit = fixed16(f, if (value < base) p + 4 else p + 12);
+        if (value == base or limit == base) return;
+        var coord = std.math.clamp((value - base) / @abs(limit - base), -1, 1);
+        if (tableBytes(font.data, "avar")) |map| coord = mapCoordinate(map, axis, coord);
+        font.weight = .{ .axis = axis, .coordinate = coord, .gvar = g };
+        return;
+    }
+}
+
+const DeltaStream = struct {
+    data: []const u8,
+    remaining: usize = 0,
+    width: usize = 0,
+
+    fn next(self: *DeltaStream) ?f32 {
+        if (self.remaining == 0) {
+            if (self.data.len == 0) return null;
+            const ctrl = self.data[0];
+            self.data = self.data[1..];
+            self.remaining = (ctrl & 63) + 1;
+            self.width = switch (ctrl >> 6) {
+                0 => 1,
+                1 => 2,
+                2 => 0,
+                else => 4,
+            };
+        }
+        if (self.width > self.data.len) return null;
+        defer self.data = self.data[self.width..];
+        self.remaining -= 1;
+        return switch (self.width) {
+            0 => 0,
+            1 => @floatFromInt(@as(i8, @bitCast(self.data[0]))),
+            2 => @floatFromInt(i16be(self.data, 0)),
+            else => @floatFromInt(@as(i32, @bitCast(u32be(self.data, 0)))),
+        };
+    }
+};
+
+fn variationOffset(g: []const u8, id: usize) usize {
+    const offset: usize = if (u16be(g, 14) & 1 != 0) u32be(g, 20 + id * 4) else @as(usize, u16be(g, 20 + id * 2)) * 2;
+    return @as(usize, u32be(g, 16)) + offset;
+}
+
+// Dense gvar tuples carry x then y deltas for every outline point followed
+// by four phantom points. The first two also give the advance adjustment.
+// Sparse tuples require contour interpolation and are left at the base shape.
+fn vary(font: *const Font, gid: u16, contours: ?[]Contour) f32 {
+    const w = font.weight orelse return 0;
+    const g = w.gvar;
+    if (gid >= u16be(g, 12)) return 0;
+    const start = variationOffset(g, gid);
+    const end = variationOffset(g, @as(usize, gid) + 1);
+    if (start + 4 > end or end > g.len) return 0;
+    const d = g[start..end];
+    const range = glyphRange(font, gid) orelse return 0;
+    const base = font.glyf_off + range.start;
+    const nc = if (range.end > range.start) i16be(font.data, base) else 0;
+    if (nc < 0) return 0;
+    const n: usize = if (nc == 0) 0 else @as(usize, u16be(font.data, base + 8 + 2 * @as(usize, @intCast(nc)))) + 1;
+    const flags = u16be(d, 0);
+    const axes: usize = u16be(g, 4);
+    var header: usize = 4;
+    var data: usize = u16be(d, 2);
+    if (flags & 0x8000 != 0) {
+        if (data >= d.len or d[data] != 0) return 0;
+        data += 1;
+    }
+    var adjustment: f32 = 0;
+    tuples: for (0..flags & 0xfff) |_| {
+        if (header + 4 > d.len) break;
+        const size: usize = u16be(d, header);
+        const index = u16be(d, header + 2);
+        header += 4;
+        if (data + size > d.len) break;
+        var packedData = d[data..][0..size];
+        data += size;
+        const embedded = index & 0x8000 != 0;
+        const peakPos = if (embedded) header else @as(usize, u32be(g, 8)) + (index & 0xfff) * axes * 2;
+        const source = if (embedded) d else g;
+        if (embedded) header += axes * 2;
+        if (index & 0x4000 != 0) {
+            header += axes * 4;
+            continue;
+        }
+        if (peakPos + axes * 2 > source.len) continue;
+        for (0..axes) |axis| {
+            if (axis != w.axis and i16be(source, peakPos + axis * 2) != 0) continue :tuples;
+        }
+        const peak = fixed14(source, peakPos + w.axis * 2);
+        if (peak * w.coordinate <= 0 or @abs(w.coordinate) > @abs(peak)) continue;
+        if (index & 0x2000 != 0) {
+            if (size == 0 or packedData[0] != 0) continue;
+            packedData = packedData[1..];
+        }
+        const scalar = w.coordinate / peak;
+        var xs = DeltaStream{ .data = packedData };
+        var scan = xs;
+        for (0..n) |_| _ = scan.next() orelse continue :tuples;
+        const left = scan.next() orelse continue;
+        const right = scan.next() orelse continue;
+        for (0..2) |_| _ = scan.next() orelse continue :tuples;
+        var ys = scan;
+        for (0..n + 4) |_| _ = scan.next() orelse continue :tuples;
+        adjustment += (right - left) * scalar;
+        if (contours) |list| {
+            for (list) |ct| {
+                for (ct.pts) |*pt| {
+                    pt.x += xs.next().? * scalar;
+                    pt.y += ys.next().? * scalar;
+                }
+            }
+        }
+    }
+    return adjustment;
+}
+
 pub fn advance(font: *const Font, gid: u16) f32 {
     const d = font.data;
     if (font.num_hmetrics == 0) return 0;
     const n = @min(gid, font.num_hmetrics - 1);
-    return @floatFromInt(u16be(d, font.hmtx_off + @as(usize, n) * 4));
+    return @as(f32, @floatFromInt(u16be(d, font.hmtx_off + @as(usize, n) * 4))) + vary(font, gid, null);
 }
 
 // Measure and draw with the same step between visible origins. Applying
@@ -181,7 +352,10 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
     var ends = alloc.alloc(u16, nc) catch return null;
     var p: usize = gbase + 10;
     var k: usize = 0;
-    while (k < nc) : (k += 1) { ends[k] = u16be(d, p); p += 2; }
+    while (k < nc) : (k += 1) {
+        ends[k] = u16be(d, p);
+        p += 2;
+    }
     const npts: usize = @as(usize, ends[nc - 1]) + 1;
     const instr_len = u16be(d, p);
     p += 2 + @as(usize, instr_len);
@@ -198,7 +372,10 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
             const rep = d[p];
             p += 1;
             var rr: usize = 0;
-            while (rr < rep and fi < npts) : (rr += 1) { flags[fi] = f; fi += 1; }
+            while (rr < rep and fi < npts) : (rr += 1) {
+                flags[fi] = f;
+                fi += 1;
+            }
         }
     }
     var xs = alloc.alloc(i32, npts) catch return null;
@@ -254,6 +431,7 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
         out[k] = .{ .pts = pts };
         start = end + 1;
     }
+    _ = vary(font, gid, out);
     return .{ .contours = out };
 }
 
@@ -303,4 +481,37 @@ test "legacy horizontal kern matches HarfBuzz origins and total width" {
     for (1..3) |face| {
         try checkSteps("rive-cpp/tests/unit_tests/assets/new_text.riv", face, "AVATAR To", &.{ 909, 909, 889, 834, 950, 1069, 471, 813, 930 });
     }
+}
+
+test "clock variable fonts apply weight to outlines and advances" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/echo_show_demo.riv", 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    // First point and rounded horizontal metric of '2' from fontTools
+    // instantiateVariableFont. JetBrains Mono has a non-linear avar map.
+    const samples = [_]struct { weight: f32, x: f32, width: f32 }{
+        .{ .weight = 700, .x = 79.1295, .width = 600 },
+        .{ .weight = 500, .x = 196.799, .width = 1727 },
+        .{ .weight = 400, .x = 473.75, .width = 554 },
+    };
+    var ordinal: usize = 0;
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            var font = parse(prop.value.bytes) orelse continue;
+            const sample = samples[ordinal];
+            const gid = glyphIndex(&font, '2') orelse return error.MissingGlyph;
+            setWeight(&font, sample.weight);
+            const outline = glyphOutline(&font, gid, alloc) orelse return error.MissingOutline;
+            try std.testing.expectApproxEqAbs(sample.x, outline.contours[0].pts[0].x, 0.01);
+            try std.testing.expectEqual(sample.width, @round(advance(&font, gid)));
+            ordinal += 1;
+            if (ordinal == samples.len) return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
 }

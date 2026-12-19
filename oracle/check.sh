@@ -43,7 +43,23 @@ else
 fi
 case "$wo" in *"PASS"*) note "wasm oracle drift" "ok";; *) bad "wasm oracle drift"; echo "$wo";; esac
 
-# 6. Optional: the full scoreboard, for comparing against parity_baseline.json.
+# 6. A motion magnitude alone can miss a one-tick slip.
+if playback=$(./compare --check-playback 2>&1); then
+  note "quantize_test, off_road_car, zombie_skins, joel_v3, ik_anim_test and oneshotblend playback (10 paired ticks)" "ok"
+else
+  bad "quantize_test, off_road_car, zombie_skins, joel_v3, ik_anim_test and oneshotblend playback"
+  printf '%s\n' "$playback"
+fi
+
+# Animated skin, IK, masks and trigger transitions against Canvas2D.
+if knight=$(./compare --check-knight 2>&1); then
+  note "death_knight playback (31 idle and 120 control ticks)" "ok"
+else
+  bad "death_knight playback"
+  printf '%s\n' "$knight"
+fi
+
+# 7. Optional: the full scoreboard, for comparing against parity_baseline.json.
 if [ "${1:-}" = "--full" ]; then
   echo
   echo "== all-artboards verdicts (compare with oracle/parity_baseline.json) =="

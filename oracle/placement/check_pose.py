@@ -16,7 +16,7 @@ from cellify import read_bmp
 # Visible differences above 16 on either black or white. The car still
 # differs around the wheels. Keep a ceiling per fixture, not a claim
 # of exact agreement or a budget shared across images.
-LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 5000, "clip_anim_nodes": 400, "clip": 200}
+LIMITS = {"fix_rectangle": 1500, "juice": 7000, "off_road_car": 5000, "clip_anim_nodes": 400, "clip": 200, "follow_path": 200}
 
 
 def check(gate, frame, testing):
@@ -41,6 +41,16 @@ def check(gate, frame, testing):
             diff = differential.frame(png, ref, 16)
             changed = diff["changed"] if diff else 0
             print(gate, mod, changed, "visible pixels above 16", flush=True)
+            if gate == "follow_path":
+                # The rotated top corner extends beyond the unrotated box.
+                # Check it and the old center independently of edge coverage.
+                for path in (png, ref):
+                    with Image.open(path) as image:
+                        rgb = image.convert("RGB")
+                        if rgb.getpixel((250, 155)) != (116, 116, 116):
+                            raise ValueError(f"{path} missing tangent rotation")
+                        if rgb.getpixel((102, 161)) != (49, 49, 49):
+                            raise ValueError(f"{path} retained authored position")
             if gate == "off_road_car":
                 # The window also clips another shape. Its own navy fill
                 # must still cover the orange body at this interior pixel.
