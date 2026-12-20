@@ -122,6 +122,10 @@ const Source = struct {
 // The compiler checks each imported symbol. No name or callable value
 // is passed at runtime, including on unoptimized builds.
 pub const Builtin = enum {
+    type,
+    tostring,
+    @"string.format",
+    getString,
     @"Color.blue",
     @"Color.green",
     @"Color.red",
@@ -202,7 +206,18 @@ const Table = struct {
         t.array.items[i - 1] = v;
     }
 };
+pub const Model = struct {
+    name: Str,
+    strings: []const Str,
+    supported: bool = true,
+};
+
 pub const Value = union(enum) {
+    data: []const Model,
+    schema: *const Model,
+    constructor: *const Model,
+    model: *Table,
+    string_property: *Str,
     nil,
     boolean: bool,
     number: f64,
@@ -269,7 +284,26 @@ pub const Value = union(enum) {
     pub fn truth(v: Value) bool {
         return v != .nil and (v != .boolean or v.boolean);
     }
+    fn typeName(v: Value) Str {
+        return switch (v) {
+            .data, .schema, .table => "table",
+            .constructor => "function",
+            .nil => "nil",
+            .string => "string",
+            .boolean => "boolean",
+            .number => "number",
+            .vector => "vector",
+            .bytes => "buffer",
+            else => "userdata",
+        };
+    }
     pub fn field(v: Value, comptime key: Str) Err!Value {
+        if (v == .data) {
+            for (v.data) |*desc| if (eq(desc.name, key)) return .{ .schema = desc };
+            return .nil;
+        }
+        if (v == .schema) return if (eq(key, "new")) .{ .constructor = v.schema } else .nil;
+        if (v == .string_property and eq(key, "value")) return .{ .string = v.string_property.* };
         if (v == .paint) {
             const paint = v.paint;
             if (eq(key, "style")) return .{ .string = if (paint.stroke) "stroke" else "fill" };
@@ -325,6 +359,7 @@ pub const Instance = struct {
     heap: std.heap.FixedBufferAllocator,
 
     state: Value = .nil,
+    models: []const Model = &.{},
     dirty: bool = true,
     paint_dirty: bool = true,
     drawing: bool = false,
@@ -436,6 +471,10 @@ pub const Instance = struct {
         try t.put(try self.writeAllocator(t, val), i, val);
     }
     pub fn set(self: *Instance, v: Value, comptime key: Str, val: Value) Err!void {
+        if (v == .string_property and eq(key, "value")) {
+            v.string_property.* = try val.str();
+            return;
+        }
         if (v == .paint) return v.paint.property(key, val);
         if (v == .child and eq(key, "frameOrigin") and val == .boolean) {
             v.child.frame_origin = val.boolean;
@@ -469,11 +508,61 @@ pub const Instance = struct {
         }
         return self.strokes.items;
     }
+    pub fn construct(self: *Instance, comptime key: Str) Err!Value {
+        const schema = try (Value{ .data = self.models }).field(key);
+        if (schema != .schema) return error.Invalid;
+        if (!schema.schema.supported) return error.Unsupported;
+        const alloc = self.heap.allocator();
+        const t = try alloc.create(Table);
+        t.* = .{};
+        for (schema.schema.strings) |property| {
+            const value = try alloc.create(Str);
+            value.* = "";
+            try t.fields.put(alloc, property, .{ .string_property = value });
+        }
+        return .{ .model = t };
+    }
+
     pub fn native(self: *Instance, comptime name: Builtin, args: []const Value) Err!Value {
         const a = self.heap.allocator();
         const x = if (args.len > 0) args[0] else Value.nil;
         const y = if (args.len > 1) args[1] else Value.nil;
         const z = if (args.len > 2) args[2] else Value.nil;
+        if (name == .type) return .{ .string = x.typeName() };
+        if (name == .tostring) return switch (x) {
+            .string => x,
+            .boolean => .{ .string = if (x.boolean) "true" else "false" },
+            .nil => .{ .string = "nil" },
+            else => error.Unsupported,
+        };
+        if (name == .@"string.format") {
+            const format = try x.str();
+            var out = std.ArrayList(u8).empty;
+            var i: usize = 0;
+            var arg: usize = 1;
+            while (i < format.len) : (i += 1) {
+                if (format[i] != '%') {
+                    try out.append(a, format[i]);
+                    continue;
+                }
+                i += 1;
+                if (i == format.len) return error.Invalid;
+                switch (format[i]) {
+                    '%' => try out.append(a, '%'),
+                    's' => {
+                        if (arg >= args.len) return error.Invalid;
+                        try out.appendSlice(a, try args[arg].str());
+                        arg += 1;
+                    },
+                    else => return error.Unsupported,
+                }
+            }
+            return .{ .string = out.items };
+        }
+        if (name == .getString) {
+            if (x != .model) return error.Invalid;
+            return x.model.fields.get(try y.str()) orelse .nil;
+        }
         if (name == .late) return .nil;
         if (name == .print) {
             std.debug.print("{s}\n", .{try x.str()});
@@ -1094,4 +1183,29 @@ test "local artboard writes preserve existing instances and reuse draw storage" 
         if (i == 0) used = s.heap.end_index;
         try std.testing.expectEqual(used, s.heap.end_index);
     }
+}
+
+test "Data looks up the first schema and constructs independent string properties" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.models = &.{
+        .{ .name = "Chip", .strings = &.{"label"} },
+        .{ .name = "Chip", .strings = &.{"other"} },
+        .{ .name = "Mixed", .strings = &.{}, .supported = false },
+    };
+    const data = Value{ .data = s.models };
+    try std.testing.expect((try data.field("Unknown")) == .nil);
+    try std.testing.expectError(error.Invalid, s.construct("Unknown"));
+    try std.testing.expectError(error.Unsupported, s.construct("Mixed"));
+    try std.testing.expectEqualStrings("function", (try (try data.field("Chip")).field("new")).typeName());
+    const first = try s.construct("Chip");
+    const second = try s.construct("Chip");
+    const key = Value{ .string = "label" };
+    const a = try s.native(.getString, &.{ first, key });
+    const b = try s.native(.getString, &.{ second, key });
+    try s.set(a, "value", .{ .string = "constructed" });
+    try std.testing.expectEqualStrings("constructed", try (try a.field("value")).str());
+    try std.testing.expectEqualStrings("", try (try b.field("value")).str());
+    try std.testing.expect((try s.native(.getString, &.{ first, .{ .string = "other" } })) == .nil);
+    try std.testing.expectError(error.Unsupported, s.native(.@"string.format", &.{ .{ .string = "%q" }, key }));
 }

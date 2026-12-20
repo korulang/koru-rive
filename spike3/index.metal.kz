@@ -1,6 +1,12 @@
 // spike3 render vocabulary — the [metal] part body.
 // Offscreen Metal consumer for the compiled render-verb stream.
 
+~std/build:config {
+    "rive.shader_target": "metal"
+}
+| configured _ |> _
+| skipped _ |> _
+
 ~std/build:requires {
     @import("rive/metal_build.zig").add(b, exe);
     exe.linkLibC();
@@ -2115,7 +2121,6 @@ const TVtx = extern struct { x: f32, y: f32, u: f32, v: f32 };
 // Script canvas resources share the device and queue of the frame renderer.
 // Each live script owns its own pipeline and image. The instance stream
 // uses Metal buffer 1 so it cannot alias the authored UBO at binding 0.
-const ScriptGpu = @import("rive/script_gpu.zig");
 var source_active = false;
 const SourceTarget = struct {
     w: u64 = 0,
@@ -2727,6 +2732,26 @@ fn setOuterFeather(f: i64, strength: f64) void {
     featherPushInner(verbs, pts, @floatCast(strength), offX, offY, spaceWorld != 0);
 }
 
+~pub tor script.beginSource { id: usize, w: u32, h: u32 }
+~proc script.beginSource|zig {
+    beginScriptSource(id, w, h);
+}
+
+~pub tor script.endSource { id: usize }
+~proc script.endSource|zig {
+    endScriptSource(id);
+}
+
+~pub tor script.renderCanvas { draw: ScriptGpu.Draw, id: usize, opacity: f64, tick: f64 }
+~proc script.renderCanvas|zig {
+    renderScriptCanvas(draw, id, opacity, tick);
+}
+
+~pub tor script.releaseCanvas { id: usize }
+~proc script.releaseCanvas|zig {
+    releaseScriptCanvas(id);
+}
+
 ~pub tor frame.begin { f: i64, width: f64, height: f64 }
 ~proc frame.begin|zig {
     _ = f;
@@ -2767,8 +2792,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
             std.debug.print("encode_ns={d} commit_ns={d} gpu_us={d:.3}\n", .{
                 commit_start.since(encode_start), commit_end.since(commit_start), gpu * 1e6 });
         }
-        var k: usize = 0;
-        while (k < cb_count) : (k += 1) {
+        for (0..cb_count) |k| {
             mtlSend(void, cb_ring[(cb_head + k) % CB_RING], mtlSel("release"));
         }
         cb_head = 0;
@@ -2778,4 +2802,15 @@ fn setOuterFeather(f: i64, strength: f64) void {
     if (!texture_output and std.posix.getenv("SPIKE3_NO_READBACK") == null and std.posix.getenv("SPIKE3_BENCH") == null) {
         readbackAndWrite();
     }
+}
+
+~pub tor frame.save { dir: string, index: usize }
+~proc frame.save|zig {
+    const alloc = std.heap.page_allocator;
+    const bmp_path = std.posix.getenv("SPIKE3_OUT_BMP") orelse "/tmp/spike3-metal.bmp";
+    var buf: [512]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.bmp", .{ dir, index }) catch unreachable;
+    const data = std.fs.cwd().readFileAlloc(alloc, bmp_path, 64 * 1024 * 1024) catch unreachable;
+    defer alloc.free(data);
+    std.fs.cwd().writeFile(.{ .sub_path = name, .data = data }) catch {};
 }

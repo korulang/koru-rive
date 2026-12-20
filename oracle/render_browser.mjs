@@ -57,7 +57,13 @@ if (EXPECTED !== 'any' && versions[mod] !== EXPECTED) {
 const FIXTURE = process.env.RIVE_FIXTURE || '/Users/larsde/src/koru-rive/rive-cpp/tests/unit_tests/assets/component_list_follow_path.riv';
 
 const AB = abArg || 'Main';
-const SM = smArg === undefined ? 'State Machine 1' : smArg;
+// No sm argument means NO stateMachines key at all: the runtime then applies
+// its standard default (atLeastOne — first animation, else first state
+// machine), which is what a plain embedder gets. Forcing the literal name
+// 'State Machine 1' here mis-bared every reference whose artboard's machine
+// has any other name: initStateMachines warns, instances nothing, and the
+// atLeastOne fallback never fires — a static rest pose as the "reference".
+const SM = smArg;
 const VMNAME = process.env.RIVE_VM || '';
 const VMINST = process.env.RIVE_VM_INST || '';
 // SM input schedule: RIVE_INPUTS="Hover:true@5;Row@10;Speed:2.5@3"

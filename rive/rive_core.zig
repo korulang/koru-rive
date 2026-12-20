@@ -1865,15 +1865,21 @@ pub const SmInput = struct {
     value: f64, // authored default: bool as 0/1, number as scalar, trigger 0
 };
 
-// The first StateMachine belonging to an artboard: each parentless SM comes
-// after its artboard's content, so its owner is the nearest preceding type-1.
+// ArtboardInstance::defaultScene and component lists select a local
+// state-machine ordinal (prop 236), falling back to the first machine on this board.
 pub fn smForArtboard(dec: *const Decoded, ab_idx: usize) ?usize {
-    var curAb: i64 = -1;
-    for (dec.objects, 0..) |*o, i| {
-        if (o.type_key == 1) curAb = @intCast(i);
-        if (o.type_key == 53 and curAb == @as(i64, @intCast(ab_idx))) return i;
+    if (ab_idx >= dec.objects.len or dec.objects[ab_idx].type_key != 1) return null;
+    const wanted = propUK(dec.objects[ab_idx].props, 236, 0);
+    var first: ?usize = null;
+    var ordinal: usize = 0;
+    for (dec.objects[ab_idx + 1 ..], ab_idx + 1..) |o, i| {
+        if (o.type_key == 1) break;
+        if (o.type_key != 53) continue;
+        if (ordinal == wanted) return i;
+        if (first == null) first = i;
+        ordinal += 1;
     }
-    return null;
+    return first;
 }
 
 // All StateMachine objects belonging to an artboard (stream-order association,
@@ -2692,4 +2698,22 @@ test "uint tracks read omitted zero and explicit 631, hold enums and round chann
             break;
         } else return error.NoTrack;
     }
+}
+
+test "smForArtboard honors authored defaultStateMachineId ordinal and falls back to first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/component_list_default_state_machine.riv", 1024 * 1024);
+    const dec = decode(alloc, bytes) orelse return error.Decode;
+    var checked: usize = 0;
+    for (dec.artboards) |ab| {
+        const all = smForArtboardAll(alloc, &dec, ab);
+        if (all.len < 2) continue;
+        const wanted = propUK(dec.objects[ab].props, 236, 0);
+        const chosen = smForArtboard(&dec, ab) orelse return error.NoStateMachine;
+        try std.testing.expectEqual(all[@min(wanted, all.len - 1)], chosen);
+        checked += 1;
+    }
+    try std.testing.expect(checked > 0);
 }

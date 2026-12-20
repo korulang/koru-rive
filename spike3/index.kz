@@ -12,6 +12,7 @@
 ~[build == metal]part metal
 ~[build == macos]part metal
 ~[build == macos]part canvas
+~[build == recorder]part recorder
 
 ~import std/build
 ~import kr/trim
@@ -21,6 +22,7 @@
 const std = @import("std");
 const core = @import("rive/rive_core.zig");
 const ttf = @import("rive/ttf.zig");
+const ScriptGpu = @import("rive/script_gpu.zig");
 
 // ---- static shape-walk helpers (ported from rive/index.kz) ---------------
 const Mat2 = [6]f32; // [a,b,c,d,tx,ty] — Rive/Skia convention
@@ -4120,7 +4122,24 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     std.debug.print("\n", .{});
                 }
             }
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMatB(dec, i, bindMap)), .base = baseMat, .opq = opEff, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i, evals) }) catch unreachable;
+            // A shape inside an intrinsically sized leaf inherits the solved
+            // layout translation before its own node transform. Keep the
+            // owning artboard's origin and viewport transform separate.
+            var shapeBase = baseMat;
+            if (o.type_key == 3 and o.parent_obj >= 0 and !isFlexItemSpike(dec, cidx, i)) {
+                const parent: usize = @intCast(o.parent_obj);
+                if (dec.objects[parent].type_key == 409) {
+                    for (cidx.get(@intCast(parent))) |styleIdx| {
+                        const style = dec.objects[styleIdx];
+                        if (style.type_key != 420 or !propB(style.props, 606, false)) continue;
+                        if (layoutWorldRect(dec, cidx, parent)) |rect| {
+                            shapeBase = matMul(baseMat, .{ 1, 0, 0, 1, rect[0] - abOrgOff[0], rect[1] - abOrgOff[1] });
+                        }
+                        break;
+                    }
+                }
+            }
+            draws.append(alloc, .{ .idx = i, .wm = matMul(shapeBase, worldMatB(dec, i, bindMap)), .base = shapeBase, .opq = opEff, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i, evals) }) catch unreachable;
         } else if (o.type_key == 100) {
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden100 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             const imgB = resolveImageBytes(dec, i) orelse {
@@ -4588,6 +4607,17 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
     if (liveSkin) |skin| {
         extra.put(shape, {}) catch unreachable;
         for (skin.bones) |bone| extra.put(bone.idx, {}) catch unreachable;
+    } else if (dec.objects[path].type_key == 4 or dec.objects[path].type_key == 7) {
+        const key = @as(u64, path) << 16;
+        const hasParamAnim = evals.contains(key | 20) or evals.contains(key | 21) or
+            evals.contains(key | 123) or evals.contains(key | 124);
+        if (!hasParamAnim) return null;
+        if (layoutPathSizeOverride(dec, cidx, shape, path) != null) return null;
+        if (dec.objects[path].type_key == 7) {
+            if (evals.contains(key | 31) or evals.contains(key | 161) or
+                evals.contains(key | 162) or evals.contains(key | 163)) return null;
+            for (verts) |pv| if (pv.radius != 0) return null;
+        }
     } else {
         for (verts) |pv| {
             if (vertHasAnim(evals, pv.vobj, pv.vtype)) break;
@@ -7821,7 +7851,8 @@ const ChildIndex = struct {
                     continue;
                 };
                 if (std.mem.indexOfScalar(u8, msl.source, 0) != null) @panic("invalid Metal source");
-                const library = @import("rive/metal_build.zig").compile(allocator,msl.source) catch @panic("failed to compile embedded Metal shader");
+                const shader_target = @import("emitter_helpers").getBuildConfig("rive.shader_target") orelse @panic("missing rive.shader_target build:config in active spike3 part");
+                const library = @import("rive/shader_target.zig").compile(allocator, shader_target, msl.source) catch @panic("failed to compile embedded target shader");
                 const spv = gpu.module(data, 5) catch |err| switch (err) { error.Missing => "", else => @panic("invalid shader table") };
                 sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "        .{{.name=\"{f}\",.metallib=\"{f}\",.entries=\"{f}\",.spirv=\"{f}\"}},\n", .{std.zig.fmtString(name),std.zig.fmtString(library),std.zig.fmtString(msl.entries),std.zig.fmtString(spv)}) catch unreachable) catch unreachable;
             }
@@ -7879,7 +7910,29 @@ const ChildIndex = struct {
                 std.debug.print("ScriptedDrawable object={d} skipped: no path or GPU draw\n", .{li});
                 continue;
             }
-            cidx.scripts.put(allocator, li, .{ .slot = scriptCount, .gpu = diagnostic.uses_gpu, .children = children }) catch unreachable;
+            if (diagnostic.uses_data) {
+                const models = scriptCode.writer(allocator);
+                models.print("const __script_models_{d} = [_]__vector.Model{{\n", .{scriptCount}) catch unreachable;
+                for (dec.objects, 0..) |model, mi| {
+                    if (model.type_key != 435) continue;
+                    const modelName = propByKey(model.props, 557) orelse continue;
+                    models.print(".{{.name=\"{f}\",.strings=&.{{", .{std.zig.fmtString(modelName.bytes)}) catch unreachable;
+                    var pid: i64 = 0;
+                    var supported = true;
+                    while (vmPropertyAtSpike(&dec, mi, pid)) |pi| : (pid += 1) {
+                        const prop = dec.objects[pi];
+                        if (prop.type_key != 443) {
+                            supported = false;
+                            continue;
+                        }
+                        const key = propByKey(prop.props, 557) orelse @panic("missing view model property name");
+                        models.print("\"{f}\",", .{std.zig.fmtString(key.bytes)}) catch unreachable;
+                    }
+                    models.print("}},.supported={}}},\n", .{supported}) catch unreachable;
+                }
+                models.writeAll("};\n") catch unreachable;
+            }
+            if (diagnostic.has_draw) cidx.scripts.put(allocator, li, .{ .slot = scriptCount, .gpu = diagnostic.uses_gpu, .children = children }) catch unreachable;
             scriptCode.appendSlice(allocator, generated) catch unreachable;
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "    instance.scripts[{d}] = __Script{d}.create(.{{{d},{d}}}, &.{{\n", .{scriptCount, scriptCount, propF(parent.props,7,0),propF(parent.props,8,0)}) catch unreachable) catch unreachable;
             for (dec.objects,0..) |input,ii| {
@@ -12275,7 +12328,29 @@ const ChildIndex = struct {
             if (vAnimStr == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
             // Per-vertex prop exprs: eval'd where keyed, literal otherwise.
             var vv = std.ArrayList(u8).empty;
-            for (sp.verts) |pv| {
+            const pathObj = dec.objects[sp.pathIdx];
+            if (pathObj.type_key == 7) {
+                const rw = kfExpr(&trackEvals, allocator, sp.pathIdx, 20, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 20, 0));
+                const rh = kfExpr(&trackEvals, allocator, sp.pathIdx, 21, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 21, 0));
+                const ox = kfExpr(&trackEvals, allocator, sp.pathIdx, 123, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 123, 0.5));
+                const oy = kfExpr(&trackEvals, allocator, sp.pathIdx, 124, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 124, 0.5));
+                vcode.writer(allocator).print("    const rw:f64={s}; const rh:f64={s}; const x0=-({s})*rw; const y0=-({s})*rh;\n", .{ rw, rh, ox, oy }) catch unreachable;
+                for ([_][]const u8{ "x0, y0", "x0+rw, y0", "x0+rw, y0+rh", "x0, y0+rh" }) |corner| {
+                    vv.writer(allocator).print("        .{{ .cubic=false, .pos=.{{{s}}}, .ip=.{{0,0}}, .op=.{{0,0}}, .rad=0 }},\n", .{corner}) catch unreachable;
+                }
+            } else if (pathObj.type_key == 4) {
+                const rw = kfExpr(&trackEvals, allocator, sp.pathIdx, 20, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 20, 0));
+                const rh = kfExpr(&trackEvals, allocator, sp.pathIdx, 21, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 21, 0));
+                const ox = kfExpr(&trackEvals, allocator, sp.pathIdx, 123, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 123, 0.5));
+                const oy = kfExpr(&trackEvals, allocator, sp.pathIdx, 124, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 124, 0.5));
+                vcode.writer(allocator).print("    const rw:f64={s}; const rh:f64={s}; const rx=rw*0.5; const ry=rh*0.5; const ecx=-({s})*rw+rx; const ecy=-({s})*rh+ry; const cc={s};\n", .{ rw, rh, ox, oy, ff(allocator, CircleC) }) catch unreachable;
+                vv.writer(allocator).writeAll(
+                    "        .{ .cubic=true, .pos=.{ecx, ecy-ry}, .ip=.{ecx-rx*cc, ecy-ry}, .op=.{ecx+rx*cc, ecy-ry}, .rad=0 },\n" ++
+                    "        .{ .cubic=true, .pos=.{ecx+rx, ecy}, .ip=.{ecx+rx, ecy-ry*cc}, .op=.{ecx+rx, ecy+ry*cc}, .rad=0 },\n" ++
+                    "        .{ .cubic=true, .pos=.{ecx, ecy+ry}, .ip=.{ecx+rx*cc, ecy+ry}, .op=.{ecx-rx*cc, ecy+ry}, .rad=0 },\n" ++
+                    "        .{ .cubic=true, .pos=.{ecx-rx, ecy}, .ip=.{ecx-rx, ecy+ry*cc}, .op=.{ecx-rx, ecy-ry*cc}, .rad=0 },\n"
+                ) catch unreachable;
+            } else for (sp.verts) |pv| {
                 const vo = &dec.objects[@intCast(pv.vobj)];
                 const px = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 24, "s", vAnimStr) orelse ff(allocator, propF(vo.props, 24, 0));
                 const py = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 25, "s", vAnimStr) orelse ff(allocator, propF(vo.props, 25, 0));
@@ -12442,33 +12517,50 @@ pub const Scene = @field(@This(), "CompiledScene");
     return s;
 }
 
-~pub tor sourceBegin { s: *Scene<instance>, slot: i64 }
-~proc sourceBegin|zig {
+const ScriptSourceBegin = struct { id: usize, w: u32, h: u32 };
+~tor prepareSource { s: *Scene<instance>, slot: i64 } -> ScriptSourceBegin
+~proc prepareSource|zig {
     const script = s.scripts[@intCast(slot)];
-    inline for (__Scripts,0..) |T,i| { if (slot == i) script.pending = T.record(script) catch |err| std.debug.panic("Script source failed: {}",.{err}); }
+    inline for (__Scripts,0..) |T,i| { if (@hasDecl(T, "record") and slot == i) script.pending = T.record(script) catch |err| std.debug.panic("Script source failed: {}",.{err}); }
     const d = script.pending orelse @panic("Missing script source pass");
     if (d.pipeline.layout != .strip_float2_uv) @panic("Unsupported script source pipeline");
     script.saved_clock = s.clock;
     s.clock = script.source.ticks;
-    beginScriptSource(@intFromPtr(script),d.width,d.height);
+    return .{ .id = @intFromPtr(script), .w = d.width, .h = d.height };
+}
+
+~pub tor sourceBegin { s: *Scene<instance>, slot: i64 }
+~sourceBegin = prepareSource(s, slot): p |> script.beginSource(p.id, p.w, p.h)
+
+~tor finishSource { s: *Scene<instance>, slot: i64 } -> usize
+~proc finishSource|zig {
+    const script = s.scripts[@intCast(slot)];
+    s.clock = script.saved_clock;
+    return @intFromPtr(script);
 }
 
 ~pub tor sourceEnd { s: *Scene<instance>, slot: i64 }
-~proc sourceEnd|zig {
-    endScriptSource(@intFromPtr(s.scripts[@intCast(slot)]));
-    s.clock = s.scripts[@intCast(slot)].saved_clock;
+~sourceEnd = finishSource(s, slot): id |> script.endSource(id)
+
+const ScriptCanvasPass = struct { draw: ScriptGpu.Draw, id: usize, opacity: f64, tick: f64 };
+~tor takeGpuDraw { s: *Scene<instance>, slot: i64, opacity: f64 }
+! pass ScriptCanvasPass
+| done i64
+~proc takeGpuDraw|zig {
+    const script = s.scripts[@intCast(slot)];
+    if (script.pending == null) {
+        inline for (__Scripts,0..) |T,i| { if (@hasDecl(T, "record") and slot == i) script.pending = T.record(script) catch |err| std.debug.panic("GPU draw failed: {}",.{err}); }
+    }
+    const d = script.pending orelse return .{ .done = 0 };
+    script.pending = null;
+    pass($mod.ScriptCanvasPass{ .draw = d, .id = @intFromPtr(script), .opacity = opacity, .tick = s.clock });
+    return .{ .done = 1 };
 }
 
 ~pub tor gpuDraw { s: *Scene<instance>, slot: i64, opacity: f64 }
-~proc gpuDraw|zig {
-    const script = s.scripts[@intCast(slot)];
-    if (script.pending == null) {
-        inline for (__Scripts,0..) |T,i| { if (slot == i) script.pending = T.record(script) catch |err| std.debug.panic("GPU draw failed: {}",.{err}); }
-    }
-    const d = script.pending orelse return;
-    script.pending = null;
-    renderScriptCanvas(d, @intFromPtr(script), opacity, s.clock);
-}
+~gpuDraw = takeGpuDraw(s, slot, opacity)
+    ! pass p |> script.renderCanvas(p.draw, p.id, p.opacity, p.tick)
+    | done _ |> _
 
 // The script decides which operations run at frame time. Koru resolves the
 // same verb calls as the static shape walker when it builds the scene.
@@ -12490,7 +12582,7 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
 ~proc scriptInstances|zig {
     const script = scene.scripts[@intCast(index)];
     script.beginPaths();
-    inline for (__Scripts,0..) |T,i| { if (index == i) T.draw(script) catch |err| std.debug.panic("Script draw failed: {}", .{err}); }
+    inline for (__Scripts,0..) |T,i| { if (@hasDecl(T, "draw") and index == i) T.draw(script) catch |err| std.debug.panic("Script draw failed: {}", .{err}); }
     if (script.saves.items.len != 0 or script.strokes.items.len != 0) @panic("Unsupported child draw scope");
     const saved = scene.script_opacity;
     defer scene.script_opacity = saved;
@@ -12540,7 +12632,7 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
 ~proc scriptOps|zig {
     const script = scene.scripts[@intCast(index)];
     script.beginPaths();
-    inline for (__Scripts,0..) |T,i| { if (index == i) T.draw(script) catch |err| std.debug.panic("Script draw failed: {}", .{err}); }
+    inline for (__Scripts,0..) |T,i| { if (@hasDecl(T, "draw") and index == i) T.draw(script) catch |err| std.debug.panic("Script draw failed: {}", .{err}); }
     const strokes = script.finishPaths();
     for (strokes) |paint| {
         // Empty draws must not repaint a previous path.
@@ -12618,9 +12710,11 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
 // Frame-series driver: advance(dt) + render per step, saving each BMP as
 // /tmp/spike3-frame-NNNN.bmp. dt/N from SPIKE3_FRAME_DT / SPIKE3_FRAME_COUNT
 // (defaults 1/30 s, 10 frames); SPIKE3_FRAME_DIR overrides the output dir.
-~pub tor frames { s: *Scene<instance> }
-~proc frames|zig {
-    const alloc = std.heap.page_allocator;
+const FrameSave = struct { dir: []const u8, index: usize };
+~tor runFrames { s: *Scene<instance> }
+! save FrameSave
+| done usize
+~proc runFrames|zig {
     const dt: f64 = if (std.posix.getenv("SPIKE3_FRAME_DT")) |v|
         std.fmt.parseFloat(f64, v) catch (1.0 / 30.0)
     else
@@ -12630,14 +12724,10 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
     else
         10;
     const out_dir = if (std.posix.getenv("SPIKE3_FRAME_DIR")) |v| v else "/tmp";
-    // Must match the renderer's OUT_BMP — hardcoding /tmp/spike3-metal.bmp
-    // races with concurrent sessions' bench-gate runs (torn/oversized BMPs).
-    const bmp_path = std.posix.getenv("SPIKE3_OUT_BMP") orelse "/tmp/spike3-metal.bmp";
     // Wall timestamps on macOS round sub-microsecond frame phases to zero.
     const trace_frames = std.posix.getenv("SPIKE3_TRACE") != null;
     const is_bench = std.posix.getenv("SPIKE3_BENCH") != null;
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
+    for (0..n) |i| {
         const t0: std.time.Instant = if (is_bench) std.time.Instant.now() catch unreachable else undefined;
         _ = advance_event.handler(&.{ .s = s, .dt = dt });
         __applyScheduledInputs(s, @intCast(i + 1));
@@ -12657,21 +12747,41 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
             const ren_us = @as(f64, @floatFromInt(t2.since(t1))) / 1000.0;
             std.debug.print("fr{d} advance_us={d:.3} render_us={d:.3} total_us={d:.3}\n", .{ i, adv_us, ren_us, adv_us + ren_us });
         } else {
-            var buf: [512]u8 = undefined;
-            const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.bmp", .{ out_dir, i }) catch unreachable;
-            const data = std.fs.cwd().readFileAlloc(alloc, bmp_path, 64 * 1024 * 1024) catch unreachable;
-            defer alloc.free(data);
-            std.fs.cwd().writeFile(.{ .sub_path = name, .data = data }) catch {};
+            save($mod.FrameSave{ .dir = out_dir, .index = i });
         }
     }
+    return .{ .done = n };
 }
 
-~pub tor free { s: *Scene<!instance> }
-~proc free|zig {
+~pub tor frames { s: *Scene<instance> }
+~frames = runFrames(s)
+    ! save sv |> frame.save(sv.dir, sv.index)
+    | done _ |> _
+
+~tor collectCanvases { s: *Scene<instance> }
+! canvas usize
+| done usize
+~proc collectCanvases|zig {
+    var count: usize = 0;
     for (s.scripts) |script| {
-        if (script.shaders.len != 0) releaseScriptCanvas(@intFromPtr(script));
+        if (script.shaders.len != 0) {
+            canvas(@intFromPtr(script));
+            count += 1;
+        }
+    }
+    return .{ .done = count };
+}
+
+~tor destroyScene { s: *Scene<!instance> }
+~proc destroyScene|zig {
+    for (s.scripts) |script| {
         script.destroy();
     }
     std.heap.page_allocator.destroy(s);
 }
+
+~pub tor free { s: *Scene<!instance> }
+~free = collectCanvases(s)
+    ! canvas id |> script.releaseCanvas(id)
+    | done _ |> destroyScene(s)
 

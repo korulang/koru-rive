@@ -278,8 +278,9 @@ fn blocks(alloc: Alloc, code: Str) Err![]Block {
     return map;
 }
 
-const Binding = union(enum) { data, builtin: Str, function: usize };
+const Binding = union(enum) { data, builtin: Str, constructor: Str, function: usize };
 const Emitter = struct {
+    uses_data: bool = false,
     alloc: Alloc,
     out: std.ArrayList(u8) = .empty,
     functions: []Proto,
@@ -392,11 +393,12 @@ const Emitter = struct {
                         break :blk p.children[d];
                     } else blk: {
                         const f = try at(k, d);
-                        if (id != e.entry or f != .function) return error.Unsupported;
+                        if (f != .function) return error.Unsupported;
                         break :blk f.function;
                     };
                     if (a >= p.slots or child_id >= id) return error.Invalid;
                     const child = &e.functions[child_id];
+                    if (i.op == .DUPCLOSURE and id != e.entry and child.captures.len != 0) return error.Unsupported;
                     if (child.bound) return error.Unsupported;
                     child.bound = true;
                     for (child.captures) |*cap| {
@@ -447,6 +449,15 @@ const Emitter = struct {
                     if (e.globals.get(root)) |fid| {
                         if (root.len != imp.builtin.len) return error.Unsupported;
                         names[a] = .{ .function = fid };
+                    } else if (eq(root, "Data")) {
+                        e.uses_data = true;
+                        names[a] = .data;
+                        if (eq(imp.builtin, root)) {
+                            try e.emit("v[{d}]=.{{.data=s.models}};\n", .{a});
+                        } else if (std.mem.indexOfScalar(u8, imp.builtin[5..], '.')) |dot| {
+                            if (dot == 0 or !eq(imp.builtin[5 + dot ..], ".new")) return error.Unsupported;
+                            names[a] = .{ .constructor = imp.builtin[5 .. 5 + dot] };
+                        } else try e.emit("v[{d}]=try (V{{.data=s.models}}).field(\"{f}\");\n", .{ a, std.zig.fmtString(imp.builtin[5..]) });
                     } else if (eq(imp.builtin, "math.pi")) {
                         names[a] = .data;
                         try e.emit("v[{d}]=N(std.math.pi);\n", .{a});
@@ -465,9 +476,22 @@ const Emitter = struct {
                         try e.emit("v[{d}]=N(0);\n", .{a + 2});
                         continue;
                     }
+                    if (old == .builtin and eq(old.builtin, "pcall")) {
+                        // Only a statically bound, zero-argument closure returning one value.
+                        // Never mask a compiler limitation or resource exhaustion.
+                        if (b != 2 or c != 3 or names[a + 1] != .function or names[a + 1].function >= id) return error.Unsupported;
+                        try e.emit("if(f{d}(s,&.{{}})) |result| {{v[{d}]=.{{.boolean=true}};v[{d}]=result;}} else |err| {{if(err!=error.Invalid)return err;v[{d}]=.{{.boolean=false}};v[{d}]=.{{.string=@errorName(err)}};}}\n", .{ names[a + 1].function, a, a + 1, a, a + 1 });
+                        names[a + 1] = .data;
+                        top = null;
+                        continue;
+                    }
                     if (c > 2 and (c != 5 or old != .function)) return error.Unsupported;
                     if (c == 1) try e.emit("_ = ", .{}) else try e.emit("v[{d}]=", .{a});
                     switch (old) {
+                        .constructor => |name| {
+                            if (b != 1 or c != 2) return error.Unsupported;
+                            try e.emit("try s.construct(\"{f}\");\n", .{std.zig.fmtString(name)});
+                        },
                         .builtin => |name| {
                             const op = std.meta.stringToEnum(Builtin, name) orelse {
                                 if (e.diagnostic) |diag| diag.set(name);
@@ -612,6 +636,8 @@ pub fn compile(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool) Err!Str 
 
 // The diagnostic survives the compiler arena. It never enters generated code.
 pub const Diagnostic = struct {
+    uses_data: bool = false,
+    has_draw: bool = false,
     uses_gpu: bool = false,
     calls_draw: bool = false,
     draws_paths: bool = false,
@@ -665,7 +691,13 @@ pub fn compileWithDiagnostic(allocator: Alloc, bytes: Str, slot: usize, is_gpu: 
         j -= 1;
         if (j != entry) try e.function(j);
     }
-    try e.emit("fn create(size:__vector.Point,comptime inputs:[]const __vector.Input,shaders:[]const __vector.gpu.Shader) E!*S {{\nconst s=try S.create(shaders,{d});errdefer s.destroy();\n_ = try f{d}(s,&.{{}});s.state=try f{d}(s,&.{{}});\ninline for(inputs)|input|try s.bind(input);\n", .{ e.capture_count, entry, factory });
+    try e.emit("fn create(size:__vector.Point,comptime inputs:[]const __vector.Input,shaders:[]const __vector.gpu.Shader) E!*S {{\nconst s=try S.create(shaders,{d});errdefer s.destroy();\n", .{e.capture_count});
+    if (diagnostic) |diag| {
+        diag.uses_data = e.uses_data;
+        diag.has_draw = e.callbacks.contains("draw");
+    }
+    if (e.uses_data) try e.emit("s.models=&__script_models_{d};\n", .{slot});
+    try e.emit("_ = try f{d}(s,&.{{}});s.state=try f{d}(s,&.{{}});\ninline for(inputs)|input|try s.bind(input);\n", .{ entry, factory });
     if (e.callbacks.get("init")) |f| try e.emit("if(!(try f{d}(s,&.{{s.state,{s}}})).truth())return error.Invalid;\n", .{ f, if (is_gpu) ".context" else ".nil" });
     if (!is_gpu and e.callbacks.contains("resize")) {
         try e.emit("_ = try f{d}(s,&.{{s.state,.{{.vector=size}}}});\n", .{e.callbacks.get("resize").?});
@@ -678,6 +710,10 @@ pub fn compileWithDiagnostic(allocator: Alloc, bytes: Str, slot: usize, is_gpu: 
         try e.emit("fn update(s:*S) E!void {{ if(!s.dirty)return; s.dirty=false; s.begin();_ = try f{d}(s,&.{{s.state}}); s.active=true; }}\n", .{f});
     }
     if (e.callbacks.get("pointerDown")) |f| try e.emit("fn pointerDown(s:*S,pos:__vector.Point) E!void {{s.active=true; s.begin();_ = try f{d}(s,&.{{s.state,.{{.event=pos}}}});}}\n", .{f});
+    if (!is_gpu and !e.callbacks.contains("draw") and !e.callbacks.contains("measure") and (e.callbacks.contains("advance") or e.callbacks.contains("update"))) {
+        try e.emit("}};\n", .{});
+        return allocator.dupe(u8, e.out.items);
+    }
     try e.emit("fn record(s:*S) E!?__vector.gpu.Draw {{ s.canvas=.{{.width=s.canvas.width,.height=s.canvas.height}}; try draw(s); return s.finishGpu(); }}\n", .{});
     try e.emit("fn draw(s:*S) E!void {{s.drawing=true;defer s.drawing=false;s.begin();_ = try f{d}(s,&.{{s.state,.renderer}});}}\n}};\n", .{try e.callback("draw", error.MissingDraw)});
     return allocator.dupe(u8, e.out.items);
@@ -782,7 +818,7 @@ test "single-assignment globals become direct calls and factory callbacks" {
     try std.testing.expectError(error.Invalid, e.function(1));
 }
 
-test "three-component import keeps all indices and reports the unresolved constructor" {
+test "three-component import resolves Data constructors only and validates all indices" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const bytes = [_]u8{
@@ -797,8 +833,13 @@ test "three-component import keeps all indices and reports the unresolved constr
     var functions = [_]Proto{try reader.proto(arena.allocator(), &.{ "Data", "ProbeChipVM", "new" })};
     var diag = Diagnostic{};
     var e = Emitter{ .alloc = arena.allocator(), .functions = &functions, .entry = 1, .diagnostic = &diag };
+    try e.function(0);
+    try std.testing.expect(e.uses_data);
+    try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try s.construct(\"ProbeChipVM\")") != null);
+    reader = .{ .bytes = &bytes };
+    functions[0] = try reader.proto(arena.allocator(), &.{ "Other", "ProbeChipVM", "new" });
     try std.testing.expectError(error.UnknownBuiltin, e.function(0));
-    try std.testing.expectEqualStrings("Data.ProbeChipVM.new", diag.symbol());
+    try std.testing.expectEqualStrings("Other.ProbeChipVM.new", diag.symbol());
     var bad = bytes;
     bad[27] = 3; // final index points outside the preceding constant pool
     reader.bytes = &bad;

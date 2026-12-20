@@ -25,7 +25,7 @@ from PIL import Image
 import backend_consensus as browsers
 import scoreboard as sb
 
-ROOT = Path(sb.ROOT)
+ROOT = Path(sb.ROOT).resolve()
 LIVE = ROOT / 'oracle/live/manifest-frames'
 
 
@@ -34,7 +34,7 @@ def digest(path):
 
 
 def identity():
-    checks = [Path(__file__), Path(sb.__file__), Path(browsers.__file__),
+    checks = [Path(__file__).resolve(), Path(sb.__file__).resolve(), Path(browsers.__file__).resolve(),
               ROOT / 'oracle/render_browser.mjs', ROOT / 'oracle/comparison/package-lock.json',
               ROOT / 'bench-frames.kz', ROOT / 'koru.json']
     return dict(renderer=sb.src_hash(refresh=True), compiler=digest(sb.KORUC),
