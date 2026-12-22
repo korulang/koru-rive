@@ -878,6 +878,38 @@ fn trimForPaint(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usi
     }
     return null;
 }
+// LayoutComponent::updateRenderPath uses the style's logical corners.
+// Return them clockwise from top left, resolving inherited direction.
+fn backgroundRadii(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) ?[4]f32 {
+    var node = idx;
+    var corners: ?[4]f32 = null;
+    while (true) {
+        for (cidx.get(@intCast(node))) |si| {
+            const style = &dec.objects[si];
+            if (style.type_key != 420) continue;
+            const props = style.props;
+            if (node == idx) {
+                const tl = propF(props, 640, 0);
+                if (propB(props, 639, true)) return if (tl == 0) null else .{ tl, tl, tl, tl };
+                const tr = propF(props, 641, 0);
+                const br = propF(props, 643, 0);
+                const bl = propF(props, 642, 0);
+                if (tl == 0 and tr == 0 and br == 0 and bl == 0) return null;
+                corners = .{ tl, tr, br, bl };
+            }
+            const r = corners.?;
+            switch (propU(props, 599, 0)) {
+                1 => return r,
+                2 => return .{ r[1], r[0], r[3], r[2] },
+                else => break,
+            }
+        }
+        const parent = dec.objects[node].parent_obj;
+        if (corners == null or parent < 0 or dec.objects[node].type_key == 1) return corners;
+        node = @intCast(parent);
+    }
+}
+
 const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, solid: ?usize = null };
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
@@ -10031,7 +10063,21 @@ const ChildIndex = struct {
                 }
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
             }
-            emitPath.f(&invs, home, frame, allocator, &bverb, &bpts, &.{}, "", null);
+            // Radii are in resolved local units. Runtime-sized backgrounds
+            // use a unit quad stretched by the transform, not local bounds.
+            const radii = if (dc.lwm == null and !selected) backgroundRadii(&dec, &cidx, i) else null;
+            if (radii) |rr| {
+                var ring: [4]PV = undefined;
+                for (&ring, bpts, rr) |*v, pos, radius| {
+                    v.* = .{ .pos = pos, .is_cubic = false, .in_p = pos, .out_p = pos, .radius = radius };
+                }
+                var bgVerbs = std.ArrayList(u8).empty;
+                var bgPts = std.ArrayList(V2).empty;
+                buildPath(&ring, true, &bgVerbs, &bgPts, allocator);
+                emitPath.f(&invs, home, frame, allocator, bgVerbs.items, bgPts.items, &.{}, "", null);
+            } else {
+                emitPath.f(&invs, home, frame, allocator, &bverb, &bpts, &.{}, "", null);
+            }
             if (bg.grad) |gi| {
                 // Shader-painted component background: bake stops and emit the
                 // same gradient verbs the Shape path uses (fill only — bg rects
