@@ -2440,6 +2440,22 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64, ble
     }
 }
 
+// Keep mesh filtering independent of the image-quad sampler. Metal uses
+// 1 for linear min/mag filtering and 2 for repeat addressing.
+var meshSampler: MTLId = null;
+fn texturedMeshSampler() MTLId {
+    if (meshSampler == null) {
+        const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
+        defer mtlSend(void, sd, mtlSel("release"));
+        mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), 1);
+        mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), 1);
+        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), 2);
+        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), 2);
+        meshSampler = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd) orelse @panic("mesh sampler failed");
+    }
+    return meshSampler;
+}
+
 // draw.texturedMesh: golden drawImageMesh port — CPU bone deform (same as
 // draw.skinnedMesh) then textured triangle fill. verts/widx/wval/tris carry
 // geometry; uvs = static texture coords per vertex (NOT skinned — rive-cpp
@@ -2523,7 +2539,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
     cur_enc_clip = null;
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
-    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), mtl_samp, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), texturedMeshSampler(), @as(u64, 0));
     var opf: f32 = @floatCast(o);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
