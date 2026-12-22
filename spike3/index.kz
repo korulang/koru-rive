@@ -6551,7 +6551,19 @@ const ChildIndex = struct {
     }
     // SM graph for the selected artboard — needed before the track loop so
     // __eval_N fns can be emitted with the sm_anim gate arity up front.
-    const smIdx = core.smForArtboard(&dec, ab);
+    // Browser atLeastOne prefers animationByIndex(0), even if the
+    // timeline is empty. Only frames callers opt into this root policy.
+    const rootTimeline: ?i64 = blk: {
+        const mode = std.posix.getenv("SPIKE3_ROOT_PLAYBACK") orelse break :blk null;
+        if (!std.mem.eql(u8, mode, "autoplay")) break :blk null;
+        for (dec.objects[ab + 1 ..], ab + 1..) |obj, idx| {
+            if (obj.type_key == 1) break;
+            if (obj.type_key == 31) break :blk @intCast(idx);
+        }
+        break :blk null;
+    };
+    const rootMachine = core.smForArtboard(&dec, ab);
+    const smIdx = if (rootTimeline == null) rootMachine else null;
     const smGraph = if (smIdx) |si| core.extractSm(allocator, &dec, si) else null;
     if (std.posix.getenv("SPIKE3_DEBUG_SMNAMES") != null) {
         for (dec.objects, 0..) |*so, si2| {
@@ -6828,6 +6840,7 @@ const ChildIndex = struct {
     // fields + __tickSmChild; their mask bits share the artboard's
     // animation-ordinal space so they OR into the main sm_anim_mask.
     for (core.smForArtboardAll(allocator, &dec, ab)) |extraSm| {
+        if (rootTimeline != null) break;
         const isMain = if (smIdx) |si| extraSm == si else false;
         if (isMain) continue;
         if (core.extractSm(allocator, &dec, extraSm)) |g| {
@@ -7018,7 +7031,9 @@ const ChildIndex = struct {
         childNestVals.append(allocator, if (cs.mount >= 0) nestValByMount.get(@intCast(cs.mount)) orelse std.ArrayList(NestVal).empty else std.ArrayList(NestVal).empty) catch {};
     }
     const initialPose = initialRig(&dec, bytes, ab, allocator);
-    const anySm = smIdx != null or childSms.items.len > 0;
+    // Preserve the authored evaluator ABI and live skin/clip paths even
+    // when only the root timeline plays. smIdx controls actual playback.
+    const anySm = rootMachine != null or childSms.items.len > 0;
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
     // by baked expr instead of the global s.clock.
@@ -7076,7 +7091,7 @@ const ChildIndex = struct {
     defer bindVals.deinit();
 
     const TrkEntry = struct {
-        autoplay: bool,
+        autoplayTime: ?[]const u8,
         trackIdx: usize,
         gateId: i64,
         bindLit: []const u8,
@@ -7204,7 +7219,7 @@ const ChildIndex = struct {
             // Omitted opacity means fully visible. An inactive animation's
             // first key can hide a whole subtree (zombie_skins Head_Master).
             // Standalone nodes also omit identity transforms.
-            if (tr.prop_key == 18 or (!anySm and tr.prop_key >= 13 and tr.prop_key <= 17) or
+            if (tr.prop_key == 18 or ((!anySm or (rootTimeline != null and tr.ab == @as(i64, @intCast(ab)))) and tr.prop_key >= 13 and tr.prop_key <= 17) or
                 propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
                 break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
             }
@@ -7262,6 +7277,7 @@ const ChildIndex = struct {
             }
             break :blk2 m;
         };
+        var joystickDriven = false;
         const timeExpr = blk: {
             // joystick override keys on the owning animation's ORDINAL —
             // computable regardless of SM-reference membership, unlike gateId
@@ -7270,6 +7286,7 @@ const ChildIndex = struct {
                 if (animLink.ids.get(tr.owner)) |ord| {
                     if (ord >= 0 and tr.ab >= 0) {
                         if (joyAxis.get((@as(u64, @intCast(tr.ab)) << 32) | @as(u64, @intCast(ord)))) |ax| {
+                            joystickDriven = true;
                             break :blk std.fmt.allocPrint(allocator, "(s.joy_{c} + 1.0) / 2.0 * __kf_{d}.duration", .{ ax, trackCount }) catch "s.clock";
                         }
                     }
@@ -7358,7 +7375,12 @@ const ChildIndex = struct {
             }
             blendRep = if (directBlendAid >= 0) directBlendAid else firstBlendAid;
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .autoplay = tr.ab == @as(i64, @intCast(ab)) and (animLink.ids.get(animObj) orelse -1) == 0, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
+        // Joystick axes sample their own animations independently of the
+        // sole playing timeline (rive-cpp Joystick::apply).
+        const autoplayTime: ?[]const u8 = if (tr.ab != @as(i64, @intCast(ab))) null else if (rootTimeline) |timeline|
+            (if (animObj == timeline) "s.timeline_time" else if (joystickDriven) timeExpr else null)
+        else if ((animLink.ids.get(animObj) orelse -1) == 0) "s.timeline_time" else null;
+        g.?.append(allocator, .{ .trackIdx = trackCount, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         kfByIdx.append(allocator, tr) catch {};
         trackCount += 1;
     }
@@ -7460,15 +7482,15 @@ const ChildIndex = struct {
         const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{grpIdx}) catch unreachable;
         const fallback = list[0].bindLit;
         var code = std.ArrayList(u8).empty;
-        if (!anySm) {
-            // With no machine, browser autoplay selects the root artboard's
-            // first timeline. Leave unrelated tracks at their authored pose.
+        if (!anySm or (rootTimeline != null and list[0].ab == @as(i64, @intCast(ab)))) {
+            // Child machines still require the mask argument on every evaluator.
+            const maskArg = if (anySm) ", _: u64" else "";
             for (list) |te| {
-                if (!te.autoplay) continue;
-                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene) f64 {{ return __core.evalKf(&__kf_{d}, s.timeline_time); }}\n", .{ evalName, te.trackIdx }) catch unreachable) catch unreachable;
+                const sampleTime = te.autoplayTime orelse continue;
+                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene{s}) f64 {{ return __core.evalKf(&__kf_{d}, {s}); }}\n", .{ evalName, maskArg, te.trackIdx, sampleTime }) catch unreachable) catch unreachable;
                 break;
             } else {
-                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene) f64 {{ _ = s; return {s}; }}\n", .{ evalName, fallback }) catch unreachable) catch unreachable;
+                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene{s}) f64 {{ _ = s; return {s}; }}\n", .{ evalName, maskArg, fallback }) catch unreachable) catch unreachable;
             }
         } else {
             code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene, anim: u64) f64 {{\n", .{evalName}) catch unreachable) catch unreachable;
@@ -8099,7 +8121,7 @@ const ChildIndex = struct {
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
         }
         sc.appendSlice(allocator, ", clip_coords: [__clip_capacity]f64 = undefined") catch unreachable;
-        if (!anySm) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
+        if (!anySm or rootTimeline != null) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const cl = @as(usize, @intCast(cs.graph.layers));
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_state_{d}: [{d}]i64 = @splat(-1), sm_anim_{d}: [{d}]i64 = @splat(-1), sm_state_time_{d}: [{d}]f64 = @splat(0.0), sm_anim_mask_{d}: u64 = 0, sm_mix_{d}: [{d}]f64 = @splat(0.0), sm_mix_early_{d}: [{d}]u8 = @splat(0), sm_fanim_{d}: [{d}]i64 = @splat(-1), sm_fanmw_{d}: [{d}]f64 = @splat(1.0), sm_mixease_{d}: [{d}]?__core.Ease = @splat(null), sm_mixw_{d}: [{d}]f64 = @splat(1.0), sm_mixt_{d}: [{d}]f64 = @splat(0.0), sm_fanimt_{d}: [{d}]f64 = @splat(0.0)", .{ k, cl, k, cl, k, cl, k, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl }) catch unreachable) catch unreachable;
@@ -8746,6 +8768,7 @@ const ChildIndex = struct {
         var joyCount: usize = 0;
         for (dec.objects, 0..) |*o, ji| {
             if (o.type_key != 148) continue;
+            if (rootTimeline != null and owningArtboard(&dec, ji) != ab) continue;
             const px = propF(o.props, 303, 0);
             const py = propF(o.props, 304, 0);
             const pw = propF(o.props, 305, propF(dec.objects[ab].props, 7, 100));
@@ -8953,7 +8976,11 @@ const ChildIndex = struct {
         // seen them; clear before the clock step so the next advance is clean.
         scode.appendSlice(allocator, "    @memset(s.sm_vmpend[0..], 0);\n") catch unreachable;
         // The first browser callback establishes the time origin.
-        if (!anySm) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
+        if (!anySm or rootTimeline != null) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
+        if (rootTimeline != null and joyCount > 0) {
+            scode.appendSlice(allocator, joyAnim.items) catch unreachable;
+            scode.appendSlice(allocator, joyNorm.items) catch unreachable;
+        }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
         sItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = scode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } };

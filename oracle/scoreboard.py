@@ -607,6 +607,8 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
+    # render_browser omits stateMachines for an absent or empty name.
+    root_playback = "machine" if spec.get("sm") else "autoplay"
     novmc = not spec.get("bind_vm")
     # ours schedule env: legacy `inputs` verbatim, or the SPIKE3_INPUTS-
     # expressible subset of input_events (number sm.set, t>=1). Keyed on the
@@ -616,7 +618,7 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
     # pass-through carries vm.fire/sm.fire/bool-set), not just the
     # SPIKE3_INPUTS subset — key on the canonical hash.
     backdrop = "|transparent" if spec.get("transparent") else ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|root={root_playback}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -642,7 +644,7 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
         env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT=repr(1.0 / 30.0), SPIKE3_FRAME_COUNT=str(frame_count),
-                   SPIKE3_FRAME_DIR=fdir)
+                   SPIKE3_FRAME_DIR=fdir, SPIKE3_ROOT_PLAYBACK=root_playback)
         if spec.get("transparent"):
             env["SPIKE3_TRANSPARENT"] = "1"
         if _lr(spec):
