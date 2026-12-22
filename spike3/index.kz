@@ -929,7 +929,21 @@ const ConsEnt = struct {
 // such as a list-row child, matched by abObj instead). inst: mount-instance
 // ordinal; >0 tags the mask arg with the instance index in bits 60-63 so
 // multi-instance eval fns can select per-instance SM state fields.
-const ChildAnimRef = struct { abObj: usize, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
+const ListMount = struct { list: usize, owner: usize, ordinal: usize, vm: i64 };
+
+// A list index is constant for this emitted row. The other operand must
+// resolve to a live number on its owner, never a file-wide fallback VM.
+fn listConditionKey(dec: *const core.Decoded, row: ListMount, pair: core.VmPropertyPair) ?u64 {
+    const index = pair.lhs;
+    const number = pair.rhs;
+    if (index.bind != 567 or number.bind != 473 or index.vm != row.vm) return null;
+    if (vmPropKindSpike(dec, index.vm, index.prop) != 564) return null;
+    if (propU(dec.objects[row.owner].props, 583, ~@as(u64, 0)) != number.vm) return null;
+    if (vmPropKindSpike(dec, number.vm, number.prop) != 431) return null;
+    return (@as(u64, number.vm) << 32) | number.prop;
+}
+
+const ChildAnimRef = struct { abObj: usize, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
 // Animated vertex path: one spec per PointsPath contour carrying keyed
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
@@ -4258,11 +4272,12 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // NestedArtboard crossing resolves for `child`.
                 var rowAnim: ?[]const u8 = anim;
                 for (childAnims) |ca| {
-                    // Rows share the child's base instance: non-mount
-                    // instances match by artboard; mount instances only via
-                    // their inst==0 base entry (extra mount instances are
-                    // per-mount state and must not leak into rows).
-                    if (ca.abObj == itemAb and (ca.mount < 0 or ca.inst == 0)) { rowAnim = ca.arg; break; }
+                    if (ca.abObj != itemAb) continue;
+                    if (ca.row) |instance| {
+                        if (instance.list != i or instance.ordinal != rowIdx) continue;
+                    } else if (ca.mount >= 0 and ca.inst != 0) continue;
+                    rowAnim = ca.arg;
+                    break;
                 }
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
@@ -6643,7 +6658,7 @@ const ChildIndex = struct {
     // mounts of one child artboard each get their own childSms entry — the
     // ref runs a separate StateMachineInstance per mount, so state_time,
     // anim masks, nest-driver slots and NSM inputs must not collapse.
-    const ChildSm = struct { abObj: usize, mount: i64 = -1, inst: i64 = -1, graph: core.SmGraph, inputs: []core.SmInput };
+    const ChildSm = struct { abObj: usize, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, graph: core.SmGraph, inputs: []core.SmInput };
     var childSms = std.ArrayList(ChildSm).empty;
     var mountRecs = std.ArrayList(struct { mount: usize, owner: usize, child: usize }).empty;
     // mountsByChild: every REACHABLE mount of each child artboard, in object
@@ -6664,7 +6679,7 @@ const ChildIndex = struct {
         instKs.deinit();
     }
     {
-        var edges = std.ArrayList(struct { from: usize, to: usize }).empty;
+        var edges = std.ArrayList(struct { from: usize, to: usize, row: ?ListMount = null }).empty;
         for (dec.objects, 0..) |*o, i| {
             if (o.type_key != 92 and o.type_key != 451 and o.type_key != 452) continue;
             const owner = owningArtboard(&dec, i) orelse continue;
@@ -6683,9 +6698,11 @@ const ChildIndex = struct {
                 const owner = owningArtboard(&dec, i) orelse continue;
                 const rows = listRowsSpike(&dec, i, allocator);
                 defer if (rows.len > 0) allocator.free(rows);
-                for (rows) |row| {
+                for (rows, 0..) |row, ordinal| {
                     if (itemArtboardForRowSpike(&dec, i, row.vmId)) |itemAb| {
-                        edges.append(allocator, .{ .from = owner, .to = itemAb }) catch {};
+                        edges.append(allocator, .{ .from = owner, .to = itemAb, .row = .{
+                            .list = i, .owner = owner, .ordinal = ordinal, .vm = row.vmId,
+                        } }) catch {};
                     }
                 }
             }
@@ -6756,7 +6773,39 @@ const ChildIndex = struct {
         const baseN = childSms.items.len;
         for (0..baseN) |bi| {
             const cs = childSms.items[bi];
-            if (cs.mount < 0 or cs.inst != 0) continue;
+            // Reuse the mount dispatcher for list-only children with an
+            // index comparison. Keep the original list ordinal even when
+            // some items are clipped or use a different artboard.
+            if (cs.mount < 0) {
+                if ((animOrdByAb.get(@intCast(cs.abObj)) orelse 0) >= 60) continue;
+                var items: [16]ListMount = undefined;
+                var count: usize = 0;
+                var usesIndex = false;
+                for (edges.items) |edge| {
+                    if (edge.to != cs.abObj or !enqueued.contains(edge.from)) continue;
+                    const row = edge.row orelse continue;
+                    if (count == items.len) { count += 1; break; }
+                    items[count] = row;
+                    count += 1;
+                    for (cs.graph.vmc_pair) |maybe| {
+                        const pair = maybe orelse continue;
+                        if (listConditionKey(&dec, row, pair) != null) { usesIndex = true; break; }
+                    }
+                }
+                if (!usesIndex or count > items.len) continue;
+                var ks = std.ArrayList(i64).empty;
+                for (items[0..count], 0..) |row, j| {
+                    var instance = cs;
+                    instance.inst = @intCast(j);
+                    instance.row = row;
+                    const k = if (j == 0) bi else childSms.items.len;
+                    if (j == 0) childSms.items[bi] = instance else childSms.append(allocator, instance) catch unreachable;
+                    ks.append(allocator, @intCast(k)) catch unreachable;
+                }
+                if (count > 1) instKs.put(cs.abObj, ks) catch unreachable else ks.deinit(allocator);
+                continue;
+            }
+            if (cs.inst != 0) continue;
             const ml = mountsByChild.get(cs.abObj) orelse continue;
             if (ml.items.len < 2 or ml.items.len > 16) continue;
             if ((animOrdByAb.get(@intCast(cs.abObj)) orelse 0) >= 60) continue;
@@ -7003,7 +7052,7 @@ const ChildIndex = struct {
             std.fmt.allocPrint(allocator, "({s}.sm_anim_mask_{d} | (@as(u64, {d}) << 60))", .{ scene, k, cs.inst }) catch unreachable
         else
             std.fmt.allocPrint(allocator, "{s}.sm_anim_mask_{d}", .{ scene, k }) catch unreachable;
-        childAnims.append(allocator, .{ .abObj = cs.abObj, .mount = cs.mount, .inst = cs.inst, .arg = arg }) catch unreachable;
+        childAnims.append(allocator, .{ .abObj = cs.abObj, .row = cs.row, .mount = cs.mount, .inst = cs.inst, .arg = arg }) catch unreachable;
     }
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
@@ -8399,7 +8448,21 @@ const ChildIndex = struct {
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_t_fire = [_]i64{{", .{pre}) catch unreachable) catch unreachable;
             for (g.t_fire) |v| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {d},", .{v}) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nvar {s}_vmc = [_]__SmVmc{{", .{pre}) catch unreachable) catch unreachable;
-            for (g.vmc_ti, g.vmc_key, g.vmc_cmp, g.vmc_op) |ti, key, cmpv, opv| {
+            for (g.vmc_ti, g.vmc_key, g.vmc_cmp, g.vmc_op, g.vmc_pair) |ti, literalKey, literalCmp, literalOp, maybePair| {
+                var key = literalKey;
+                var cmpv = literalCmp;
+                var opv = literalOp;
+                // __vmcOk reads the live VM slot on the left. Reverse
+                // row OP number to number reverse(OP) row.
+                if (maybePair) |pair| {
+                    if (cs.row) |row| {
+                        if (listConditionKey(&dec, row, pair)) |parentKey| {
+                            key = parentKey;
+                            cmpv = @floatFromInt(row.ordinal);
+                            opv = switch (literalOp) { 2 => 3, 3 => 2, 4 => 5, 5 => 4, else => literalOp };
+                        }
+                    }
+                }
                 const vi: i64 = blk: {
                     if (key == std.math.maxInt(u64)) break :blk -1;
                     if (std.posix.getenv("SPIKE3_NOVMC") != null) break :blk -1;
@@ -8408,7 +8471,7 @@ const ChildIndex = struct {
                     if (propU(dec.objects[cs.abObj].props, 583, ~@as(u64, 0)) == ~@as(u64, 0)) break :blk -1;
                     const vmId = @as(i64, @bitCast(key >> 32));
                     const propId = @as(i64, @bitCast(key & 0xFFFFFFFF));
-                    if (smCondVmValueSpike(&dec, vmId, propId, cs.abObj) == null) break :blk -1;
+                    if (maybePair == null and smCondVmValueSpike(&dec, vmId, propId, cs.abObj) == null) break :blk -1;
                     break :blk vmKeyToVi.get(key) orelse -1;
                 };
                 if (std.posix.getenv("SPIKE3_DEBUG_VMC") != null) std.debug.print("VMC ab={d} ti={d} key={x} vi={d} cmp={d}\n", .{ cs.abObj, ti, key, vi, cmpv });

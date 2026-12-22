@@ -1962,6 +1962,9 @@ pub const SmGraph = struct {
     vmc_key: []u64,
     vmc_cmp: []f64,
     vmc_op: []u8,
+    // Property comparisons keep both typed paths. The ordinary key remains
+    // invalid until a child instance can resolve its list and parent scope.
+    vmc_pair: []?VmPropertyPair,
     // Per-condition VM-TRIGGER specs (503+505 clusters): key = vmId<<32|propId
     // of the ViewModelInstanceTrigger. AND-ed per transition with vmc specs —
     // a transition fires only while the trigger's pend mark is set (one
@@ -2101,7 +2104,9 @@ fn evalVmCondition(vm: *const std.AutoHashMap(u64, VmInstVal), bindT: i64, pathV
     return if (res) 1 else 0;
 }
 
-const VmcSpec = struct { ti: i64, key: u64, cmp: f64, op: u8 };
+pub const VmOperand = struct { bind: i64, vm: u32, prop: u32 };
+pub const VmPropertyPair = struct { lhs: VmOperand, rhs: VmOperand };
+const VmcSpec = struct { ti: i64, key: u64, cmp: f64, op: u8, pair: ?VmPropertyPair = null };
 const VmtSpec = struct { ti: i64, key: u64 };
 const AbcSpec = struct { ti: i64, prop: u8, op: u8, val: f64 };
 
@@ -2164,6 +2169,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var vmcCmpI: i64 = 0;
     var vmcCmpF: f64 = 0.0;
     var vmcPath = std.ArrayList(u32).empty;
+    var vmcRhs = std.ArrayList(u32).empty;
+    var vmcRhsT: i64 = -1;
+    var propertyCount: usize = 0;
     var vmcSpecs = std.ArrayList(VmcSpec).empty;
     var vmtSpecs = std.ArrayList(VmtSpec).empty;
     // Artboard-condition cluster state (497 + 496 property comparator + 484 value)
@@ -2379,6 +2387,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
             482 => { // TransitionViewModelCondition — start a cluster
                 if (curLayer < 0) continue;
                 vmcActive = true; vmcBindT = -1; vmcOp = propUK(o.props, 650, 0);
+                vmcRhs.clearRetainingCapacity();
+                vmcRhsT = -1;
+                propertyCount = 0;
                 vmcCmpT = -1; vmcCmpI = 0; vmcCmpF = 0; vmcPath.clearRetainingCapacity();
                 continue;
             },
@@ -2404,8 +2415,11 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 if (abcActive and !abcPropSet) { abcProp = propUK(o.props, 677, 0); abcPropSet = true; }
                 continue;
             },
-            472, 473, 474, 503 => {
-                if (vmcActive and vmcBindT < 0) vmcBindT = @intCast(tk);
+            472, 473, 474, 503, 567 => {
+                if (vmcActive) {
+                    if (propertyCount == 1) vmcRhsT = @intCast(tk)
+                    else if (vmcBindT < 0) vmcBindT = @intCast(tk);
+                }
                 if (lisPending and !vmcActive and tk == 474) {
                     if (propByKeyK(o.props, 637)) |pv| lisVal = switch (pv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 0 };
                 }
@@ -2426,7 +2440,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                         switch (pv) {
                             .bytes => |bb| {
                                 var bi: usize = 0;
-                                while (bi < bb.len and vmcPath.items.len < 8) {
+                                const path = if (propertyCount == 1) &vmcRhs else &vmcPath;
+                                while (bi < bb.len and path.items.len < 8) {
                                     var sh: u6 = 0; var val: u32 = 0;
                                     while (bi < bb.len) {
                                         const b = bb[bi];
@@ -2435,7 +2450,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                                         if (b & 0x80 == 0) break;
                                         sh += 7;
                                     }
-                                    vmcPath.append(allocator, val) catch {};
+                                    path.append(allocator, val) catch {};
                                 }
                             },
                             else => {},
@@ -2470,7 +2485,26 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 }
                 continue;
             },
-            479 => { continue; }, // property-VM comparator (left side) — identity only
+            479 => {
+                if (!vmcActive) continue;
+                propertyCount += 1;
+                if (propertyCount == 2 and vmcBindT >= 0 and vmcRhsT >= 0 and
+                    vmcPath.items.len == 2 and vmcRhs.items.len == 2 and t_to.items.len > 0)
+                {
+                    const ti = t_to.items.len - 1;
+                    t_vmc.items[ti] = 0; // needs the live instance
+                    vmcSpecs.append(allocator, .{
+                        .ti = @intCast(ti), .key = std.math.maxInt(u64), .cmp = 0, .op = @intCast(vmcOp),
+                        .pair = .{
+                            .lhs = .{ .bind = vmcBindT, .vm = vmcPath.items[0], .prop = vmcPath.items[1] },
+                            .rhs = .{ .bind = vmcRhsT, .vm = vmcRhs.items[0], .prop = vmcRhs.items[1] },
+                        },
+                    }) catch return null;
+                    vmcActive = false;
+                    vmcPath.clearRetainingCapacity();
+                }
+                continue;
+            },
             481, 484, 485, 505 => { // value comparators (505 = trigger self-compare)
                 if (abcActive and !abcValSet and tk == 484) { abcVal = propFK(o.props, 652, 0.0); abcValSet = true; }
                 if (vmcActive and vmcCmpT < 0) {
@@ -2560,8 +2594,9 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var vmcKey = allocator.alloc(u64, vmcSpecs.items.len) catch return null;
     var vmcCmp = allocator.alloc(f64, vmcSpecs.items.len) catch return null;
     var vmcOpA = allocator.alloc(u8, vmcSpecs.items.len) catch return null;
+    const vmcPair = allocator.alloc(?VmPropertyPair, vmcSpecs.items.len) catch return null;
     for (vmcSpecs.items, 0..) |sp, si| {
-        vmcTi[si] = sp.ti; vmcKey[si] = sp.key; vmcCmp[si] = sp.cmp; vmcOpA[si] = sp.op;
+        vmcTi[si] = sp.ti; vmcKey[si] = sp.key; vmcCmp[si] = sp.cmp; vmcOpA[si] = sp.op; vmcPair[si] = sp.pair;
     }
     var vmtTi = allocator.alloc(i64, vmtSpecs.items.len) catch return null;
     var vmtKey = allocator.alloc(u64, vmtSpecs.items.len) catch return null;
@@ -2631,6 +2666,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .vmc_key = vmcKey,
         .vmc_cmp = vmcCmp,
         .vmc_op = vmcOpA,
+        .vmc_pair = vmcPair,
         .vmt_ti = vmtTi,
         .vmt_key = vmtKey,
         .abc_ti = abcTi,
