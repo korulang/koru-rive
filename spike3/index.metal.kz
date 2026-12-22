@@ -84,10 +84,8 @@ var READBACK_FRAME: bool = false;
 // ordering drains all prior work. WAIT=frame implies deferred readback:
 // per-op getBytes without sync would read partially-rendered frames.
 var WAIT_FRAME: bool = false;
-// SPIKE3_TESSCACHE=1 caches earClip triangulations keyed by the path's
-// LOCAL segment list. Tris are pure index triples into flat_pts — vertex
-// order/count is CTM-invariant, so a hit stays correct under transform
-// animation while local-geometry changes (path morph) miss naturally.
+// Cache earClip indices by the local contours after subdivision. Scale
+// can change the point sequence, while translation never changes it.
 var TESS_CACHE: bool = false;
 var tri_cache = std.AutoHashMap(u64, []u32).init(std.heap.page_allocator);
 var last_cb: MTLId = null;
@@ -649,7 +647,7 @@ fn flattenCurrentPath() void {
 
 // Bound the chord error by max |B''(t)| / (8 * steps^2). Short,
 // nearly linear stroke cubics need far fewer round joins than long arcs.
-// Keep the existing 24-step ceiling and fill tessellation.
+// Keep the existing 24-step stroke ceiling.
 fn strokeSteps(x: f64, y: f64, pts: []const f64) usize {
     const m = currentCtm();
     var curvature: f64 = 0;
@@ -664,6 +662,28 @@ fn strokeSteps(x: f64, y: f64, pts: []const f64) usize {
     }
     // 1/32 pixel target, with the factor 6 from the cubic derivative.
     return @intFromFloat(@min(24, @max(1, @ceil(@sqrt(24 * curvature)))));
+}
+
+// For a cubic, chord error is bounded by 3D / (4n²), where D is the
+// largest device-space second difference. Choose a dyadic subdivision
+// for a quarter-pixel bound. Translation cancels in both differences.
+fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
+    const m = currentCtm();
+    var d2: f64 = 0;
+    for (0..2) |i| {
+        const dx = (if (i == 0) x else pts[0]) - 2 * pts[i*2] + pts[i*2+2];
+        const dy = (if (i == 0) y else pts[1]) - 2 * pts[i*2+1] + pts[i*2+3];
+        const tx = m[0]*dx + m[2]*dy;
+        const ty = m[1]*dx + m[3]*dy;
+        d2 = @max(d2, tx*tx + ty*ty);
+    }
+    const required = @sqrt(3 * @sqrt(d2));
+    var steps: usize = 1;
+    while (@as(f64, @floatFromInt(steps)) < required) {
+        if (steps > std.math.maxInt(u32) / 2) @panic("spike3 metal: fill exceeds triangle index range");
+        steps *= 2;
+    }
+    return steps;
 }
 
 fn flattenPath(stroke: bool) void {
@@ -694,7 +714,7 @@ fn flattenPath(stroke: bool) void {
                 if (!open) { open = true; emitPt(cx, cy, &count); }
                 const px = cx; const py = cy;
                 var i: usize = 1;
-                const steps = if (stroke) strokeSteps(px, py, &s.pts) else 24;
+                const steps = if (stroke) strokeSteps(px, py, &s.pts) else fillSteps(px, py, &s.pts);
                 while (i <= steps) : (i += 1) {
                     const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
                     const u = 1.0 - t;
@@ -940,22 +960,6 @@ fn bindGradient(enc: MTLId, gd: GradDraw) void {
     }
 }
 
-fn pathSegsHash() u64 {
-    var h: u64 = 14695981039346656037;
-    const P: u64 = 1099511628211;
-    for (cur_path.segs.items) |s| {
-        h ^= s.verb;
-        h *%= P;
-        for (s.pts) |v| {
-            for (std.mem.asBytes(&v)) |b| {
-                h ^= b;
-                h *%= P;
-            }
-        }
-    }
-    return h;
-}
-
 // Borrow cache entries directly. Keep uncached indices valid until
 // fillVerts consumes them, including when the cache cannot grow.
 const Triangles = struct {
@@ -969,7 +973,8 @@ const Triangles = struct {
 
 fn collectTris() Triangles {
     if (!TESS_CACHE) return .{ .indices = collectTrisImpl(), .owned = true };
-    const key = pathSegsHash();
+    const contours = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(flat_counts.items));
+    const key = std.hash.Wyhash.hash(contours, std.mem.sliceAsBytes(flat_pts.items));
     if (tri_cache.get(key)) |cached| return .{ .indices = cached, .owned = false };
     const t = collectTrisImpl();
     tri_cache.put(key, t) catch return .{ .indices = t, .owned = true };
@@ -1005,8 +1010,9 @@ fn fillVerts(tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
     for (tris, 0..) |pi, vi| {
         const lx = flat_pts.items[@as(usize, @intCast(pi)) * 2];
         const ly = flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
-        const px = m[0] * lx + m[2] * ly + m[4];
-        const py = m[1] * lx + m[3] * ly + m[5];
+        // Snap fill edges on the device grid only after the full transform.
+        const px = @round((m[0] * lx + m[2] * ly + m[4]) * 16) / 16;
+        const py = @round((m[1] * lx + m[3] * ly + m[5]) * 16) / 16;
         vbuf[vi] = .{
             .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
             .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
