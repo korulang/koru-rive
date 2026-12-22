@@ -1303,12 +1303,14 @@ fn readVarU64Spike(b: []const u8, pos: *usize) ?u64 {
     }
     return null;
 }
-const ListRow = struct { vmId: i64, instOrd: i64 };
+const ListRow = struct { vmId: i64, instOrd: ?i64 = null };
 // Row-VM binding context carried on draws emitted inside a list row: the row's
 // item VM and its list position. Synthesized rows (NumberToList) have no file
 // ViewModelInstance objects — assignListIndex semantics make the row's
 // symbolListIndex property equal its position, which boundTextSpike consults.
-const RowBind = struct { vmId: i64, ord: i64 };
+// File-backed rows can reference the same instance repeatedly. Only ord
+// determines draw order and symbolListIndex. Property 550 selects the VM instance.
+const RowBind = struct { vmId: i64, ord: i64, instOrd: ?i64 };
 fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Allocator) []ListRow {
     // find DataBindContext(447) whose nearest-preceding bindable is the 559
     var lastBindable: i64 = -1;
@@ -1393,8 +1395,8 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
         const cf = @floor(n);
         const count: usize = if (cf < 1.0) 0 else @min(@as(usize, @intFromFloat(cf)), @as(usize, 512));
         var rows = std.ArrayList(ListRow).empty;
-        for (0..count) |ri| {
-            rows.append(alloc, .{ .vmId = rowVmId, .instOrd = @intCast(ri) }) catch break;
+        for (0..count) |_| {
+            rows.append(alloc, .{ .vmId = rowVmId }) catch break;
         }
         return rows.toOwnedSlice(alloc) catch rows.items;
     }
@@ -2047,7 +2049,7 @@ fn smCondVmValueSpike(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: u
 // Text-valued twin (TextValueRun.text propKey 268): same 447-walk + instance
 // scope, reads the VM string value (type 433 -> prop 561 bytes). Number-bound
 // text needs the DataConverter chain (separate surface).
-fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, instIdx: i64, abIdx: usize, rowVm: ?RowBind) ?[]const u8 {
+fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, abIdx: usize, rowVm: ?RowBind) ?[]const u8 {
     // Unbound harness: auto-bind only (oracle boundRunText tail — mount-
     // target artboard with viewModelId(583) resolves ord-0 instance).
     const unbound = std.posix.getenv("SPIKE3_NOVMC") != null;
@@ -2079,12 +2081,13 @@ fn boundTextSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, inst
                 if (path.items.len != 2) return null;
                 const vmId = @as(i64, @intCast(path.items[0]));
                 const propId = @as(i64, @intCast(path.items[1]));
+                const rowOrd = if (rowVm) |row| (if (row.vmId == vmId) row.instOrd else null) else null;
                 var ii: i64 = -1;
                 if (unbound) {
                     const ui = unboundBindInstanceSpike(dec, abIdx, vmId, false) orelse return null;
                     ii = @intCast(ui);
-                } else if (instIdx >= 0 and @as(i64, @intCast(propU(dec.objects[@intCast(instIdx)].props, 566, ~@as(u64, 0)))) == vmId) {
-                    ii = instIdx;
+                } else if (rowOrd) |ord| {
+                    ii = @intCast(findVmInstanceSpike(dec, vmId, ord) orelse return null);
                 } else if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| {
                     ii = @intCast(fi);
                 } else if (findVmInstanceSpike(dec, vmId, 0)) |fi| {
@@ -3288,7 +3291,7 @@ fn glyphRun(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, row: 
     if (st.type_key != 137 or st.parent_obj != runObj.parent_obj) return null;
     const size = propF(st.props, 274, 0);
     if (size <= 0) return null;
-    const bytes = boundTextSpike(dec, idx, 268, -1, tab, row) orelse switch (propByKey(runObj.props, 268) orelse return null) {
+    const bytes = boundTextSpike(dec, idx, 268, tab, row) orelse switch (propByKey(runObj.props, 268) orelse return null) {
         .bytes => |v| v, else => return null,
     };
     if (bytes.len == 0) return null;
@@ -4296,7 +4299,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // hoisted (bg) — virtualize_blendmode's root LC fill then
                 // painted over every row (uniform [204,204,204]).
                 for (draws.items[rowStart..]) |*d| {
-                    d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx) };
+                    d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx), .instOrd = row.instOrd };
                     d.rankAnchor = i;
                 }
             }
