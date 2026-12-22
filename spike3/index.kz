@@ -7192,6 +7192,7 @@ const ChildIndex = struct {
     }
 
     var trackCount: usize = 0;
+    var drawTimeline: ?i64 = null;
     var kfByIdx = std.ArrayList(*core.KfTrack).empty;
     if (std.posix.getenv("SPIKE3_DEBUG_GATES") != null) {
         if (smGraph) |g| {
@@ -7436,7 +7437,14 @@ const ChildIndex = struct {
             }
         }
         const evalFn: []const u8 = "";
-        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s}, .start = {s}, .span = {s}, .quantize_fps = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, tr.duration), ff(allocator, tr.start), ff(allocator, tr.span), ff(allocator, tr.quantize_fps), evalFn }) catch unreachable;
+        // A ping-pong DrawRules selection holds its final ID until the
+        // animation turns. The last ID key can precede that turn. Explicit
+        // work areas already supply the playback range through span.
+        const drawDuration = if (tr.prop_key == 121 and tr.loop == 2 and tr.span == 0)
+            animationTicks(&dec, @intCast(tr.ab), animLink.ids.get(animObj) orelse -1)
+        else 0;
+        const duration = if (drawDuration > 0) drawDuration else tr.duration;
+        const tail = std.fmt.allocPrint(allocator, "}};\nconst {s} = __core.KfTrack{{ .ab = {d}, .obj_slot = {d}, .prop_key = {d}, .keys = &{s}_keys, .speed = {s}, .loop = {d}, .duration = {s}, .start = {s}, .span = {s}, .quantize_fps = {s} }};\n{s}", .{ tname, tr.ab, tr.obj_slot, tr.prop_key, tname, ff(allocator, tr.speed), tr.loop, ff(allocator, duration), ff(allocator, tr.start), ff(allocator, tr.span), ff(allocator, tr.quantize_fps), evalFn }) catch unreachable;
         code.appendSlice(allocator, tail) catch unreachable;
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
@@ -7472,9 +7480,17 @@ const ChildIndex = struct {
         }
         // Joystick axes sample their own animations independently of the
         // sole playing timeline (rive-cpp Joystick::apply).
-        const autoplayTime: ?[]const u8 = if (tr.ab != @as(i64, @intCast(ab))) null else if (rootTimeline) |timeline|
+        var autoplayTime: ?[]const u8 = if (tr.ab != @as(i64, @intCast(ab))) null else if (rootTimeline) |timeline|
             (if (animObj == timeline) "s.timeline_time" else if (joystickDriven) timeExpr else null)
         else if ((animLink.ids.get(animObj) orelse -1) == 0) "s.timeline_time" else null;
+        // These IDs step at exact keys. Use the player's float seconds on
+        // both legs of the root animation (LinearAnimationInstance::advance).
+        // Reconstructing the reverse leg from f64 ticks can hold the old ID
+        // one callback too long. All selections on this timeline share time.
+        if (drawDuration > 0 and rootTimeline != null and animObj == rootTimeline.? and tr.speed > 0) {
+            drawTimeline = animObj;
+            autoplayTime = std.fmt.allocPrint(allocator, "(@as(f64, s.draw_seconds * 30.0) / {s})", .{ff(allocator, tr.speed)}) catch unreachable;
+        }
         g.?.append(allocator, .{ .trackIdx = trackCount, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         kfByIdx.append(allocator, tr) catch {};
         trackCount += 1;
@@ -8216,6 +8232,7 @@ const ChildIndex = struct {
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
         }
         sc.appendSlice(allocator, ", clip_coords: [__clip_capacity]f64 = undefined") catch unreachable;
+        if (drawTimeline != null) sc.appendSlice(allocator, ", draw_seconds: f32 = 0, draw_direction: f32 = 1") catch unreachable;
         if (!anySm or rootTimeline != null) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const cl = @as(usize, @intCast(cs.graph.layers));
@@ -8990,6 +9007,25 @@ const ChildIndex = struct {
         scode.appendSlice(allocator, "    if (s.has_debug and std.posix.getenv(\"SPIKE3_FORCE_VM4C\") != null and s.sm_vm.len > 4) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4C\").?) catch 1.0;\n") catch unreachable;
         // Sample the parent timeline before child inputs and nested time/mix
         // drivers read it. The first callback still samples time zero.
+        if (drawTimeline) |owner| {
+            const props = dec.objects[@intCast(owner)].props;
+            const fps = propU(props, 56, 60);
+            const end = propU(props, 57, 60);
+            scode.writer(allocator).print(
+                \\    if (s.timeline_started and dt != 0) {{
+                \\        const fps: f32 = {d};
+                \\        const end: f32 = {d};
+                \\        s.draw_seconds += @as(f32, @floatCast(dt)) * {s} * s.draw_direction;
+                \\        const frame = s.draw_seconds * fps;
+                \\        if (frame >= end or frame < 0) {{
+                \\            const phase = @mod(@abs(frame), 2 * end);
+                \\            if ((frame < 0) != (phase >= end)) s.draw_direction = -s.draw_direction;
+                \\            s.draw_seconds = (if (phase >= end) 2 * end - phase else phase) / fps;
+                \\        }}
+                \\    }}
+                \\
+            , .{ fps, end, ff(allocator, propF(props, 58, 1)) }) catch unreachable;
+        }
         if (!anySm or rootTimeline != null) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const pre = std.fmt.allocPrint(allocator, "__sm{d}", .{k}) catch unreachable;
