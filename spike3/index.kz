@@ -7124,7 +7124,7 @@ const ChildIndex = struct {
             std.debug.print("\n", .{});
         }
     }
-    for (tracks) |*tr| {
+    emitTrack: for (tracks) |*tr| {
         // Resolve the keyed object to an index and include tracks from ALL
         // artboards (nested artboards animate their own content; the bind pose
         // is each animation's frame-0 value at the shared clock).
@@ -7141,6 +7141,22 @@ const ChildIndex = struct {
                 } else {
                     std.debug.print("  KEY f={d:.2} v={d:.4} interp={d} ease=null\n", .{ k.frame, k.value, k.interp });
                 }
+            }
+        }
+        // A remapped child can depend on a scripted interpolator (5)
+        // unavailable to the autoplay player. Leave that property at bind
+        // instead of inventing linear motion as the parent clock advances.
+        if (rootTimeline != null and tr.ab != ab and tr.owner >= 0) {
+            for (tr.keys) |key| {
+                if (key.interp != 5 or key.ease != null) continue;
+                const aid = animLink.ids.get(tr.owner) orelse break;
+                for (childSms.items, 0..) |cs, k| {
+                    if (cs.abObj != tr.ab) continue;
+                    for (childNests.items[k].items) |ns| {
+                        if (ns.otype == 98 and ns.aid == aid) continue :emitTrack;
+                    }
+                }
+                break;
             }
         }
         // Bake the track as DATA + a thin eval wrapper (__eval_<n>), emitted
@@ -8896,6 +8912,9 @@ const ChildIndex = struct {
             }
         }
         scode.appendSlice(allocator, "    if (s.has_debug and std.posix.getenv(\"SPIKE3_FORCE_VM4C\") != null and s.sm_vm.len > 4) s.sm_vm[4] = std.fmt.parseFloat(f64, std.posix.getenv(\"SPIKE3_FORCE_VM4C\").?) catch 1.0;\n") catch unreachable;
+        // Sample the parent timeline before child inputs and nested time/mix
+        // drivers read it. The first callback still samples time zero.
+        if (!anySm or rootTimeline != null) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
             const pre = std.fmt.allocPrint(allocator, "__sm{d}", .{k}) catch unreachable;
             const stf = std.fmt.allocPrint(allocator, "sm_state_{d}", .{k}) catch unreachable;
@@ -8978,8 +8997,6 @@ const ChildIndex = struct {
         // VM trigger fires are one-advance marks: every SM tick this call has
         // seen them; clear before the clock step so the next advance is clean.
         scode.appendSlice(allocator, "    @memset(s.sm_vmpend[0..], 0);\n") catch unreachable;
-        // The first browser callback establishes the time origin.
-        if (!anySm or rootTimeline != null) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
         if (rootTimeline != null and joyCount > 0) {
             scode.appendSlice(allocator, joyAnim.items) catch unreachable;
             scode.appendSlice(allocator, joyNorm.items) catch unreachable;
