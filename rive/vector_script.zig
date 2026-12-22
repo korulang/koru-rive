@@ -26,6 +26,38 @@ const Gradient = struct {
     stops: []const f64 = &.{},
 };
 pub const Command = union(enum) { move: Point, line: Point, cubic: [3]Point, close };
+
+pub const PaintNode = struct {
+    x: f64 = 0,
+    y: f64 = 0,
+    paint: Stroke = .{},
+};
+
+// The script owns its mutable Path. Each use of the effect owns a different
+// input and a snapshot that remains valid after the next provider calls reset.
+const EffectPath = struct {
+    source: std.ArrayList(Command) = .empty,
+    output: std.ArrayList(Command) = .empty,
+    node: PaintNode = .{},
+    valid: bool = false,
+};
+
+pub fn reverseContour(commands: []Command) void {
+    if (commands.len < 2 or commands[0] != .move) return;
+    const end = commands.len - @as(usize, @intFromBool(commands[commands.len - 1] == .close));
+    var prev = commands[0].move;
+    for (commands[1..end]) |*cmd| switch (cmd.*) {
+        .line => |*pt| std.mem.swap(Point, &prev, pt),
+        .cubic => |*c| {
+            std.mem.swap(Point, &c[0], &c[1]);
+            std.mem.swap(Point, &prev, &c[2]);
+        },
+        else => unreachable,
+    };
+    commands[0].move = prev;
+    std.mem.reverse(Command, commands[1..end]);
+}
+
 const Path = struct {
     commands: std.ArrayList(Command) = .empty,
     last_move: Point = .{ 0, 0 },
@@ -227,6 +259,9 @@ pub const Value = union(enum) {
     table: *Table,
 
     path: *Path,
+    path_data: *const std.ArrayList(Command),
+    command: Command,
+    node: *PaintNode,
     paint: *Stroke,
     translation: Point,
     scale: Point,
@@ -276,6 +311,12 @@ pub const Value = union(enum) {
         return v.table;
     }
     pub fn length(v: Value) Err!Value {
+        if (v == .path_data) return num(@floatFromInt(v.path_data.items.len));
+        if (v == .command) return num(switch (v.command) {
+            .move, .line => 1,
+            .cubic => 3,
+            .close => 0,
+        });
         const items = (try v.tab()).array.items;
         var len = items.len;
         while (len > 0 and items[len - 1] == .nil) len -= 1;
@@ -298,6 +339,18 @@ pub const Value = union(enum) {
         };
     }
     pub fn field(v: Value, comptime key: Str) Err!Value {
+        if (v == .node) {
+            if (eq(key, "paint")) return .{ .paint = &v.node.paint };
+            if (eq(key, "x")) return num(v.node.x);
+            if (eq(key, "y")) return num(v.node.y);
+            return error.Unsupported;
+        }
+        if (v == .command and eq(key, "type")) return .{ .string = switch (v.command) {
+            .move => "moveTo",
+            .line => "lineTo",
+            .cubic => "cubicTo",
+            .close => "close",
+        } };
         if (v == .data) {
             for (v.data) |*desc| if (eq(desc.name, key)) return .{ .schema = desc };
             return .nil;
@@ -341,6 +394,15 @@ pub const Value = union(enum) {
         return (try v.tab()).fields.get(key) orelse .nil;
     }
     pub fn get(v: Value, i: usize) Err!Value {
+        if (v == .path_data) {
+            const commands = v.path_data.items;
+            return if (i > 0 and i <= commands.len) .{ .command = commands[i - 1] } else .nil;
+        }
+        if (v == .command) return switch (v.command) {
+            .move, .line => |point| if (i == 1) .{ .vector = point } else .nil,
+            .cubic => |c| if (i > 0 and i <= 3) .{ .vector = c[i - 1] } else .nil,
+            .close => .nil,
+        };
         const xs = (try v.tab()).array.items;
         return if (i > 0 and i <= xs.len) xs[i - 1] else .nil;
     }
@@ -373,6 +435,42 @@ pub const Instance = struct {
     transform: Transform = identity,
     saves: std.ArrayList(Transform) = .empty,
     captures: []Value = &.{},
+    effects: std.AutoHashMapUnmanaged(usize, *EffectPath) = .empty,
+
+    pub fn applyPath(self: *Instance, provider: usize, source: []const Command, node: PaintNode, comptime update: anytype) Err![]const Command {
+        const a = self.heap.allocator();
+        if (self.dirty or self.paint_dirty) {
+            var it = self.effects.valueIterator();
+            while (it.next()) |entry| entry.*.valid = false;
+            self.dirty = false;
+            self.paint_dirty = false;
+        }
+        const path = self.effects.get(provider) orelse blk: {
+            const path = try a.create(EffectPath);
+            path.* = .{};
+            try self.effects.put(a, provider, path);
+            break :blk path;
+        };
+        if (path.valid and std.meta.eql(path.node, node) and source.len == path.source.items.len) {
+            for (source, path.source.items) |new, old| {
+                if (!std.meta.eql(new, old)) break;
+            } else return path.output.items;
+        }
+        path.valid = false;
+        path.node = node;
+        path.source.clearRetainingCapacity();
+        try path.source.appendSlice(a, source);
+        self.begin();
+        const result = try update(self, &.{ self.state, .{ .path_data = &path.source }, .{ .node = &path.node } });
+        path.output.clearRetainingCapacity();
+        switch (result) {
+            .path => |p| try path.output.appendSlice(a, p.commands.items),
+            .path_data => |p| try path.output.appendSlice(a, p.items),
+            else => return error.Invalid,
+        }
+        path.valid = true;
+        return path.output.items;
+    }
 
     // Per-call descriptor tables and upload buffers have a separate arena.
     // Persistent table backing storage always stays on the instance heap.
@@ -1208,4 +1306,63 @@ test "Data looks up the first schema and constructs independent string propertie
     try std.testing.expectEqualStrings("", try (try b.field("value")).str());
     try std.testing.expect((try s.native(.getString, &.{ first, .{ .string = "other" } })) == .nil);
     try std.testing.expectError(error.Unsupported, s.native(.@"string.format", &.{ .{ .string = "%q" }, key }));
+}
+
+test "clockwise input reverses segment order and swaps cubic handles before the effect" {
+    var commands = [_]Command{
+        .{ .move = .{ 0, 0 } },
+        .{ .line = .{ 1, 2 } },
+        .{ .cubic = .{ .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 } } },
+        .close,
+    };
+    reverseContour(&commands);
+    try std.testing.expectEqual(Point{ 7, 8 }, commands[0].move);
+    try std.testing.expectEqual([3]Point{ .{ 5, 6 }, .{ 3, 4 }, .{ 1, 2 } }, commands[1].cubic);
+    try std.testing.expectEqual(Point{ 0, 0 }, commands[2].line);
+    try std.testing.expect(commands[3] == .close);
+}
+
+test "path providers snapshot a shared mutable result and chain indexed PathData" {
+    const Script = struct {
+        fn update(s: *Instance, args: []const Value) Err!Value {
+            const path = args[0];
+            const data = args[1];
+            const paint = try args[2].field("paint");
+            if (!eq(try (try paint.field("style")).str(), "fill")) return error.Invalid;
+            if ((try data.length()).number != 3) return error.Invalid;
+            const cubic = try data.get(2);
+            if (!eq(try (try cubic.field("type")).str(), "cubicTo")) return error.Invalid;
+            _ = try s.native(.reset, &.{path});
+            _ = try s.native(.moveTo, &.{ path, try (try data.get(1)).get(1) });
+            _ = try s.native(.cubicTo, &.{ path, try cubic.get(2), try cubic.get(1), try cubic.get(3) });
+            _ = try s.native(.close, &.{path});
+            return path;
+        }
+        fn identity(_: *Instance, args: []const Value) Err!Value {
+            return args[1];
+        }
+    };
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.native(.@"Path.new", &.{});
+    const commands = [_]Command{
+        .{ .move = .{ 0, 0 } },
+        .{ .cubic = .{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } } },
+        .close,
+    };
+    const first = try s.applyPath(0, &commands, .{}, Script.update);
+    const second = try s.applyPath(1, first, .{}, Script.update);
+    try std.testing.expectEqual(Point{ 3, 4 }, first[1].cubic[0]);
+    try std.testing.expectEqualDeep(@as([]const Command, &commands), second);
+    const third = try s.applyPath(2, first, .{}, Script.identity);
+    try std.testing.expectEqualDeep(first, third);
+    try std.testing.expect(first.ptr != third.ptr);
+    _ = try s.applyPath(0, second, .{}, Script.update);
+    const used = s.heap.end_index;
+    for (0..100) |_| {
+        s.paint_dirty = true;
+        _ = try s.applyPath(0, second, .{}, Script.update);
+        _ = try s.applyPath(1, first, .{}, Script.update);
+    }
+    try std.testing.expectEqual(used, s.heap.end_index);
 }

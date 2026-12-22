@@ -661,6 +661,14 @@ pub const Diagnostic = struct {
 };
 
 pub fn compileWithDiagnostic(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool, diagnostic: ?*Diagnostic) Err!Str {
+    return compileModule(allocator, bytes, slot, is_gpu, false, diagnostic);
+}
+
+pub fn compilePathEffect(allocator: Alloc, bytes: Str, slot: usize, diagnostic: *Diagnostic) Err!Str {
+    return compileModule(allocator, bytes, slot, false, true, diagnostic);
+}
+
+fn compileModule(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool, path_effect: bool, diagnostic: ?*Diagnostic) Err!Str {
     if (diagnostic) |diag| diag.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -698,13 +706,19 @@ pub fn compileWithDiagnostic(allocator: Alloc, bytes: Str, slot: usize, is_gpu: 
     }
     if (e.uses_data) try e.emit("s.models=&__script_models_{d};\n", .{slot});
     try e.emit("_ = try f{d}(s,&.{{}});s.state=try f{d}(s,&.{{}});\ninline for(inputs)|input|try s.bind(input);\n", .{ entry, factory });
-    if (e.callbacks.get("init")) |f| try e.emit("if(!(try f{d}(s,&.{{s.state,{s}}})).truth())return error.Invalid;\n", .{ f, if (is_gpu) ".context" else ".nil" });
+    if (e.callbacks.get("init")) |f| try e.emit("if(!(try f{d}(s,&.{{s.state,{s}}})).truth())return error.Invalid;\n", .{ f, if (is_gpu or path_effect) ".context" else ".nil" });
     if (!is_gpu and e.callbacks.contains("resize")) {
         try e.emit("_ = try f{d}(s,&.{{s.state,.{{.vector=size}}}});\n", .{e.callbacks.get("resize").?});
     } else try e.emit("_ = size;\n", .{});
     try e.emit("return s;\n}}\n", .{});
     if (e.callbacks.get("advance")) |f| {
         try e.emit("fn advance(s:*S,dt:f64) E!void {{ if(!s.active or (dt==0 and s.shaders.len==0))return; s.begin();s.active=(try f{d}(s,&.{{s.state,N(dt)}})).truth(); if(s.active)s.paint_dirty=true; }}\n", .{f});
+    }
+    // Path updates belong to each paint provider, not the scene update loop.
+    if (path_effect) {
+        const f = try e.callback("update", error.Unsupported);
+        try e.emit("fn applyPath(s:*S, provider:usize, source:[]const __vector.Command, node:__vector.PaintNode) E![]const __vector.Command {{ return s.applyPath(provider,source,node,f{d}); }}\n}};\n", .{f});
+        return allocator.dupe(u8, e.out.items);
     }
     if (e.callbacks.get("update")) |f| {
         try e.emit("fn update(s:*S) E!void {{ if(!s.dirty)return; s.dirty=false; s.begin();_ = try f{d}(s,&.{{s.state}}); s.active=true; }}\n", .{f});

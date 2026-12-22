@@ -6109,6 +6109,7 @@ fn emitQuadCubic(gv: *std.ArrayList(u8), gp: *std.ArrayList(V2), p0: ttf.Pt, c: 
 // per-draw full-object-list scans that made emit O(draws x objects^2).
 // Measured n^1.5 carrier, ~4us/(draw x object) — the compile wall.
 const ChildIndex = struct {
+    pathScripts: std.AutoHashMapUnmanaged(usize, usize) = .{},
     // Assigned once, after inspecting the compiled script. A drawable can use
     // ordinary paths or a GPU canvas. Only the latter needs trusted shaders.
     scripts: std.AutoHashMapUnmanaged(usize, struct { slot: usize, gpu: bool, children: bool }) = .{},
@@ -6125,6 +6126,39 @@ const ChildIndex = struct {
     }
     fn get(self: *const ChildIndex, parent: i64) []const usize {
         return if (self.map.get(parent)) |l| l.items else &.{};
+    }
+
+    // A target references an artboard slot, not a file object index. Only
+    // reject cycles on the active stack; two targets may share a group.
+    const Expansion = struct {
+        stack: [64]usize = undefined,
+        remaining: usize = 4096,
+        effects: std.ArrayList(usize) = .empty,
+    };
+    fn expandEffects(self: *const ChildIndex, alloc: std.mem.Allocator, dec: *const core.Decoded, board: usize, owner: usize, depth: usize, out: *Expansion) error{Cycle, Limit, Unsupported}!void {
+        if (depth == out.stack.len) return error.Limit;
+        if (std.mem.indexOfScalar(usize, out.stack[0..depth], owner) != null) return error.Cycle;
+        out.stack[depth] = owner;
+        for (self.get(@intCast(owner))) |idx| {
+            // Bound repeated visits even when the graph contains empty groups.
+            if (out.remaining == 0) return error.Limit;
+            out.remaining -= 1;
+            const obj = dec.objects[idx];
+            switch (obj.type_key) {
+                644 => {
+                    const slot = propU(obj.props, 922, 0);
+                    if (slot > std.math.maxInt(i64)) continue;
+                    const group = slotToIdx(dec, @intCast(board), slot) orelse continue;
+                    if (dec.objects[group].type_key != 645) continue;
+                    try self.expandEffects(alloc, dec, board, group, depth + 1, out);
+                },
+                47, 506, 640 => {
+                    if (obj.type_key == 640 and !self.pathScripts.contains(idx)) return error.Unsupported;
+                    out.effects.append(alloc, idx) catch unreachable;
+                },
+                else => {},
+            }
+        }
     }
 };
 // ---- the comptime scene loader ------------------------------------------
@@ -8047,29 +8081,33 @@ const ChildIndex = struct {
         }
         for (dec.objects, 0..) |*layout, li| {
             const drawable = layout.type_key == 603;
-            if ((!drawable and layout.type_key != 637) or owningArtboard(&dec, li) != ab) continue;
-            // Keep unsupported drawables out of the default scene. Layout and
-            // explicitly enabled GPU scripts still require successful compilation.
-            const optional = drawable and !useGpuScripts;
-            const asset = fileAssetAt(&dec, propU(layout.props, 848, 0)) orelse {
+            const pathEffect = layout.type_key == 640;
+            if ((!drawable and !pathEffect and layout.type_key != 637) or owningArtboard(&dec, li) != ab) continue;
+            // Unsupported paths are diagnosed here and rejected as a chain
+            // below. Layout and explicitly enabled GPU draws remain required.
+            const optional = pathEffect or (drawable and !useGpuScripts);
+            const asset = fileAssetAt(&dec, propU(layout.props, if (pathEffect) 912 else 848, 0)) orelse {
                 if (!optional) @panic("missing ScriptAsset");
-                std.debug.print("ScriptedDrawable object={d} skipped: missing ScriptAsset\n", .{li});
+                std.debug.print("Script object={d} skipped: missing ScriptAsset\n", .{li});
                 continue;
             };
             if (dec.objects[asset].type_key != 529 or asset + 1 >= dec.objects.len or dec.objects[asset+1].type_key != 106) {
                 if (!optional) @panic("expected embedded ScriptAsset");
-                std.debug.print("ScriptedDrawable object={d} skipped: no embedded script\n", .{li});
+                std.debug.print("Script object={d} skipped: no embedded script\n", .{li});
                 continue;
             }
             const payload = propByKey(dec.objects[asset+1].props, 212) orelse {
                 if (!optional) @panic("missing script contents");
-                std.debug.print("ScriptedDrawable object={d} skipped: missing contents\n", .{li});
+                std.debug.print("Script object={d} skipped: missing contents\n", .{li});
                 continue;
             };
             const parent = dec.objects[@intCast(layout.parent_obj)];
             const compiler = @import("rive/script_compiler.zig");
             var diagnostic = compiler.Diagnostic{};
-            const generated = compiler.compileWithDiagnostic(allocator, payload.bytes, scriptCount, drawable, &diagnostic) catch |err| {
+            const generated = (if (pathEffect)
+                compiler.compilePathEffect(allocator, payload.bytes, scriptCount, &diagnostic)
+            else
+                compiler.compileWithDiagnostic(allocator, payload.bytes, scriptCount, drawable, &diagnostic)) catch |err| {
                 std.debug.print("ScriptAsset {d} object={d}: {s} {s}\n", .{ asset, li, @errorName(err), diagnostic.symbol() });
                 if (optional) continue;
                 @panic("script compilation failed");
@@ -8118,7 +8156,9 @@ const ChildIndex = struct {
                 }
                 models.writeAll("};\n") catch unreachable;
             }
-            if (diagnostic.has_draw) cidx.scripts.put(allocator, li, .{ .slot = scriptCount, .gpu = diagnostic.uses_gpu, .children = children }) catch unreachable;
+            if (pathEffect) {
+                cidx.pathScripts.put(allocator, li, scriptCount) catch unreachable;
+            } else if (diagnostic.has_draw) cidx.scripts.put(allocator, li, .{ .slot = scriptCount, .gpu = diagnostic.uses_gpu, .children = children }) catch unreachable;
             scriptCode.appendSlice(allocator, generated) catch unreachable;
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "    instance.scripts[{d}] = __Script{d}.create(.{{{d},{d}}}, &.{{\n", .{scriptCount, scriptCount, propF(parent.props,7,0),propF(parent.props,8,0)}) catch unreachable) catch unreachable;
             for (dec.objects,0..) |input,ii| {
@@ -9674,6 +9714,40 @@ const ChildIndex = struct {
     var dashCount: usize = 0;
     var trimmedPaints = std.AutoHashMap(usize, void).init(allocator);
     defer trimmedPaints.deinit();
+    // Group expansion is atomic. If a script cannot be compiled, retain the
+    // paint's existing direct trim/dash behavior without applying half a group.
+    var chains = std.AutoHashMap(usize, []const usize).init(allocator);
+    defer chains.deinit();
+    var providerCount: usize = 0;
+    for (dec.objects, 0..) |paint, pi| {
+        if (paint.type_key != 20 and paint.type_key != 24) continue;
+        for (cidx.get(@intCast(pi))) |child| {
+            const key = dec.objects[child].type_key;
+            if (key == 640 or key == 644) break;
+        } else continue;
+        const board = owningArtboard(&dec, pi) orelse continue;
+        var expansion = ChildIndex.Expansion{};
+        cidx.expandEffects(allocator, &dec, board, pi, 0, &expansion) catch |err| {
+            std.debug.print("paint {d} effect chain unavailable: {s}\n", .{pi, @errorName(err)});
+            continue;
+        };
+        const chain = expansion.effects.items;
+        if (chain.len == 0) continue;
+        // A renderer trim/dash consumes its input. No backend path readback
+        // exists for a later script, so never pass it the untrimmed path.
+        var consumed = false;
+        for (chain) |effectIdx| {
+            if (dec.objects[effectIdx].type_key != 640) {
+                consumed = true;
+            } else if (consumed) {
+                std.debug.print("paint {d} script after trim/dash unsupported\n", .{pi});
+                break;
+            }
+        } else {
+            chains.put(pi, chain) catch unreachable;
+            trimmedPaints.put(pi, {}) catch unreachable;
+        }
+    }
     for (dec.objects) |*to| {
         if (to.type_key != 47 and to.type_key != 506) continue;
         var tpar = to.parent_obj;
@@ -11277,6 +11351,8 @@ const ChildIndex = struct {
         var anyPath = false;
         var apRanges = std.ArrayList(APt).empty;
         defer apRanges.deinit(allocator);
+        var backwards = std.ArrayList([2]usize).empty;
+        defer backwards.deinit(allocator);
         var shapeTrimmed = false;
         for (dec.objects, 0..) |*tp2, tpi| {
             if (tp2.parent_obj == @as(i64, @intCast(i)) and (tp2.type_key == 20 or tp2.type_key == 24) and trimmedPaints.contains(tpi)) {
@@ -11317,6 +11393,14 @@ const ChildIndex = struct {
             for (cpts.items) |*pt| pt.* = xformV(pt.*, pathMat);
             deformSlicedPath(&dec, &cidx, i, cpts.items, allocator);
             if (cverbs.items.len > 0) {
+                if (shapeTrimmed and chains.count() != 0) {
+                    const det = pathMat[0] * pathMat[3] - pathMat[1] * pathMat[2];
+                    const winding: f32 = if ((propU(pc.props, 128, 0) & 2) != 0) -1 else 1;
+                    const ccw = pc.type_key == 16 and det * winding < 0;
+                    if (ccw != propB(pc.props, 770, false)) {
+                        backwards.append(allocator, .{ verbs.items.len, verbs.items.len + cverbs.items.len }) catch unreachable;
+                    }
+                }
                 const ptStart = pts.items.len;
                 verbs.appendSlice(allocator, cverbs.items) catch unreachable;
                 pts.appendSlice(allocator, cpts.items) catch unreachable;
@@ -11731,7 +11815,7 @@ const ChildIndex = struct {
             // Keep the compile-time path for a single static local trim.
             // Stacked effects consume the preceding effect's output in order.
             var bakedTrim = false;
-            if (shapeTrimmed and apRanges.items.len == 0 and isStroke and propB(paint.props, 50, true)) {
+            if (shapeTrimmed and !chains.contains(paintIdx) and apRanges.items.len == 0 and isStroke and propB(paint.props, 50, true)) {
                 const single = blk: {
                     var count: usize = 0;
                     for (cidx.get(@intCast(paintIdx))) |child| {
@@ -11763,10 +11847,69 @@ const ChildIndex = struct {
                     }
                 }
             }
-            if (shapeTrimmed and !bakedTrim) {
+            const chain = chains.get(paintIdx);
+            const effects = chain orelse cidx.get(@intCast(paintIdx));
+            var prefix: usize = 0;
+            if (chain != null) {
+                while (prefix < effects.len and dec.objects[effects[prefix]].type_key == 640) prefix += 1;
+            }
+            if (prefix != 0) {
+                // Emit an instance-local source at render time, including
+                // animated points. Only the returned snapshots reach path.*.
+                var code = std.ArrayList(u8).empty;
+                const writer = code.writer(allocator);
+                const first = providerCount;
+                const anim = dc.anim orelse smAnimArg;
+                const clockwise = isFill and propU(paint.props, 40, 0) == 2;
+                const reverse = clockwise and backwards.items.len != 0;
+                writer.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{first, if (reverse) "var" else "const"}) catch unreachable;
+                var point: usize = 0;
+                for (verbs.items) |verb| {
+                    if (verb == 5) {
+                        writer.writeAll(".close,\n") catch unreachable;
+                        continue;
+                    }
+                    writer.writeAll(switch (verb) {
+                        0 => ".{.move=",
+                        1 => ".{.line=",
+                        4 => ".{.cubic=.{",
+                        else => unreachable,
+                    }) catch unreachable;
+                    const count: usize = if (verb == 4) 3 else 1;
+                    for (0..count) |j| {
+                        const pt = pts.items[point];
+                        const x = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 0) orelse ff(allocator, pt.x);
+                        const y = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 1) orelse ff(allocator, pt.y);
+                        writer.print("{s}.{{{s},{s}}}", .{if (j == 0) "" else ",", x, y}) catch unreachable;
+                        point += 1;
+                    }
+                    writer.writeAll(if (verb == 4) "}},\n" else "},\n") catch unreachable;
+                }
+                writer.writeAll("};\n") catch unreachable;
+                if (reverse) for (backwards.items) |range| {
+                    writer.print("__vector.reverseContour(source[{d}..{d}]);\n", .{range[0],range[1]}) catch unreachable;
+                };
+                writer.print("const node = __vector.PaintNode{{.x={s},.y={s},.paint=.{{.stroke={},.color={d},.thickness={s},.cap=@enumFromInt({d}),.join=@enumFromInt({d}),.feather={s}}}}};\n", .{
+                    ff(allocator, propF(o.props, 13, 0)), ff(allocator, propF(o.props, 14, 0)), isStroke, color,
+                    ff(allocator, propF(paint.props, 47, 1)), @min(2, propU(paint.props, 48, 0)), @min(2, propU(paint.props, 49, 0)),
+                    ff(allocator, if (feather) |f| f.strength else @as(f32, 0)),
+                }) catch unreachable;
+                writer.writeAll("var result: EffectCommands = &source;\n") catch unreachable;
+                for (effects[0..prefix]) |idx| {
+                    const slot = cidx.pathScripts.get(idx).?;
+                    writer.print("result = __Script{d}.applyPath(s.scripts[{d}],{d},result,node) catch |err| std.debug.panic(\"Path effect failed: {{}}\",.{{err}});\n", .{slot,slot,providerCount}) catch unreachable;
+                    providerCount += 1;
+                }
+                writer.writeAll("return result;\n}\n") catch unreachable;
+                appended.append(allocator, .{ .inline_code = .{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
+                const args = allocator.alloc(ast.Arg, 2) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "commands", std.fmt.allocPrint(allocator, "__effect_{d}({s})", .{first, scene}) catch unreachable);
+                invs.append(allocator, mkInv.f(allocator, home, "effectPath", args)) catch unreachable;
+            } else if (shapeTrimmed and !bakedTrim) {
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
-            for (cidx.get(@intCast(paintIdx))) |effectIdx| {
+            for (effects[prefix..]) |effectIdx| {
                 if (bakedTrim) break;
                 const effect = &dec.objects[effectIdx];
                 if (effect.type_key == 506 and isStroke) {
@@ -12829,6 +12972,36 @@ const ScriptPoint = struct { f: i64, x: f64, y: f64 };
 const ScriptCubic = struct { f: i64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 };
 const ScriptSolid = struct { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64 };
 const ScriptGradient = struct { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: GradientStops, thickness: f64, join: i64, cap: i64 };
+
+const EffectCommands = []const @import("rive/vector_script.zig").Command;
+
+~tor effectCommands { frame: i64, source: EffectCommands }
+! move ScriptPoint
+! line ScriptPoint
+! cubic ScriptCubic
+! close i64
+| done usize
+
+~proc effectCommands|zig {
+    // A move starts a fresh contour even when an empty result follows a
+    // painted sibling. With no edges it contributes no geometry.
+    if (source.len == 0) { move($mod.ScriptPoint{ .f=frame, .x=0, .y=0 }); }
+    for (source) |command| switch (command) {
+        .move => |pt| { move($mod.ScriptPoint{ .f=frame, .x=pt[0], .y=pt[1] }); },
+        .line => |pt| { line($mod.ScriptPoint{ .f=frame, .x=pt[0], .y=pt[1] }); },
+        .cubic => |c| { cubic($mod.ScriptCubic{ .f=frame, .c1x=c[0][0], .c1y=c[0][1], .c2x=c[1][0], .c2y=c[1][1], .x=c[2][0], .y=c[2][1] }); },
+        .close => { close(frame); },
+    };
+    return .{ .done = source.len };
+}
+
+~pub tor effectPath { f: i64, commands: EffectCommands }
+~effectPath = effectCommands(frame: f, source: commands)
+    ! move p |> path.move(p.f, p.x, p.y)
+    ! line p |> path.line(p.f, p.x, p.y)
+    ! cubic p |> path.cubic(p.f, p.c1x, p.c1y, p.c2x, p.c2y, p.x, p.y)
+    ! close t |> path.close(f: t)
+    | done _ |> _
 
 // Carry the scene in the effect payload to avoid a static handler capture.
 const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 };
