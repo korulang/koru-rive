@@ -792,7 +792,9 @@ fn augmentBlendAnimLayers(dec: *const core.Decoded, abObj: usize, graph: *const 
 // type-49 DrawRules governs it (componentDrawRules/flattenedDrawRules). The
 // rules' drawTargetId(121) names its DrawTarget child by slot; the target's
 // drawableId(119) names the anchor drawable; placementValue(120): 0=before,
-// 1=after. Unresolved refs return null -> drawable stays in main order.
+// 1=after. Unknown IDs and unsupported anchors stay in the main order.
+// Browser 2.37 omits paint while a selected DrawTarget lacks drawableId.
+// Newer rive-cpp instead drops the target at validation and keeps the paint.
 // Rive splices the list in storage order, then paints from last to first.
 // Koru's list is already in paint order, so placement is reversed here.
 fn resolveDrawAnchor(dec: *const core.Decoded, target: usize, aid: u64) ?usize {
@@ -802,6 +804,18 @@ fn resolveDrawAnchor(dec: *const core.Decoded, target: usize, aid: u64) ?usize {
         3, 100, 134 => idx,
         else => null,
     };
+}
+fn selectedDrawRun(dec: *const core.Decoded, cidx: *const ChildIndex, rules: usize, tid: u64) ?DrawRun {
+    for (cidx.get(@intCast(rules))) |ti| {
+        const target = &dec.objects[ti];
+        if (target.type_key != 48 or target.slot != @as(i64, @intCast(tid))) continue;
+        const did = propByKey(target.props, 119) orelse
+            return .{ .target = ti, .anchor = 0, .after = false, .rules = rules, .orphan = true };
+        const aid = switch (did) { .uint => |u| u, else => return null };
+        const anchor = resolveDrawAnchor(dec, ti, aid) orelse return null;
+        return .{ .target = ti, .anchor = anchor, .after = propU(target.props, 120, 0) == 0, .rules = rules };
+    }
+    return null;
 }
 fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize, evals: *const std.AutoHashMap(u64, []const u8)) ?DrawRun {
     var p: i64 = @intCast(i);
@@ -830,16 +844,7 @@ fn drawRunFor(dec: *const core.Decoded, cidx: *const ChildIndex, i: usize, evals
             }
             const idv = propByKey(dec.objects[ri].props, 121) orelse return null;
             const tid: u64 = switch (idv) { .uint => |u| u, else => return null };
-            var tIdx: ?usize = null;
-            for (cidx.get(@intCast(ri))) |ci| {
-                const co = &dec.objects[ci];
-                if (co.type_key == 48 and co.slot == @as(i64, @intCast(tid))) tIdx = ci;
-            }
-            const ti = tIdx orelse return null;
-            const did = propByKey(dec.objects[ti].props, 119) orelse return null;
-            const aid: u64 = switch (did) { .uint => |u| u, else => return null };
-            const anchor = resolveDrawAnchor(dec, ti, aid) orelse return null;
-            return .{ .target = ti, .anchor = anchor, .after = propU(dec.objects[ti].props, 120, 0) == 0, .rules = ri };
+            return selectedDrawRun(dec, cidx, ri, tid);
         }
         p = dec.objects[pi].parent_obj;
     }
@@ -916,7 +921,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
-const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0 };
+const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
 const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
@@ -9767,7 +9772,8 @@ const ChildIndex = struct {
     // the main list and splice as contiguous runs before/after their anchor
     // drawable. Runs may nest — an anchor inside another run's draw list gets
     // the splice there, so the inner run travels with its parent.
-    var finalDraws = orderedDraws;
+    var finalDraws: std.ArrayList(DrawCmd) = .empty;
+    defer finalDraws.deinit(allocator);
     {
         const RunInfo = struct { anchor: usize, after: bool, draws: std.ArrayList(DrawCmd) };
         var infos = std.ArrayList(RunInfo).empty;
@@ -9793,6 +9799,7 @@ const ChildIndex = struct {
                 expanded.append(allocator, dc) catch unreachable;
                 continue;
             };
+            if (r.orphan) continue;
             if (std.posix.getenv("SPIKE3_DEBUG_DR2") != null) std.debug.print("DR2 run idx={d} rules={d} hasEval={}\n", .{ dc.idx, r.rules, trackEvals.get((@as(u64, r.rules) << 16) | 121) != null });
             if (r.rules == 0 or trackEvals.get((@as(u64, r.rules) << 16) | 121) == null) {
                 expanded.append(allocator, dc) catch unreachable;
@@ -9812,35 +9819,28 @@ const ChildIndex = struct {
                 if (tidx2 != r.rules) continue;
                 for (tr2.keys) |k| vals.append(allocator, @as(u64, @intFromFloat(k.value))) catch unreachable;
             }
-            var emitted = false;
-            var validVals = std.ArrayList(u64).empty;
+            // Both spliced runs and orphans suppress the main-order copy.
+            var selectedVals = std.ArrayList(u64).empty;
+            defer selectedVals.deinit(allocator);
             var seen = std.AutoHashMap(u64, void).init(allocator);
             defer seen.deinit();
             for (vals.items) |V| {
                 if (seen.contains(V)) continue;
                 seen.put(V, {}) catch {};
-                var tv: ?usize = null;
-                for (cidx.get(@intCast(r.rules))) |ci| {
-                    const co = &dec.objects[ci];
-                    if (co.type_key == 48 and co.slot == @as(i64, @intCast(V))) tv = ci;
-                }
-                const tvi = tv orelse continue;
-                const didv = propByKey(dec.objects[tvi].props, 119) orelse continue;
-                const aidv: u64 = switch (didv) { .uint => |u| u, else => continue };
-                const anch = resolveDrawAnchor(&dec, tvi, aidv) orelse continue;
-                validVals.append(allocator, V) catch unreachable;
+                const run = selectedDrawRun(&dec, &cidx, r.rules, V) orelse continue;
+                selectedVals.append(allocator, V) catch unreachable;
+                if (run.orphan) continue;
                 const gate = std.fmt.allocPrint(allocator, "if ({s} == {d}.0) @as(f64, 1.0) else @as(f64, 0.0)", .{ evalE, V }) catch continue;
                 var cp = dc;
                 cp.opq = if (dc.opq) |old| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ old, gate }) catch gate else gate;
-                cp.run = .{ .target = tvi, .anchor = anch, .after = propU(dec.objects[tvi].props, 120, 0) == 0, .rules = r.rules };
+                cp.run = run;
                 expanded.append(allocator, cp) catch unreachable;
-                emitted = true;
             }
             vals.deinit(allocator);
-            if (emitted) {
+            if (selectedVals.items.len > 0) {
                 var inv = std.ArrayList(u8).empty;
                 inv.appendSlice(allocator, "if ((") catch unreachable;
-                for (validVals.items, 0..) |vv, vi| {
+                for (selectedVals.items, 0..) |vv, vi| {
                     if (vi > 0) inv.appendSlice(allocator, ") or (") catch unreachable;
                     inv.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s} == {d}.0", .{ evalE, vv }) catch unreachable) catch unreachable;
                 }
@@ -9910,9 +9910,10 @@ const ChildIndex = struct {
                 }
                 if (!placed) kept.appendSlice(allocator, ri.draws.items) catch unreachable;
             }
-            finalDraws = kept;
-            kept = std.ArrayList(DrawCmd).empty;
         }
+        // Orphan-only rules change visibility even when no splice was built.
+        finalDraws = kept;
+        kept = .empty;
     }
     var curClip: ?[4]f32 = null;
     var curScrollX: ?[]const u8 = null;
