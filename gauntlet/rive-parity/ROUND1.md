@@ -61,3 +61,27 @@ above threshold. In particular, `virtualize_blendmode` passes despite
 187,500 such pixels. The certification threshold only describes the fraction
 of missing or errored cases and the recorder guard. It cannot establish
 player intent or agreement inside disputed regions.
+
+## Follow-up checks outside the scored round
+
+The next oracle revision names the machine for the two scheduled gates.
+It leaves unscheduled defaults alone. Fresh browser captures against the
+saved Metal frames showed the following.
+
+- `reverse_state_freeze` at tick 3 changed from center alpha 68 to the
+  expected 34 in both browsers, matching Metal exactly. Idle alpha was 0.
+  Both players rejected the absent trigger in the negative control.
+- `blend_test_inputs` delivered both numbers. A fresh five-frame Metal
+  build reproduced the saved tick 1 PNG byte for byte. At ticks 1, 2 and 5
+  Canvas differed from Metal above threshold on 0, 0 and 1 pixels.
+  WebGL showed a displaced square and differed from Metal on 40,867,
+  31,463 and 11,952 pixels. Withholding both inputs in the browsers
+  raised consensus errors against scheduled Metal from 0 to 1,048 at
+  tick 2 and from 1 to 1,919 at tick 5. Tick 1 alone misses that distinction.
+- `echo_show_demo` failed on both players with a 500 ms delay inserted
+  before the fixture fetch. Publishing the readiness promise before
+  awaiting the fetch recovered both captures with and without the delay.
+  Both runs had 208,135 consensus errors against the saved Metal frame.
+
+Run `backend_consensus_selftest` for the live scheduled-input controls.
+The browser source changed, so the saved sweep cannot certify this revision.

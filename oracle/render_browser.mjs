@@ -117,7 +117,7 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
 </script>
 <script src="/node_modules/${player(m)}/rive.js"></script>
 <script>
-(async () => {
+window.__ready = (async () => {
   const params = new URLSearchParams(location.search);
   const tick = parseInt(params.get('tick')||'1');
   const w = parseInt(params.get('w') || params.get('size') || '500');
@@ -129,7 +129,7 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
   // Use the WASM shipped with the same pinned package as the JS loader.
   window.rive.RuntimeLoader.setWasmUrl('/node_modules/${player(m)}/rive.wasm');
   const buf = await (await fetch('/fixture.riv')).arrayBuffer();
-  window.__ready = new Promise((res, rej) => {
+  return new Promise((res, rej) => {
     const r = new Rive({
       buffer: buf, canvas,
       ${process.env.RIVE_GPU_CANVAS === '1' && mod === 'rive_webgl' ? 'enableGPUCanvas: true,' : ''}
