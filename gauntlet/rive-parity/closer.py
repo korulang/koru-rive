@@ -31,7 +31,9 @@ BAR = 1.0
 TRUST_THRESHOLD = 0.05
 BUDGET_DECLARED = 12
 PLATEAU_WINDOW = 3
-CLOSER_ID = "manifest-frames+recorder-r1"
+CLOSER_ID = "manifest-frames+recorder-r2"
+# Reviewed upstream asset, also pinned in oracle/comparison/gpu.py.
+SPLIT_SHA256 = "f651515fc75ba7296b680e8f234a6cf7812c72dcf191d9b11ef304e88d57852d"
 
 
 def parse_ledger(ledger_path: Path):
@@ -71,6 +73,31 @@ def resolve_riv(name: str) -> Path:
     raise FileNotFoundError(name)
 
 
+def verify_recording(work: Path, label: str):
+    positions = []
+    for tick in (1, 2):
+        path = work / f"spike3-frame-{tick-1}.ops.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        ops = [row["op"] for row in rows]
+        if (ops[:1] != ["frame.begin"] or ops[-1:] != ["frame.flush"]
+                or rows[-1]["ops"] != len(rows)-2):
+            raise ValueError(f"incomplete frame {tick}")
+        if label == "ball_test":
+            start = ops.index("path.cubic")
+            if (ops[start-2:start+6] != ["transform.push", "path.move"] +
+                    ["path.cubic"]*4 + ["path.close", "draw.fill"]):
+                raise ValueError(f"missing ball draw at tick {tick}")
+            positions.append(rows[start-2]["m"][5])
+        else:
+            draws = [r for r in rows if r["op"] == "script.renderCanvas"]
+            if len(draws) != 1 or tuple(draws[0][k] for k in
+                    ("shader", "w", "h", "vertices", "count", "tick")) != (
+                    "split_vs", 256, 256, 3, 1, tick):
+                raise ValueError(f"missing split shader draw at tick {tick}")
+    if positions and positions[1] >= positions[0]:
+        raise ValueError("ball did not move upward")
+
+
 def check_recorder_boundary() -> tuple[bool, str]:
     canaries = [
         ("ball_test", "ball_test.riv", "Artboard"),
@@ -89,6 +116,8 @@ def check_recorder_boundary() -> tuple[bool, str]:
             out_bin = work / f"rec-{label}"
             env = {k: v for k, v in os.environ.items() if not k.startswith("SPIKE3_")}
             env["SPIKE3_RIV"] = str(resolve_riv(riv_name))
+            if label == "luau_shader_signed":
+                env["SPIKE3_SCRIPT_GPU"] = SPLIT_SHA256
             env["SPIKE3_AB"] = ab_name
             env["SPIKE3_FB_W"] = "500"
             env["SPIKE3_FB_H"] = "500"
@@ -108,9 +137,10 @@ def check_recorder_boundary() -> tuple[bool, str]:
             run_proc = subprocess.run([str(out_bin)], cwd=str(work), env=env, capture_output=True, text=True)
             if run_proc.returncode != 0:
                 return False, f"recorder run failed on {label}: {run_proc.stderr[-300:]}"
-            ops_file = work / "spike3-frame-0.ops.jsonl"
-            if not ops_file.exists() or '"op":"frame.flush"' not in ops_file.read_text():
-                return False, f"recorder output missing frame.flush on {label}"
+            try:
+                verify_recording(work, label)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                return False, f"recorder output failed on {label}: {exc}"
     return True, "ok"
 
 
@@ -133,6 +163,33 @@ def interior_3x3_count(folder: Path) -> int:
         for dx in (-1, 0, 1):
             i3 &= p[1 + dy:p.shape[0] - 1 + dy, 1 + dx:p.shape[1] - 1 + dx]
     return int(i3.sum())
+
+
+def validate_capture(results, specs, folder):
+    # An interrupted sweep can leave an older results.json in place.
+    sys.path.insert(0, str(ROOT / "oracle"))
+    import manifest_frames as mf
+    if results.keys() != specs.keys():
+        raise ValueError("incomplete or foreign manifest")
+    stamp = mf.identity()
+    for gate, spec in specs.items():
+        row = results[gate]
+        asset = mf.sb.resolve_riv(spec["riv"])
+        if row.get("key") != dict(spec=spec, asset=mf.digest(asset), inputs=stamp):
+            raise ValueError(f"{gate}: stale or missing capture identity")
+        images = row["images"]
+        names = ("canvas.png", "webgl.png", "metal.png")
+        for name, sha in images.items():
+            if name not in names or mf.digest(folder / gate / name) != sha:
+                raise ValueError(f"{gate}: invalid image receipt for {name}")
+        if row["status"] in ("compared", "flat"):
+            if set(images) != set(names):
+                raise ValueError(f"{gate}: missing image receipt")
+            metrics = mf.compare([folder / gate / n for n in names], (spec["w"], spec["h"]))
+            if any(row.get(k) != v for k, v in metrics.items()):
+                raise ValueError(f"{gate}: metrics disagree with captures")
+    if stamp != mf.identity():
+        raise ValueError("inputs changed during verification")
 
 
 def evaluate_results(results: dict, specs_by_gate: dict, png_dir: Path, ratified_gates: set[str]):
@@ -263,12 +320,12 @@ def render_board_md():
         f"- **Status**: {trust_banner}",
         f"- **Provenance**: tree `{last['tree']}` (`dirty={str(last['dirty']).lower()}`) · closer `{last['closer']['id']}`",
         f"- **Freshness**: round `{last['round']}` recorded `{last['at']}` ({stale_note})",
-        f"- **Current reading**: score **`{last['score']:.4f}`** (`{last['closer'].get('parityGates', '?')}/{last['scope']['in']}`) · bar `{last['bar']:.4f}` · gap `{gap:.4f}` · exact-0px `{last['closer'].get('exact0Gates', '?')}` · consensus error `{last['closer'].get('totalErrorPx', '?')}` px · recorder `{last['closer'].get('recorder', '?')}`",
+        f"- **Current reading**: score **`{last['score']:.4f}`** (`{last['closer'].get('parityGates', '?')}/{last['scope']['in']}`) · bar `{last['bar']:.4f}` · gap `{gap:.4f}` · zero consensus errors `{last['closer'].get('exact0Gates', '?')}` · consensus error `{last['closer'].get('totalErrorPx', '?')}` px · recorder `{last['closer'].get('recorder', '?')}`",
         f"- **Derived**: plateau `{plateau_state}` · {ledger_pressure} · nearest exit **`{nearest_exit}`**",
         "",
         "## Rounds",
         "",
-        "| Round | At (UTC) | Tree | Dirty | Bar | Score | Delta | Parity | Exact0 | ErrPx | Rec | Scope (`in`/`rat`/`prop`) | `cantTell` | Budget |",
+        "| Round | At (UTC) | Tree | Dirty | Bar | Score | Delta | Parity | Zero consensus errors | ErrPx | Rec | Scope (`in`/`rat`/`prop`) | `cantTell` | Budget |",
         "|---:|---|---|:---:|---:|---:|---:|---:|---:|---:|:---:|---|---:|---:|",
     ]
     for r in rows:
@@ -315,6 +372,11 @@ def main():
         render_board_md()
         return
 
+    prior = BOARD_JSONL.read_text().splitlines() if BOARD_JSONL.exists() else []
+    if prior and (args.skip_recorder_baseline or args.tree or args.dirty):
+        ap.error("baseline overrides are restricted to calibration")
+    if len(prior) > BUDGET_DECLARED:
+        ap.error("round budget exhausted")
     specs = json.loads(MANIFEST_JSON.read_text())
     specs_by_gate = {s["gate"]: s for s in specs}
 
@@ -342,6 +404,8 @@ def main():
         results_payload = json.loads((ROOT / "oracle/live/manifest-frames/results.json").read_text())
         png_dir = ROOT / "oracle/live/manifest-frames"
 
+    if prior:
+        validate_capture(results_payload["results"], specs_by_gate, png_dir)
     if args.skip_recorder_baseline:
         rec_ok, rec_msg = False, "absent-on-5ccc5b4"
     else:
