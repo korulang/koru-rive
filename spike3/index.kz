@@ -2275,6 +2275,12 @@ fn artboardContentBounds(dec: *const core.Decoded, abIdx: usize) ?[4]f32 {
 // {0,0,0,0} when the parent is not a layout container or the child is not a
 // flex-flow participant.
 fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32) [4]f32 {
+    return flexChildRectMeasured(dec, cidx, child, pidx, parentW, parentH, null);
+}
+
+// A measured child contributes its intrinsic border box to both group
+// packing and cross-axis alignment. Other children retain their own sizing.
+fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32, intrinsic: ?[2]f32) [4]f32 {
     const ptk = dec.objects[pidx].type_key;
     if (ptk != 409 and ptk != 1) return .{ 0, 0, 0, 0 };
     // Parent container style = the 420 child of pidx.
@@ -2386,6 +2392,12 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
             const ih = propF(ko.props, 664, -1);
             md0 = if (horiz) (if (iw < 0) aw else iw) else (if (ih < 0) ah else ih);
             cd0 = if (horiz) (if (ih < 0) ah else ih) else (if (iw < 0) aw else iw);
+        }
+        if (ki == child) {
+            if (intrinsic) |size| {
+                if (sw == 2) { wu = 1; if (horiz) md0 = size[0] else cd0 = size[0]; }
+                if (sh == 2) { hu = 1; if (horiz) cd0 = size[1] else md0 = size[1]; }
+            }
         }
         // Style-less child with no declared size defaults to fill — the
         // ArtboardComponentList has no 420 style of its own and must stretch
@@ -3328,6 +3340,33 @@ fn measureLine(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, ro
         line.below = @max(line.below, (@as(f32, @floatFromInt(run.font.line_gap)) - @as(f32, @floatFromInt(run.font.descent))) * run.scale);
     }
     return line;
+}
+
+// Resolve an intrinsic text leaf after list binding. Its measured line
+// belongs to this draw, not to the shared template or the saved design box.
+fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, line: TextLine) ?[2]f32 {
+    const text = dec.objects[idx];
+    if (text.parent_obj < 0 or propU(text.props, 284, 0) != 0 or isFlexItemSpike(dec, cidx, idx)) return null;
+    const label: usize = @intCast(text.parent_obj);
+    const leaf = dec.objects[label];
+    if (leaf.type_key != 409 or leaf.parent_obj < 0) return null;
+    const parent: usize = @intCast(leaf.parent_obj);
+    if (dec.objects[parent].type_key != 409) return null;
+    var intrinsic = false;
+    for (cidx.get(@intCast(label))) |ci| {
+        const obj = dec.objects[ci];
+        if (obj.type_key == 420) {
+            intrinsic = propB(obj.props, 606, false) and
+                (propU(obj.props, 655, 0) == 2 or propU(obj.props, 656, 0) == 2);
+        } else if (ci != idx and (obj.type_key == 134 or obj.type_key == 3 or obj.type_key == 100 or isFlexItemSpike(dec, cidx, ci))) return null;
+    }
+    if (!intrinsic) return null;
+    const box = layoutWorldRect(dec, cidx, parent) orelse return null;
+    const pad = lcPad4(dec, cidx, label);
+    const size = [2]f32{ line.width + pad[0] + pad[1], line.ascent + line.below + pad[2] + pad[3] };
+    const r = flexChildRectMeasured(dec, cidx, label, parent, box[2], box[3], size);
+    if (r[2] <= 0 or r[3] <= 0) return null;
+    return .{ box[0] + r[0] + pad[0], box[1] + r[1] + pad[2] };
 }
 
 fn textBoxSize(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) [2]f32 {
@@ -10970,6 +11009,16 @@ const ChildIndex = struct {
         // All runs share one origin and baseline. Paint each with its referenced style.
         if (dc.is_text) {
             const line = measureLine(&dec, &cidx, i, dc.rowVm);
+            var textWorld = dc.wm;
+            if (textLayoutOffset(&dec, &cidx, i, line)) |pos| {
+                const owner = owningArtboard(&dec, i) orelse continue;
+                const origin = layoutOriginOffsetForSpike(&dec, &cidx, owner, ab, allocator);
+                const x = pos[0] - origin[0];
+                const y = pos[1] - origin[1];
+                // Layout translation precedes the authored text transform.
+                textWorld[4] += dc.base[0] * x + dc.base[2] * y;
+                textWorld[5] += dc.base[1] * x + dc.base[3] * y;
+            }
             // Center a single auto-height line in its authored box. The
             // offset belongs to the whole bound line, before any run advances.
             var runX: f32 = start: {
@@ -10995,7 +11044,7 @@ const ChildIndex = struct {
                     if (pt != 20 and pt != 24) continue;
                     var dx = -line.width * propF(o.props, 366, 0);
                     var dy = -(line.ascent + line.below) * propF(o.props, 367, 0);
-                    var wm = dc.wm;
+                    var wm = textWorld;
                     if (featherOf(&dec, &cidx, paintIdx)) |effect| {
                         if (effect.space_world) {
                             wm[4] += effect.offX;
