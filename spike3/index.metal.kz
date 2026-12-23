@@ -2598,6 +2598,12 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     const tv = std.heap.page_allocator.alloc(TVtx, ntri * 3) catch @panic("spike3 metal: OOM texmesh verts");
     defer std.heap.page_allocator.free(tv);
     const m = currentCtm();
+    // Only an isolated rigid triangle needs its exterior sampled at
+    // pixel centers. Keep shared edges and deformed meshes on the usual
+    // hardware path, without touching the render pass or its sample count.
+    const coverage = @import("rive/mesh_coverage.zig");
+    const isolated = MSAA_SAMPLES > 1 and ntri == 1 and std.mem.eql(f64, boneMats, &.{ 1, 0, 0, 1, 0, 0 });
+    var triangle: [3]coverage.Vertex = undefined;
     var k: usize = 0;
     for (0..ntri) |t| {
         const ia: usize = @intCast(tris[t * 3]);
@@ -2610,6 +2616,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
             const ly = dv[v * 2 + 1];
             const px = m[0] * lx + m[2] * ly + m[4];
             const py = m[1] * lx + m[3] * ly + m[5];
+            if (isolated) triangle[k] = .{ .x = px, .y = py, .u = uvs[v * 2], .v = uvs[v * 2 + 1] };
             tv[k] = .{
                 .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
                 .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
@@ -2629,6 +2636,11 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
         }
         std.debug.print("TEXMESH nv={d} ntri={d} k={d} ndc_bbox=({d:.3},{d:.3})-({d:.3},{d:.3}) img={d}x{d} o={d:.3}\n", .{ nv, ntri, k, x0, y0, x1, y1, img.w, img.h, o });
     }
+    const vertices = if (isolated)
+        coverage.runs(TVtx, std.heap.page_allocator, triangle, FB_W, FB_H) catch @panic("spike3 metal: OOM mesh spans")
+    else tv[0..k];
+    defer if (isolated) std.heap.page_allocator.free(vertices);
+    if (vertices.len == 0) return;
     const enc = getFbEnc();
     if (blend == 3) {
         setEncPipe(enc, mtl_pipe_tex);
@@ -2636,7 +2648,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
         setEncPipe(enc, mtl_pipe_blend_tex);
     }
     setEncDs(enc, mtl_ds_always);
-    bindVertices(enc, @ptrCast(tv.ptr), k * @sizeOf(TVtx));
+    bindVertices(enc, @ptrCast(vertices.ptr), vertices.len * @sizeOf(TVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
     cur_enc_clip = null;
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
@@ -2644,7 +2656,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     var opf: f32 = @floatCast(o);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
-    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, k));
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, vertices.len));
 }
 
 ~pub tor draw.texturedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, bytes: string, o: f64 }
