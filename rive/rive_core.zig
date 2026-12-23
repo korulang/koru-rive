@@ -2790,3 +2790,43 @@ test "smForArtboard honors authored defaultStateMachineId ordinal and falls back
     }
     try std.testing.expect(checked > 0);
 }
+
+// In a linear Artboard::advance the mount samples child Components dirt
+// before updating the child's opacity property. A clean child therefore
+// keeps its last committed paints until the next eligible update pass.
+pub fn MountOpacity(comptime count: usize) type {
+    return struct {
+        committed: f64 = 1,
+        pending: bool = true, // first update after instantiation
+        values: [count]f32 = @splat(0),
+
+        pub fn advance(self: *@This(), host: f64, child: [count]f64) void {
+            var flush = self.pending;
+            for (&self.values, child) |*previous, sample| {
+                const current: f32 = @floatCast(sample);
+                flush = flush or current != previous.*;
+                previous.* = current;
+            }
+            if (flush) self.committed = host;
+            self.pending = self.committed != host;
+        }
+    };
+}
+
+test "nested opacity commits the newest value on incoming component dirt" {
+    var a = MountOpacity(1){};
+    var b = MountOpacity(1){};
+    a.advance(0, .{0.5});
+    b.advance(0.75, .{0.5});
+    a.advance(0.1, .{0.5});
+    try std.testing.expectEqual(@as(f64, 0), a.committed);
+    a.advance(0.2, .{0.5});
+    try std.testing.expectEqual(@as(f64, 0.2), a.committed);
+    a.advance(0.3, .{0.6});
+    try std.testing.expectEqual(@as(f64, 0.3), a.committed);
+    a.advance(0.4, .{0.6});
+    try std.testing.expectEqual(@as(f64, 0.3), a.committed);
+    a.advance(0.4, .{0.6});
+    try std.testing.expectEqual(@as(f64, 0.4), a.committed);
+    try std.testing.expectEqual(@as(f64, 0.75), b.committed);
+}

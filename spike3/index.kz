@@ -986,7 +986,7 @@ fn listConditionKey(dec: *const core.Decoded, row: ListMount, pair: core.VmPrope
     return (@as(u64, number.vm) << 32) | number.prop;
 }
 
-const ChildAnimRef = struct { layout: bool = false, abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
+const ChildAnimRef = struct { layout: bool = false, abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8, opacityStep: ?[]const u8 = null };
 // Animated vertex path: one spec per PointsPath contour carrying keyed
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
@@ -3418,6 +3418,7 @@ const GlyphRun = struct {
     style: usize,
     bytes: []const u8,
     font: ttf.Font,
+    spacing: f32,
     scale: f32,
     width: f32,
 };
@@ -3456,15 +3457,18 @@ fn glyphRun(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, row: 
         }
     }
     const scale = size / @as(f32, @floatFromInt(font.units_per_em));
+    // HarfBuzz adds letter spacing to every advance, including the last
+    // one used by the aligner even when no further glyph is painted.
+    const spacing = propF(st.props, 390, 0);
     var it = (std.unicode.Utf8View.init(bytes) catch return null).iterator();
     var width: f32 = 0;
     while (it.i < bytes.len) {
         const index = it.i;
         const cp = it.nextCodepoint() orelse break;
         const gid = ttf.glyphIndex(&font, cp) orelse continue;
-        width += ttf.runAdvance(&font, gid, bytes, index) * scale;
+        width += ttf.runAdvance(&font, gid, bytes, index) * scale + spacing;
     }
-    return .{ .style = style, .bytes = bytes, .scale = scale, .font = font, .width = width };
+    return .{ .style = style, .bytes = bytes, .scale = scale, .spacing = spacing, .font = font, .width = width };
 }
 
 const TextLine = struct { width: f32 = 0, ascent: f32 = 0, below: f32 = 0 };
@@ -4831,11 +4835,12 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         instWm[5] = org[1] - ooff[1];
                     }
                 }
-                // Instance-side opacity: the NestedArtboard node's own prop-18
-                // (keyframed or static) plus its ancestors in THIS artboard —
-                // resolved per-instance here, so duplicate instantiations of
-                // the same child artboard each get their own expr.
-                const instOp = opacityProduct(evals, alloc, dec, i, clock, anim);
+                // Each instance owns the product of its mount opacity and
+                // ancestors on this artboard. Only the child paints consume
+                // the committed value. Siblings keep the current product.
+                const instOp: ?[]const u8 = if (childSm != null and childAnims[childSm.?].opacityStep != null)
+                    std.fmt.allocPrint(alloc, "{s}.mount_opacity_{d}.committed", .{ clock, childSm.? }) catch unreachable
+                else opacityProduct(evals, alloc, dec, i, clock, anim);
                 const childPrefix = if (opEff) |pre| blk: {
                     if (instOp) |io| break :blk std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ pre, io }) catch pre;
                     break :blk pre;
@@ -8374,6 +8379,30 @@ const ChildIndex = struct {
     };
     lrtBuild(&lrtState, allocator, &trackEvals, &dec);
 
+    // Direct mounts on a linear root have one update pass. Root state
+    // machines instead settle child dirt before drawing. Keep those live.
+    if (rootTimeline != null) for (childAnims.items, 0..) |*ca, k| {
+        if (ca.mount < 0 or ca.parentSm != null or ca.row != null) continue;
+        const mount: usize = @intCast(ca.mount);
+        if (owningArtboard(&dec, mount) != ab or dec.objects[mount].type_key != 92) continue;
+        const props = dec.objects[mount].props;
+        // Paused and quantized children need their own advance boundary.
+        if (propB(props, 895, false) or propF(props, 908, -1) >= 0) continue;
+        const host = chainOpacityExpr(&trackEvals, allocator, &dec, mount, "s", smAnimArg) orelse continue;
+        var samples = std.ArrayList(u8).empty;
+        var count: usize = 0;
+        var keys = trackEvals.keyIterator();
+        while (keys.next()) |key| {
+            const obj: usize = @intCast(key.* >> 16);
+            if (obj >= dec.objects.len or owningArtboard(&dec, obj) != ca.abObj) continue;
+            const expr = kfExpr(&trackEvals, allocator, obj, @truncate(key.*), "s", ca.arg) orelse continue;
+            samples.writer(allocator).print("{s},", .{expr}) catch unreachable;
+            count += 1;
+        }
+        holdFields.writer(allocator).print(", mount_opacity_{d}: __core.MountOpacity({d}) = .{{}}", .{ k, count }) catch unreachable;
+        ca.opacityStep = std.fmt.allocPrint(allocator, "    s.mount_opacity_{d}.advance({s}, .{{{s}}});\n", .{ k, host, samples.items }) catch unreachable;
+    };
+
     // ---- state-machine inputs: emit the typed setter surface ---------------
     // The Scene struct gains one typed field per SM input (input_<name>); each
     // bool/number input emits a `set.<name>` tor, each trigger emits
@@ -9537,6 +9566,7 @@ const ChildIndex = struct {
             } else if (!childBound.items[k]) {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask_{d} = 0;\n", .{k}) catch unreachable) catch unreachable;
             }
+            if (childAnims.items[k].opacityStep) |step| scode.appendSlice(allocator, step) catch unreachable;
             // Reflow after the child consumed the preceding layout. A hidden
             // occurrence retains both its solve and its pending path refresh.
             if (childAnims.items[k].layout) {
@@ -10957,6 +10987,8 @@ const ChildIndex = struct {
             // Radii are in resolved local units. Runtime-sized backgrounds
             // use a unit quad stretched by the transform, not local bounds.
             const radii = if (dc.lwm == null and !selected) backgroundRadii(&dec, &cidx, i) else null;
+            var localVerbs: []const u8 = &bverb;
+            var localPoints: []const V2 = &bpts;
             if (radii) |rr| {
                 var ring: [4]PV = undefined;
                 for (&ring, bpts, rr) |*v, pos, radius| {
@@ -10978,10 +11010,10 @@ const ChildIndex = struct {
                         break;
                     } else layoutClips.append(allocator, mask) catch unreachable;
                 }
-                emitPath.f(&invs, home, frame, allocator, bgVerbs.items, bgPts.items, &.{}, "", null);
-            } else {
-                emitPath.f(&invs, home, frame, allocator, &bverb, &bpts, &.{}, "", null);
+                localVerbs = bgVerbs.items;
+                localPoints = bgPts.items;
             }
+            emitPath.f(&invs, home, frame, allocator, localVerbs, localPoints, &.{}, "", null);
             if (bg.grad == null) {
                 // Keyframed SolidColor channels ride __eval_N like the Shape
                 // paint path — a list-item artboard's bg fill is exactly where
@@ -11003,12 +11035,14 @@ const ChildIndex = struct {
                 args[4] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.channel(24) * s.script_opacity" else aFinal);
                 invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
             }
-            // itemBgRect selects the first usable paint. Replay subsequent
-            // visible gradient fills on the same path in authored order.
-            var gradients = std.ArrayList(GradInfo).empty;
-            defer gradients.deinit(allocator);
-            if (bg.grad) |gi| gradients.append(allocator, gi) catch unreachable;
+            // Keep subsequent layout fills in authored order. Inner masks
+            // use the original local path under this background's live CTM.
+            const LayoutFill = union(enum) { gradient: GradInfo, inner: usize };
+            var fills = std.ArrayList(LayoutFill).empty;
+            defer fills.deinit(allocator);
+            if (bg.grad) |gi| fills.append(allocator, .{ .gradient = gi }) catch unreachable;
             const layoutPaint = o.type_key == 409 and !selected and dc.lwm == null;
+            var maskId: ?usize = null;
             if (layoutPaint) {
                 const first = if (bg.grad) |gi| gi.grad_idx else bg.solid;
                 if (first) |child| {
@@ -11016,13 +11050,73 @@ const ChildIndex = struct {
                     for (cidx.get(@intCast(i))) |pi| {
                         const sp = &dec.objects[pi];
                         if (paint < 0 or pi <= paint or sp.type_key != 20 or !backgroundPaintVisible(sp.props)) continue;
-                        if (featherOf(&dec, &cidx, pi) != null) continue;
+                        if (featherOf(&dec, &cidx, pi)) |effect| {
+                            if (!effect.inner or std.posix.getenv("SPIKE3_NO_FEATHER_INNER") != null) continue;
+                            const solid = solidColorIdx(&dec, pi) orelse continue;
+                            if (dec.objects[solid].parent_obj != pi) continue;
+                            fills.append(allocator, .{ .inner = pi }) catch unreachable;
+                            continue;
+                        }
                         const gi = gradientOf(&dec, pi) orelse continue;
-                        if (dec.objects[gi.grad_idx].parent_obj == pi) gradients.append(allocator, gi) catch unreachable;
+                        if (dec.objects[gi.grad_idx].parent_obj == pi) fills.append(allocator, .{ .gradient = gi }) catch unreachable;
                     }
                 }
             }
-            for (gradients.items) |gi| {
+            for (fills.items) |fill| {
+                const gi = switch (fill) {
+                    .gradient => |gradient| gradient,
+                    .inner => |pi| {
+                        if (maskId == null) {
+                            maskId = clipCount;
+                            clipCount += 1;
+                            var code = std.ArrayList(u8).empty;
+                            const writer = code.writer(allocator);
+                            writer.print("var __clip_{d}_verbs = [_]f64{{", .{maskId.?}) catch unreachable;
+                            for (localVerbs) |v| writer.print(" {d}.0,", .{v}) catch unreachable;
+                            writer.print(" }};\nvar __clip_{d}_pts = [_]f64{{", .{maskId.?}) catch unreachable;
+                            for (localPoints) |pt| writer.print(" {s}, {s},", .{ ff(allocator, pt.x), ff(allocator, pt.y) }) catch unreachable;
+                            writer.writeAll(" };\n") catch unreachable;
+                            appended.append(allocator, .{ .inline_code = .{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
+                        }
+                        const effect = featherOf(&dec, &cidx, pi).?;
+                        const maskAnim = dc.anim orelse smAnimArg;
+                        const push = allocator.alloc(ast.Arg, 7) catch unreachable;
+                        push[0] = mkArg.f(allocator, "f", frame);
+                        push[1] = mkArg.f(allocator, "verbs", std.fmt.allocPrint(allocator, "&__clip_{d}_verbs", .{maskId.?}) catch unreachable);
+                        push[2] = mkArg.f(allocator, "pts", std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{maskId.?}) catch unreachable);
+                        push[3] = mkArg.f(allocator, "strength", if (featherBlur) kfExpr(&trackEvals, allocator, effect.idx, 749, clock, maskAnim) orelse ff(allocator, effect.strength) else "0.0");
+                        push[4] = mkArg.f(allocator, "offX", kfExpr(&trackEvals, allocator, effect.idx, 750, clock, maskAnim) orelse ff(allocator, effect.offX));
+                        push[5] = mkArg.f(allocator, "offY", kfExpr(&trackEvals, allocator, effect.idx, 751, clock, maskAnim) orelse ff(allocator, effect.offY));
+                        // Feather::rebuildInnerPath inverts the layout's world
+                        // transform within its own artboard. These fixed-size
+                        // layout boxes only translate there. The outer mount
+                        // still scales both the offset and the path together.
+                        push[6] = mkArg.f(allocator, "spaceWorld", "0");
+                        invs.append(allocator, mkInv.f(allocator, home, "clip.pushLocal", push[0..3])) catch unreachable;
+                        invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", push)) catch unreachable;
+                        // Mask rasterization consumes the current path.
+                        emitPath.f(&invs, home, frame, allocator, localVerbs, localPoints, &.{}, "", null);
+                        const solid = solidColorIdx(&dec, pi).?;
+                        const bound = animatedBoundColorObj(&dec, &trackEvals, solid);
+                        const color = paintColorBound(&dec, &cidx, pi);
+                        const be = blendEmit(allocator, &dec, &trackEvals, pi, i, clock, maskAnim);
+                        const args = allocator.alloc(ast.Arg, if (be.on) 7 else 5) catch unreachable;
+                        args[0] = mkArg.f(allocator, "f", frame);
+                        for ([_][]const u8{ "r", "g", "b", "a" }, [_]u5{ 16, 8, 0, 24 }, 0..) |name, shift, ch| {
+                            const literal = @as(f64, @floatFromInt((color >> shift) & 255)) / 255;
+                            const channel = colorChannelExpr(&trackEvals, allocator, solid, bound, ch, maskAnim) orelse ff(allocator, literal);
+                            args[1 + ch] = mkArg.f(allocator, name, if (ch != 3) channel else paintAlpha(allocator, channel, opacityProduct(&trackEvals, allocator, &dec, i, clock, maskAnim), dc.opq));
+                        }
+                        if (be.on) {
+                            args[5] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                            args[6] = mkArg.f(allocator, "amt", be.amt);
+                        }
+                        invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
+                        invs.append(allocator, mkInv.f(allocator, home, "feather.pop", push[0..1])) catch unreachable;
+                        invs.append(allocator, mkInv.f(allocator, home, "clip.pop", push[0..1])) catch unreachable;
+                        continue;
+                    },
+                };
                 // Shader-painted component background: bake stops and emit the
                 // same gradient verbs the Shape path uses (fill only — bg rects
                 // approximate Stroke(24) paints as fills, as the solid path does).
@@ -11897,7 +11991,7 @@ const ChildIndex = struct {
                             const gid = ttf.glyphIndex(&font, cp) orelse continue;
                             if (fade) |f| {
                                 if (f.covers(index) != (bucket == 1)) {
-                                    cursor += ttf.runAdvance(&font, gid, str, index) * scale;
+                                    cursor += ttf.runAdvance(&font, gid, str, index) * scale + glyphs.spacing;
                                     continue;
                                 }
                             }
@@ -11906,7 +12000,7 @@ const ChildIndex = struct {
                                     appendGlyphContour(&gv, &gp, ct.pts, cursor, baselineY, scale, allocator);
                                 }
                             }
-                            cursor += ttf.runAdvance(&font, gid, str, index) * scale;
+                            cursor += ttf.runAdvance(&font, gid, str, index) * scale + glyphs.spacing;
                         }
                         if (trim) |tr| {
                             if (tr.start != 0 or tr.end != 1 or tr.offset != 0) {
