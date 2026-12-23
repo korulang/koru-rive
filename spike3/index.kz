@@ -9733,20 +9733,8 @@ const ChildIndex = struct {
         };
         const chain = expansion.effects.items;
         if (chain.len == 0) continue;
-        // A renderer trim/dash consumes its input. No backend path readback
-        // exists for a later script, so never pass it the untrimmed path.
-        var consumed = false;
-        for (chain) |effectIdx| {
-            if (dec.objects[effectIdx].type_key != 640) {
-                consumed = true;
-            } else if (consumed) {
-                std.debug.print("paint {d} script after trim/dash unsupported\n", .{pi});
-                break;
-            }
-        } else {
-            chains.put(pi, chain) catch unreachable;
-            trimmedPaints.put(pi, {}) catch unreachable;
-        }
+        chains.put(pi, chain) catch unreachable;
+        trimmedPaints.put(pi, {}) catch unreachable;
     }
     for (dec.objects) |*to| {
         if (to.type_key != 47 and to.type_key != 506) continue;
@@ -11849,27 +11837,29 @@ const ChildIndex = struct {
             }
             const chain = chains.get(paintIdx);
             const effects = chain orelse cidx.get(@intCast(paintIdx));
+            // Materialize only through the last script. A trailing trim or
+            // dash can still operate directly on the emitted renderer path.
             var prefix: usize = 0;
             if (chain != null) {
-                while (prefix < effects.len and dec.objects[effects[prefix]].type_key == 640) prefix += 1;
+                for (effects, 0..) |idx, pos| {
+                    if (dec.objects[idx].type_key == 640) prefix = pos + 1;
+                }
             }
+            var effectCode = std.ArrayList(u8).empty;
+            const effectWriter = effectCode.writer(allocator);
+            const firstProvider = providerCount;
             if (prefix != 0) {
-                // Emit an instance-local source at render time, including
-                // animated points. Only the returned snapshots reach path.*.
-                var code = std.ArrayList(u8).empty;
-                const writer = code.writer(allocator);
-                const first = providerCount;
                 const anim = dc.anim orelse smAnimArg;
                 const clockwise = isFill and propU(paint.props, 40, 0) == 2;
                 const reverse = clockwise and backwards.items.len != 0;
-                writer.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{first, if (reverse) "var" else "const"}) catch unreachable;
+                effectWriter.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{firstProvider, if (reverse) "var" else "const"}) catch unreachable;
                 var point: usize = 0;
                 for (verbs.items) |verb| {
                     if (verb == 5) {
-                        writer.writeAll(".close,\n") catch unreachable;
+                        effectWriter.writeAll(".close,\n") catch unreachable;
                         continue;
                     }
-                    writer.writeAll(switch (verb) {
+                    effectWriter.writeAll(switch (verb) {
                         0 => ".{.move=",
                         1 => ".{.line=",
                         4 => ".{.cubic=.{",
@@ -11880,38 +11870,44 @@ const ChildIndex = struct {
                         const pt = pts.items[point];
                         const x = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 0) orelse ff(allocator, pt.x);
                         const y = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 1) orelse ff(allocator, pt.y);
-                        writer.print("{s}.{{{s},{s}}}", .{if (j == 0) "" else ",", x, y}) catch unreachable;
+                        effectWriter.print("{s}.{{{s},{s}}}", .{if (j == 0) "" else ",", x, y}) catch unreachable;
                         point += 1;
                     }
-                    writer.writeAll(if (verb == 4) "}},\n" else "},\n") catch unreachable;
+                    effectWriter.writeAll(if (verb == 4) "}},\n" else "},\n") catch unreachable;
                 }
-                writer.writeAll("};\n") catch unreachable;
+                effectWriter.writeAll("};\n") catch unreachable;
                 if (reverse) for (backwards.items) |range| {
-                    writer.print("__vector.reverseContour(source[{d}..{d}]);\n", .{range[0],range[1]}) catch unreachable;
+                    effectWriter.print("__vector.reverseContour(source[{d}..{d}]);\n", .{range[0],range[1]}) catch unreachable;
                 };
-                writer.print("const node = __vector.PaintNode{{.x={s},.y={s},.paint=.{{.stroke={},.color={d},.thickness={s},.cap=@enumFromInt({d}),.join=@enumFromInt({d}),.feather={s}}}}};\n", .{
+                effectWriter.print("const node = __vector.PaintNode{{.x={s},.y={s},.paint=.{{.stroke={},.color={d},.thickness={s},.cap=@enumFromInt({d}),.join=@enumFromInt({d}),.feather={s}}}}};\n", .{
                     ff(allocator, propF(o.props, 13, 0)), ff(allocator, propF(o.props, 14, 0)), isStroke, color,
                     ff(allocator, propF(paint.props, 47, 1)), @min(2, propU(paint.props, 48, 0)), @min(2, propU(paint.props, 49, 0)),
                     ff(allocator, if (feather) |f| f.strength else @as(f32, 0)),
                 }) catch unreachable;
-                writer.writeAll("var result: EffectCommands = &source;\n") catch unreachable;
+                effectWriter.writeAll("var result: EffectCommands = &source;\n") catch unreachable;
                 for (effects[0..prefix]) |idx| {
-                    const slot = cidx.pathScripts.get(idx).?;
-                    writer.print("result = __Script{d}.applyPath(s.scripts[{d}],{d},result,node) catch |err| std.debug.panic(\"Path effect failed: {{}}\",.{{err}});\n", .{slot,slot,providerCount}) catch unreachable;
-                    providerCount += 1;
+                    const kind = dec.objects[idx].type_key;
+                    if (kind == 47 or (kind == 506 and isStroke)) {
+                        effectWriter.writeAll("var cuts = std.heap.ArenaAllocator.init(std.heap.page_allocator); defer cuts.deinit();\n") catch unreachable;
+                        break;
+                    }
                 }
-                writer.writeAll("return result;\n}\n") catch unreachable;
-                appended.append(allocator, .{ .inline_code = .{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
                 const args = allocator.alloc(ast.Arg, 2) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "commands", std.fmt.allocPrint(allocator, "__effect_{d}({s})", .{first, scene}) catch unreachable);
+                args[1] = mkArg.f(allocator, "commands", std.fmt.allocPrint(allocator, "__effect_{d}({s})", .{firstProvider, scene}) catch unreachable);
                 invs.append(allocator, mkInv.f(allocator, home, "effectPath", args)) catch unreachable;
             } else if (shapeTrimmed and !bakedTrim) {
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
             }
-            for (effects[prefix..]) |effectIdx| {
+            for (effects, 0..) |effectIdx, pos| {
                 if (bakedTrim) break;
                 const effect = &dec.objects[effectIdx];
+                if (pos < prefix and effect.type_key == 640) {
+                    const slot = cidx.pathScripts.get(effectIdx).?;
+                    effectWriter.print("result = __Script{d}.applyPath(s.scripts[{d}],{d},result,node) catch |err| std.debug.panic(\"Path effect failed: {{}}\",.{{err}});\n", .{slot,slot,providerCount}) catch unreachable;
+                    providerCount += 1;
+                    continue;
+                }
                 if (effect.type_key == 506 and isStroke) {
                     var spec = std.ArrayList(f64).empty;
                     defer spec.deinit(allocator);
@@ -11934,6 +11930,11 @@ const ChildIndex = struct {
                     const doffX = kfExpr(&trackEvals, allocator, effectIdx, 690, "s", dAnimE);
                     const dOffE = doffX orelse ff(allocator, @as(f64, @floatCast(propF(effect.props, 690, 0))));
                     const dPct: i64 = if (propB(effect.props, 691, false)) 1 else 0;
+                    if (pos < prefix) {
+                        effectWriter.print("result = __vector.cutPath(koru_kr.koru_trim, cuts.allocator(), result, .{{.dash=&__dash_{d}_spec,.offset={s},.percent={}}}) catch @panic(\"dash allocation\");\n", .{dashCount,dOffE,dPct != 0}) catch unreachable;
+                        dashCount += 1;
+                        continue;
+                    }
                     const dargs = allocator.alloc(ast.Arg, 4) catch unreachable;
                     dargs[0] = mkArg.f(allocator, "f", frame);
                     dargs[1] = mkArg.f(allocator, "off", dOffE);
@@ -11955,6 +11956,10 @@ const ChildIndex = struct {
                 const eE = teX orelse ff(allocator, @as(f64, @floatCast(propF(effect.props, 115, 0))));
                 const oE = toX orelse ff(allocator, @as(f64, @floatCast(propF(effect.props, 116, 0))));
                 const mE = tmX orelse std.fmt.allocPrint(allocator, "{d}", .{mode}) catch unreachable;
+                if (pos < prefix) {
+                    effectWriter.print("result = __vector.cutPath(koru_kr.koru_trim, cuts.allocator(), result, .{{.start={s},.end={s},.offset={s},.mode={s},.fill={}}}) catch @panic(\"trim allocation\");\n", .{sE,eE,oE,mE,isFill}) catch unreachable;
+                    continue;
+                }
                 const targs = allocator.alloc(ast.Arg, 6) catch unreachable;
                 targs[0] = mkArg.f(allocator, "f", frame);
                 targs[1] = mkArg.f(allocator, "s", sE);
@@ -11963,6 +11968,11 @@ const ChildIndex = struct {
                 targs[4] = mkArg.f(allocator, "m", mE);
                 targs[5] = mkArg.f(allocator, "fill", if (isFill) "true" else "false");
                 invs.append(allocator, mkInv.f(allocator, home, "path.trim", targs)) catch unreachable;
+            }
+
+            if (prefix != 0) {
+                effectWriter.writeAll("return result;\n}\n") catch unreachable;
+                appended.append(allocator, .{ .inline_code = .{ .code = effectCode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
             }
 
             if (paintGradient) |gi| {

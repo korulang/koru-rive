@@ -58,7 +58,12 @@ pub fn reverseContour(commands: []Command) void {
     std.mem.reverse(Command, commands[1..end]);
 }
 
+fn mapPoint(m: Transform, p: Point) Point {
+    return .{ m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5] };
+}
+
 const Path = struct {
+    retained: bool = false,
     commands: std.ArrayList(Command) = .empty,
     last_move: Point = .{ 0, 0 },
     current: ?Point = null,
@@ -168,6 +173,10 @@ pub const Builtin = enum {
     @"GPUPipeline.new",
     @"Gradient.linear",
     @"Gradient.radial",
+    @"Mat2D.identity",
+    @"Mat2D.withRotation",
+    @"math.pow",
+    add,
     @"Mat2D.withTranslation",
     close,
     lineTo,
@@ -263,6 +272,7 @@ pub const Value = union(enum) {
     command: Command,
     node: *PaintNode,
     paint: *Stroke,
+    matrix: Transform,
     translation: Point,
     scale: Point,
     gradient: *const Gradient,
@@ -288,6 +298,28 @@ pub const Value = union(enum) {
     source_renderer,
     view,
     gpu_sampler,
+
+    fn affine(v: Value) Err!Transform {
+        return switch (v) {
+            .matrix => v.matrix,
+            .translation => |t| .{ 1, 0, 0, 1, t[0], t[1] },
+            .scale => |t| .{ t[0], 0, 0, t[1], 0, 0 },
+            else => error.Invalid,
+        };
+    }
+
+    pub fn multiply(lhs: Value, rhs: Value) Err!Value {
+        if (lhs == .number) return num(try lhs.n() * try rhs.n());
+        const m = try lhs.affine();
+        if (rhs == .vector) return .{ .vector = mapPoint(m, rhs.vector) };
+        const b = try rhs.affine();
+        const t = mapPoint(m, .{ b[4], b[5] });
+        return .{ .matrix = .{
+            m[0] * b[0] + m[2] * b[1], m[1] * b[0] + m[3] * b[1],
+            m[0] * b[2] + m[2] * b[3], m[1] * b[2] + m[3] * b[3],
+            t[0],                      t[1],
+        } };
+    }
 
     pub fn n(v: Value) Err!f64 {
         if (v != .number or !std.math.isFinite(v.number)) return error.Invalid;
@@ -435,6 +467,8 @@ pub const Instance = struct {
     transform: Transform = identity,
     saves: std.ArrayList(Transform) = .empty,
     captures: []Value = &.{},
+    update_paths: std.ArrayList(*Path) = .empty,
+    next_path: ?usize = null,
     effects: std.AutoHashMapUnmanaged(usize, *EffectPath) = .empty,
 
     pub fn applyPath(self: *Instance, provider: usize, source: []const Command, node: PaintNode, comptime update: anytype) Err![]const Command {
@@ -461,6 +495,10 @@ pub const Instance = struct {
         path.source.clearRetainingCapacity();
         try path.source.appendSlice(a, source);
         self.begin();
+        // Reuse update-local paths only after the preceding provider's
+        // commands have been snapshotted. Init paths live outside this pool.
+        self.next_path = 0;
+        defer self.next_path = null;
         const result = try update(self, &.{ self.state, .{ .path_data = &path.source }, .{ .node = &path.node } });
         path.output.clearRetainingCapacity();
         switch (result) {
@@ -478,6 +516,8 @@ pub const Instance = struct {
         return if (self.in_frame) self.scratch.?.allocator() else self.heap.allocator();
     }
     fn writeAllocator(self: *Instance, t: *Table, value: Value) Err!Alloc {
+        // A script can retain a newly created path in its own state.
+        if (value == .path) value.path.retained = true;
         if (t.temporary) return self.tempAllocator();
         if (self.in_frame) switch (value) {
             .table => |child| if (child.temporary) return error.Unsupported,
@@ -708,12 +748,37 @@ pub const Instance = struct {
             paint.* = try Stroke.fromTable(x);
             return .{ .paint = paint };
         }
+        if (name == .@"Mat2D.identity") return .{ .matrix = identity };
+        if (name == .@"Mat2D.withRotation") {
+            const angle = try x.n();
+            const c = @cos(angle);
+            const s = @sin(angle);
+            return .{ .matrix = .{ c, s, -s, c, 0, 0 } };
+        }
+        if (name == .@"math.pow") return num(std.math.pow(f64, try x.n(), try y.n()));
         if (name == .@"Mat2D.withTranslation" or name == .@"Mat2D.withScale") {
             const scale = name == .@"Mat2D.withScale";
             const point: Point = if (x == .vector) try x.pt() else .{ try x.n(), if (scale and y == .nil) try x.n() else try y.n() };
             return if (scale) .{ .scale = point } else .{ .translation = point };
         }
         if (name == .@"Path.new") {
+            if (self.next_path) |i| {
+                self.next_path = i + 1;
+                if (i < self.update_paths.items.len) {
+                    const previous = self.update_paths.items[i];
+                    if (!previous.retained) {
+                        previous.commands.clearRetainingCapacity();
+                        previous.* = .{ .commands = previous.commands };
+                        return .{ .path = previous };
+                    }
+                }
+                const fresh = try a.create(Path);
+                fresh.* = .{};
+                if (i == self.update_paths.items.len) {
+                    try self.update_paths.append(a, fresh);
+                } else self.update_paths.items[i] = fresh;
+                return .{ .path = fresh };
+            }
             const p = try a.create(Path);
             p.* = .{};
             return .{ .path = p };
@@ -721,6 +786,23 @@ pub const Instance = struct {
         if (x == .path) {
             const p = x.path;
             switch (name) {
+                .add => {
+                    if (args.len != 2 and args.len != 3) return error.Invalid;
+                    const source = switch (y) {
+                        .path_data => |data| data.items,
+                        .path => |other| other.commands.items,
+                        else => return error.Invalid,
+                    };
+                    const m = if (args.len == 3) try z.affine() else identity;
+                    // A self-append can reallocate the destination.
+                    const commands = if (y == .path and y.path == p) try a.dupe(Command, source) else source;
+                    for (commands) |cmd| try p.append(a, switch (cmd) {
+                        .move => |pt| .{ .move = mapPoint(m, pt) },
+                        .line => |pt| .{ .line = mapPoint(m, pt) },
+                        .cubic => |c| .{ .cubic = .{ mapPoint(m, c[0]), mapPoint(m, c[1]), mapPoint(m, c[2]) } },
+                        .close => .close,
+                    });
+                },
                 .reset => {
                     p.commands.clearRetainingCapacity();
                     p.last_move = .{ 0, 0 };
@@ -794,6 +876,7 @@ pub const Instance = struct {
                 .transform => {
                     const t = &self.transform;
                     switch (y) {
+                        .matrix => self.transform = (try (Value{ .matrix = self.transform }).multiply(y)).matrix,
                         .translation => |d| {
                             t[4] += t[0] * d[0] + t[2] * d[1];
                             t[5] += t[1] * d[0] + t[3] * d[1];
@@ -1365,4 +1448,110 @@ test "path providers snapshot a shared mutable result and chain indexed PathData
         _ = try s.applyPath(1, first, .{}, Script.update);
     }
     try std.testing.expectEqual(used, s.heap.end_index);
+}
+
+pub const Cut = struct {
+    start: f64 = 0,
+    end: f64 = 1,
+    offset: f64,
+    mode: f64 = 1,
+    fill: bool = false,
+    dash: ?[]const f64 = null,
+    percent: bool = false,
+};
+
+// Only intermediate cuts need command buffers. The caller owns a per-chain
+// arena until the final scripted provider has snapshotted its result.
+pub fn cutPath(comptime trim: type, alloc: Alloc, source: []const Command, cut: Cut) ![]const Command {
+    const verbs = try alloc.alloc(u8, source.len);
+    var pts = std.ArrayList(trim.V2).empty;
+    for (source, verbs) |cmd, *verb| {
+        verb.* = switch (cmd) {
+            .move => 0,
+            .line => 1,
+            .cubic => 4,
+            .close => 5,
+        };
+        const points: []const Point = switch (cmd) {
+            .move => |p| &.{p},
+            .line => |p| &.{p},
+            .cubic => |*c| c,
+            .close => continue,
+        };
+        for (points) |p| try pts.append(alloc, .{ .x = @floatCast(p[0]), .y = @floatCast(p[1]) });
+    }
+    var outV = std.ArrayList(u8).empty;
+    var outP = std.ArrayList(trim.V2).empty;
+    trim.trim_event.handler(&.{ .request = .{
+        .dash = cut.dash,
+        .dashOffsetPercent = cut.percent,
+        .verbs = verbs,
+        .pts = pts.items,
+        .start = @floatCast(cut.start),
+        .end = @floatCast(cut.end),
+        .offset = @floatCast(cut.offset),
+        .sync = @floor(cut.mode) == 2,
+        .fill = cut.fill,
+        .allocator = alloc,
+        .outV = &outV,
+        .outP = &outP,
+    } });
+    const result = try alloc.alloc(Command, outV.items.len);
+    var i: usize = 0;
+    for (outV.items, result) |verb, *cmd| {
+        const p = outP.items[i..];
+        cmd.* = switch (verb) {
+            0 => .{ .move = .{ p[0].x, p[0].y } },
+            1 => .{ .line = .{ p[0].x, p[0].y } },
+            4 => .{ .cubic = .{ .{ p[0].x, p[0].y }, .{ p[1].x, p[1].y }, .{ p[2].x, p[2].y } } },
+            5 => .close,
+            else => unreachable,
+        };
+        i += switch (verb) {
+            4 => @as(usize, 3),
+            5 => 0,
+            else => 1,
+        };
+    }
+    return result;
+}
+
+test "compose repeater transforms and append PathData without retaining update paths" {
+    const Script = struct {
+        fn update(s: *Instance, args: []const Value) Err!Value {
+            const dest = try s.native(.@"Path.new", &.{});
+            const unit = try s.native(.@"Mat2D.identity", &.{});
+            const t = try s.native(.@"Mat2D.withTranslation", &.{ num(2), num(3) });
+            const r = try s.native(.@"Mat2D.withRotation", &.{num(std.math.pi / 2.0)});
+            const scale = try s.native(.@"Mat2D.withScale", &.{try s.native(.@"math.pow", &.{ num(2), num(2) })});
+            const m = try scale.multiply(try r.multiply(try t.multiply(unit)));
+            _ = try s.native(.add, &.{ dest, args[1], m });
+            return dest;
+        }
+    };
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = .nil;
+    const src = [_]Command{ .{ .move = .{ 0, 0 } }, .{ .cubic = .{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } } }, .{ .line = .{ 7, 8 } }, .close };
+    const first = try s.applyPath(0, &src, .{}, Script.update);
+    const second = try s.applyPath(1, first, .{}, Script.update);
+    try std.testing.expect(first.ptr != second.ptr);
+    const expected = [_]Point{ .{ -12, 8 }, .{ -20, 12 }, .{ -28, 20 }, .{ -36, 28 }, .{ -44, 36 }, .{ -44, -40 } };
+    const actual = [_]Point{ first[0].move, first[1].cubic[0], first[1].cubic[1], first[1].cubic[2], first[2].line, second[0].move };
+    for (expected, actual) |want, got| for (want, got) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-10);
+    try std.testing.expect(first[3] == .close);
+    const used = s.heap.end_index;
+    for (0..100) |_| {
+        s.paint_dirty = true;
+        _ = try s.applyPath(0, &src, .{}, Script.update);
+    }
+    try std.testing.expectEqual(used, s.heap.end_index);
+    const saved = s.update_paths.items[0];
+    s.state = try s.newTable();
+    try s.set(s.state, "saved", .{ .path = saved });
+    s.paint_dirty = true;
+    _ = try s.applyPath(0, &.{}, .{}, Script.update);
+    try std.testing.expect(saved != s.update_paths.items[0]);
+    try std.testing.expectEqual(src.len, saved.commands.items.len);
+    try std.testing.expectEqual(@as(f64, -6), (try num(2).multiply(num(-3))).number);
 }

@@ -564,11 +564,12 @@ const Emitter = struct {
                     for (b..end, aux..) |j, index| try e.emit("try s.put(v[{d}],{d},v[{d}]);\n", .{ a, index, j });
                 },
                 .LENGTH => try e.emit("v[{d}]=try v[{d}].length();\n", .{ a, b }),
-                .ADD, .SUB, .MUL, .DIV, .POW, .ADDK, .SUBK, .MULK, .DIVK, .POWK, .MODK, .SUBRK, .DIVRK => {
+                .MUL => try e.emit("v[{d}]=try v[{d}].multiply(v[{d}]);\n", .{ a, b, c }),
+                .ADD, .SUB, .DIV, .POW, .ADDK, .SUBK, .MULK, .DIVK, .POWK, .MODK, .SUBRK, .DIVRK => {
                     const op: Str = switch (i.op) {
                         .ADD, .ADDK => " + ",
                         .SUB, .SUBK, .SUBRK => " - ",
-                        .MUL, .MULK => " * ",
+                        .MULK => " * ",
                         .DIV, .DIVK, .DIVRK => " / ",
                         else => ", ",
                     };
