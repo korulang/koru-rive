@@ -311,6 +311,12 @@ fn opacityProduct(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Alloc
     }
     return out.toOwnedSlice(alloc) catch null;
 }
+// Local factors stop at the artboard. The draw prefix carries mount opacity
+// and visibility gates, so apply it once outside the local chain.
+fn paintAlpha(alloc: std.mem.Allocator, base: []const u8, local: ?[]const u8, prefix: ?[]const u8) []const u8 {
+    const a = if (local) |factor| std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ base, factor }) catch unreachable else base;
+    return if (prefix) |pre| std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ a, pre }) catch unreachable else a;
+}
 // Gradient opacity arg: base (static gradient opacity) times the runtime
 // ancestor-opacity product when any chain object is keyframed.
 fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, gradIdx: usize, base: f32, clock: []const u8, anim: ?[]const u8, pre: ?[]const u8) []const u8 {
@@ -10583,7 +10589,8 @@ const ChildIndex = struct {
                 const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
                 const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
                 const aBase: []const u8 = baX orelse ff(allocator, a);
-                const aFinal: []const u8 = if (dc.opq) |pre| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ aBase, pre }) catch aBase else aBase;
+                const localAlpha = opacityProduct(&trackEvals, allocator, &dec, i, clock, bAnimE);
+                const aFinal = paintAlpha(allocator, aBase, localAlpha, dc.opq);
                 const args = allocator.alloc(ast.Arg, 5) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
                 args[1] = mkArg.f(allocator, "r", if (selected) "s.child_board.?.channel(16)" else brX orelse ff(allocator, r));
@@ -11532,6 +11539,10 @@ const ChildIndex = struct {
 
         // All runs share one origin and baseline. Paint each with its referenced style.
         if (dc.is_text) {
+            // A keyed chain includes its static ancestors too. Only bake
+            // worldOpacity when the entire local chain is constant.
+            const liveAlpha = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
+            const staticAlpha: f32 = if (liveAlpha == null) worldOpacity(&dec, i) else 1;
             const line = measureLine(&dec, &cidx, i, dc.rowVm);
             var textWorld = dc.wm;
             if (textLayoutOffset(&dec, &cidx, i, line)) |pos| {
@@ -11657,8 +11668,8 @@ const ChildIndex = struct {
                                 const args = allocator.alloc(ast.Arg, 8) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 args[1] = mkArg.f(allocator, "kind", if (gi.kind == 17) "1" else "0");
-                                const alpha = ff(allocator, gi.opacity * worldOpacity(&dec, i) * opacity);
-                                args[2] = mkArg.f(allocator, "opacity", if (dc.opq) |pre| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ alpha, pre }) catch unreachable else alpha);
+                                const alpha = ff(allocator, gi.opacity * staticAlpha * opacity);
+                                args[2] = mkArg.f(allocator, "opacity", paintAlpha(allocator, alpha, liveAlpha, dc.opq));
                                 args[3] = mkArg.f(allocator, "sx", ff(allocator, gi.sx));
                                 args[4] = mkArg.f(allocator, "sy", ff(allocator, gi.sy));
                                 args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
@@ -11670,10 +11681,10 @@ const ChildIndex = struct {
                                 const r = @as(f64, @floatFromInt((textColor >> 16) & 0xFF)) / 255.0;
                                 const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
                                 const b = @as(f64, @floatFromInt(textColor & 0xFF)) / 255.0;
-                                const baseAlpha = @as(f64, @floatFromInt((textColor >> 24) & 0xFF)) / 255.0 * worldOpacity(&dec, i);
+                                const baseAlpha = @as(f64, @floatFromInt((textColor >> 24) & 0xFF)) / 255.0 * staticAlpha;
                                 // SolidColor::applyTo rounds the modulated alpha to a byte.
                                 const a = if (fade != null) @round(baseAlpha * opacity * 255.0) / 255.0 else baseAlpha;
-                                const aExpr: []const u8 = if (dc.opq) |pre| std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ ff(allocator, a), pre }) catch ff(allocator, a) else ff(allocator, a);
+                                const aExpr = paintAlpha(allocator, ff(allocator, a), liveAlpha, dc.opq);
                                 const be = blendEmit(allocator, &dec, &trackEvals, paintIdx, i, clock, dc.anim orelse smAnimArg);
                                 const nExtra: usize = if (be.on) 2 else 0;
                                 const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
