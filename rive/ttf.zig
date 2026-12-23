@@ -136,6 +136,17 @@ pub fn glyphIndex(font: *const Font, cp: u21) ?u16 {
     return null;
 }
 
+// Keep the embedded face's .notdef when a unified Han ideograph is
+// missing. Limit this to the two unified blocks covered by BMP cmap
+// lookup. All other misses retain their existing skip behavior.
+pub fn runGlyphIndex(font: *const Font, cp: u21) ?u16 {
+    if (glyphIndex(font, cp)) |gid| return gid;
+    return switch (cp) {
+        0x3400...0x4DBF, 0x4E00...0x9FFF => 0,
+        else => null,
+    };
+}
+
 // Compile a single active wght axis. Other axes stay at their defaults.
 // The font slices borrow the decoded asset and never enter the player.
 const Weight = struct { axis: usize, coordinate: f32, gvar: []const u8, positioning: ?Variation };
@@ -661,6 +672,35 @@ test "default Latin GPOS advances agree with HarfBuzz on embedded faces" {
     try checkSteps(assets ++ "new_text.riv", 0, "Text Run", &.{ 555, 499, 494, 361, 330, 722, 585, 619 });
     try checkSteps(assets ++ "new_text.riv", 0, "here is ", &.{ 607, 499, 456, 499, 330, 305, 403, 330 });
     try checkSteps(assets ++ "text_language.riv", 0, "New Artboard", &.{ 749, 474, 767, 206, 585, 425, 328, 516, 524, 554, 397, 560 });
+}
+
+test "missing BMP unified ideographs retain the face's glyph zero and advance" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/text_language.riv", 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            const font = parse(prop.value.bytes) orelse continue;
+            for ([_]u21{ '直', '骨', '角', 0x3400, 0x4DBF, 0x4E00, 0x9FFF }) |cp| {
+                try std.testing.expect(glyphIndex(&font, cp) == null);
+                try std.testing.expectEqual(@as(?u16, 0), runGlyphIndex(&font, cp));
+            }
+            const gid = runGlyphIndex(&font, '直') orelse return error.MissingGlyph;
+            try std.testing.expectEqual(@as(f32, 809), runAdvance(&font, gid, "直骨角", 0));
+            const outline = glyphOutline(&font, gid, alloc) orelse return error.MissingOutline;
+            try std.testing.expectEqual(@as(usize, 4), outline.contours.len);
+            for ([_]u21{ 'R', ' ', '\n', '\r', '\t', 0x200D, 0xFE0F, 0xE0100, 0x33FF, 0x4DC0, 0x4DFF, 0xA000 }) |cp| {
+                try std.testing.expectEqual(glyphIndex(&font, cp), runGlyphIndex(&font, cp));
+            }
+            return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
 }
 
 test "legacy horizontal kern matches HarfBuzz origins and total width" {
