@@ -22,6 +22,7 @@ pub const Font = struct {
     long_loca: bool,
     weight: ?Weight = null,
     kerning: ?Kerning = null,
+    multi_run: bool = false,
 };
 
 fn u16be(d: []const u8, o: usize) u16 {
@@ -317,12 +318,24 @@ pub fn advance(font: *const Font, gid: u16) f32 {
 // Measure and draw with the same step between visible origins. Applying
 // the full legacy pair to the preceding step also preserves line width.
 pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) f32 {
-    const base = advance(font, gid);
+    const raw = advance(font, gid);
+    // Rive shapes on a 2048-unit grid. Snap each step before accumulating
+    // sibling run origins, including spaces and the last glyph of each run.
+    // Preserve the existing design-unit layout for standalone runs.
+    const snap = font.multi_run and font.units_per_em != 0;
+    const scale = if (snap) 2048.0 / @as(f32, @floatFromInt(font.units_per_em)) else 1;
+    const base = if (snap) @round(@round(raw) * scale) / scale else raw;
     const kern = font.kerning orelse return base;
     if (index + 1 >= bytes.len or !std.ascii.isPrint(bytes[index]) or !std.ascii.isPrint(bytes[index + 1])) return base;
     const next = glyphIndex(font, bytes[index + 1]) orelse return base;
     if (gid == 0 or next == 0) return base;
-    return base + @as(f32, @floatFromInt(kern.adjustAt(gid, next, if (font.weight) |w| w.positioning else null)));
+    const variation = if (font.weight) |w| w.positioning else null;
+    const pair: f32 = @floatFromInt(kern.adjustAt(gid, next, variation));
+    if (!snap) return base + pair;
+
+    // HarfBuzz scales the static advance and its device delta separately.
+    const fixed: f32 = if (variation != null) @floatFromInt(kern.adjust(gid, next)) else pair;
+    return base + (@round(fixed * scale) + @round((pair - fixed) * scale)) / scale;
 }
 
 pub fn glyphRange(font: *const Font, gid: u16) ?struct { start: usize, end: usize } {
@@ -546,6 +559,20 @@ test "Manrope variable GPOS advances follow weight and reset to default" {
                     try std.testing.expectEqual(@as(f32, @floatFromInt(step)), @round(runAdvance(&font, gid, text, index)));
                 }
             }
+            // Same face on Rive's 2048 grid. The "te" pair contributes
+            // -31 and -26 separately. Combining them first would yield 831.
+            setWeight(&font, 700);
+            font.multi_run = true;
+            const grid = [_]u16{ 1512, 797, 1213, 1180, 830, 1233, 410, 1105, 1266, 1281, 817, 410, 1162, 1180, 797, 1264 };
+            for (text, grid, 0..) |byte, step, index| {
+                const gid = glyphIndex(&font, byte) orelse return error.MissingGlyph;
+                try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(step)), runAdvance(&font, gid, text, index) * 1.024, 0.001);
+            }
+            const space = glyphIndex(&font, ' ') orelse return error.MissingGlyph;
+            font.kerning = null;
+            try std.testing.expectApproxEqAbs(@as(f32, 410), runAdvance(&font, space, " ", 0) * 1.024, 0.001);
+            font.multi_run = false;
+            try std.testing.expectEqual(@as(f32, 400), runAdvance(&font, space, " ", 0));
             return;
         }
     }
