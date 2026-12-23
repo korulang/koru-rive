@@ -7583,13 +7583,16 @@ const ChildIndex = struct {
             for (dec.objects, 0..) |*jo, jidx| {
                 if (jo.type_key == 1) joyAb = @intCast(jidx);
                 if (jo.type_key != 148) continue;
-                const xid = propU(jo.props, 301, 0);
-                const yid = propU(jo.props, 302, 0);
+                // Ordinal zero is the first animation. Match the axis
+                // initializer's sentinel for a missing binding.
+                const missing = std.math.maxInt(u64);
+                const xid = propU(jo.props, 301, missing);
+                const yid = propU(jo.props, 302, missing);
                 if (joyDbg) std.debug.print("JOY obj={d} ab={d} xid={d} yid={d}\n", .{ jidx, joyAb, xid, yid });
                 if (joyAb < 0) continue;
                 const jbase = @as(u64, @intCast(joyAb)) << 32;
-                if (xid != 0) m.put(jbase | xid, 'x') catch {};
-                if (yid != 0) m.put(jbase | yid, 'y') catch {};
+                if (xid != missing) m.put(jbase | xid, 'x') catch {};
+                if (yid != missing) m.put(jbase | yid, 'y') catch {};
             }
             if (joyDbg) {
                 var ab2: i64 = -1;
@@ -7709,16 +7712,16 @@ const ChildIndex = struct {
             }
             blendRep = if (directBlendAid >= 0) directBlendAid else firstBlendAid;
         }
-        // Joystick axes sample their own animations independently of the
-        // sole playing timeline (rive-cpp Joystick::apply).
+        // Artboard update applies joysticks after autoplay (Joystick::apply).
+        // An axis can scrub the playing timeline itself.
         var autoplayTime: ?[]const u8 = if (tr.ab != @as(i64, @intCast(ab))) null else if (rootTimeline) |timeline|
-            (if (animObj == timeline) "s.timeline_time" else if (joystickDriven) timeExpr else null)
+            (if (joystickDriven) timeExpr else if (animObj == timeline) "s.timeline_time" else null)
         else if ((animLink.ids.get(animObj) orelse -1) == 0) "s.timeline_time" else null;
         // These IDs step at exact keys. Use the player's float seconds on
         // both legs of the root animation (LinearAnimationInstance::advance).
         // Reconstructing the reverse leg from f64 ticks can hold the old ID
         // one callback too long. All selections on this timeline share time.
-        if (drawDuration > 0 and rootTimeline != null and animObj == rootTimeline.? and tr.speed > 0) {
+        if (!joystickDriven and drawDuration > 0 and rootTimeline != null and animObj == rootTimeline.? and tr.speed > 0) {
             drawTimeline = animObj;
             autoplayTime = std.fmt.allocPrint(allocator, "(@as(f64, s.draw_seconds * 30.0) / {s})", .{ff(allocator, tr.speed)}) catch unreachable;
         }
