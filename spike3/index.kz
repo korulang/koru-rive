@@ -5266,16 +5266,38 @@ fn isClipContour(key: u64) bool {
 // A source may be a Node containing several Shapes. Hidden-path checks
 // and mask generation must visit the same contours. A null output only
 // queries visibility and stops at the first visible path.
+// Playback and evaluator arity are separate. A standalone timeline has
+// no machine mask, but its first sample can already move a bound contour.
+const SkinPlayback = struct {
+    machine: bool,
+    root: usize,
+    tracks: *const std.AutoHashMap(u64, []const u8),
+
+    fn live(self: SkinPlayback, alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *const ChildIndex,
+        shape: usize, path: usize, verts: []const PV) bool {
+        if (self.machine) return true;
+        if (self.tracks.count() == 0 or dec.objects[path].type_key != 16 or owningArtboard(dec, path) != self.root) return false;
+        const skin = pathSkin(dec, cidx, path, shape, alloc) orelse return false;
+        defer alloc.free(skin.bones);
+        // The inverse shape world, tendon worlds and source vertices are
+        // the three inputs of the live points evaluator.
+        if (selfChainXformAnim(self.tracks, dec, shape)) return true;
+        for (skin.bones) |bone| if (selfChainXformAnim(self.tracks, dec, bone.idx)) return true;
+        for (verts) |v| if (vertHasAnim(self.tracks, v.vobj, v.vtype)) return true;
+        return false;
+    }
+};
+
 // One local contour evaluator per animated path, shared by paint and clip.
 fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *const ChildIndex,
     evals: *const std.AutoHashMap(u64, []const u8), extra: *std.AutoHashMap(usize, void),
     specs: *std.ArrayList(VpathSpec), shape: usize, path: usize, closed: bool,
-    verts: []const PV, points: []const V2, anySm: bool) ?[]const u8 {
+    verts: []const PV, points: []const V2, useSkin: bool) ?[]const u8 {
     for (specs.items) |sp| {
         if (sp.pathIdx == path and sp.ptCount == points.len)
             return std.fmt.allocPrint(alloc, "__vpts_{d}", .{sp.id}) catch unreachable;
     }
-    const liveSkin = if (anySm and dec.objects[path].type_key == 16) pathSkin(dec, cidx, path, shape, alloc) else null;
+    const liveSkin = if (useSkin and dec.objects[path].type_key == 16) pathSkin(dec, cidx, path, shape, alloc) else null;
     if (liveSkin) |skin| {
         extra.put(shape, {}) catch unreachable;
         for (skin.bones) |bone| extra.put(bone.idx, {}) catch unreachable;
@@ -5306,7 +5328,7 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
 // visible source paint. Both consumers need identical shape-local geometry.
 fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx: *const ChildIndex,
     trackEvals: *const std.AutoHashMap(u64, []const u8), cwExtra: *std.AutoHashMap(usize, void),
-    vpathSpecs: *std.ArrayList(VpathSpec), initialPose: RigPose, anySm: bool, i: usize, needWinding: bool,
+    vpathSpecs: *std.ArrayList(VpathSpec), initialPose: RigPose, playback: SkinPlayback, i: usize, needWinding: bool,
     verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), apRanges: *std.ArrayList(APt), backwards: *std.ArrayList([2]usize)) void {
     for (dec.objects, 0..) |*pc, pci| {
         if (pc.parent_obj != @as(i64, @intCast(i))) continue;
@@ -5325,7 +5347,8 @@ fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx
         } else {
             if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(dec, cidx, i, pci))) continue;
         }
-        const skinned = if (!anySm and pc.type_key == 16) staticSkin(dec, cidx, pci, allocator, initialPose) else null;
+        const useSkin = playback.live(allocator, dec, cidx, i, pci, cpvs.items);
+        const skinned = if (!useSkin and pc.type_key == 16) staticSkin(dec, cidx, pci, allocator, initialPose) else null;
         if (skinned) |skin| {
             defer allocator.free(skin.bones);
             for (cpvs.items) |*pv| skin.deform(dec, cidx, pv);
@@ -5353,7 +5376,7 @@ fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx
             verbs.appendSlice(allocator, cverbs.items) catch unreachable;
             pts.appendSlice(allocator, cpts.items) catch unreachable;
             if (skinned == null and cpts.items.len > 0) {
-                if (registerVpath(allocator, dec, cidx, trackEvals, cwExtra, vpathSpecs, i, pci, cclosed, cpvs.items, cpts.items, anySm)) |name| {
+                if (registerVpath(allocator, dec, cidx, trackEvals, cwExtra, vpathSpecs, i, pci, cclosed, cpvs.items, cpts.items, useSkin)) |name| {
                     apRanges.append(allocator, .{ .ptStart = ptStart, .count = cpts.items.len, .name = name }) catch unreachable;
                 }
             }
@@ -7870,6 +7893,11 @@ const ChildIndex = struct {
     // Preserve the authored evaluator ABI and live skin/clip paths even
     // when only the root timeline plays. smIdx controls actual playback.
     const anySm = rootMachine != null or childSms.items.len > 0;
+    // trackEvals also contains constant fallbacks for inactive animations.
+    // Only keys actually sampled by standalone autoplay can wake a skin.
+    var autoplayTracks = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer autoplayTracks.deinit();
+    const skinPlayback = SkinPlayback{ .machine = anySm, .root = ab, .tracks = &autoplayTracks };
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
     // by baked expr instead of the global s.clock.
@@ -8362,6 +8390,7 @@ const ChildIndex = struct {
             const maskArg = if (anySm) ", _: u64" else "";
             for (list) |te| {
                 const sampleTime = te.autoplayTime orelse continue;
+                if (!anySm and rootTimeline != null) autoplayTracks.put(key, evalName) catch unreachable;
                 code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene{s}) f64 {{ return __core.evalKf(&__kf_{d}, {s}); }}\n", .{ evalName, maskArg, te.trackIdx, sampleTime }) catch unreachable) catch unreachable;
                 break;
             } else {
@@ -11252,7 +11281,7 @@ const ChildIndex = struct {
                     defer ap.deinit(allocator);
                     var rev = std.ArrayList([2]usize).empty;
                     defer rev.deinit(allocator);
-                    collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, anySm, si, true, &cv, &cp, &ap, &rev);
+                    collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, skinPlayback, si, true, &cv, &cp, &ap, &rev);
                     if (cv.items.len == 0) continue;
                     const world = if (chainXformAnim(&trackEvals, &dec, si) or chainHasCons(&dec, &consByNode, si)) blk: {
                         cwExtra.put(si, {}) catch unreachable;
@@ -11350,7 +11379,7 @@ const ChildIndex = struct {
             } else {
                 const srcIdx = clipSourceIdx(&dec, wci).?;
                 _ = walkClip(&dec, &cidx, srcIdx, 0, .{
-                    .alloc = allocator, .verbs = &cVerbs, .pts = &cPts, .bindings = &bindMap, .ranges = if (anySm) &clipRanges else null,
+                    .alloc = allocator, .verbs = &cVerbs, .pts = &cPts, .bindings = &bindMap, .ranges = if (anySm or autoplayTracks.count() != 0) &clipRanges else null,
                 });
                 if (cVerbs.items.len == 0) continue;
                 // Static masks need the frame origin and fit. For moving
@@ -11369,6 +11398,8 @@ const ChildIndex = struct {
                         const vertex = &dec.objects[vi];
                         if (isVertexType(vertex.type_key)) verts.append(allocator, fileVert(vertex, vi)) catch unreachable;
                     }
+                    const useSkin = skinPlayback.live(allocator, &dec, &cidx, srcIdx, range.path, verts.items);
+                    if (!useSkin) continue;
                     const clipClosed = propB(clipPathObj.props, 32, false);
                     const local = xformClip: {
                         const points = allocator.dupe(V2, cPts.items[range.start..][0..range.count]) catch unreachable;
@@ -11376,7 +11407,7 @@ const ChildIndex = struct {
                         break :xformClip points;
                     };
                     defer allocator.free(local);
-                    if (registerVpath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, srcIdx, range.path, clipClosed, verts.items, local, anySm)) |name| {
+                    if (registerVpath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, srcIdx, range.path, clipClosed, verts.items, local, useSkin)) |name| {
                         clipPaths.append(allocator, .{ .ptStart = range.start, .count = range.count, .name = name }) catch unreachable;
                     }
                 };
@@ -12635,7 +12666,7 @@ const ChildIndex = struct {
                 break;
             }
         }
-        collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, anySm, i, shapeTrimmed and chains.count() != 0, &verbs, &pts, &apRanges, &backwards);
+        collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, skinPlayback, i, shapeTrimmed and chains.count() != 0, &verbs, &pts, &apRanges, &backwards);
         const anyPath = verbs.items.len != 0;
         if (!anyPath and !cidx.scripts.contains(i)) continue;
 
@@ -14010,7 +14041,7 @@ const ChildIndex = struct {
         const vAnimStr: ?[]const u8 = if (anySm) "anim" else null;
         for (vpathSpecs.items) |sp| {
             vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __vpts_{d}(s: *Scene, anim: u64) [{d}][2]f64 {{\n", .{ sp.id, sp.ptCount }) catch unreachable) catch unreachable;
-            if (vAnimStr == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            if (vAnimStr == null and sp.skin == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
             // Per-vertex prop exprs: eval'd where keyed, literal otherwise.
             var vv = std.ArrayList(u8).empty;
             const pathObj = dec.objects[sp.pathIdx];
