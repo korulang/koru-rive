@@ -116,7 +116,23 @@ const Measure = struct {
         defer self.cursor += 1;
         return .{ .contour = .{ .owner = self, .range = self.ranges.items[self.cursor] } };
     }
-    fn build(self: *Measure, a: Alloc, commands: []const Command) Err!Value {
+    // Whole-path queries never consume the shared contours() iterator.
+    fn length(self: *const Measure) f32 {
+        var total: f32 = 0;
+        for (self.ranges.items) |range| total += self.segments.items[range.end - 1].distance;
+        return total;
+    }
+    fn sample(self: *Measure, distance: f64) [2]Value {
+        var remaining: f32 = @floatCast(distance);
+        for (self.ranges.items, 0..) |range, i| {
+            const contour = Contour{ .owner = self, .range = range };
+            // At an exact boundary Rive returns the preceding endpoint.
+            if (remaining <= contour.length() or i + 1 == self.ranges.items.len) return contour.sample(remaining);
+            remaining -= contour.length();
+        }
+        return @splat(vectorValue(@splat(0)));
+    }
+    fn build(self: *Measure, a: Alloc, commands: []const Command) Err!void {
         self.cursor = 0;
         self.segments.clearRetainingCapacity();
         self.ranges.clearRetainingCapacity();
@@ -158,7 +174,6 @@ const Measure = struct {
             prev = end;
         }
         if (distance > 0) try self.ranges.append(a, .{ .start = start, .end = self.segments.items.len, .closed = closed });
-        return self.next();
     }
 };
 const Contour = struct {
@@ -347,6 +362,8 @@ pub const Builtin = enum {
     @"Mat2D.withScale",
     @"Paint.with",
     @"Path.new",
+    measure,
+    warp,
     @"Vector.xy",
     beginRenderPass,
     @"buffer.create",
@@ -435,6 +452,7 @@ pub const Value = union(enum) {
 
     path: *Path,
     contour: Contour,
+    measure: *Measure,
     path_data: *const std.ArrayList(Command),
     command: Command,
     node: *PaintNode,
@@ -549,7 +567,20 @@ pub const Value = union(enum) {
             else => "userdata",
         };
     }
+    fn sample(v: Value, distance: f64) Err![2]Value {
+        return switch (v) {
+            .measure => |m| m.sample(distance),
+            .contour => |c| c.sample(distance),
+            else => error.Invalid,
+        };
+    }
     pub fn field(v: Value, comptime key: Str) Err!Value {
+        if (v == .measure) {
+            if (eq(key, "length")) return num(v.measure.length());
+            const ranges = v.measure.ranges.items;
+            if (eq(key, "isClosed")) return .{ .boolean = ranges.len == 1 and ranges[0].closed };
+            return error.Unsupported;
+        }
         if (v == .contour) {
             if (eq(key, "length")) return num(v.contour.length());
             if (eq(key, "isClosed")) return .{ .boolean = v.contour.range.closed };
@@ -705,6 +736,7 @@ pub const Instance = struct {
     fn writeAllocator(self: *Instance, t: *Table, value: Value) Err!Alloc {
         // A script can retain a newly created path in its own state.
         if (value == .contour) value.contour.owner.retained = true;
+        if (value == .measure) value.measure.retained = true;
         if (value == .path) value.path.retained = true;
         if (t.temporary) return self.tempAllocator();
         if (self.in_frame) switch (value) {
@@ -901,7 +933,13 @@ pub const Instance = struct {
         if (name == .@"math.sqrt") return num(@sqrt(try x.n()));
         if (name == .@"math.sin") return num(@sin(try x.n()));
         if (name == .@"math.cos") return num(@cos(try x.n()));
-        if (name == .contours) {
+        if (name == .warp) {
+            const pt = vec(try y.pt());
+            const pair = try x.sample(pt[0]);
+            const tangent = vec(pair[1].vector);
+            return vectorValue(vec(pair[0].vector) + scaleVec(.{ -tangent[1], tangent[0] }, pt[1]));
+        }
+        if (name == .contours or name == .measure) {
             const commands = switch (x) {
                 .path => |p| p.commands.items,
                 .path_data => |p| p.items,
@@ -914,7 +952,9 @@ pub const Instance = struct {
                 fresh.* = .{};
                 if (i == self.measures.items.len) try self.measures.append(a, fresh) else self.measures.items[i] = fresh;
             }
-            return self.measures.items[i].build(a, commands);
+            const snapshot = self.measures.items[i];
+            try snapshot.build(a, commands);
+            return if (name == .measure) .{ .measure = snapshot } else snapshot.next();
         }
         if (name == .extract) {
             const dest = try at(args, 3);
@@ -924,8 +964,7 @@ pub const Instance = struct {
             return .nil;
         }
         if (name == .positionAndTangent) {
-            if (x != .contour) return error.Invalid;
-            const pair = x.contour.sample(try y.n());
+            const pair = try x.sample(try y.n());
             self.results[0] = pair[1];
             return pair[0];
         }
@@ -1806,6 +1845,49 @@ pub const ClipBuffer = struct {
         }
     }
 };
+
+test "whole path measure owns all contours and samples independently of iteration" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.newTable();
+    const p = try s.native(.@"Path.new", &.{});
+    const empty = try s.native(.measure, &.{p});
+    try std.testing.expect(empty == .measure);
+    try std.testing.expectEqual(@as(f64, 0), (try empty.field("length")).number);
+    try std.testing.expect(!(try empty.field("isClosed")).boolean);
+    try std.testing.expectEqual(Point{ 0, 0 }, (try s.native(.positionAndTangent, &.{ empty, num(1) })).vector);
+    try std.testing.expectEqual(Point{ 0, 0 }, s.results[0].vector);
+    const a = s.heap.allocator();
+    try p.path.append(a, .{ .move = .{ 0, 0 } });
+    try p.path.append(a, .{ .line = .{ 3, 0 } });
+    try p.path.append(a, .close);
+    const closed = try s.native(.measure, &.{p});
+    try std.testing.expect((try closed.field("isClosed")).boolean);
+    try p.path.append(a, .{ .move = .{ 10, 0 } });
+    try p.path.append(a, .{ .line = .{ 10, 4 } });
+    const first = try s.native(.contours, &.{p});
+    const whole = try s.native(.measure, &.{Value{ .path_data = &p.path.commands }});
+    try std.testing.expectEqual(@as(f64, 10), (try whole.field("length")).number);
+    try std.testing.expect(!(try whole.field("isClosed")).boolean);
+    try std.testing.expectError(error.Unsupported, whole.field("next"));
+    try std.testing.expectEqual(Point{ 0, 0 }, (try s.native(.positionAndTangent, &.{ whole, num(6) })).vector);
+    try std.testing.expectEqual(Point{ -1, 0 }, s.results[0].vector);
+    try std.testing.expectEqual(Point{ 10, 2 }, (try s.native(.positionAndTangent, &.{ whole, num(8) })).vector);
+    try std.testing.expectEqual(Point{ 0, 1 }, s.results[0].vector);
+    try std.testing.expectEqual(Point{ 8, 2 }, (try s.native(.warp, &.{ whole, Value{ .vector = .{ 8, 2 } } })).vector);
+    try std.testing.expectEqual(@as(f64, 4), (try (try first.field("next")).field("length")).number);
+    try std.testing.expect(try first.field("next") == .nil);
+    try s.set(s.state, "saved", whole);
+    _ = try s.native(.reset, &.{p});
+    for (0..100) |_| {
+        s.begin();
+        for (0..4) |_| _ = try s.native(.measure, &.{p});
+    }
+    try std.testing.expectEqual(4, s.measures.items.len);
+    const saved = try s.state.field("saved");
+    try std.testing.expectEqual(Point{ 10, 4 }, (try s.native(.positionAndTangent, &.{ saved, num(20) })).vector);
+    try std.testing.expectEqual(@as(f64, 10), (try saved.field("length")).number);
+}
 
 test "contours skip empty paths, retain geometry and share a terminating iterator" {
     const s = try Instance.create(&.{}, 0);
