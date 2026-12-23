@@ -921,7 +921,14 @@ fn backgroundRadii(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize
     }
 }
 
-const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, solid: ?usize = null };
+const BgRect = struct {
+    w: f32,
+    h: f32,
+    color: u32,
+    grad: ?GradInfo = null,
+    solid: ?usize = null,
+    listItem: bool = false,
+};
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
 // DrawTarget's anchor drawable (artboard.cpp sortDrawOrder). run.target is the
@@ -4784,7 +4791,9 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 // item artboard background rect (bottom-most for the row)
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
-                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
+                    var rowRect = bg;
+                    rowRect.listItem = true;
+                    draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = rowRect, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
                 collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, bindMap, lrt);
                 // Tag every draw this row emitted with its VM/list-position so
@@ -11361,6 +11370,39 @@ const ChildIndex = struct {
                 args[3] = mkArg.f(allocator, "b", if (selected) "s.child_board.?.channel(0)" else bbX orelse ff(allocator, b));
                 args[4] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.channel(24) * s.script_opacity" else aFinal);
                 invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                // A list item draws its artboard paints in order, before the
+                // row contents. Reuse the fill path, transform and clip here.
+                // rowVm alone would also match nested backgrounds in the row.
+                if (bg.listItem and !selected and bg.solid != null) borders: {
+                    const fill = dec.objects[bg.solid.?].parent_obj;
+                    if (fill < 0 or dec.objects[@intCast(fill)].type_key != 20) break :borders;
+                    for (cidx.get(@intCast(i))) |pi| {
+                        const border = &dec.objects[pi];
+                        if (pi <= fill or border.type_key != 24 or !backgroundPaintVisible(border.props)) continue;
+                        // Only plain solid borders share the unmodified path.
+                        const children = cidx.get(@intCast(pi));
+                        if (children.len != 1 or dec.objects[children[0]].type_key != 18) continue;
+                        const sc = children[0];
+                        const bound = animatedBoundColorObj(&dec, &trackEvals, sc);
+                        const rgba = paintColorBound(&dec, &cidx, pi);
+                        const alpha = colorChannelExpr(&trackEvals, allocator, sc, bound, 3, bAnimE);
+                        if (rgba >> 24 == 0 and alpha == null) continue;
+                        const strokeArgs = allocator.alloc(ast.Arg, 8) catch unreachable;
+                        strokeArgs[0] = mkArg.f(allocator, "f", frame);
+                        for ([_][]const u8{ "r", "g", "b" }, 0..) |channel, ch| {
+                            const component = (rgba >> @intCast(16 - 8 * ch)) & 255;
+                            const expr = colorChannelExpr(&trackEvals, allocator, sc, bound, ch, bAnimE);
+                            strokeArgs[ch + 1] = mkArg.f(allocator, channel, expr orelse ff(allocator, @as(f64, @floatFromInt(component)) / 255.0));
+                        }
+                        const opacity = alpha orelse ff(allocator, @as(f64, @floatFromInt(rgba >> 24)) / 255.0);
+                        strokeArgs[4] = mkArg.f(allocator, "a", paintAlpha(allocator, opacity, localAlpha, dc.opq));
+                        const width = kfExpr(&trackEvals, allocator, pi, 47, clock, bAnimE);
+                        strokeArgs[5] = mkArg.f(allocator, "thickness", width orelse ff(allocator, propF(border.props, 47, 1)));
+                        strokeArgs[6] = mkArg.f(allocator, "join", std.fmt.allocPrint(allocator, "{d}", .{propU(border.props, 49, 0)}) catch unreachable);
+                        strokeArgs[7] = mkArg.f(allocator, "cap", std.fmt.allocPrint(allocator, "{d}", .{propU(border.props, 48, 0)}) catch unreachable);
+                        invs.append(allocator, mkInv.f(allocator, home, "draw.stroke", strokeArgs)) catch unreachable;
+                    }
+                }
             }
             // Keep subsequent layout fills in authored order. Inner masks
             // use the original local path under this background's live CTM.
