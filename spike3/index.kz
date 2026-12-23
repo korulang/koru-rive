@@ -12384,13 +12384,43 @@ const ChildIndex = struct {
                     const fvref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{localIdx}) catch unreachable;
                     const fpref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{localIdx}) catch unreachable;
                     const swArg = if (f.space_world) "1" else "0";
+                    var offset = [2][]const u8{ offXE orelse ff(allocator, f.offX), offYE orelse ff(allocator, f.offY) };
+                    // The mask builder inverts the full surface CTM. World
+                    // offsets are artboard directions, so first carry them
+                    // through the mount chain, excluding the shape itself.
+                    if (f.space_world and (offXE != null or offYE != null or f.offX != 0 or f.offY != 0)) {
+                        const dx = offset[0];
+                        const dy = offset[1];
+                        const live = for (dc.spine) |mount| {
+                            if (mount.chainAnim or mount.originRt != null or chainHasCons(&dec, &consByNode, mount.instIdx)) break true;
+                        } else false;
+                        if (live) {
+                            var base = worldLitExpr(allocator, dc.spine[0].crossBase);
+                            for (dc.spine) |mount| {
+                                const mask = mount.anim orelse "0";
+                                // A flex mount already includes its origin.
+                                if (mount.originRt) |solve| {
+                                    base = std.fmt.allocPrint(allocator, "__mm6({s}, {s}({s}, {s}))", .{ base, solve, clock, mask }) catch unreachable;
+                                    continue;
+                                }
+                                cwExtra.put(mount.instIdx, {}) catch unreachable;
+                                if (mount.layout) |layout| {
+                                    base = std.fmt.allocPrint(allocator, "__mm6({s}, {s})", .{ base, worldLitExpr(allocator, layout) }) catch unreachable;
+                                }
+                                base = std.fmt.allocPrint(allocator, "__mm6(__mm6({s}, __cw_{d}({s}, {s})), {s})", .{ base, mount.instIdx, clock, mask, worldLitExpr(allocator, mount.origin) }) catch unreachable;
+                            }
+                            for (0..2) |axis| offset[axis] = std.fmt.allocPrint(allocator, "{s}[{d}] * ({s}) + {s}[{d}] * ({s})", .{ base, axis, dx, base, axis + 2, dy }) catch unreachable;
+                        } else {
+                            for (0..2) |axis| offset[axis] = xfLin(allocator, dc.base[axis], dc.base[axis + 2], dx, dy);
+                        }
+                    }
                     const rtArgs = allocator.alloc(ast.Arg, 7) catch unreachable;
                     rtArgs[0] = mkArg.f(allocator, "f", frame);
                     rtArgs[1] = mkArg.f(allocator, "verbs", fvref4);
                     rtArgs[2] = mkArg.f(allocator, "pts", fpref4);
                     rtArgs[3] = mkArg.f(allocator, "strength", strength);
-                    rtArgs[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
-                    rtArgs[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
+                    rtArgs[4] = mkArg.f(allocator, "offX", offset[0]);
+                    rtArgs[5] = mkArg.f(allocator, "offY", offset[1]);
                     rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", rtArgs)) catch unreachable;
                     // Draw path = the SHAPE itself: mask2 (blurred shape ∩
