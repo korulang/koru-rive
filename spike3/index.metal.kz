@@ -1543,14 +1543,35 @@ fn drawFractionalRect(color: [4]f32) bool {
     for (path[1 .. path.len - 1]) |seg| if (seg.verb != 1) return false;
     if (path.len == 6 and !std.mem.eql(f64, path[0].pts[0..2], path[4].pts[0..2])) return false;
 
+    var corners: [4][2]f64 = undefined;
+    for (path[0..4], 0..) |seg, i| corners[i] = seg.pts[0..2].*;
+    return drawFractionalBox(color, corners);
+}
+
+// A single axis-aligned butt stroke is a rectangle in shape space.
+// Leave the original path intact for later paints and geometry caching.
+fn buttCorners(path: []const PathSeg, half: f64) ?[4][2]f64 {
+    if (path.len != 2 or path[0].verb != 0 or path[1].verb != 1) return null;
+    const a = path[0].pts;
+    const b = path[1].pts;
+    if ((a[0] == b[0]) == (a[1] == b[1])) return null;
+    const dx = if (a[0] == b[0]) half else 0;
+    const dy = if (a[1] == b[1]) half else 0;
+    return .{
+        .{ a[0]-dx, a[1]-dy }, .{ b[0]+dx, a[1]-dy },
+        .{ b[0]+dx, b[1]+dy }, .{ a[0]-dx, b[1]+dy },
+    };
+}
+
+fn drawFractionalBox(color: [4]f32, corners: [4][2]f64) bool {
     // Check the actual four edges before snapping. A bounding box alone
     // would also match a rotated quad or a self-intersecting contour.
     const m = currentCtm();
     var x: [4]f64 = undefined;
     var y: [4]f64 = undefined;
-    for (path[0..4], 0..) |seg, i| {
-        x[i] = m[0] * seg.pts[0] + m[2] * seg.pts[1] + m[4];
-        y[i] = m[1] * seg.pts[0] + m[3] * seg.pts[1] + m[5];
+    for (corners, 0..) |pt, i| {
+        x[i] = m[0] * pt[0] + m[2] * pt[1] + m[4];
+        y[i] = m[1] * pt[0] + m[3] * pt[1] + m[5];
     }
     const horizontal = y[0] == y[1] and x[1] == x[2] and y[2] == y[3] and x[3] == x[0];
     const vertical = x[0] == x[1] and y[1] == y[2] and x[2] == x[3] and y[3] == y[0];
@@ -1906,6 +1927,11 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     const geometry = prepareGeometry(color,
         .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
+    if (MSAA_SAMPLES == 4 and cap == 0 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active) {
+        if (buttCorners(cur_path.segs.items, thickness / 2)) |corners| {
+            if (drawFractionalBox(color, corners)) return;
+        }
+    }
     renderTriangles(geometry, null, blend, amt, clipBound(), a < 1 or blend != 3);
 }
 fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) void {
