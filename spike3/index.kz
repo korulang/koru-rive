@@ -2485,7 +2485,15 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         }
         if (flow) |text| {
             if (sw == 2 or sh == 2) {
-                const size = text.size(dec, cidx, ki, 0);
+                var size = text.size(dec, cidx, ki, 0);
+                // Yoga gives an intrinsic text leaf an at-most cross size.
+                // Limit its measured box before alignment, leaving the
+                // natural line metrics and explicit boxes intact.
+                const label = dec.objects[text.idx].parent_obj;
+                if (label == ki and propU(dec.objects[text.idx].props, 284, 0) == 0) {
+                    const cross: usize = if (horiz) 1 else 0;
+                    size[cross] = @min(size[cross], crossExtent);
+                }
                 if (sw == 2) { wu = 1; if (horiz) md0 = size[0] else cd0 = size[0]; }
                 if (sh == 2) { hu = 1; if (horiz) cd0 = size[1] else md0 = size[1]; }
             }
@@ -3422,6 +3430,44 @@ const GlyphRun = struct {
     scale: f32,
     width: f32,
 };
+
+// Byte offset of the next line of a single, left-aligned paragraph.
+// Only compare visible word ends with the limit. Spaces at the end of
+// a line contribute to the cursor but cannot force an extra line.
+fn nextWordLine(run: *const GlyphRun, start: usize, limit: f32) usize {
+    var it = std.unicode.Utf8View.initUnchecked(run.bytes).iterator();
+    it.i = start;
+    var width: f32 = 0;
+    var word = start;
+    var gap = false;
+    while (it.i < run.bytes.len) {
+        const index = it.i;
+        const cp = it.nextCodepoint() orelse break;
+        if (gap and cp != ' ') word = index;
+        gap = cp == ' ';
+        const gid = ttf.glyphIndex(&run.font, cp) orelse continue;
+        width += ttf.runAdvance(&run.font, gid, run.bytes, index) * run.scale + run.spacing;
+        if (!gap and width > limit and index > start) {
+            // An overwide first word must still advance by a whole glyph.
+            return if (word > start) word else index;
+        }
+    }
+    return run.bytes.len;
+}
+
+fn fixedWrapWidth(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, line: TextLine) ?f32 {
+    const props = dec.objects[idx].props;
+    const width = propF(props, 285, 0);
+    if (width <= 0 or line.width <= width or propU(props, 284, 0) != 2 or
+        propU(props, 683, 0) != 0 or propU(props, 281, 0) != 0 or
+        propU(props, 685, 0) != 0 or propU(props, 287, 0) != 0 or
+        propF(props, 366, 0) != 0 or propF(props, 367, 0) != 0) return null;
+    var runs: usize = 0;
+    for (cidx.get(@intCast(idx))) |child| {
+        if (dec.objects[child].type_key == 135) runs += 1;
+    }
+    return if (runs == 1) width else null;
+}
 
 fn glyphRun(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, row: ?RowBind) ?GlyphRun {
     const runObj = &dec.objects[idx];
@@ -11903,13 +11949,14 @@ const ChildIndex = struct {
             continue;
         }
 
-        // All runs share one origin and baseline. Paint each with its referenced style.
+        // Paint runs with their referenced styles and shared line metrics.
         if (dc.is_text) {
             // A keyed chain includes its static ancestors too. Only bake
             // worldOpacity when the entire local chain is constant.
             const liveAlpha = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
             const staticAlpha: f32 = if (liveAlpha == null) worldOpacity(&dec, i) else 1;
             const line = measureLine(&dec, &cidx, i, dc.rowVm);
+            const wrapWidth = fixedWrapWidth(&dec, &cidx, i, line);
             // A live mount owns the entire outer matrix. Compose local
             // placement and paint offsets below it exactly once.
             var textWorld = if (dc.textBase != null) worldMatB(&dec, i, &bindMap) else dc.wm;
@@ -11940,6 +11987,17 @@ const ChildIndex = struct {
                 const glyphs = glyphRun(&dec, &cidx, cix, dc.rowVm) orelse continue;
                 defer runX += glyphs.width;
                 const str = glyphs.bytes;
+                const limit = if (std.mem.indexOfAny(u8, str, "\r\n") == null) wrapWidth else null;
+                // Resolve breaks once, before paint and opacity bucketing.
+                var breaks = std.ArrayList(usize).empty;
+                defer breaks.deinit(allocator);
+                if (limit) |width| {
+                    var start: usize = 0;
+                    while (start < str.len) {
+                        start = nextWordLine(&glyphs, start, width);
+                        if (start < str.len) breaks.append(allocator, start) catch unreachable;
+                    }
+                }
                 const font = glyphs.font;
                 const scale = glyphs.scale;
                 const fixed = staticTextEffects(&dec);
@@ -11982,11 +12040,17 @@ const ChildIndex = struct {
                         defer gv.deinit(allocator);
                         var gp = std.ArrayList(V2).empty;
                         defer gp.deinit(allocator);
-                        const baselineY = line.ascent;
+                        var baselineY = line.ascent;
+                        var rowIndex: usize = 0;
                         var cursor = runX;
                         var it = std.unicode.Utf8View.initUnchecked(str).iterator();
                         while (it.i < str.len) {
                             const index = it.i;
+                            if (rowIndex < breaks.items.len and index == breaks.items[rowIndex]) {
+                                rowIndex += 1;
+                                baselineY = line.ascent + @as(f32, @floatFromInt(rowIndex)) * (line.ascent + line.below);
+                                cursor = runX;
+                            }
                             const cp = it.nextCodepoint() orelse break;
                             const gid = ttf.glyphIndex(&font, cp) orelse continue;
                             if (fade) |f| {

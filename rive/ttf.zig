@@ -235,103 +235,89 @@ fn variationOffset(g: []const u8, id: usize) usize {
     return @as(usize, u32be(g, 16)) + offset;
 }
 
-const OutlineTarget = struct {
-    contours: []Contour,
-    xs: []const i32,
-    ys: []const i32,
-    alloc: std.mem.Allocator,
+// A zero count denotes all points. Otherwise point numbers are cumulative
+// unsigned deltas across byte and word runs. Keep the cursor copyable so
+// shared lists can be replayed without allocating in advance().
+const PointNumbers = struct {
+    data: []const u8 = &.{},
+    count: usize = 0,
+    index: usize = 0,
+    point: usize = 0,
+    remaining: usize = 0,
+    wide: bool = false,
+
+    fn read(data: *[]const u8, limit: usize) ?PointNumbers {
+        if (data.len == 0) return null;
+        var count: usize = data.*[0];
+        data.* = data.*[1..];
+        if (count & 128 != 0) {
+            if (data.len == 0) return null;
+            count = (count & 127) * 256 + data.*[0];
+            data.* = data.*[1..];
+        }
+        if (count > limit) return null;
+        const list = PointNumbers{ .data = data.*, .count = count };
+        var scan = list;
+        for (0..count) |_| {
+            const pt = scan.next() orelse return null;
+            if (pt >= limit) return null;
+        }
+        if (scan.remaining != 0) return null;
+        data.* = scan.data;
+        return list;
+    }
+
+    fn next(self: *PointNumbers) ?usize {
+        if (self.remaining == 0) {
+            if (self.data.len == 0) return null;
+            self.wide = self.data[0] & 128 != 0;
+            self.remaining = (self.data[0] & 127) + 1;
+            self.data = self.data[1..];
+        }
+        const len: usize = if (self.wide) 2 else 1;
+        if (self.data.len < len) return null;
+        const diff: usize = if (self.wide) u16be(self.data, 0) else self.data[0];
+        if (diff == 0 and self.index != 0) return null;
+        self.data = self.data[len..];
+        self.point += diff;
+        self.remaining -= 1;
+        self.index += 1;
+        return self.point;
+    }
 };
 
-const PointDelta = struct { x: f32, y: f32 };
+const Delta = struct { x: f32 = 0, y: f32 = 0, touched: bool = false };
 
-// Private gvar point numbers are unsigned differences, in byte or word runs.
-// Decode both delta streams before touching the outline. Phantom points consume
-// stream entries but do not participate in contour interpolation.
-fn sparseDeltas(data: []const u8, deltas: []?PointDelta) bool {
-    if (data.len == 0) return false;
-    var count: usize = data[0];
-    var pos: usize = 1;
-    if (count & 0x80 != 0) {
-        if (data.len < 2) return false;
-        count = ((count & 0x7f) << 8) | data[1];
-        pos += 1;
-    }
-    if (count == 0 or count > deltas.len) return false;
-    @memset(deltas, null);
-    var point: usize = 0;
-    var left = count;
-    while (left != 0) {
-        if (pos == data.len) return false;
-        const control = data[pos];
-        pos += 1;
-        const run: usize = @as(usize, control & 0x7f) + 1;
-        const width: usize = if (control & 0x80 != 0) 2 else 1;
-        if (run > left or run * width > data.len - pos) return false;
-        for (0..run) |_| {
-            point += if (width == 2) u16be(data, pos) else data[pos];
-            pos += width;
-            if (point >= deltas.len or deltas[point] != null) return false;
-            deltas[point] = .{ .x = 0, .y = 0 };
-        }
-        left -= run;
-    }
-    var stream = DeltaStream{ .data = data[pos..] };
-    for (deltas) |*d| {
-        if (d.*) |*v| v.x = stream.next() orelse return false;
-    }
-    if (stream.remaining != 0) return false;
-    for (deltas) |*d| {
-        if (d.*) |*v| v.y = stream.next() orelse return false;
-    }
-    return stream.remaining == 0;
-}
-
-fn inferredDelta(coord: i32, a: i32, b: i32, da: f32, db: f32) f32 {
+fn interpolate(v: f32, a: f32, b: f32, da: f32, db: f32) f32 {
     if (a == b) return if (da == db) da else 0;
-    if (coord <= @min(a, b)) return if (a < b) da else db;
-    if (coord >= @max(a, b)) return if (a < b) db else da;
-    return da + @as(f32, @floatFromInt(coord - a)) * ((db - da) / @as(f32, @floatFromInt(b - a)));
+    if (v <= @min(a, b)) return if (a < b) da else db;
+    if (v >= @max(a, b)) return if (a > b) da else db;
+    return da + (db - da) * ((v - a) / (b - a));
 }
 
-// Walk the closed contour from one explicit point to the next, including
-// the last-to-first span. Each axis uses the original, unvaried coordinates.
-fn interpolateContour(pts: []Pt, xs: []const i32, ys: []const i32, deltas: []const ?PointDelta, scalar: f32) void {
-    const first = for (deltas, 0..) |d, i| {
-        if (d != null) break i;
+// IUP works on each closed contour independently, in original coordinates.
+// With one touched point the whole contour inherits its translation.
+fn interpolateContour(pts: []const Pt, deltas: []Delta) void {
+    const start = for (deltas, 0..) |d, i| {
+        if (d.touched) break i;
     } else return;
-    var a = first;
+    var a = start;
     while (true) {
-        const da = deltas[a].?;
-        pts[a].x += da.x * scalar;
-        pts[a].y += da.y * scalar;
         var b = (a + 1) % pts.len;
-        while (deltas[b] == null) b = (b + 1) % pts.len;
-        const db = deltas[b].?;
+        while (!deltas[b].touched) b = (b + 1) % pts.len;
         var i = (a + 1) % pts.len;
         while (i != b) : (i = (i + 1) % pts.len) {
-            pts[i].x += inferredDelta(xs[i], xs[a], xs[b], da.x, db.x) * scalar;
-            pts[i].y += inferredDelta(ys[i], ys[a], ys[b], da.y, db.y) * scalar;
+            deltas[i].x = interpolate(pts[i].x, pts[a].x, pts[b].x, deltas[a].x, deltas[b].x);
+            deltas[i].y = interpolate(pts[i].y, pts[a].y, pts[b].y, deltas[a].y, deltas[b].y);
         }
-        if (b == first) break;
+        if (b == start) break;
         a = b;
     }
 }
 
-fn varySparseOutline(target: OutlineTarget, data: []const u8, scalar: f32) void {
-    const deltas = target.alloc.alloc(?PointDelta, target.xs.len + 4) catch return;
-    defer target.alloc.free(deltas);
-    if (!sparseDeltas(data, deltas)) return;
-    var start: usize = 0;
-    for (target.contours) |ct| {
-        const end = start + ct.pts.len;
-        interpolateContour(ct.pts, target.xs[start..end], target.ys[start..end], deltas[start..end], scalar);
-        start = end;
-    }
-}
+const Drawing = struct { contours: []Contour, alloc: std.mem.Allocator };
 
-// Dense gvar tuples carry x then y deltas for every outline point followed
-// by four phantom points. The first two also give the advance adjustment.
-fn vary(font: *const Font, gid: u16, target: ?OutlineTarget) f32 {
+fn vary(font: *const Font, gid: u16, drawing: ?Drawing) f32 {
     const w = font.weight orelse return 0;
     const g = w.gvar;
     if (gid >= u16be(g, 12)) return 0;
@@ -348,10 +334,18 @@ fn vary(font: *const Font, gid: u16, target: ?OutlineTarget) f32 {
     const axes: usize = u16be(g, 4);
     var header: usize = 4;
     var data: usize = u16be(d, 2);
+    var shared = PointNumbers{};
     if (flags & 0x8000 != 0) {
-        if (data >= d.len or d[data] != 0) return 0;
-        data += 1;
+        if (data >= d.len) return 0;
+        var tail = d[data..];
+        shared = PointNumbers.read(&tail, n + 4) orelse return 0;
+        data = d.len - tail.len;
     }
+    // Sum before modifying any points. Later tuples can interpolate
+    // between different anchors on the same original outline.
+    const scratch = if (drawing) |draw| draw.alloc.alloc(Delta, 2 * n) catch return 0 else null;
+    defer if (scratch) |buf| drawing.?.alloc.free(buf);
+    if (scratch) |buf| @memset(buf[n..], .{});
     var adjustment: f32 = 0;
     tuples: for (0..flags & 0xfff) |_| {
         if (header + 4 > d.len) break;
@@ -375,35 +369,51 @@ fn vary(font: *const Font, gid: u16, target: ?OutlineTarget) f32 {
         }
         const peak = fixed14(source, peakPos + w.axis * 2);
         if (peak * w.coordinate <= 0 or @abs(w.coordinate) > @abs(peak)) continue;
-        if (index & 0x2000 != 0) {
-            if (size == 0) continue;
-            if (packedData[0] != 0) {
-                // Only the positive-weight degree outline uses sparse IUP.
-                // Keep advances and all other glyphs on the existing path.
-                if (target) |outline| {
-                    if (w.coordinate > 0 and gid != 0 and glyphIndex(font, 0x00b0) == gid)
-                        varySparseOutline(outline, packedData, w.coordinate / peak);
-                }
-                continue;
-            }
-            packedData = packedData[1..];
-        }
+        var points = shared;
+        if (index & 0x2000 != 0)
+            points = PointNumbers.read(&packedData, n + 4) orelse continue;
+        const count = if (points.count == 0) n + 4 else points.count;
         const scalar = w.coordinate / peak;
         var xs = DeltaStream{ .data = packedData };
-        var scan = xs;
-        for (0..n) |_| _ = scan.next() orelse continue :tuples;
-        const left = scan.next() orelse continue;
-        const right = scan.next() orelse continue;
-        for (0..2) |_| _ = scan.next() orelse continue :tuples;
-        var ys = scan;
-        for (0..n + 4) |_| _ = scan.next() orelse continue :tuples;
-        adjustment += (right - left) * scalar;
-        if (target) |outline| {
-            for (outline.contours) |ct| {
-                for (ct.pts) |*pt| {
-                    pt.x += xs.next().? * scalar;
-                    pt.y += ys.next().? * scalar;
+        var ys = xs;
+        for (0..count) |_| _ = ys.next() orelse continue :tuples;
+        if (ys.remaining != 0) continue;
+        if (scratch) |buf| @memset(buf[0..n], .{});
+        var width: f32 = 0;
+        for (0..count) |i| {
+            const id = if (points.count == 0) i else points.next().?;
+            const x = xs.next().?;
+            const y = ys.next() orelse continue :tuples;
+            // Phantom points never inherit outline deltas.
+            if (id == n) width -= x;
+            if (id == n + 1) width += x;
+            if (id < n) {
+                if (scratch) |buf| buf[id] = .{ .x = x, .y = y, .touched = true };
+            }
+        }
+        if (ys.remaining != 0) continue;
+        adjustment += width * scalar;
+        if (scratch) |buf| {
+            if (points.count != 0) {
+                var offset: usize = 0;
+                for (drawing.?.contours) |ct| {
+                    interpolateContour(ct.pts, buf[offset..][0..ct.pts.len]);
+                    offset += ct.pts.len;
                 }
+            }
+            for (buf[0..n], buf[n..]) |delta, *sum| {
+                sum.x += delta.x * scalar;
+                sum.y += delta.y * scalar;
+            }
+        }
+    }
+    if (scratch) |buf| {
+        var i = n;
+        for (drawing.?.contours) |ct| {
+            for (ct.pts) |*pt| {
+                pt.x += buf[i].x;
+                pt.y += buf[i].y;
+                i += 1;
             }
         }
     }
@@ -552,7 +562,7 @@ pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outl
         out[k] = .{ .pts = pts };
         start = end + 1;
     }
-    _ = vary(font, gid, .{ .contours = out, .xs = xs, .ys = ys, .alloc = alloc });
+    _ = vary(font, gid, .{ .contours = out, .alloc = alloc });
     return .{ .contours = out };
 }
 
@@ -681,7 +691,64 @@ test "Manrope variable GPOS advances follow weight and reset to default" {
     return error.NoEmbeddedTrueTypeFont;
 }
 
-test "sparse degree outline interpolates each contour and preserves the advance" {
+test "packed gvar lists retain point deltas across runs and reject bad references" {
+    var data: []const u8 = &.{ 0x80, 3, 1, 0, 2, 0x80, 1, 0, 42 };
+    var list = PointNumbers.read(&data, 259).?;
+    try std.testing.expectEqualSlices(u8, &.{42}, data);
+    for ([_]usize{ 0, 2, 258 }) |expected| try std.testing.expectEqual(expected, list.next().?);
+    for ([_][]const u8{ &.{ 1, 0, 4 }, &.{ 2, 1, 0, 0 }, &.{ 1, 128, 0 }, &.{ 1, 1, 2 } }) |bad| {
+        var bytes = bad;
+        try std.testing.expect(PointNumbers.read(&bytes, 4) == null);
+    }
+}
+
+test "IUP interpolates across the seam and treats equal coordinates per axis" {
+    const pts = [_]Pt{
+        .{ .x = 2, .y = 0, .on = true },
+        .{ .x = 0, .y = 1, .on = true },
+        .{ .x = 5, .y = 2, .on = true },
+        .{ .x = 4, .y = 1, .on = true },
+    };
+    var ds = [_]Delta{ .{}, .{ .x = 2, .y = 3, .touched = true }, .{}, .{ .x = 4, .y = 5, .touched = true } };
+    interpolateContour(&pts, &ds);
+    try std.testing.expectEqual(@as(f32, 3), ds[0].x);
+    try std.testing.expectEqual(@as(f32, 4), ds[2].x);
+    try std.testing.expectEqual(@as(f32, 0), ds[0].y);
+    ds[1].touched = false;
+    interpolateContour(&pts, &ds);
+    for (ds) |d| {
+        try std.testing.expectEqual(@as(f32, 4), d.x);
+        try std.testing.expectEqual(@as(f32, 5), d.y);
+    }
+}
+
+test "Manrope sparse tuple updates both phantom width and omitted outline point" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/bankcard.riv", 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            var font = parse(prop.value.bytes) orelse continue;
+            const gid = glyphIndex(&font, 'N') orelse return error.MissingGlyph;
+            // FontTools IUP gives dx=-58 at point 4 and right phantom dx=134.
+            for ([_]f32{ 0, 0.5, 1, 0 }) |u| {
+                setWeight(&font, 200 + u * 600);
+                const outline = glyphOutline(&font, gid, alloc) orelse return error.MissingOutline;
+                try std.testing.expectEqual(1324 + u * 134, advance(&font, gid));
+                try std.testing.expectEqual(1100 - u * 58, outline.contours[0].pts[4].x);
+            }
+            return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
+}
+
+test "sparse degree outline interpolates each contour and tracks the variable advance" {
     const core = @import("rive_core.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -695,7 +762,7 @@ test "sparse degree outline interpolates each contour and preserves the advance"
             var font = parse(prop.value.bytes) orelse continue;
             if (font.units_per_em != 2816) continue;
             const gid = glyphIndex(&font, 0x00b0) orelse return error.MissingGlyph;
-            const width = advance(&font, gid);
+            try std.testing.expectEqual(@as(f32, 1280), advance(&font, gid));
             setWeight(&font, 500);
             const outline = glyphOutline(&font, gid, alloc) orelse return error.MissingOutline;
             try std.testing.expectEqual(2, outline.contours.len);
@@ -708,8 +775,10 @@ test "sparse degree outline interpolates each contour and preserves the advance"
             try std.testing.expectApproxEqAbs(@as(f32, 642.499), inner[0].x, 0.01);
             try std.testing.expectApproxEqAbs(@as(f32, 1350.4), inner[0].y, 0.01);
             try std.testing.expectApproxEqAbs(@as(f32, 400.0), inner[12].x, 0.01);
-            try std.testing.expectEqual(width, advance(&font, gid));
+            // Inter HVAR and the right phantom both add 24 * (500 - 400) / (900 - 400).
+            try std.testing.expectApproxEqAbs(@as(f32, 1284.8), advance(&font, gid), 0.001);
             setWeight(&font, 400);
+            try std.testing.expectEqual(@as(f32, 1280), advance(&font, gid));
             const reset = glyphOutline(&font, gid, alloc) orelse return error.MissingOutline;
             try std.testing.expectEqual(@as(f32, 640), reset.contours[0].pts[0].x);
             return;
@@ -719,14 +788,30 @@ test "sparse degree outline interpolates each contour and preserves the advance"
 }
 
 test "sparse point runs reject truncation, repeats and out-of-bounds indices" {
-    var d: [6]?PointDelta = undefined;
+    const Check = struct {
+        fn decode(bytes: []const u8, d: *[6]Delta) bool {
+            var payload = bytes;
+            var points = PointNumbers.read(&payload, d.len) orelse return false;
+            if (points.count == 0) return false;
+            var stream = DeltaStream{ .data = payload };
+            d.* = @splat(.{});
+            for (0..points.count) |_| {
+                const id = points.next() orelse return false;
+                d[id] = .{ .x = stream.next() orelse return false, .touched = true };
+            }
+            if (stream.remaining != 0) return false;
+            for (0..points.count) |_| _ = stream.next() orelse return false;
+            return stream.remaining == 0;
+        }
+    };
+    var d: [6]Delta = undefined;
     const data = [_]u8{ 2, 0, 0, 0x80, 0, 5, 1, 8, 9, 0x81 };
-    for (0..data.len) |n| try std.testing.expect(!sparseDeltas(data[0..n], &d));
-    try std.testing.expect(sparseDeltas(&data, &d));
-    try std.testing.expectEqual(@as(f32, 9), d[5].?.x);
-    try std.testing.expect(d[1] == null);
-    try std.testing.expect(!sparseDeltas(&.{ 2, 1, 1, 0, 0x81, 0x81 }, &d));
-    try std.testing.expect(!sparseDeltas(&.{ 1, 0, 6, 0x80, 0x80 }, &d));
-    try std.testing.expectEqual(@as(f32, 0), inferredDelta(4, 2, 2, 1, 3));
-    try std.testing.expectEqual(@as(f32, 3), inferredDelta(4, 2, 2, 3, 3));
+    for (0..data.len) |n| try std.testing.expect(!Check.decode(data[0..n], &d));
+    try std.testing.expect(Check.decode(&data, &d));
+    try std.testing.expectEqual(@as(f32, 9), d[5].x);
+    try std.testing.expect(!d[1].touched);
+    try std.testing.expect(!Check.decode(&.{ 2, 1, 1, 0, 0x81, 0x81 }, &d));
+    try std.testing.expect(!Check.decode(&.{ 1, 0, 6, 0x80, 0x80 }, &d));
+    try std.testing.expectEqual(@as(f32, 0), interpolate(4, 2, 2, 1, 3));
+    try std.testing.expectEqual(@as(f32, 3), interpolate(4, 2, 2, 3, 3));
 }
