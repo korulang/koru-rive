@@ -931,7 +931,7 @@ const DmatSpec = struct { id: usize, idx: usize, base: Mat2, anim: ?[]const u8, 
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
 // whether that chain carries transform keyframes. Stored outermost→innermost.
-const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2 };
+const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
 // Transform-constraint record: constrained object index -> target object index
 // + strength + constraint kind (83=Transform, 87=Translation, 88=Scale, 89=Rotation) + the full
 // TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
@@ -2636,6 +2636,28 @@ fn layoutWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize
     const r = flexChildRect(dec, cidx, idx, @intCast(p), pr[2], pr[3]);
     if (r[2] <= 0 or r[3] <= 0) return null;
     return .{ pr[0] + r[0], pr[1] + r[1], r[2], r[3] };
+}
+
+// Plain and leaf mounts inherit the containing layout's translation before
+// their authored transform. The solved box already includes all outer cells.
+// Like LayoutComponent::layoutTranslation, subtract the artboard origin once.
+fn mountLayoutTranslation(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, off: [2]f32) ?Mat2 {
+    var p = dec.objects[idx].parent_obj;
+    var depth: usize = 0;
+    while (p >= 0 and depth < 32) : (depth += 1) {
+        const parent = &dec.objects[@intCast(p)];
+        if (parent.type_key == 1) break;
+        if (parent.type_key == 409) {
+            if (layoutWorldRect(dec, cidx, @intCast(p))) |box| {
+                const x = box[0] - off[0];
+                const y = box[1] - off[1];
+                if (x == 0 and y == 0) return null;
+                return .{ 1, 0, 0, 1, x, y };
+            }
+        }
+        p = parent.parent_obj;
+    }
+    return null;
 }
 
 // True when the image owns a type-1066 LayoutParticipant child — the marker
@@ -4510,6 +4532,8 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard. Layout mounts position the origin within their box.
                 var origin: Mat2 = if (o.type_key == 92) .{ 1, 0, 0, 1, 0, 0 } else .{ 1, 0, 0, 1, cw * ox, ch * oy };
                 var instWm = worldMatB(dec, i, bindMap);
+                const layout = if (o.type_key == 452) null else mountLayoutTranslation(dec, cidx, i, abOrgOff);
+                if (layout) |translation| instWm = matMul(translation, instWm);
                 const ip = dec.objects[i].parent_obj;
                 // Flex-mounted NestedArtboardLayout(452): the mount IS the
                 // flex item, so its border box (flexWorldRect, in the owning
@@ -4611,7 +4635,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
                 // chain carries transform keyframes.
-                const sentry: SpineEntry = .{ .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat };
+                const sentry: SpineEntry = .{ .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
@@ -10607,6 +10631,9 @@ const ChildIndex = struct {
                 for (dc.spine) |mount| {
                     const mid = mount.instIdx;
                     cwExtra.put(mid, {}) catch unreachable;
+                    if (mount.layout) |translation| {
+                        prefix = std.fmt.allocPrint(allocator, "__mm6({s}, {s})", .{prefix, worldLitExpr(allocator, translation)}) catch unreachable;
+                    }
                     prefix = std.fmt.allocPrint(allocator, "__mm6({s}, __cw_{d}({s}, {s}))", .{prefix, mid, clock, mount.anim orelse "0"}) catch unreachable;
                     if (mid == wci) break;
                     prefix = std.fmt.allocPrint(allocator, "__mm6({s}, {s})", .{prefix, worldLitExpr(allocator, mount.origin)}) catch unreachable;
@@ -12633,6 +12660,9 @@ const ChildIndex = struct {
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
                     }
                     sn = so.parent_obj;
+                }
+                if (se.layout) |translation| {
+                    dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul({s}, m);\n", .{worldLitExpr(allocator, translation)}) catch unreachable) catch unreachable;
                 }
             }
             // Outermost factor: the baseMat of the artboard containing the
