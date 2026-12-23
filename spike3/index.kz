@@ -9530,7 +9530,21 @@ const ChildIndex = struct {
     var featherDedup = std.AutoHashMap(u64, usize).init(allocator);
     defer featherDedup.deinit();
     var featherLitBytes: usize = 0;
-    var clipStack = std.ArrayList(usize).empty;
+    // A ClippingShape belongs to one mounted instance. Reuse a hosted
+    // artboard bound only through its own mount, regardless of descendants.
+    const HeldClip = struct {
+        idx: usize,
+        spine: []const SpineEntry,
+        fn matches(self: @This(), idx: usize, spine: []const SpineEntry) bool {
+            if (self.idx != idx) return false;
+            for (self.spine, 0..) |entry, depth| {
+                if (depth >= spine.len or spine[depth].instIdx != entry.instIdx) return false;
+                if (entry.instIdx == idx) return true;
+            }
+            return self.spine.len == spine.len;
+        }
+    };
+    var clipStack = std.ArrayList(HeldClip).empty;
     defer clipStack.deinit(allocator);
     // A clipping source can also paint itself (off_road_car window).
     // Skip only mask-only shapes here. Paint visibility is checked later,
@@ -10658,7 +10672,7 @@ const ChildIndex = struct {
         }
         if (fullyClipped) continue;
         var csCommon: usize = 0;
-        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon] == wantCs.items[csCommon]) csCommon += 1;
+        while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon].matches(wantCs.items[csCommon], dc.spine)) csCommon += 1;
         var popI = clipStack.items.len;
         while (popI > csCommon) {
             popI -= 1;
@@ -10750,7 +10764,7 @@ const ChildIndex = struct {
                 args[0] = mkArg.f(allocator, "mask", std.fmt.allocPrint(allocator, "__effectClip_{d}({s})", .{ clipCount, scene }) catch unreachable);
                 invs.append(allocator, mkInv.f(allocator, home, "effectClip", args)) catch unreachable;
                 clipCount += 1;
-                clipStack.append(allocator, wci) catch unreachable;
+                clipStack.append(allocator, .{ .idx = wci, .spine = dc.spine }) catch unreachable;
                 continue;
             }
             var cVerbs = std.ArrayList(u8).empty;
@@ -10870,7 +10884,7 @@ const ChildIndex = struct {
                 pop[0] = mkArg.f(allocator, "f", frame);
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", pop)) catch unreachable;
             }
-            clipStack.append(allocator, wci) catch unreachable;
+            clipStack.append(allocator, .{ .idx = wci, .spine = dc.spine }) catch unreachable;
         }
 
         // Image(100) drawable: transform.push + draw.image + transform.pop.
