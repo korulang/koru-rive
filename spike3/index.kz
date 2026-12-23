@@ -980,7 +980,7 @@ fn listConditionKey(dec: *const core.Decoded, row: ListMount, pair: core.VmPrope
     return (@as(u64, number.vm) << 32) | number.prop;
 }
 
-const ChildAnimRef = struct { abObj: usize, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
+const ChildAnimRef = struct { abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
 // Animated vertex path: one spec per PointsPath contour carrying keyed
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
@@ -3562,6 +3562,29 @@ fn soloGate(dec: *const core.Decoded, evals: *std.AutoHashMap(u64, []const u8), 
 }
 
 // ---- SPIKE3_CLOCK evaluated-bake ------------------------------------------
+// A hidden layout suppresses the entire subtree, including non-flex
+// descendants. Evaluate its style in the owning instance's animation mask.
+fn layoutVisible(dec: *const core.Decoded, cidx: *const ChildIndex, evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
+    var node: i64 = @intCast(idx);
+    var condition: ?[]const u8 = null;
+    var depth: usize = 0;
+    while (node >= 0 and depth < 64) : (depth += 1) {
+        const obj = &dec.objects[@intCast(node)];
+        if (obj.type_key == 1) break;
+        if (obj.type_key == 409) {
+            for (cidx.get(@intCast(node))) |si| {
+                if (dec.objects[si].type_key != 420) continue;
+                if (kfExpr(evals, alloc, si, 596, clock, anim)) |value| {
+                    condition = std.fmt.allocPrint(alloc, "({s} and {s} != 1)", .{condition orelse "true", value}) catch unreachable;
+                }
+                break;
+            }
+        }
+        node = obj.parent_obj;
+    }
+    return condition;
+}
+
 // Layout-family props (artboard/Lc w/h 7/8, x 9, clip 196, display 596,
 // direction 599, intrinsicallySized 606, scaleType 655, trackValue 1063)
 // feed the compile-time layout solver — kfExpr can't reach them. bakeSmInfo
@@ -3728,8 +3751,8 @@ fn computePaintRanks(dec: *const core.Decoded, cidx: *const ChildIndex, rootAb: 
 // __lval (prop slot -> f64 expr), __flex_<p> (flexChildRect port),
 // __lrect_/__lrectL_ (flexWorldRect/layoutWorldRect), __las_ (artboard size),
 // __lmount_ (452 mount instWm*origin), __lwm_ (per-draw world matrix), and
-// {pre}_abw/abh (abc layoutWidth/Height). v1 scope: root-artboard subtrees,
-// non-wrap containers; nested/mounted-internal layout stays compile-time.
+// {pre}_abw/abh (abc layoutWidth/Height). Packed containers only. Nested
+// display tracks (596) share this solver under each occurrence's mask.
 const LrtMark = struct { idx: usize, bits: u8 };
 
 const LrtState = struct {
@@ -3750,7 +3773,7 @@ fn lrtPropIsLayout(tk: u64, prop: u16) bool {
     return switch (tk) {
         1, 409, 559 => prop == 7 or prop == 8,
         452 => prop == 7 or prop == 8 or prop == 663 or prop == 664,
-        420 => prop == 498 or prop == 499 or (prop >= 512 and prop <= 515),
+        420 => prop == 596 or prop == 498 or prop == 499 or (prop >= 512 and prop <= 515),
         100 => prop == 13 or prop == 14,
         else => false,
     };
@@ -3849,24 +3872,29 @@ fn lrtStyleWraps(dec: *const core.Decoded, cidx: *const ChildIndex, pidx: usize)
     return false;
 }
 
-// True when idx's border box must be solved per frame: some flex container on
-// its ancestor chain has runtime inputs AND the owning artboard is rootAb
-// (v1: nested/mounted-internal layout stays compile-time). Every container
-// on the chain must also be wrap-free — __flex_ ports the packed path only.
+// Nested containers can solve animated display locally, using the mount's
+// mask. Keep the other runtime sizing paths root-only and packed-only.
 fn lrtNeeded(lrt: *const LrtState, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, rootAb: usize) bool {
     var hit = false;
     var top: i64 = -1;
+    var display = false;
     var p = dec.objects[idx].parent_obj;
     while (p >= 0) {
         const po = &dec.objects[@intCast(p)];
         if (po.type_key == 409 or po.type_key == 1) {
             if (lrtStyleWraps(dec, cidx, @intCast(p))) return false;
             if (lrtContainerRt(lrt, evals, dec, cidx, @intCast(p))) hit = true;
+            for (cidx.get(@intCast(p))) |kid| {
+                if (dec.objects[kid].type_key != 409) continue;
+                for (cidx.get(@intCast(kid))) |si| {
+                    if (lrtHas(lrt, si, 596)) display = true;
+                }
+            }
         }
         if (po.type_key == 1) { top = p; break; }
         p = po.parent_obj;
     }
-    return hit and top == @as(i64, @intCast(rootAb));
+    return display or (hit and top == @as(i64, @intCast(rootAb)));
 }
 
 // Record that idx's rect is consumed at runtime (bit0 = __lrect_, bit1 =
@@ -4014,12 +4042,15 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "const {s} = [_]__LKid{{", .{kidN}) catch unreachable) catch unreachable;
     for (kids) |ki| {
         const row = lrtKidRow(lrt, alloc, evals, dec, cidx, ki);
-        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS }) catch unreachable) catch unreachable;
+        const display = for (cidx.get(@intCast(ki))) |si| {
+            if (lrtHas(lrt, si, 596)) break lrtPropSlot(lrt, alloc, evals, dec, si, 596, 0);
+        } else std.math.maxInt(u32);
+        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d}, .display = {d} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS, display }) catch unreachable) catch unreachable;
     }
     out.appendSlice(alloc, " };\n") catch unreachable;
     // __flex_<p>: packed (non-wrap) flexChildRect port — inputs via __lval.
     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "fn {s}(s: *Scene, anim: u64, pw: f64, ph: f64, child: u32) [4]f64 {{\n", .{flexN}) catch unreachable) catch unreachable;
-    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ct = {s};\n    const horiz = ct.dir == 2 or ct.dir == 3;\n    const gapH = __lval(ct.gapHS, s, anim);\n    const gapV = __lval(ct.gapVS, s, anim);\n    const padL = __lval(ct.padLS, s, anim);\n    const padR = __lval(ct.padRS, s, anim);\n    const padT = __lval(ct.padTS, s, anim);\n    const padB = __lval(ct.padBS, s, anim);\n    const cw = pw - padL - padR;\n    const ch = ph - padT - padB;\n    if (cw <= 0 or ch <= 0) return .{{ 0, 0, 0, 0 }};\n    const availMain = if (horiz) cw else ch;\n    const crossExtent = if (horiz) ch else cw;\n    const gap = if (horiz) gapH else gapV;\n    const NK = {s}.len;\n    if (NK == 0) return .{{ 0, 0, 0, 0 }};\n    var msA: [NK]f64 = undefined;\n    var csA: [NK]f64 = undefined;\n    var mdA: [NK]f64 = undefined;\n    var cdA: [NK]f64 = undefined;\n    for ({s}, 0..) |kd, k| {{\n        const md0 = if (horiz) __lval(kd.wS, s, anim) else __lval(kd.hS, s, anim);\n        const cd0 = if (horiz) __lval(kd.hS, s, anim) else __lval(kd.wS, s, anim);\n        var ms = if (horiz) kd.sw else kd.sh;\n        var cs = if (horiz) kd.sh else kd.sw;\n        if (kd.hasStyle == 0 and md0 == 0 and cd0 == 0) {{ ms = 1; cs = 1; }}\n        msA[k] = ms;\n        csA[k] = cs;\n        mdA[k] = md0;\n        cdA[k] = cd0;\n    }}\n    var totalFixedMain: f64 = 0;\n    var nFill: f64 = 0;\n    for (0..NK) |k| {{\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        if (msA[k] == 1) {{\n            nFill += 1;\n        }} else {{\n            totalFixedMain += if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        }}\n    }}\n    const gapsTotal = if (NK > 1) gap * @as(f64, @floatFromInt(NK - 1)) else 0;\n    var leftover = availMain - totalFixedMain - gapsTotal;\n    if (leftover < 0) leftover = 0;\n    const fillShare = if (nFill > 0) leftover / nFill else 0;\n    const xj: u64 = switch (ct.algn) {{ 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 }};\n    const yj: u64 = switch (ct.algn) {{ 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 }};\n    const mainAl = if (horiz) xj else yj;\n    const crossAl = if (horiz) yj else xj;\n    var groupMain: f64 = gapsTotal;\n    for (0..NK) |k| {{\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        groupMain += if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n    }}\n    const mainShift = switch (mainAl) {{ 1 => (availMain - groupMain) / 2, 2 => availMain - groupMain, else => 0 }};\n    var acc: f64 = if (horiz) padL else padT;\n    for ({s}, 0..) |kd, k| {{\n        const mu = if (horiz) kd.wu else kd.hu;\n        const cu = if (horiz) kd.hu else kd.wu;\n        const mainSz = if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        const crossSz = if (csA[k] == 1) crossExtent else if (cu == 2) cdA[k] * crossExtent / 100 else cdA[k];\n        if (kd.idx == child) {{\n            const crossShift = switch (crossAl) {{ 1 => (crossExtent - crossSz) / 2, 2 => crossExtent - crossSz, else => 0 }};\n            const ox = if (horiz) acc + mainShift else padL + crossShift;\n            const oy = if (horiz) padT + crossShift else acc + mainShift;\n            const w = if (horiz) mainSz else crossSz;\n            const h = if (horiz) crossSz else mainSz;\n            return .{{ ox, oy, w, h }};\n        }}\n        acc += mainSz + gap;\n    }}\n    return .{{ 0, 0, 0, 0 }};\n}}\n", .{ contN, kidN, kidN, kidN, kidN, kidN }) catch unreachable) catch unreachable;
+    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ct = {s};\n    const horiz = ct.dir == 2 or ct.dir == 3;\n    const gapH = __lval(ct.gapHS, s, anim);\n    const gapV = __lval(ct.gapVS, s, anim);\n    const padL = __lval(ct.padLS, s, anim);\n    const padR = __lval(ct.padRS, s, anim);\n    const padT = __lval(ct.padTS, s, anim);\n    const padB = __lval(ct.padBS, s, anim);\n    const cw = pw - padL - padR;\n    const ch = ph - padT - padB;\n    if (cw <= 0 or ch <= 0) return .{{ 0, 0, 0, 0 }};\n    const availMain = if (horiz) cw else ch;\n    const crossExtent = if (horiz) ch else cw;\n    const gap = if (horiz) gapH else gapV;\n    const NK = {s}.len;\n    if (NK == 0) return .{{ 0, 0, 0, 0 }};\n    var visible: [NK]bool = undefined;\n    var count: usize = 0;\n    var msA: [NK]f64 = undefined;\n    var csA: [NK]f64 = undefined;\n    var mdA: [NK]f64 = undefined;\n    var cdA: [NK]f64 = undefined;\n    for ({s}, 0..) |kd, k| {{\n        visible[k] = __lval(kd.display, s, anim) != 1;\n        if (!visible[k]) continue;\n        count += 1;\n        const md0 = if (horiz) __lval(kd.wS, s, anim) else __lval(kd.hS, s, anim);\n        const cd0 = if (horiz) __lval(kd.hS, s, anim) else __lval(kd.wS, s, anim);\n        var ms = if (horiz) kd.sw else kd.sh;\n        var cs = if (horiz) kd.sh else kd.sw;\n        if (kd.hasStyle == 0 and md0 == 0 and cd0 == 0) {{ ms = 1; cs = 1; }}\n        msA[k] = ms;\n        csA[k] = cs;\n        mdA[k] = md0;\n        cdA[k] = cd0;\n    }}\n    var totalFixedMain: f64 = 0;\n    var nFill: f64 = 0;\n    for (0..NK) |k| {{\n        if (!visible[k]) continue;\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        if (msA[k] == 1) {{\n            nFill += 1;\n        }} else {{\n            totalFixedMain += if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        }}\n    }}\n    const gapsTotal = if (count > 1) gap * @as(f64, @floatFromInt(count - 1)) else 0;\n    var leftover = availMain - totalFixedMain - gapsTotal;\n    if (leftover < 0) leftover = 0;\n    const fillShare = if (nFill > 0) leftover / nFill else 0;\n    const xj: u64 = switch (ct.algn) {{ 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 }};\n    const yj: u64 = switch (ct.algn) {{ 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 }};\n    const mainAl = if (horiz) xj else yj;\n    const crossAl = if (horiz) yj else xj;\n    var groupMain: f64 = gapsTotal;\n    for (0..NK) |k| {{\n        if (!visible[k]) continue;\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        groupMain += if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n    }}\n    const mainShift = switch (mainAl) {{ 1 => (availMain - groupMain) / 2, 2 => availMain - groupMain, else => 0 }};\n    var acc: f64 = if (horiz) padL else padT;\n    for ({s}, 0..) |kd, k| {{\n        if (!visible[k]) continue;\n        const mu = if (horiz) kd.wu else kd.hu;\n        const cu = if (horiz) kd.hu else kd.wu;\n        const mainSz = if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        const crossSz = if (csA[k] == 1) crossExtent else if (cu == 2) cdA[k] * crossExtent / 100 else cdA[k];\n        if (kd.idx == child) {{\n            const crossShift = switch (crossAl) {{ 1 => (crossExtent - crossSz) / 2, 2 => crossExtent - crossSz, else => 0 }};\n            const ox = if (horiz) acc + mainShift else padL + crossShift;\n            const oy = if (horiz) padT + crossShift else acc + mainShift;\n            const w = if (horiz) mainSz else crossSz;\n            const h = if (horiz) crossSz else mainSz;\n            return .{{ ox, oy, w, h }};\n        }}\n        acc += mainSz + gap;\n    }}\n    return .{{ 0, 0, 0, 0 }};\n}}\n", .{ contN, kidN, kidN, kidN, kidN, kidN }) catch unreachable) catch unreachable;
 }
 
 // Emit one __lrect_<i>/__lrectL_<i> fn pair member. variant 0 = flexWorldRect
@@ -4072,7 +4103,7 @@ fn lrtEmitAll(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(
     it = lrt.lrects.iterator();
     while (it.next()) |e| snap.append(alloc, .{ .idx = @intCast(e.key_ptr.*), .bits = e.value_ptr.* }) catch unreachable;
     // Shared row/container types — emitted once regardless of container count.
-    out.appendSlice(alloc, "const __LCont = struct { dir: u64, gapHS: u32, gapVS: u32, padLS: u32, padRS: u32, padTS: u32, padBS: u32, algn: u64 };\nconst __LKid = struct { idx: u32, sw: f64, sh: f64, wu: f64, hu: f64, hasStyle: f64, wS: u32, hS: u32 };\n") catch unreachable;
+    out.appendSlice(alloc, "const __LCont = struct { dir: u64, gapHS: u32, gapVS: u32, padLS: u32, padRS: u32, padTS: u32, padBS: u32, algn: u64 };\nconst __LKid = struct { idx: u32, sw: f64, sh: f64, wu: f64, hu: f64, hasStyle: f64, wS: u32, hS: u32, display: u32 };\n") catch unreachable;
     // Pass 1: emit every container on every marked chain FIRST — container
     // emission creates all the __lval slots (style numerics, kid decls), so
     // the __lval switch below sees the complete slot table.
@@ -4084,6 +4115,14 @@ fn lrtEmitAll(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(
             if (po.type_key == 1 or po.type_key == 409) lrtEmitContainer(lrt, alloc, evals, dec, cidx, @intCast(p), out);
             p = po.parent_obj;
         }
+    }
+    // Mounted boxes use their own layout dimensions, not the root size.
+    var boards = lrt.flexes.keyIterator();
+    while (boards.next()) |key| {
+        const owner: usize = @intCast(key.*);
+        if (owner == rootAb or dec.objects[owner].type_key != 1) continue;
+        const size = artboardLayoutSizeSpike(dec, cidx, owner);
+        out.appendSlice(alloc, std.fmt.allocPrint(alloc, "fn __las_{d}(_: *Scene, _: u64) [2]f64 {{ return .{{ {s}, {s} }}; }}\n", .{ owner, ff(alloc, size[0]), ff(alloc, size[1]) }) catch unreachable) catch unreachable;
     }
     // __las_<rootAb> slots must exist before __lval too.
     const s7 = lrtPropSlot(lrt, alloc, evals, dec, rootAb, 7, 0);
@@ -4180,7 +4219,7 @@ fn lrtEmitMountFns(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHas
     return .{ .mount = mnm, .bg = lrtEmitBgLwm(lrt, alloc, rnm, baseMat, oo.x, oo.y) };
 }
 
-fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
+fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
     if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
     if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
         for (dec.objects, 0..) |mo, mi| {
@@ -4211,6 +4250,9 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
         const owner = owningArtboard(dec, i) orelse continue;
         if (owner != abIdx) continue;
         var opEff = opPrefix;
+        if (layoutVisible(dec, cidx, evals, alloc, i, clock, anim)) |visible| {
+            opEff = std.fmt.allocPrint(alloc, "(if ({s}) @as(f64, {s}) else @as(f64, 0))", .{visible, opPrefix orelse "1"}) catch unreachable;
+        }
         if (std.posix.getenv("SPIKE3_NO_SOLO") == null) {
             switch (soloGate(dec, evals, clock, anim, alloc, i)) {
                 .collapse => {
@@ -4218,7 +4260,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     continue;
                 },
                 .expr => |ge| {
-                    opEff = if (opPrefix) |pre| std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ pre, ge }) catch ge else ge;
+                    opEff = if (opEff) |pre| std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ pre, ge }) catch ge else ge;
                 },
                 .none => {},
             }
@@ -4376,11 +4418,13 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // gate on that child's sm_anim_mask_{k}, same as the
                 // NestedArtboard crossing resolves for `child`.
                 var rowAnim: ?[]const u8 = anim;
-                for (childAnims) |ca| {
+                var rowSm: ?usize = null;
+                for (childAnims, 0..) |ca, k| {
                     if (ca.abObj != itemAb) continue;
                     if (ca.row) |instance| {
                         if (instance.list != i or instance.ordinal != rowIdx) continue;
                     } else if (ca.mount >= 0 and ca.inst != 0) continue;
+                    rowSm = k;
                     rowAnim = ca.arg;
                     break;
                 }
@@ -4388,7 +4432,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, childAnims, spine, bindMap, lrt);
+                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, bindMap, lrt);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 // rankAnchor pins the whole row at the list's DFS z-slot:
@@ -4624,12 +4668,17 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // when it has its own SM; otherwise the parent arg passes
                 // through (ungated tracks ignore it either way).
                 var childAnim: ?[]const u8 = anim;
-                for (childAnims) |ca| {
+                var childSm: ?usize = null;
+                for (childAnims, 0..) |ca, k| {
                     // Per-mount instance state: each NestedArtboard mount
                     // resolves ITS OWN childSms instance's mask (with the
                     // inst tag for multi-mount children). Mounts of
                     // SM-less children fall through to the parent arg.
-                    if (ca.mount == @as(i64, @intCast(i))) { childAnim = ca.arg; break; }
+                    if (ca.mount != @as(i64, @intCast(i))) continue;
+                    if (ca.parentSm != null and ca.parentSm != ownerSm) continue;
+                    childSm = k;
+                    childAnim = ca.arg;
+                    break;
                 }
                 // Spine entry: this crossing's instance node, the child
                 // artboard's frame origin, THIS level's anim mask (gates the
@@ -4667,7 +4716,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // parent LC's difference gradient painted over it.
                     draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .rankAnchor = i, .lwm = bgLwm, .lwmAnim = anim, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, child, rootAb, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childAnims, childSpine, bindMap, lrt);
+                collectArtboard(dec, cidx, child, rootAb, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childSm, childAnims, childSpine, bindMap, lrt);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
@@ -6870,7 +6919,11 @@ const ChildIndex = struct {
     // mounts of one child artboard each get their own childSms entry — the
     // ref runs a separate StateMachineInstance per mount, so state_time,
     // anim masks, nest-driver slots and NSM inputs must not collapse.
-    const ChildSm = struct { abObj: usize, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, graph: core.SmGraph, inputs: []core.SmInput };
+    const ChildSm = struct { abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, graph: core.SmGraph, inputs: []core.SmInput };
+    const scalarTracks = core.extractTracks(allocator, &dec);
+    const hasDisplay = for (scalarTracks) |tr| {
+        if (tr.prop_key == 596) break true;
+    } else false;
     var childSms = std.ArrayList(ChildSm).empty;
     var mountRecs = std.ArrayList(struct { mount: usize, owner: usize, child: usize }).empty;
     // mountsByChild: every REACHABLE mount of each child artboard, in object
@@ -7028,6 +7081,47 @@ const ChildIndex = struct {
                 ks.append(allocator, @intCast(childSms.items.len - 1)) catch {};
             }
             instKs.put(cs.abObj, ks) catch {};
+        }
+        // An authored mount can occur once per instance of its parent.
+        // Split those clocks where layout display can pause nested playback.
+        // Keep the original indices for first occurrences and reuse the
+        // existing four-bit dispatch tag. Process parents before descendants.
+        if (hasDisplay) {
+            const authored = childSms.items.len;
+            for (queue.items) |owner| {
+                if (owner == ab) continue;
+                const parents = instKs.get(owner);
+                const first = for (childSms.items, 0..) |host, k| {
+                    if (host.abObj == owner and host.mount >= 0) break k;
+                } else continue;
+                for (0..authored) |k| {
+                    const cs = childSms.items[k];
+                    if (cs.mount < 0 or owningArtboard(&dec, @intCast(cs.mount)) != owner) continue;
+                    if (cs.abObj == owner or cs.abObj == ab) continue;
+                    const hosts = parents orelse {
+                        childSms.items[k].parentSm = first;
+                        continue;
+                    };
+                    if ((animOrdByAb.get(@intCast(cs.abObj)) orelse 0) >= 60) continue;
+                    const entry = instKs.getOrPut(cs.abObj) catch unreachable;
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = .empty;
+                        entry.value_ptr.append(allocator, @intCast(k)) catch unreachable;
+                    }
+                    const ks = entry.value_ptr;
+                    // Beyond the mask capacity retain the existing shared
+                    // mount instead of leaving some paths without a mask.
+                    if (ks.items.len + hosts.items.len - 1 > 16) continue;
+                    childSms.items[k].parentSm = first;
+                    for (hosts.items[1..]) |host| {
+                        var instance = cs;
+                        instance.parentSm = @intCast(host);
+                        instance.inst = @intCast(ks.items.len);
+                        ks.append(allocator, @intCast(childSms.items.len)) catch unreachable;
+                        childSms.append(allocator, instance) catch unreachable;
+                    }
+                }
+            }
         }
     }
     // Same-artboard additional SMs: smForArtboard returns only the first
@@ -7267,12 +7361,12 @@ const ChildIndex = struct {
             std.fmt.allocPrint(allocator, "({s}.sm_anim_mask_{d} | (@as(u64, {d}) << 60))", .{ scene, k, cs.inst }) catch unreachable
         else
             std.fmt.allocPrint(allocator, "{s}.sm_anim_mask_{d}", .{ scene, k }) catch unreachable;
-        childAnims.append(allocator, .{ .abObj = cs.abObj, .row = cs.row, .mount = cs.mount, .inst = cs.inst, .arg = arg }) catch unreachable;
+        childAnims.append(allocator, .{ .abObj = cs.abObj, .row = cs.row, .mount = cs.mount, .inst = cs.inst, .parentSm = cs.parentSm, .arg = arg }) catch unreachable;
     }
 
     // ---- keyframe-as-data: bake every track of the selected artboard ------
     var trackList = std.ArrayList(core.KfTrack).empty;
-    trackList.appendSlice(allocator, core.extractTracks(allocator, &dec)) catch {};
+    trackList.appendSlice(allocator, scalarTracks) catch {};
     trackList.appendSlice(allocator, extractColorTracks(allocator, &dec)) catch {};
     const tracks = trackList.items;
     var animLink = trackAnimOwners(allocator, &dec);
@@ -9152,7 +9246,46 @@ const ChildIndex = struct {
             , .{ fps, end, ff(allocator, propF(props, 58, 1)) }) catch unreachable;
         }
         if (!anySm or rootTimeline != null) scode.appendSlice(allocator, "    if (s.timeline_started) s.timeline_time += dt * 30.0 else s.timeline_started = true;\n") catch unreachable;
-        for (childSms.items, 0..) |cs, k| {
+        // Parent display for this advance decides whether each mounted
+        // machine advances. Hidden paths retain both their pose and time.
+        const tickOrder = allocator.alloc(usize, childSms.items.len) catch unreachable;
+        for (tickOrder, 0..) |*slot, k| slot.* = k;
+        if (hasDisplay) std.sort.insertion(usize, tickOrder, childSms.items, struct {
+            fn depth(items: []const ChildSm, k: usize) usize {
+                var n: usize = 0;
+                var cur = k;
+                while (items[cur].parentSm) |parent| {
+                    n += 1;
+                    if (n >= items.len) break;
+                    cur = parent;
+                }
+                return n;
+            }
+            fn less(items: []const ChildSm, a: usize, b: usize) bool {
+                return depth(items, a) < depth(items, b);
+            }
+        }.less);
+        for (tickOrder) |k| {
+            const cs = childSms.items[k];
+            var guard: ?[]const u8 = null;
+            if (hasDisplay and cs.mount >= 0) {
+                var cur = k;
+                for (0..childSms.items.len) |_| {
+                    const host = childSms.items[cur];
+                    const mask = if (host.parentSm) |parent| childAnims.items[parent].arg else "s.sm_anim_mask";
+                    const mount: usize = @intCast(host.mount);
+                    switch (soloGate(&dec, &trackEvals, "s", mask, allocator, mount)) {
+                        .none => {},
+                        .collapse => guard = "false",
+                        .expr => |e| guard = std.fmt.allocPrint(allocator, "({s} and ({s}) != 0)", .{guard orelse "true", e}) catch unreachable,
+                    }
+                    if (layoutVisible(&dec, &cidx, &trackEvals, allocator, mount, "s", mask)) |visible| {
+                        guard = std.fmt.allocPrint(allocator, "({s} and {s})", .{guard orelse "true", visible}) catch unreachable;
+                    }
+                    cur = host.parentSm orelse break;
+                }
+            }
+            if (guard) |g| scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ({s}) {{\n", .{g}) catch unreachable) catch unreachable;
             const pre = std.fmt.allocPrint(allocator, "__sm{d}", .{k}) catch unreachable;
             const stf = std.fmt.allocPrint(allocator, "sm_state_{d}", .{k}) catch unreachable;
             const anf = std.fmt.allocPrint(allocator, "sm_anim_{d}", .{k}) catch unreachable;
@@ -9176,7 +9309,9 @@ const ChildIndex = struct {
                 const no = &dec.objects[nv.srcIdx];
                 var nestAnimV: []const u8 = "s.sm_anim_mask";
                 if (owningArtboard(&dec, nv.srcIdx)) |pAbv| {
-                    if (pAbv != ab) {
+                    if (cs.parentSm) |parent| {
+                        nestAnimV = childAnims.items[parent].arg;
+                    } else if (pAbv != ab) {
                         for (childSms.items, 0..) |cs2, k2| {
                             if (cs2.abObj == pAbv) {
                                 nestAnimV = std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}", .{k2}) catch unreachable;
@@ -9213,6 +9348,7 @@ const ChildIndex = struct {
             } else if (!childBound.items[k]) {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask_{d} = 0;\n", .{k}) catch unreachable) catch unreachable;
             }
+            if (guard != null) scode.appendSlice(allocator, "    }\n") catch unreachable;
         }
         // Same-artboard extra SMs share the artboard's animation-ordinal
         // space: fold their active-animation bits into the main mask so
@@ -9691,7 +9827,7 @@ const ChildIndex = struct {
     defer draws.deinit(allocator);
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
-    collectArtboard(&dec, &cidx, ab, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, childAnims.items, &.{}, &bindMap, &lrtState);
+    collectArtboard(&dec, &cidx, ab, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
     // Use the live constraint solver's position and tangent together.
     // Its matrices are artboard-relative, so apply the viewport fit once.
     if (initialPose.staticFollow) {
@@ -10189,7 +10325,7 @@ const ChildIndex = struct {
                 const props = dec.objects[child].props;
                 const origin: Mat2 = .{ 1, 0, 0, 1, propF(props, 7, 0) * propF(props, 11, 0), propF(props, 8, 0) * propF(props, 12, 0) };
                 const first = expanded.items.len;
-                collectArtboard(&dec, &cidx, child, child, origin, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
+                collectArtboard(&dec, &cidx, child, child, origin, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
                 if (expanded.items.len == first) @panic("Empty script source");
                 for (expanded.items[first..]) |*sub| {
                     if (sub.clip != null or sub.spine.len != 0 or cidx.scripts.contains(sub.idx)) @panic("Unsupported nested script source");
@@ -10205,7 +10341,7 @@ const ChildIndex = struct {
         expanded.append(allocator,.{ .idx=child, .base=matIdent(), .wm=matIdent(), .bg=.{.w=1,.h=1,.color=0xffffffff}, .opq="s.script_opacity" }) catch unreachable;
     } else if (childTemplate) |child| {
         if (!useGpuScripts) expanded.appendSlice(allocator, finalDraws.items) catch unreachable;
-        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", childAnims.items, &.{}, &bindMap, &lrtState);
+        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", null, childAnims.items, &.{}, &bindMap, &lrtState);
         if (expanded.items.len == mainDraws) @panic("Empty script child");
     }
     // Lower one reusable child body through the ordinary shape emitter. Split
