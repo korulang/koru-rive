@@ -1531,11 +1531,12 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     return geometry;
 }
 
-// A solid rectangle whose pixel footprint fills the viewport can have
-// fractional coverage in the outermost rows and columns. Four binary MSAA
-// samples cannot represent that area (e.g. 5/8). Partition it into disjoint
-// pixel-aligned strips and corners, weighting source alpha before blending.
-fn drawViewportBounds(color: [4]f32) bool {
+// Adjacent fills each blend their own fractional edge over the current
+// destination. Shared MSAA samples instead resolve only the final owner
+// of each sample. Split a rectangle into disjoint pixel-aligned strips
+// and corners, weighting source alpha before each source-over.
+fn drawFractionalRect(color: [4]f32) bool {
+    if (MSAA_SAMPLES != 4) return false;
     const path = cur_path.segs.items;
     if (path.len != 5 and path.len != 6) return false;
     if (path[0].verb != 0 or path[path.len - 1].verb != 4) return false;
@@ -1561,28 +1562,29 @@ fn drawViewportBounds(color: [4]f32) bool {
     const right = @round(@max(x[0], x[2]) * 16) / 16;
     const top = @round(@min(y[0], y[2]) * 16) / 16;
     const bottom = @round(@max(y[0], y[2]) * 16) / 16;
-    if (w < 2 or h < 2 or left < 0 or left >= 1 or right <= w - 1 or right > w or
-        top < 0 or top >= 1 or bottom <= h - 1 or bottom > h) return false;
-    // Keep the normal path if every 4x sample is covered. The closest
-    // sample to each framebuffer edge is 1/8 px away, including corners.
-    if (MSAA_SAMPLES != 4 or @max(left, w - right, top, h - bottom) < 0.125) return false;
-
-    const xs = [_]f64{ 0, @ceil(left), @floor(right), w };
-    const ys = [_]f64{ 0, @ceil(top), @floor(bottom), h };
-    const coverageX = [_]f64{ 1 - left, 1, right - @floor(right) };
-    const coverageY = [_]f64{ 1 - top, 1, bottom - @floor(bottom) };
+    // Leave offscreen and subpixel bounds on the ordinary geometry path.
+    if (left < 0 or top < 0 or right > w or bottom > h or
+        right - left < 1 or bottom - top < 1) return false;
+    const xs = [_]f64{ @floor(left), @ceil(left), @floor(right), @ceil(right) };
+    const ys = [_]f64{ @floor(top), @ceil(top), @floor(bottom), @ceil(bottom) };
+    if (xs[0] == xs[1] and xs[2] == xs[3] and ys[0] == ys[1] and ys[2] == ys[3]) return false;
+    const coverageX = [_]f64{ xs[1] - left, 1, right - xs[2] };
+    const coverageY = [_]f64{ ys[1] - top, 1, bottom - ys[2] };
     var vertices: [9 * 6]MVtx = undefined;
     var n: usize = 0;
     for (0..3) |j| {
         if (ys[j] == ys[j + 1]) continue;
         for (0..3) |i| {
             if (xs[i] == xs[i + 1]) continue;
-            const area = coverageX[i] * coverageY[j];
+            // The browser's solid rect corners follow the less-covered
+            // edge. Multiplying both edge weights attenuates twice (e.g.
+            // drag_event at 191,197 is ~0.35 covered, not 0.16).
+            const coverage = @min(coverageX[i], coverageY[j]);
             for ([_]usize{ 0, 1, 2, 2, 1, 3 }) |corner| {
                 vertices[n] = .{
                     .x = @floatCast(xs[i + (corner & 1)] * 2 / w - 1),
                     .y = @floatCast(1 - ys[j + (corner >> 1)] * 2 / h),
-                    .r = color[0], .g = color[1], .b = color[2], .a = color[3] * @as(f32, @floatCast(area)),
+                    .r = color[0], .g = color[1], .b = color[2], .a = color[3] * @as(f32, @floatCast(coverage)),
                 };
                 n += 1;
             }
@@ -1616,7 +1618,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
         std.debug.print("drawSolid ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) col=({d:.2},{d:.2},{d:.2},{d:.2}) bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], r, g, b, a, x0, y0, x1, y1 });
         std.debug.print("  tris={d} pts={d}\n", .{ nv, flat_pts.items.len });
     }
-    if (blend == 3 and clip_depth == 0 and !source_active and drawViewportBounds(color)) return;
+    if (blend == 3 and clip_depth == 0 and !source_active and drawFractionalRect(color)) return;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
