@@ -199,6 +199,11 @@ def _metal_rgba(bmp):
         return Image.frombytes("RGBA", size, src.read(), "raw", "BGRA", 0, -1)
 
 
+def _player_version(spec):
+    # Standalone comparisons such as Ball Agent pin the player in the environment.
+    return spec.get("browser_version") or os.environ.get("RIVE_EXPECT") or "2.37.0"
+
+
 def build_ours(spec, tag, *, workdir=None):
     """-> (png_path, error). Cached binary per (riv,ab,w,h,tick)."""
     riv = resolve_riv(spec["riv"])
@@ -232,8 +237,9 @@ def build_ours(spec, tag, *, workdir=None):
     # stays out of this key exactly as before. `mesh` is a bake-time
     # SPIKE3_MESH gate (type-109 Mesh draws are emission-gated) — it joins
     # the key like novmc/vn.
+    version = _player_version(spec)
     backdrop = "|transparent" if spec.get("transparent") else ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}{backdrop}|player={version}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -254,7 +260,7 @@ def build_ours(spec, tag, *, workdir=None):
                 f"~kr/spike3:create(): s |> {chain} |> kr/spike3:render(s) |> kr/spike3:free(s)\n")
         else:
             open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
-        env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+        env = _env(RIVE_EXPECT=version, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
         if spec.get("transparent"):
             env["SPIKE3_TRANSPARENT"] = "1"
@@ -335,8 +341,7 @@ def browser_env(spec):
     env = _env(RIVE_FIXTURE=resolve_riv(spec["riv"]))
     for name in ("RIVE_INPUTS", "RIVE_VM", "RIVE_VM_INST", "BIND_VM"):
         env.pop(name, None)
-    if spec.get("browser_version"):
-        env["RIVE_EXPECT"] = spec["browser_version"]
+    env["RIVE_EXPECT"] = _player_version(spec)
     if spec.get("bind_vm"):
         env["BIND_VM"] = "1"
     if spec.get("vm_name"):
@@ -617,8 +622,9 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
     # Ours output now depends on the full canonical transcript (RIVE_INPUTS
     # pass-through carries vm.fire/sm.fire/bool-set), not just the
     # SPIKE3_INPUTS subset — key on the canonical hash.
+    version = _player_version(spec)
     backdrop = "|transparent" if spec.get("transparent") else ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|root={root_playback}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}{backdrop}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|frames|root={root_playback}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|in{ours_sched}|ms{int(bool(spec.get('mesh')))}{backdrop}|player={version}|{src_hash()}".encode()).hexdigest()[:12]
     exe = f"{CACHE}/frames_{key}"
     # Frame dir keyed by spec+source hash: the old per-tag dir was shared
     # across worktrees, so stale/foreign BMPs could be scored as this spec's
@@ -641,7 +647,7 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
         kz = os.path.join(workdir or ROOT, "bench-frames.kz")
         if not os.path.exists(kz):
             open(kz, "w").write(FRAMES_KZ)
-        env = _env(SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
+        env = _env(RIVE_EXPECT=version, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
                    SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
                    SPIKE3_FRAME_DT=repr(1.0 / 30.0), SPIKE3_FRAME_COUNT=str(frame_count),
                    SPIKE3_FRAME_DIR=fdir, SPIKE3_ROOT_PLAYBACK=root_playback)

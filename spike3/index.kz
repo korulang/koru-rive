@@ -6800,6 +6800,10 @@ const ChildIndex = struct {
         }
         std.debug.print("FONTS total={d}\n", .{fcnt});
     }
+    // The 2.37 players draw the paint and apply offsets and inner clips,
+    // but ignore shape paint blur. Select the capability once at emission.
+    const featherBlur = std.mem.eql(u8, std.posix.getenv("RIVE_EXPECT") orelse "2.37.0", "2.57.0");
+
     // SM graph for the selected artboard — needed before the track loop so
     // __eval_N fns can be emitted with the sm_anim gate arity up front.
     // Browser atLeastOne prefers animationByIndex(0), even if the
@@ -11954,6 +11958,7 @@ const ChildIndex = struct {
             invs.append(allocator, mkInv.f(allocator, home, "transform.pop", pop)) catch unreachable;
             continue;
         }
+        const shapeTransform = invs.items[invs.items.len - 1];
         // A trim consumes the current path. Give each paint on a trimmed
         // shape its own source contours, including untrimmed siblings.
         if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
@@ -12066,7 +12071,9 @@ const ChildIndex = struct {
                 // fed by shape-local path arrays instead of the
                 // compile-time-baked inner path below.
                 const fAnimE = dc.anim orelse smAnimArg;
-                const strE = kfExpr(&trackEvals, allocator, f.idx, 749, clock, fAnimE);
+                const strength = if (featherBlur)
+                    kfExpr(&trackEvals, allocator, f.idx, 749, clock, fAnimE) orelse ff(allocator, f.strength)
+                else "0.0";
                 const offXE = kfExpr(&trackEvals, allocator, f.idx, 750, clock, fAnimE);
                 const offYE = kfExpr(&trackEvals, allocator, f.idx, 751, clock, fAnimE);
                 {
@@ -12106,7 +12113,7 @@ const ChildIndex = struct {
                     rtArgs[0] = mkArg.f(allocator, "f", frame);
                     rtArgs[1] = mkArg.f(allocator, "verbs", fvref4);
                     rtArgs[2] = mkArg.f(allocator, "pts", fpref4);
-                    rtArgs[3] = mkArg.f(allocator, "strength", strE orelse ff(allocator, f.strength));
+                    rtArgs[3] = mkArg.f(allocator, "strength", strength);
                     rtArgs[4] = mkArg.f(allocator, "offX", offXE orelse ff(allocator, f.offX));
                     rtArgs[5] = mkArg.f(allocator, "offY", offYE orelse ff(allocator, f.offY));
                     rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
@@ -12123,7 +12130,7 @@ const ChildIndex = struct {
 
             // Outer feather belongs to the paint. Let the backend use the
             // actual geometry after animation, trim, dash and stroke expansion.
-            const outerFeathered = feather != null and !innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
+            const outerFeathered = featherBlur and feather != null and !innerEff and verbs.items.len > 0 and std.posix.getenv("SPIKE3_NO_FEATHER_OUTER") == null;
             if (outerFeathered) {
                 const f = feather.?;
                 const strength = kfExpr(&trackEvals, allocator, f.idx, 749, clock, dc.anim orelse smAnimArg) orelse ff(allocator, f.strength);
@@ -12285,6 +12292,35 @@ const ChildIndex = struct {
                 effectWriter.writeAll("return result;\n}\n") catch unreachable;
                 appended.append(allocator, .{ .inline_code = .{ .code = effectCode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
             }
+
+            // ShapePaint::draw translates just this paint, even without blur.
+            // A world offset precedes the shape transform (artboard axes),
+            // while a local offset follows it. Keep sibling paints in place.
+            const shiftedPaint = shift: {
+                if (featherBlur or innerEff) break :shift false;
+                const f = feather orelse break :shift false;
+                const anim = dc.anim orelse smAnimArg;
+                const ox = kfExpr(&trackEvals, allocator, f.idx, 750, clock, anim);
+                const oy = kfExpr(&trackEvals, allocator, f.idx, 751, clock, anim);
+                if (ox == null and oy == null and f.offX == 0 and f.offY == 0) break :shift false;
+                const dx = ox orelse ff(allocator, f.offX);
+                const dy = oy orelse ff(allocator, f.offY);
+                const args = allocator.dupe(ast.Arg, shapeTransform.args) catch unreachable;
+                for (0..2) |axis| {
+                    const delta = if (f.space_world)
+                        xfLin(allocator, dc.base[axis], dc.base[axis + 2], dx, dy)
+                    else
+                        std.fmt.allocPrint(allocator, "({s}) * ({s}) + ({s}) * ({s})", .{args[1 + axis].value, dx, args[3 + axis].value, dy}) catch unreachable;
+                    args[5 + axis].value = std.fmt.allocPrint(allocator, "({s}) + ({s})", .{args[5 + axis].value, delta}) catch unreachable;
+                }
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args[0..1])) catch unreachable;
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+                break :shift true;
+            };
+            defer if (shiftedPaint) {
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", shapeTransform.args[0..1])) catch unreachable;
+                invs.append(allocator, shapeTransform) catch unreachable;
+            };
 
             if (paintGradient) |gi| {
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
