@@ -1497,8 +1497,9 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         }
     }
     const verts = if (stroke) |style| blk: {
-        if (!buildStrokeGeometry(style.thickness, style.join, style.cap) or stroke_xy.items.len < 6) return null;
-        break :blk strokeVertices(color);
+        const outline = buildStrokeGeometry(style.thickness, style.join, style.cap) orelse return null;
+        if (stroke_xy.items.len < 6) return null;
+        break :blk strokeVertices(color, outline);
     } else blk: {
         flattenCurrentPath();
         if (flat_pts.items.len < 6) return null;
@@ -1780,7 +1781,7 @@ fn strokeDisc(cx: f64, cy: f64, radius: f64) void {
         y = ny;
     }
 }
-fn strokeVertices(color: [4]f32) []MVtx {
+fn strokeVertices(color: [4]f32, outline: StrokeOutline) []MVtx {
     const nv = stroke_xy.items.len / 2;
     const vbuf = vertexScratch(nv);
     const m = strokeBase orelse currentCtm();
@@ -1788,8 +1789,14 @@ fn strokeVertices(color: [4]f32) []MVtx {
     while (vi < nv) : (vi += 1) {
         const x = stroke_xy.items[vi * 2];
         const y = stroke_xy.items[vi * 2 + 1];
-        const px = m[0] * x + m[2] * y + m[4];
-        const py = m[1] * x + m[3] * y + m[5];
+        var px = m[0] * x + m[2] * y + m[4];
+        var py = m[1] * x + m[3] * y + m[5];
+        // Match the 4x coverage grid only after expansion and projection
+        // into framebuffer pixels. Keep path lengths and gradients continuous.
+        if (outline == .tangent) {
+            px = @round(px * 16) / 16;
+            py = @round(py * 16) / 16;
+        }
         vbuf[vi] = .{
             .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
             .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
@@ -1864,16 +1871,122 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
     }
 }
 
-fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) bool {
-    flattenPath(true);
+const StrokeOutline = enum { chords, tangent };
+
+fn strokePoint(m: [6]f64, x: f64, y: f64) StrokeVec {
+    return .{ m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5] };
+}
+
+// A quarter-pixel chord error bounds the centerline with n² >= 3D,
+// where D is the larger device-space second difference. Expand along
+// the curve normal, not the normal of each chord between samples.
+fn thinCubicStrip(p: [4]StrokeVec, outer: [6]f64, half: f64, previous: ?StrokeVec) ?StrokeVec {
+    const edges = [3]StrokeVec{ p[1]-p[0], p[2]-p[1], p[3]-p[2] };
+    const chord = p[3]-p[0];
+    // The derivative is a convex combination of these edges times three.
+    // Positive projection throughout excludes stationary points and cusps.
+    for (edges) |edge| {
+        if (!(@reduce(.Add, edge * chord) > 1e-12)) return null;
+    }
+    var bend: f64 = 0;
+    for (0..2) |i| {
+        const d = edges[i+1] - edges[i];
+        const dx = outer[0]*d[0] + outer[2]*d[1];
+        const dy = outer[1]*d[0] + outer[3]*d[1];
+        bend = @max(bend, @sqrt(dx*dx + dy*dy));
+    }
+    const count = @max(1, @ceil(@sqrt(3 * bend)));
+    if (!(count <= 256)) return null;
+    const steps: usize = @intFromFloat(count);
+    var top: StrokeVec = undefined;
+    var bottom: StrokeVec = undefined;
+    var tangent: StrokeVec = undefined;
+    for (0..steps+1) |i| {
+        const t = @as(f64, @floatFromInt(i)) / count;
+        const u = 1 - t;
+        const point = p[0]*@as(StrokeVec, @splat(u*u*u)) + p[1]*@as(StrokeVec, @splat(3*u*u*t)) +
+            p[2]*@as(StrokeVec, @splat(3*u*t*t)) + p[3]*@as(StrokeVec, @splat(t*t*t));
+        const derivative = edges[0]*@as(StrokeVec, @splat(u*u)) + edges[1]*@as(StrokeVec, @splat(2*u*t)) +
+            edges[2]*@as(StrokeVec, @splat(t*t));
+        const len = @sqrt(@reduce(.Add, derivative * derivative));
+        if (!(len > 1e-9)) return null;
+        tangent = derivative / @as(StrokeVec, @splat(len));
+        if (i == 0) {
+            if (previous) |prev| {
+                if (@reduce(.Add, prev * tangent) < 1 - 1e-6) return null;
+            }
+        }
+        const normal = StrokeVec{ -tangent[1], tangent[0] } * @as(StrokeVec, @splat(half));
+        const a = point + normal;
+        const b = point - normal;
+        if (i > 0) {
+            strokeTri(top[0], top[1], a[0], a[1], b[0], b[1]);
+            strokeTri(top[0], top[1], b[0], b[1], bottom[0], bottom[1]);
+        }
+        top = a;
+        bottom = b;
+    }
+    return tangent;
+}
+
+// Only smooth, all-cubic contours can omit the general stroker's joins.
+// Reject the entire path on a corner, implicit closing edge or degenerate cut.
+fn thinCubicPath(m: [6]f64, outer: [6]f64, half: f64) bool {
+    // Upper bound on squared device scale from the Gram matrix row sums.
+    const xx = outer[0]*outer[0] + outer[1]*outer[1];
+    const yy = outer[2]*outer[2] + outer[3]*outer[3];
+    const xy = outer[0]*outer[2] + outer[1]*outer[3];
+    if (4*half*half*(@max(xx, yy) + @abs(xy)) > 1 + 1e-6) return false;
+    var current: ?StrokeVec = null;
+    var start: StrokeVec = undefined;
+    var first: StrokeVec = undefined;
+    var last: ?StrokeVec = null;
+    for (cur_path.segs.items) |seg| {
+        const r = seg.pts;
+        switch (seg.verb) {
+            0 => {
+                start = strokePoint(m, r[0], r[1]);
+                current = start;
+                last = null;
+            },
+            3 => {
+                const p = [4]StrokeVec{ current orelse return false, strokePoint(m, r[0], r[1]),
+                    strokePoint(m, r[2], r[3]), strokePoint(m, r[4], r[5]) };
+                const end = thinCubicStrip(p, outer, half, last) orelse return false;
+                if (last == null) {
+                    const edge = p[1]-p[0];
+                    first = edge / @as(StrokeVec, @splat(@sqrt(@reduce(.Add, edge * edge))));
+                }
+                last = end;
+                current = p[3];
+            },
+            4 => {
+                const end = last orelse return false;
+                if (@reduce(.Or, current.? != start) or @reduce(.Add, end * first) < 1 - 1e-6) return false;
+                current = null;
+                last = null;
+            },
+            else => return false,
+        }
+    }
+    return stroke_xy.items.len != 0;
+}
+
+fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
     path_painted = true;
-    if (thickness <= 0 or flat_pts.items.len < 4) return false;
+    if (thickness <= 0) return null;
     stroke_xy.clearRetainingCapacity();
     const half = thickness / 2.0;
     // Expand in shape space unless transformAffectsStroke is disabled.
     const m: [6]f64 = if (strokeBase) |outer|
-        metalMatMul(metalMatInverse(outer) orelse return false, currentCtm())
+        metalMatMul(metalMatInverse(outer) orelse return null, currentCtm())
     else .{ 1, 0, 0, 1, 0, 0 };
+    if (strokeBase) |outer| {
+        if (join == 0 and cap == 0 and thinCubicPath(m, outer, half)) return .tangent;
+        stroke_xy.clearRetainingCapacity();
+    }
+    flattenPath(true);
+    if (flat_pts.items.len < 4) return null;
     var base: usize = 0;
     for (flat_counts.items, 0..) |nc, ci| {
         const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
@@ -1919,7 +2032,7 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) bool {
         }
         base += nc;
     }
-    return true;
+    return .chords;
 }
 fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
     defer strokeBase = null;
