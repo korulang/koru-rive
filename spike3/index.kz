@@ -3471,11 +3471,26 @@ const TextLine = struct { width: f32 = 0, ascent: f32 = 0, below: f32 = 0 };
 
 fn measureLine(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, row: ?RowBind) TextLine {
     var line = TextLine{};
-    for (cidx.get(@intCast(idx))) |child| {
+    const children = cidx.get(@intCast(idx));
+    // Count authored TextValueRuns even when a binding currently yields
+    // empty text. Only centered, multi-run lines use the 2048 metric grid.
+    var runs: usize = 0;
+    if (propU(dec.objects[idx].props, 281, 0) == 2) {
+        for (children) |child| {
+            if (dec.objects[child].type_key != 135) continue;
+            runs += 1;
+            if (runs == 2) break;
+        }
+    }
+    for (children) |child| {
         const run = glyphRun(dec, cidx, child, row) orelse continue;
         line.width += run.width;
-        line.ascent = @max(line.ascent, @as(f32, @floatFromInt(run.font.ascent)) * run.scale);
-        line.below = @max(line.below, (@as(f32, @floatFromInt(run.font.line_gap)) - @as(f32, @floatFromInt(run.font.descent))) * run.scale);
+        const asc: f32 = @floatFromInt(run.font.ascent);
+        const desc: f32 = @floatFromInt(run.font.descent);
+        const gap: f32 = @floatFromInt(run.font.line_gap);
+        const q = if (runs == 2 and run.font.units_per_em != 0) 2048.0 / @as(f32, @floatFromInt(run.font.units_per_em)) else 1;
+        line.ascent = @max(line.ascent, (@round(asc * q) / q) * run.scale);
+        line.below = @max(line.below, ((@round(gap * q) - @round(desc * q)) / q) * run.scale);
     }
     return line;
 }
