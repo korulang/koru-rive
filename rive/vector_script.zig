@@ -42,6 +42,44 @@ const EffectPath = struct {
     valid: bool = false,
 };
 
+// The path and shape share a world transform. Keep the inverse and
+// multiplication separate: an ULP in the local scale can select a different
+// tangent when a script samples a contour exactly at a polygon vertex.
+pub fn composePolygonSource(commands: []Command, translation: Point, seconds: f32, keys: anytype) void {
+    var scale: f32 = @floatCast(keys[0].value);
+    for (keys[1..], 0..) |next, i| {
+        const start: f32 = @floatCast(keys[i].frame / 30);
+        const end: f32 = @floatCast(next.frame / 30);
+        if (seconds <= start) break;
+        const value: f32 = @floatCast(next.value);
+        if (seconds < end) {
+            scale += (value - scale) * ((seconds - start) / (end - start));
+            break;
+        }
+        scale = value;
+    }
+
+    const determinant = scale * scale;
+    // invertOrIdentity leaves a singular matrix's path in world space.
+    const reciprocal = if (determinant == 0) 0 else 1 / determinant;
+    const inverse = if (determinant == 0) 1 else scale * reciprocal;
+    const linear = inverse * scale;
+    var offset: [2]f32 = undefined;
+    for (translation, 0..) |value, axis| {
+        const t: f32 = @floatCast(value);
+        offset[axis] = inverse * t + (-scale * t) * reciprocal;
+    }
+    for (commands) |*cmd| switch (cmd.*) {
+        .move, .line => |*pt| composePoint(pt, linear, offset),
+        .cubic => |*points| for (points) |*pt| composePoint(pt, linear, offset),
+        .close => {},
+    };
+}
+
+fn composePoint(p: *Point, linear: f32, offset: [2]f32) void {
+    for (p, 0..) |*v, axis| v.* = linear * @as(f32, @floatCast(v.*)) + offset[axis];
+}
+
 pub fn reverseContour(commands: []Command) void {
     if (commands.len < 2 or commands[0] != .move) return;
     const end = commands.len - @as(usize, @intFromBool(commands[commands.len - 1] == .close));
@@ -1985,4 +2023,38 @@ test "extract appends clipped spans across corners and preserves cubic commands"
     for (c, [3]Point{ .{ 0, 5 }, .{ 2.5, 7.5 }, .{ 5, 7.5 } }) |actual, expected| {
         for (actual, expected) |x, y| try std.testing.expectApproxEqAbs(y, x, 0.0001);
     }
+}
+
+test "local polygon round trip selects the outgoing tangent after a scale ULP" {
+    const Key = struct { frame: f64, value: f64 };
+    const keys = [_]Key{ .{ .frame = 0, .value = 1 }, .{ .frame = 30, .value = 0.5 } };
+    const source = [_]Command{
+        .{ .move = .{ -0.000004196293, -96 } },
+        .{ .line = .{ 91.30143, -29.665632 } },
+        .{ .line = .{ 56.427383, 77.665634 } },
+        .{ .line = .{ -56.427376, 77.665634 } },
+        .{ .line = .{ -91.30143, -29.66563 } },
+        .close,
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var measure = Measure{};
+    for ([_]f32{ 0.1, 0.09999931 }, [_]usize{ 2, 3 }) |seconds, edge| {
+        var commands = source;
+        composePolygonSource(&commands, .{ 357, 369.5 }, seconds, &keys);
+        try measure.build(arena.allocator(), &commands);
+        const contour = measure.next().contour;
+        const sample = @as(f64, contour.length()) / 70 * 42;
+        try std.testing.expectEqual(edge, contour.locate(sample).index);
+    }
+}
+
+test "local polygon source respects intermediate keys and singular scale" {
+    const Key = struct { frame: f64, value: f64 };
+    const keys = [_]Key{ .{ .frame = 0, .value = 1 }, .{ .frame = 15, .value = 0 }, .{ .frame = 30, .value = 1 } };
+    var commands = [_]Command{ .{ .move = .{ 4, 3 } }, .{ .cubic = .{ .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 } } }, .close };
+    composePolygonSource(&commands, .{ 9, -1 }, 0.5, &keys);
+    try std.testing.expectEqual(Point{ 9, -1 }, commands[0].move);
+    for (commands[1].cubic) |pt| try std.testing.expectEqual(Point{ 9, -1 }, pt);
+    try std.testing.expect(commands[2] == .close);
 }

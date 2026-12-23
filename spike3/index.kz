@@ -5611,6 +5611,42 @@ fn xfTra(alloc: std.mem.Allocator, p0: f32, p2: f32, p4: f32, tx: []const u8, ty
 // compose the whole chain as runtime matrices via the emitted __mm6 helper
 // instead of baking dc.wm static. Static ancestors collapse to literal
 // arrays, so the product only grows where animation exists.
+// Shape-local inputs can be composed directly from the baked points only
+// when each path's own transform is identity. Restrict this route to rigid
+// polygons on an unrotated root shape with matching linear scale tracks.
+fn localPolygonScale(dec: *const core.Decoded, cidx: *const ChildIndex, ab: usize, shape: usize,
+    owner: i64, groups: anytype, tracks: []const *core.KfTrack) ?usize {
+    const obj = dec.objects[shape];
+    if (obj.parent_obj != ab or propF(obj.props, 15, 0) != 0) return null;
+    const base = @as(u64, shape) << 16;
+    for (13..16) |key| if (groups.contains(base | key)) return null;
+    var polygon = false;
+    for (cidx.get(@intCast(shape))) |idx| {
+        const path = dec.objects[idx];
+        switch (path.type_key) {
+            4, 7, 8, 16, 52 => return null,
+            51 => {
+                if (!std.meta.eql(localMat(&path), matIdent())) return null;
+                for (13..18) |key| if (groups.contains((@as(u64, idx) << 16) | key)) return null;
+                polygon = true;
+            },
+            else => {},
+        }
+    }
+    if (!polygon) return null;
+    const x = groups.get(base | 16) orelse return null;
+    const y = groups.get(base | 17) orelse return null;
+    if (x.items.len != 1 or y.items.len != 1) return null;
+    const sx = tracks[x.items[0].trackIdx];
+    const sy = tracks[y.items[0].trackIdx];
+    if (sx.owner != owner or sy.owner != owner or sx.keys.len < 2 or sx.keys.len != sy.keys.len) return null;
+    for (sx.keys, sy.keys) |u, v| {
+        if (u.frame != v.frame or u.value != v.value or u.interp != 1 or v.interp != 1 or
+            u.ease != null or v.ease != null) return null;
+    }
+    return x.items[0].trackIdx;
+}
+
 fn hasTKeys(trackEvals: *const std.AutoHashMap(u64, []const u8), idx: usize) bool {
     var prop: u64 = 13;
     while (prop <= 17) : (prop += 1) {
@@ -7723,6 +7759,8 @@ const ChildIndex = struct {
 
     var trackCount: usize = 0;
     var drawTimeline: ?i64 = null;
+    var polygonScales = std.AutoHashMap(usize, usize).init(allocator);
+    defer polygonScales.deinit();
     var kfByIdx = std.ArrayList(*core.KfTrack).empty;
     if (std.posix.getenv("SPIKE3_DEBUG_GATES") != null) {
         if (smGraph) |g| {
@@ -8817,6 +8855,26 @@ const ChildIndex = struct {
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
         }
         sc.appendSlice(allocator, ", clip_coords: [__clip_capacity]f64 = undefined, effect_clip: __vector.ClipBuffer = .{}") catch unreachable;
+        // Reuse the incremental f32 ping-pong clock for script inputs.
+        // Ordinary transforms still evaluate at the original timeline time.
+        if (rootTimeline) |owner| {
+            const props = dec.objects[@intCast(owner)].props;
+            if (propU(props, 59, 0) == 2 and propF(props, 58, 1) > 0 and
+                propU(props, 56, 60) > 0 and propU(props, 57, 60) > 0 and
+                !propB(props, 62, false) and core.quantizeFps(props) == 0) {
+                var scripts = cidx.pathScripts.keyIterator();
+                while (scripts.next()) |idx| {
+                    const parent = dec.objects[idx.*].parent_obj;
+                    if (parent < 0) continue;
+                    const fill = dec.objects[@intCast(parent)];
+                    if (fill.type_key != 20 or fill.parent_obj < 0) continue;
+                    const shape: usize = @intCast(fill.parent_obj);
+                    const scale = localPolygonScale(&dec, &cidx, ab, shape, owner, &propTracks, kfByIdx.items) orelse continue;
+                    polygonScales.put(@intCast(parent), scale) catch unreachable;
+                    drawTimeline = owner;
+                }
+            }
+        }
         if (drawTimeline != null) sc.appendSlice(allocator, ", draw_seconds: f32 = 0, draw_direction: f32 = 1") catch unreachable;
         if (!anySm or rootTimeline != null) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
@@ -12826,9 +12884,14 @@ const ChildIndex = struct {
                 const anim = dc.anim orelse smAnimArg;
                 const clockwise = isFill and propU(paint.props, 40, 0) == 2;
                 const reverse = clockwise and backwards.items.len != 0;
-                effectWriter.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{effectFn, if (reverse) "var" else "const"}) catch unreachable;
+                const scaleTrack = if (apRanges.items.len == 0 and !consByNode.contains(i))
+                    polygonScales.get(paintIdx) else null;
+                effectWriter.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{effectFn, if (reverse or scaleTrack != null) "var" else "const"}) catch unreachable;
                 emitPath.commands(effectWriter, allocator, verbs.items, pts.items, apRanges.items, backwards.items, reverse, anim);
                 emitPath.node(effectWriter, allocator, o, paint, color, feather);
+                if (scaleTrack) |track| {
+                    effectWriter.print("__vector.composePolygonSource(&source, .{{node.x,node.y}}, s.draw_seconds, __kf_{d}.keys);\n", .{track}) catch unreachable;
+                }
                 effectWriter.writeAll("var result: EffectCommands = &source;\n") catch unreachable;
                 for (effects[0..prefix]) |idx| {
                     const kind = dec.objects[idx].type_key;
