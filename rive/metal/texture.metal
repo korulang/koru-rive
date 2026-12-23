@@ -57,7 +57,7 @@ static float3 blendSetSat(float3 c, float s) {
     return c;
 }
 static float blendSatC(float3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
-static float blendSoftD(float x) { return x <= 0.25 ? x * ((16.0 * x - 12.0) * x + 3.0) : sqrt(x); }
+static float blendSoftD(float x) { return x <= 0.25 ? x * ((16.0 * x - 12.0) * x + 4.0) : sqrt(x); }
 static float blendHardF(float cb, float cs) { return cs <= 0.5 ? 2.0 * cb * cs : cb + (2.0 * cs - 1.0) - cb * (2.0 * cs - 1.0); }
 static float blendOverF(float cb, float cs) { return cb <= 0.5 ? 2.0 * cb * cs : cs + (2.0 * cb - 1.0) - cs * (2.0 * cb - 1.0); }
 static float blendDodgeF(float cb, float cs) {
