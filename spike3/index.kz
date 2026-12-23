@@ -12233,14 +12233,13 @@ const ChildIndex = struct {
             continue;
         }
         const shapeTransform = invs.items[invs.items.len - 1];
-        // A trim consumes the current path. Give each paint on a trimmed
-        // shape its own source contours, including untrimmed siblings.
-        if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+        // Ordinary paints share an untrimmed path. Trimmed shapes supply
+        // their own contours per paint in the effect loop below.
+        var pathReady = false;
         // emit all paints (Fill 20 + Stroke 24) in stream order — a shape can
         // carry several fills/strokes. Gradient paints (LinearGradient 22 /
         // RadialGradient 17 / AngularGradient 1089 child) bake their stops as
         // data and emit a gradient verb instead of a solid fill/stroke.
-        var restoreAfterInner = false;
         for (dec.objects, 0..) |*paint, paintIdx| {
             if (paint.parent_obj != @as(i64, @intCast(i))) continue;
             const isFill = paint.type_key == 20;
@@ -12423,19 +12422,16 @@ const ChildIndex = struct {
                     rtArgs[5] = mkArg.f(allocator, "offY", offset[1]);
                     rtArgs[6] = mkArg.f(allocator, "spaceWorld", swArg);
                     invs.append(allocator, mkInv.f(allocator, home, "feather.pushInner", rtArgs)) catch unreachable;
-                    // Draw path = the SHAPE itself: mask2 (blurred shape ∩
-                    // shape clip) already bounds coverage to the soft interior,
-                    // so shape∩mask2 == mask2 — the inner-path rect+reversed-
-                    // contour union is only needed by ref's analytic feather
-                    // shader, and under our nonzero-winding stencil it fills as
-                    // a ring (shape interior cancels) → zero coverage.
-                    if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
                 }
-            } else if (restoreAfterInner) {
-                // Only a surviving sibling needs the original contours. Another
-                // inner fill builds its own above, and trims source each paint.
+            }
+
+            // Building an inner mask consumes the current path. Emit its
+            // source after the mask, then restore only for a sibling that
+            // actually draws. A trailing move would start the next shape
+            // with this shape's contours still in the path.
+            if (!shapeTrimmed and (feathered or !pathReady)) {
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
-                restoreAfterInner = false;
+                pathReady = !feathered;
             }
 
             // Outer feather belongs to the paint. Let the backend use the
@@ -12861,8 +12857,6 @@ const ChildIndex = struct {
             }
 
             if (feathered) {
-                // A restore with no following paint leaves unpainted contours
-                // that the next shape's first move would append to.
                 {
                     const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
@@ -12872,16 +12866,6 @@ const ChildIndex = struct {
                     const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
-                }
-                if (!shapeTrimmed) {
-                    // Limit deferral to baked contours. Runtime vertex paths
-                    // retain their existing replay until their deformation
-                    // matches the browser across frames (Coin).
-                    if (apRanges.items.len == 0) {
-                        restoreAfterInner = true;
-                    } else {
-                        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
-                    }
                 }
             }
             if (outerFeathered) {
