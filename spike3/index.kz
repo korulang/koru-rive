@@ -4832,16 +4832,21 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             if (po < 0) continue;
             const pob = @as(usize, @intCast(po));
             if (dec.objects[pob].type_key == 409) {
-                // Nested flex child: resolve its world rect through the
-                // recursive flex chain (flexWorldRect) and paint its Fill.
-                const fr = flexWorldRect(dec, cidx, i);
+                // Resolve the top cell against the styled artboard before
+                // applying descendant percentages. Keep the full-artboard
+                // fallback for chains without a resolvable layout box.
+                const solved = layoutWorldRect(dec, cidx, i);
+                const fr = solved orelse flexWorldRect(dec, cidx, i);
                 if (fr[2] > 0 and fr[3] > 0) {
                     if (itemBgRect(dec, cidx, i)) |bg0| {
                         var bgRt: ?[]const u8 = null;
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
-                            lrtMark(lrt, i, true, false);
+                            // The live evaluator must use the same root rule.
+                            lrtMark(lrt, i, solved == null, solved != null);
+                            const rectFn = if (solved != null) std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable
+                                else std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable;
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
+                            bgRt = lrtEmitBgLwm(lrt, alloc, rectFn, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
                         }
                         const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0] - abOrgOff[0], fr[1] - abOrgOff[1] };
