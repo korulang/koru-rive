@@ -928,7 +928,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
-const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
+const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -2321,9 +2321,56 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
     return flexChildRectMeasured(dec, cidx, child, pidx, parentW, parentH, null);
 }
 
-// A measured child contributes its intrinsic border box to both group
-// packing and cross-axis alignment. Other children retain their own sizing.
-fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32, intrinsic: ?[2]f32) [4]f32 {
+fn layoutStyleProps(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) []const core.Prop {
+    for (cidx.get(@intCast(idx))) |ci| {
+        if (dec.objects[ci].type_key == 420) return dec.objects[ci].props;
+    }
+    return &.{};
+}
+
+// Measure hug ancestors bottom-up for this bound text draw. A fixed text
+// box contributes its authored size, while an auto line contributes its
+// shaped extent. Absolute children never participate in the packed group.
+const TextFlow = struct {
+    idx: usize,
+    line: TextLine,
+    row: ?RowBind,
+
+    fn size(self: @This(), dec: *const core.Decoded, cidx: *const ChildIndex, node: usize, depth: usize) [2]f32 {
+        const obj = dec.objects[node];
+        if (obj.type_key == 134) {
+            if (propU(obj.props, 284, 0) == 2) return .{ propF(obj.props, 285, 0), propF(obj.props, 286, 0) };
+            const line = if (node == self.idx) self.line else measureLine(dec, cidx, node, self.row);
+            return .{ line.width, line.ascent + line.below };
+        }
+        var box = [2]f32{ propF(obj.props, 7, 0), propF(obj.props, 8, 0) };
+        if (depth >= 32 or obj.type_key != 409) return box;
+        const st = layoutStyleProps(dec, cidx, node);
+        if (!propB(st, 606, false) or propU(st, 604, 0) != 0) return box;
+        const mainAxis: usize = if (propU(st, 598, 2) < 2) 1 else 0;
+        const gap = propF(st, if (mainAxis == 0) 498 else 499, 0);
+        var extent = [2]f32{ 0, 0 };
+        var seen = false;
+        for (cidx.get(@intCast(node))) |ci| {
+            const kid = dec.objects[ci];
+            if (kid.type_key != 134 and !isFlexItemSpike(dec, cidx, ci)) continue;
+            if (propU(kid.props, 129, 0) & 1 != 0 or propU(layoutStyleProps(dec, cidx, ci), 597, 0) == 2) continue;
+            const child = self.size(dec, cidx, ci, depth + 1);
+            if (seen) extent[mainAxis] += gap;
+            extent[mainAxis] += child[mainAxis];
+            extent[1 - mainAxis] = @max(extent[1 - mainAxis], child[1 - mainAxis]);
+            seen = true;
+        }
+        if (!seen) return box;
+        const pad = lcPad4(dec, cidx, node);
+        if (propU(st, 655, 0) == 2) box[0] = extent[0] + pad[0] + pad[1];
+        if (propU(st, 656, 0) == 2) box[1] = extent[1] + pad[2] + pad[3];
+        return box;
+    }
+};
+
+// Propagate measured siblings through packing and cross-axis alignment.
+fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32, flow: ?TextFlow) [4]f32 {
     const ptk = dec.objects[pidx].type_key;
     if (ptk != 409 and ptk != 1) return .{ 0, 0, 0, 0 };
     // Parent container style = the 420 child of pidx.
@@ -2436,8 +2483,9 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
             md0 = if (horiz) (if (iw < 0) aw else iw) else (if (ih < 0) ah else ih);
             cd0 = if (horiz) (if (ih < 0) ah else ih) else (if (iw < 0) aw else iw);
         }
-        if (ki == child) {
-            if (intrinsic) |size| {
+        if (flow) |text| {
+            if (sw == 2 or sh == 2) {
+                const size = text.size(dec, cidx, ki, 0);
                 if (sw == 2) { wu = 1; if (horiz) md0 = size[0] else cd0 = size[0]; }
                 if (sh == 2) { hu = 1; if (horiz) cd0 = size[1] else md0 = size[1]; }
             }
@@ -2475,7 +2523,8 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     const xj: u64 = switch (algn) { 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 };
     const yj: u64 = switch (algn) { 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 };
     const mainAl = if (horiz) xj else yj;
-    const crossAl = if (horiz) yj else xj;
+    const distribute = flow != null and algn >= 9 and algn <= 11 and wrapV == 0;
+    const crossAl = if (distribute) algn - 9 else if (horiz) yj else xj;
     // flexWrap(604)==1 (YGWrapWrap): greedy line breaking on the main axis,
     // forward direction only — WrapReverse(2)/RTL deferred. Lines stack on
     // the cross axis from the cross-start edge; per-line main distribution
@@ -2567,6 +2616,9 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         2 => availMain - groupMain,
         else => 0,
     };
+    const between = if (distribute and n > 1)
+        @max(0, availMain - groupMain) / @as(f32, @floatFromInt(n - 1))
+    else 0;
     // Walk children: main offset accumulates; resolve target's rect.
     var acc: f32 = if (horiz) padL else padT;
     for (kids.items, 0..) |ki, k| {
@@ -2586,7 +2638,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
             const h = if (horiz) crossSz else mainSz;
             return .{ ox, oy, w, h };
         }
-        acc += mainSz + gap;
+        acc += mainSz + gap + between;
     }
     return .{ 0, 0, 0, 0 };
 }
@@ -2623,9 +2675,19 @@ fn flexWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) 
 // container when it owns a 420 style child; style-less artboards keep
 // Node-transform positioning. null when any ancestor isn't layout.
 fn layoutWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) ?[4]f32 {
+    return layoutRectMeasured(dec, cidx, idx, null);
+}
+
+fn layoutRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, flow: ?TextFlow) ?[4]f32 {
     const p = dec.objects[idx].parent_obj;
     if (p < 0) return null;
     const po = &dec.objects[@intCast(p)];
+    // Use the same absolute box as the painted background without adding
+    // it to the parent's flex children or stretching it by stale insets.
+    if (flow != null and propU(layoutStyleProps(dec, cidx, idx), 597, 0) == 2) {
+        const pos = layoutOriginSpike(dec, cidx, idx);
+        return .{ pos[0], pos[1], propF(dec.objects[idx].props, 7, 0), propF(dec.objects[idx].props, 8, 0) };
+    }
     if (po.type_key == 1) {
         var hasStyle = false;
         for (cidx.get(@intCast(p))) |si| {
@@ -2633,13 +2695,13 @@ fn layoutWorldRect(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize
         }
         if (!hasStyle) return null;
         const psz = artboardLayoutSizeSpike(dec, cidx, @intCast(p));
-        const r = flexChildRect(dec, cidx, idx, @intCast(p), psz[0], psz[1]);
+        const r = flexChildRectMeasured(dec, cidx, idx, @intCast(p), psz[0], psz[1], flow);
         if (r[2] <= 0 or r[3] <= 0) return null;
         return r;
     }
     if (po.type_key != 409) return null;
-    const pr = layoutWorldRect(dec, cidx, @intCast(p)) orelse return null;
-    const r = flexChildRect(dec, cidx, idx, @intCast(p), pr[2], pr[3]);
+    const pr = layoutRectMeasured(dec, cidx, @intCast(p), flow) orelse return null;
+    const r = flexChildRectMeasured(dec, cidx, idx, @intCast(p), pr[2], pr[3], flow);
     if (r[2] <= 0 or r[3] <= 0) return null;
     return .{ pr[0] + r[0], pr[1] + r[1], r[2], r[3] };
 }
@@ -3410,9 +3472,9 @@ fn measureLine(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, ro
 
 // Resolve an intrinsic text leaf after list binding. Its measured line
 // belongs to this draw, not to the shared template or the saved design box.
-fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, line: TextLine) ?[2]f32 {
+fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, line: TextLine, row: ?RowBind) ?[2]f32 {
     const text = dec.objects[idx];
-    if (text.parent_obj < 0 or propU(text.props, 284, 0) != 0 or isFlexItemSpike(dec, cidx, idx)) return null;
+    if (text.parent_obj < 0 or propU(text.props, 284, 0) == 1 or isFlexItemSpike(dec, cidx, idx)) return null;
     const label: usize = @intCast(text.parent_obj);
     const leaf = dec.objects[label];
     if (leaf.type_key != 409 or leaf.parent_obj < 0) return null;
@@ -3427,12 +3489,17 @@ fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usiz
         } else if (ci != idx and (obj.type_key == 134 or obj.type_key == 3 or obj.type_key == 100 or isFlexItemSpike(dec, cidx, ci))) return null;
     }
     if (!intrinsic) return null;
-    const box = layoutWorldRect(dec, cidx, parent) orelse return null;
+    const flow = TextFlow{ .idx = idx, .line = line, .row = row };
+    const box = layoutRectMeasured(dec, cidx, parent, flow) orelse return null;
     const pad = lcPad4(dec, cidx, label);
-    const size = [2]f32{ line.width + pad[0] + pad[1], line.ascent + line.below + pad[2] + pad[3] };
-    const r = flexChildRectMeasured(dec, cidx, label, parent, box[2], box[3], size);
+    const r = flexChildRectMeasured(dec, cidx, label, parent, box[2], box[3], flow);
     if (r[2] <= 0 or r[3] <= 0) return null;
-    return .{ box[0] + r[0] + pad[0], box[1] + r[1] + pad[2] };
+    // VerticalTextAlign (text_engine.hpp): top=0, bottom=1, middle=2.
+    const free = propF(text.props, 286, 0) - (line.ascent + line.below);
+    const shift = if (propU(text.props, 284, 0) == 2) switch (propU(text.props, 685, 0)) {
+        1 => free, 2 => free / 2, else => 0,
+    } else 0;
+    return .{ box[0] + r[0] + pad[0], box[1] + r[1] + pad[2] + shift };
 }
 
 fn textBoxSize(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize) [2]f32 {
@@ -4416,7 +4483,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 std.debug.print("TXT2visit ab={d} idx={d} hidden={d} pos=({d:.0},{d:.0}) parent={d}\n", .{ abIdx, i, propU(o.props, 129, 0), tw[4], tw[5], o.parent_obj });
             }
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden134 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
-            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMatB(dec, i, bindMap)), .base = baseMat, .is_text = true, .opq = opEff, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i, evals) }) catch unreachable;
+            draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, worldMatB(dec, i, bindMap)), .base = baseMat, .is_text = true, .textBase = bgBase, .opq = opEff, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i, evals) }) catch unreachable;
         } else if (o.type_key == 109 and std.posix.getenv("SPIKE3_MESH") != null) {
             // Mesh(109): contour/triangle geometry deformed by bones (jellyfish).
             if ((propU(o.props, 129, 0) & 1) != 0) continue;
@@ -11724,15 +11791,18 @@ const ChildIndex = struct {
             const liveAlpha = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
             const staticAlpha: f32 = if (liveAlpha == null) worldOpacity(&dec, i) else 1;
             const line = measureLine(&dec, &cidx, i, dc.rowVm);
-            var textWorld = dc.wm;
-            if (textLayoutOffset(&dec, &cidx, i, line)) |pos| {
+            // A live mount owns the entire outer matrix. Compose local
+            // placement and paint offsets below it exactly once.
+            var textWorld = if (dc.textBase != null) worldMatB(&dec, i, &bindMap) else dc.wm;
+            if (textLayoutOffset(&dec, &cidx, i, line, dc.rowVm)) |pos| {
                 const owner = owningArtboard(&dec, i) orelse continue;
                 const origin = layoutOriginOffsetForSpike(&dec, &cidx, owner, ab, allocator);
                 const x = pos[0] - origin[0];
                 const y = pos[1] - origin[1];
                 // Layout translation precedes the authored text transform.
-                textWorld[4] += dc.base[0] * x + dc.base[2] * y;
-                textWorld[5] += dc.base[1] * x + dc.base[3] * y;
+                const base = if (dc.textBase != null) matIdent() else dc.base;
+                textWorld[4] += base[0] * x + base[2] * y;
+                textWorld[5] += base[1] * x + base[3] * y;
             }
             // Center a single auto-height line in its authored box. The
             // offset belongs to the whole bound line, before any run advances.
@@ -11761,10 +11831,10 @@ const ChildIndex = struct {
                     var dx = -line.width * propF(o.props, 366, 0);
                     var dy = -(line.ascent + line.below) * propF(o.props, 367, 0);
                     var wm = textWorld;
+                    var worldOffset = [2]f32{ 0, 0 };
                     if (featherOf(&dec, &cidx, paintIdx)) |effect| {
                         if (effect.space_world) {
-                            wm[4] += effect.offX;
-                            wm[5] += effect.offY;
+                            worldOffset = .{ effect.offX, effect.offY };
                         } else {
                             dx += effect.offX;
                             dy += effect.offY;
@@ -11821,12 +11891,14 @@ const ChildIndex = struct {
                             {
                                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
-                                args[1] = mkArg.f(allocator, "a", ff(allocator, wm[0]));
-                                args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
-                                args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
-                                args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-                                args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
-                                args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                                const live = if (dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
+                                for ([_][]const u8{ "a", "b", "c", "d", "e", "g" }, 0..) |name, j| {
+                                    const offset = if (j < 4) 0 else worldOffset[j - 4];
+                                    const value = if (live) |expr|
+                                        std.fmt.allocPrint(allocator, "({s}[{d}] + {s})", .{ expr, j, ff(allocator, offset) }) catch unreachable
+                                    else ff(allocator, wm[j] + offset);
+                                    args[j + 1] = mkArg.f(allocator, name, value);
+                                }
                                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
                             }
                             emitPath.f(&invs, home, frame, allocator, gv.items, gp.items, &.{}, "", null);
@@ -12995,6 +13067,16 @@ const ChildIndex = struct {
                     } else {
                         const lm = localMatB(&dec, @intCast(p), null);
                         dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, lm[0]), ff(allocator, lm[1]), ff(allocator, lm[2]), ff(allocator, lm[3]), ff(allocator, lm[4]), ff(allocator, lm[5]) }) catch unreachable) catch unreachable;
+                    }
+                    // An absolute layout contributes its own border-box
+                    // translation before crossing the artboard mount.
+                    if (po.type_key == 409 and po.parent_obj >= 0 and dec.objects[@intCast(po.parent_obj)].type_key == 409 and
+                        propU(layoutStyleProps(&dec, &cidx, pi), 597, 0) == 2)
+                    {
+                        if (layoutParentWorldRect(&dec, &cidx, @intCast(po.parent_obj))) |parent| {
+                            const pos = layoutChildOriginSpike(&dec, &cidx, pi, parent[2], parent[3]);
+                            dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m[4] += {s}; m[5] += {s};\n", .{ ff(allocator, pos[0]), ff(allocator, pos[1]) }) catch unreachable) catch unreachable;
+                        }
                     }
                     p = po.parent_obj;
                 }
