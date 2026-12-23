@@ -642,7 +642,7 @@ fn emitPt(x: f64, y: f64, count: *usize) void {
 }
 
 fn flattenCurrentPath() void {
-    flattenPath(false);
+    flattenPath(.fill);
 }
 
 // Bound the chord error by max |B''(t)| / (8 * steps^2). Short,
@@ -665,9 +665,9 @@ fn strokeSteps(x: f64, y: f64, pts: []const f64) usize {
 }
 
 // For a cubic, chord error is bounded by 3D / (4n²), where D is the
-// largest device-space second difference. Choose a dyadic subdivision
-// for a quarter-pixel bound. Translation cancels in both differences.
-fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
+// largest device-space second difference. Use a quarter-pixel bound.
+// Fills round up to a dyadic subdivision. Translation cancels in both differences.
+fn cubicStepBound(x: f64, y: f64, pts: []const f64) f64 {
     const m = currentCtm();
     var d2: f64 = 0;
     for (0..2) |i| {
@@ -677,7 +677,11 @@ fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
         const ty = m[1]*dx + m[3]*dy;
         d2 = @max(d2, tx*tx + ty*ty);
     }
-    const required = @sqrt(3 * @sqrt(d2));
+    return @sqrt(3 * @sqrt(d2));
+}
+
+fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
+    const required = cubicStepBound(x, y, pts);
     var steps: usize = 1;
     while (@as(f64, @floatFromInt(steps)) < required) {
         if (steps > std.math.maxInt(u32) / 2) @panic("spike3 metal: fill exceeds triangle index range");
@@ -686,7 +690,53 @@ fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
     return steps;
 }
 
-fn flattenPath(stroke: bool) void {
+// One span per regular shape-local cubic. Index by the first outgoing
+// edge so a line, close or new contour cannot inherit another edge's tangent.
+const StrokeCubic = struct {
+    first: usize,
+    steps: usize,
+    edges: [3]StrokeVec,
+
+    fn direction(self: StrokeCubic, i: usize, fallback: StrokeVec) StrokeVec {
+        const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(self.steps));
+        const u = 1 - t;
+        const e = self.edges;
+        var v = e[0]*@as(StrokeVec, @splat(u*u)) + e[1]*@as(StrokeVec, @splat(2*u*t)) +
+            e[2]*@as(StrokeVec, @splat(t*t));
+        // A coincident endpoint handle uses the next nonzero control edge.
+        if ((i == 0 or i == self.steps) and @reduce(.Add, v*v) <= 1e-16) v = e[1];
+        const len = @sqrt(@reduce(.Add, v*v));
+        return if (len > 1e-8) v / @as(StrokeVec, @splat(len)) else fallback;
+    }
+};
+var stroke_cubics: std.ArrayList(StrokeCubic) = .empty;
+
+fn localStrokeSteps(x: f64, y: f64, pts: []const f64) usize {
+    const p = StrokeVec{ x, y };
+    const a = StrokeVec{ pts[0], pts[1] };
+    const b = StrokeVec{ pts[2], pts[3] };
+    const c = StrokeVec{ pts[4], pts[5] };
+    const edges = [3]StrokeVec{ a-p, b-a, c-b };
+    const chord = c-p;
+    // Nonnegative projections guarantee forward motion in the interior.
+    // Keep the chord stroker for loops, reversals and possible cusps.
+    if (@reduce(.Add, chord*chord) <= 1e-16) return strokeSteps(x, y, pts);
+    for (edges) |edge| {
+        if (@reduce(.Add, edge*chord) < 0) return strokeSteps(x, y, pts);
+    }
+    const count = @max(1, @ceil(cubicStepBound(x, y, pts)));
+    if (!(count <= 256) or flat_pts.items.len == 0) return strokeSteps(x, y, pts);
+    const steps: usize = @intFromFloat(count);
+    stroke_cubics.append(std.heap.page_allocator, .{
+        .first = flat_pts.items.len / 2 - 1, .steps = steps, .edges = edges,
+    }) catch @panic("spike3 metal: cubic stroke allocation failed");
+    return steps;
+}
+
+const FlattenMode = enum { fill, stroke, local_curve };
+
+fn flattenPath(mode: FlattenMode) void {
+    stroke_cubics.clearRetainingCapacity();
     flat_pts.clearRetainingCapacity();
     flat_counts.clearRetainingCapacity();
     flat_closed.clearRetainingCapacity();
@@ -714,7 +764,11 @@ fn flattenPath(stroke: bool) void {
                 if (!open) { open = true; emitPt(cx, cy, &count); }
                 const px = cx; const py = cy;
                 var i: usize = 1;
-                const steps = if (stroke) strokeSteps(px, py, &s.pts) else fillSteps(px, py, &s.pts);
+                const steps = switch (mode) {
+                    .fill => fillSteps(px, py, &s.pts),
+                    .stroke => strokeSteps(px, py, &s.pts),
+                    .local_curve => localStrokeSteps(px, py, &s.pts),
+                };
                 while (i <= steps) : (i += 1) {
                     const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
                     const u = 1.0 - t;
@@ -1985,8 +2039,21 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
         if (join == 0 and cap == 0 and thinCubicPath(m, outer, half)) return .tangent;
         stroke_xy.clearRetainingCapacity();
     }
-    flattenPath(true);
+    // Limit the centerline-based estimate to ordinary outlines. Hairlines
+    // need a tighter positional tolerance and wide strokes need additional
+    // subdivision for offset curvature. Bound both device widths using
+    // the Gram matrix so that a shear cannot hide a narrow or wide axis.
+    const ctm = currentCtm();
+    const xx = ctm[0]*ctm[0] + ctm[1]*ctm[1];
+    const yy = ctm[2]*ctm[2] + ctm[3]*ctm[3];
+    const xy = ctm[0]*ctm[2] + ctm[1]*ctm[3];
+    const min_scale_sq = @min(xx, yy) - @abs(xy);
+    const max_scale_sq = @max(xx, yy) + @abs(xy);
+    const local_curve = strokeBase == null and thickness*thickness*min_scale_sq > 1 + 1e-6 and
+        thickness*thickness*max_scale_sq <= 4*4;
+    flattenPath(if (local_curve) .local_curve else .stroke);
     if (flat_pts.items.len < 4) return null;
+    var cubic: usize = 0;
     var base: usize = 0;
     for (flat_counts.items, 0..) |nc, ci| {
         const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
@@ -2011,14 +2078,32 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
                 const len = @sqrt(@reduce(.Add, delta * delta));
                 if (len <= 1e-9) continue;
                 const dir = delta / @as(StrokeVec, @splat(len));
+                const edge = base + i;
+                while (cubic < stroke_cubics.items.len and
+                    edge >= stroke_cubics.items[cubic].first + stroke_cubics.items[cubic].steps) cubic += 1;
+                var incoming = dir;
+                var outgoing = dir;
+                const curved = cubic < stroke_cubics.items.len and edge >= stroke_cubics.items[cubic].first;
+                if (curved) {
+                    const span = stroke_cubics.items[cubic];
+                    incoming = span.direction(edge - span.first, dir);
+                    outgoing = span.direction(edge - span.first + 1, dir);
+                }
                 if (first == null) {
-                    first = dir;
+                    first = incoming;
                     startPt = .{ ax, ay };
                 } else {
-                    strokeJoin(.{ ax, ay }, last, dir, half, join);
+                    strokeJoin(.{ ax, ay }, last, incoming, half, join);
                 }
-                strokeQuad(ax, ay, bx, by, half);
-                last = dir;
+                if (curved) {
+                    const n = StrokeVec{ -incoming[1]*half, incoming[0]*half };
+                    const q = StrokeVec{ -outgoing[1]*half, outgoing[0]*half };
+                    strokeTri(ax+n[0], ay+n[1], bx+q[0], by+q[1], bx-q[0], by-q[1]);
+                    strokeTri(ax+n[0], ay+n[1], bx-q[0], by-q[1], ax-n[0], ay-n[1]);
+                } else {
+                    strokeQuad(ax, ay, bx, by, half);
+                }
+                last = outgoing;
                 endPt = .{ bx, by };
             }
             if (first) |dir| {
