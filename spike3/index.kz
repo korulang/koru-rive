@@ -11832,8 +11832,18 @@ const ChildIndex = struct {
                     var dy = -(line.ascent + line.below) * propF(o.props, 367, 0);
                     var wm = textWorld;
                     var worldOffset = [2]f32{ 0, 0 };
+                    var keyedOffset: ?[2][]const u8 = null;
+                    var keyedWorld = false;
                     if (featherOf(&dec, &cidx, paintIdx)) |effect| {
-                        if (effect.space_world) {
+                        // Sample each paint in its own mounted animation. Keep
+                        // the static layout and offset calculation when unkeyed.
+                        const anim = dc.anim orelse smAnimArg;
+                        const ox = kfExpr(&trackEvals, allocator, effect.idx, 750, clock, anim);
+                        const oy = kfExpr(&trackEvals, allocator, effect.idx, 751, clock, anim);
+                        if (ox != null or oy != null) {
+                            keyedOffset = .{ ox orelse ff(allocator, effect.offX), oy orelse ff(allocator, effect.offY) };
+                            keyedWorld = effect.space_world;
+                        } else if (effect.space_world) {
                             worldOffset = .{ effect.offX, effect.offY };
                         } else {
                             dx += effect.offX;
@@ -11893,6 +11903,22 @@ const ChildIndex = struct {
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 const live = if (dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
                                 for ([_][]const u8{ "a", "b", "c", "d", "e", "g" }, 0..) |name, j| {
+                                    if (j >= 4 and keyedOffset != null) {
+                                        const axis = j - 4;
+                                        const off = keyedOffset.?;
+                                        const translated = if (live) |expr| blk: {
+                                            // World offsets follow the mount. Local offsets
+                                            // use the axes of the composed text transform.
+                                            const delta = if (keyedWorld) off[axis] else
+                                                std.fmt.allocPrint(allocator, "({s}[{d}] * ({s}) + {s}[{d}] * ({s}))", .{ expr, axis, off[0], expr, axis + 2, off[1] }) catch unreachable;
+                                            break :blk std.fmt.allocPrint(allocator, "({s}[{d}] + ({s}))", .{ expr, j, delta }) catch unreachable;
+                                        } else blk: {
+                                            const axes = if (keyedWorld) dc.base else wm;
+                                            break :blk xfTra(allocator, axes[axis], axes[axis + 2], wm[j], off[0], off[1]);
+                                        };
+                                        args[j + 1] = mkArg.f(allocator, name, translated);
+                                        continue;
+                                    }
                                     const offset = if (j < 4) 0 else worldOffset[j - 4];
                                     const value = if (live) |expr|
                                         std.fmt.allocPrint(allocator, "({s}[{d}] + {s})", .{ expr, j, ff(allocator, offset) }) catch unreachable
