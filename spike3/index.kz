@@ -625,9 +625,19 @@ fn paintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize
 // fill SolidColor carries no colorValue at all and only the VM bind paints.
 // Instance scope resolves against the SolidColor's owning artboard.
 fn paintColorBound(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) u32 {
+    return rowPaintColor(dec, cidx, paintIdx, null);
+}
+
+fn rowPaintColor(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize, row: ?RowBind) u32 {
     const sc = solidColorIdx(dec, paintIdx) orelse return paintColor(dec, cidx, paintIdx);
     const ab = owningArtboard(dec, sc) orelse return paintColor(dec, cidx, paintIdx);
-    if (boundColorSpike(dec, sc, 37, -1, ab)) |bc| return bc;
+    const instance: i64 = blk: {
+        const item = row orelse break :blk -1;
+        const ord = item.instOrd orelse break :blk -1;
+        if (propU(dec.objects[ab].props, 583, std.math.maxInt(u64)) != item.vmId) break :blk -1;
+        break :blk @intCast(findVmInstanceSpike(dec, item.vmId, ord) orelse break :blk -1);
+    };
+    if (boundColorSpike(dec, sc, 37, instance, ab)) |bc| return bc;
     return paintColor(dec, cidx, paintIdx);
 }
 
@@ -935,7 +945,7 @@ const BgRect = struct {
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
-const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
+const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, rankRow: usize = 0, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -1012,7 +1022,7 @@ const ConsEnt = struct {
 // such as a list-row child, matched by abObj instead). inst: mount-instance
 // ordinal; >0 tags the mask arg with the instance index in bits 60-63 so
 // multi-instance eval fns can select per-instance SM state fields.
-const ListMount = struct { list: usize, owner: usize, ordinal: usize, vm: i64 };
+const ListMount = struct { list: usize, owner: usize, ordinal: usize, vm: i64, instOrd: ?i64 };
 
 // A list index is constant for this emitted row. The other operand must
 // resolve to a live number on its owner, never a file-wide fallback VM.
@@ -1620,18 +1630,48 @@ fn boundVmIdSpike(dec: *const core.Decoded) i64 {
     return -1;
 }
 
-// DataBind.converterId is the ordinal of the converter among objects whose
-// type_name starts "DataConverter" in stream order (cl2: 0->NumberToList,
-// 1->ToString).
+// File::import indexes DataConverter subclasses. GroupItem (498) is
+// a reference to one of those converters and consumes no ID itself.
 fn converterByIdSpike(dec: *const core.Decoded, convId: i64) ?usize {
     var ord: i64 = 0;
     for (dec.objects, 0..) |o, i| {
-        const tn = o.type_name orelse continue;
-        if (!std.mem.startsWith(u8, tn, "DataConverter")) continue;
+        switch (o.type_key) {
+            177, 488, 489, 490, 499, 500, 504, 514, 515, 516, 517, 519,
+            530, 531, 532, 534, 535, 536, 568, 591, 617, 629 => {},
+            else => continue,
+        }
         if (ord == convId) return i;
         ord += 1;
     }
     return null;
+}
+
+// Initial numeric row binds only. An interpolator seeds current/from/to
+// from its input on the first run. Evaluate group members in stream order,
+// with a shared work bound for cycles and repeated subgroups. Unsupported
+// operations leave the existing binding unchanged.
+fn initialRowNumber(dec: *const core.Decoded, id: u64, input: f32, budget: *usize) ?f32 {
+    if (budget.* == 0 or id > std.math.maxInt(i64)) return null;
+    budget.* -= 1;
+    const index = converterByIdSpike(dec, @intCast(id)) orelse return null;
+    const converter = &dec.objects[index];
+    switch (converter.type_key) {
+        534 => return input,
+        500 => {
+            if (propU(converter.props, 682, 0) != 2) return null;
+            const value = input * propF(converter.props, 681, 1);
+            return if (std.math.isFinite(value)) value else null;
+        },
+        499 => {
+            var value = input;
+            for (dec.objects[index + 1..]) |item| {
+                if (item.type_key != 498) break;
+                value = initialRowNumber(dec, propU(item.props, 679, std.math.maxInt(u64)), value, budget) orelse return null;
+            }
+            return value;
+        },
+        else => return null,
+    }
 }
 
 // propId -> ViewModelProperty type_key: propId is the ordinal of the VM's
@@ -2179,6 +2219,10 @@ fn boundStaticSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, in
                     if (@as(i64, @intCast(propU(vo.props, 554, ~@as(u64, 0)))) != propId) continue;
                     const sv = vmScalarNumSpike(vo) orelse return null;
                     if (std.posix.getenv("SPIKE3_TRACE_BIND") != null) std.debug.print("bindStatic tgt={d} pk={d} vm={d} prop={d} ii={d} vo={d} tk={d} v={d}\n", .{ targetIdx, propKey, vmId, propId, ii, j, vo.type_key, sv });
+                    if (instIdx >= 0 and propByKey(o.props, 660) != null) {
+                        var budget: usize = 32;
+                        return initialRowNumber(dec, propU(o.props, 660, 0), @floatCast(sv), &budget) orelse return null;
+                    }
                     return sv;
                 }
                 return null;
@@ -2199,10 +2243,24 @@ fn boundStaticSpike(dec: *const core.Decoded, targetIdx: usize, propKey: u16, in
 // values are out of scope for their artboards -> conditions fail -> SMs
 // stay at entry/bind like the oracle.
 fn smCondVmValueSpike(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: usize) ?f64 {
-    const tr = std.posix.getenv("SPIKE3_TRACE_SMCOND") != null;
     const ii: usize = if (findVmInstanceLocalSpike(dec, vmId, abIdx)) |fi| fi
         else if (findVmInstanceSpike(dec, vmId, 0)) |fi| fi
         else return null;
+    return smInstanceValue(dec, vmId, propId, abIdx, ii);
+}
+
+// A file-backed row reads its own number when compared with a literal.
+// Keep synthetic list indices and parent property pairs on their own path.
+fn rowConditionNumber(dec: *const core.Decoded, row: ListMount, ab: usize, key: u64) ?f64 {
+    if (key == std.math.maxInt(u64) or key >> 32 != row.vm) return null;
+    const pid: i64 = @intCast(key & 0xffffffff);
+    if (vmPropKindSpike(dec, row.vm, pid) != 431) return null;
+    const ii = findVmInstanceSpike(dec, row.vm, row.instOrd orelse return null) orelse return null;
+    return smInstanceValue(dec, row.vm, pid, ab, ii);
+}
+
+fn smInstanceValue(dec: *const core.Decoded, vmId: i64, propId: i64, abIdx: usize, ii: usize) ?f64 {
+    const tr = std.posix.getenv("SPIKE3_TRACE_SMCOND") != null;
     const instOrd = vmInstanceOrdinalSpike(dec, ii);
     var j = ii + 1;
     while (j < dec.objects.len) : (j += 1) {
@@ -2517,6 +2575,29 @@ const TextFlow = struct {
     }
 };
 
+// LayoutComponent::syncLayoutChildren collects a node for each realized
+// artboard. For adjacent lists of fixed items we can represent each run
+// by its total main extent, including only its internal gaps. The parent
+// adds the gap between providers. Keep the viewport solver for single,
+// mixed, wrapped, or dynamically sized providers.
+fn fixedListMain(dec: *const core.Decoded, cidx: *const ChildIndex, list: usize, horizontal: bool, gap: f32) ?f32 {
+    const alloc = std.heap.page_allocator;
+    const rows = listRowsSpike(dec, list, alloc);
+    defer if (rows.len > 0) alloc.free(rows);
+    var total: f32 = 0;
+    for (rows) |row| {
+        const ab = itemArtboardForRowSpike(dec, list, row.vmId) orelse continue;
+        const style = layoutStyleProps(dec, cidx, ab);
+        if (propU(style, if (horizontal) 655 else 656, 0) != 0 or
+            propU(style, if (horizontal) 607 else 608, 1) != 1) return null;
+        const size = propF(dec.objects[ab].props, if (horizontal) 7 else 8, 0);
+        if (size <= 0) return null;
+        if (total > 0) total += gap;
+        total += size;
+    }
+    return if (total > 0) total else null;
+}
+
 // Propagate measured siblings through packing and cross-axis alignment.
 fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32, flow: ?TextFlow) [4]f32 {
     const ptk = dec.objects[pidx].type_key;
@@ -2573,6 +2654,16 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     const n = kids.items.len;
     if (n == 0) return .{ 0, 0, 0, 0 };
     const gap = if (horiz) gapH else gapV;
+    var listSizes = std.ArrayList(f32).empty;
+    defer listSizes.deinit(std.heap.page_allocator);
+    if (n > 1 and wrapV == 0 and (dir == 0 or dir == 2) and algn == 0 and
+        std.posix.getenv("SPIKE3_LIST_ROWS") != null) {
+        for (kids.items) |ki| {
+            if (dec.objects[ki].type_key != 559) break;
+            const size = fixedListMain(dec, cidx, ki, horiz, gap) orelse break;
+            listSizes.append(std.heap.page_allocator, size) catch unreachable;
+        }
+    }
     // Per-child scale on each axis + declared sizes.
     var mScale = std.ArrayList(u64).empty;
     var cScale = std.ArrayList(u64).empty;
@@ -2654,6 +2745,10 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         if (!hasStyle and md0 == 0 and cd0 == 0) { ms = 1; cs = 1; }
         const mu = if (horiz) wu else hu;
         const cu = if (horiz) hu else wu;
+        if (listSizes.items.len == n) {
+            ms = 0;
+            md0 = listSizes.items[mDecl.items.len];
+        }
         const md = md0;
         const cd = cd0;
         mScale.append(std.heap.page_allocator, ms) catch {};
@@ -3090,6 +3185,34 @@ fn rowMainSizeSpike(dec: *const core.Decoded, ab: usize, horiz: bool) f32 {
     return if (horiz) w else h;
 }
 
+// Per-row overrides are needed before worldMatB composes descendants.
+// Preserve other VM paths, including those inherited from outer mounts.
+const RowTranslations = struct {
+    map: ?std.AutoHashMap(u64, f64) = null,
+    bound: [2]bool = .{ false, false },
+};
+
+fn rowTranslations(dec: *const core.Decoded, ab: usize, row: ListRow, parent: ?*const std.AutoHashMap(u64, f64)) RowTranslations {
+    const binds = parent orelse return .{};
+    if (binds.count() == 0 or std.posix.getenv("SPIKE3_NOVMC") != null) return .{};
+    const instance = findVmInstanceSpike(dec, row.vmId, row.instOrd orelse return .{}) orelse return .{};
+    var result = RowTranslations{};
+    var keys = binds.keyIterator();
+    while (keys.next()) |key| {
+        const prop: u16 = @truncate(key.*);
+        if (prop != 13 and prop != 14) continue;
+        const target: usize = @intCast(key.* >> 16);
+        if (owningArtboard(dec, target) != ab) continue;
+        const path = boundVmPathSpike(dec, target, prop, ab) orelse continue;
+        if (path[0] != row.vmId) continue;
+        const value = boundStaticSpike(dec, target, prop, @intCast(instance), ab) orelse continue;
+        if (result.map == null) result.map = binds.clone() catch unreachable;
+        result.map.?.put(key.*, value) catch unreachable;
+        result.bound[prop - 13] = true;
+    }
+    return result;
+}
+
 // Row slot transform: list world transform composed with the item's aligned
 // rect inside the list content box, translated so the item's content-bounds
 // minimum lands on that rect (sizeless artboards like reset_phase's 'part'
@@ -3102,7 +3225,7 @@ fn rowMainSizeSpike(dec: *const core.Decoded, ab: usize, horiz: bool) f32 {
 // worldMat). visAbs/visIdx address the row among RESOLVED rows only —
 // artboard-less rows collapse in the reference, so main-axis offsets are
 // cumulative sums of preceding visible row extents, not rowIdx*pitch.
-fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: std.mem.Allocator, listIdx: usize, itemAb: usize, visAbs: []const usize, visIdx: usize) Mat2 {
+fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: std.mem.Allocator, listIdx: usize, itemAb: usize, visAbs: []const usize, visIdx: usize, bound: [2]bool) Mat2 {
     const lo = &dec.objects[listIdx];
     var dir: i64 = 2;
     var gapH: f32 = 0;
@@ -3147,8 +3270,10 @@ fn listRowSlotSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: st
     // origin pulls the slot (positive insets are internal layout — cl2's
     // item shapes sit at (13,26) inside a 100x100 cell and must not drag
     // the row off the padding origin).
-    const bminX = if (bounds) |b| @min(b[0], 0) else 0;
-    const bminY = if (bounds) |b| @min(b[1], 0) else 0;
+    // On a bound axis the authored (pre-bind) content bounds cannot
+    // anchor a fixed cell. Keep the bounds fallback for content sizing.
+    const bminX = if (iw > 0 and bound[0]) 0 else if (bounds) |b| @min(b[0], 0) else 0;
+    const bminY = if (ih > 0 and bound[1]) 0 else if (bounds) |b| @min(b[1], 0) else 0;
     const horiz = dir == 2 or dir == 3;
     const itemCross = if (horiz) itemH else itemW;
     const gapMain = if (horiz) gapH else gapV;
@@ -4756,7 +4881,10 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWMISS ab={d} list={d} vmId={d}\n", .{ abIdx, i, row.vmId });
                     continue;
                 };
-                const slot = listRowSlotSpike(dec, cidx, alloc, i, itemAb, visAbs.items, visIdx);
+                var translations = rowTranslations(dec, itemAb, row, bindMap);
+                defer if (translations.map) |*map| map.deinit();
+                const rowMap = if (translations.map) |*map| map else bindMap;
+                const slot = listRowSlotSpike(dec, cidx, alloc, i, itemAb, visAbs.items, visIdx, translations.bound);
                 visIdx += 1;
                 const ia2 = &dec.objects[itemAb];
                 const iw2 = propF(ia2.props, 7, 0);
@@ -4795,7 +4923,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     rowRect.listItem = true;
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = rowRect, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, bindMap, lrt);
+                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, rowMap, lrt);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 // rankAnchor pins the whole row at the list's DFS z-slot:
@@ -4804,7 +4932,10 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // hoisted (bg) — virtualize_blendmode's root LC fill then
                 // painted over every row (uniform [204,204,204]).
                 for (draws.items[rowStart..]) |*d| {
-                    d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx), .instOrd = row.instOrd };
+                    if (d.rowVm == null) d.rowVm = .{ .vmId = row.vmId, .ord = @intCast(rowIdx), .instOrd = row.instOrd };
+                    // The outer list owns the draw rank even when an
+                    // inner list owns the VM supplying the bound paint.
+                    d.rankRow = rowIdx;
                     d.rankAnchor = i;
                 }
             }
@@ -7376,7 +7507,7 @@ const ChildIndex = struct {
                 for (rows, 0..) |row, ordinal| {
                     if (itemArtboardForRowSpike(&dec, i, row.vmId)) |itemAb| {
                         edges.append(allocator, .{ .from = owner, .to = itemAb, .row = .{
-                            .list = i, .owner = owner, .ordinal = ordinal, .vm = row.vmId,
+                            .list = i, .owner = owner, .ordinal = ordinal, .vm = row.vmId, .instOrd = row.instOrd,
                         } }) catch {};
                     }
                 }
@@ -7449,25 +7580,30 @@ const ChildIndex = struct {
         for (0..baseN) |bi| {
             const cs = childSms.items[bi];
             // Reuse the mount dispatcher for list-only children with an
-            // index comparison. Keep the original list ordinal even when
+            // row-local comparison. Keep the original list ordinal even when
             // some items are clipped or use a different artboard.
             if (cs.mount < 0) {
                 if ((animOrdByAb.get(@intCast(cs.abObj)) orelse 0) >= 60) continue;
                 var items: [16]ListMount = undefined;
                 var count: usize = 0;
-                var usesIndex = false;
+                var usesRow = false;
                 for (edges.items) |edge| {
                     if (edge.to != cs.abObj or !enqueued.contains(edge.from)) continue;
                     const row = edge.row orelse continue;
                     if (count == items.len) { count += 1; break; }
                     items[count] = row;
                     count += 1;
-                    for (cs.graph.vmc_pair) |maybe| {
-                        const pair = maybe orelse continue;
-                        if (listConditionKey(&dec, row, pair) != null) { usesIndex = true; break; }
+                    if (usesRow) continue;
+                    for (cs.graph.vmc_pair, cs.graph.vmc_key) |maybe, key| {
+                        if (maybe) |pair| {
+                            usesRow = listConditionKey(&dec, row, pair) != null;
+                        } else {
+                            usesRow = rowConditionNumber(&dec, row, cs.abObj, key) != null;
+                        }
+                        if (usesRow) break;
                     }
                 }
-                if (!usesIndex or count > items.len) continue;
+                if (!usesRow or count > items.len) continue;
                 var ks = std.ArrayList(i64).empty;
                 for (items[0..count], 0..) |row, j| {
                     var instance = cs;
@@ -8666,12 +8802,30 @@ const ChildIndex = struct {
             return out.toOwnedSlice(alloc) catch unreachable;
         }
     };
+    // Append item slots after the root VM table. Child numbers must
+    // not alias the last value declared for their VM type. Both directions
+    // of a transition (and local writes) use the same mounted operand.
+    const rootVmCount: usize = if (vmTab) |vt| vt.vals.len else 0;
+    var rowSlots = std.AutoHashMap([2]u64, i64).init(allocator);
+    defer rowSlots.deinit();
+    var rowValues = std.ArrayList(f64).empty;
+    defer rowValues.deinit(allocator);
+    for (childSms.items, 0..) |cs, k| {
+        const row = cs.row orelse continue;
+        for (cs.graph.vmc_key) |key| {
+            const value = rowConditionNumber(&dec, row, cs.abObj, key) orelse continue;
+            if (rowSlots.contains(.{ k, key })) continue;
+            rowSlots.put(.{ k, key }, @intCast(rootVmCount + rowValues.items.len)) catch unreachable;
+            rowValues.append(allocator, value) catch unreachable;
+        }
+    }
     {
         var sc = std.ArrayList(u8).empty;
         const nLayers = if (smGraph) |g| @as(usize, @intCast(g.layers)) else 1;
         {
             sc.appendSlice(allocator, "const __SmVmc = struct { ti: i32, vi: i32, cmp: f64, op: u8 };\nconst __SmListen = struct { event: i64, vi: i32, val: f64 };\nfn __vmcOk(vm: []const f64, specs: []const __SmVmc, ti: i64) bool {\n    for (specs) |c| {\n        if (c.ti != ti) continue;\n        if (c.vi < 0) return false;\n        const lv = vm[@intCast(c.vi)];\n        const r = switch (c.op) { 0 => lv == c.cmp, 1 => lv != c.cmp, 2 => lv <= c.cmp, 3 => lv >= c.cmp, 4 => lv < c.cmp, else => lv > c.cmp };\n        if (!r) return false;\n    }\n    return true;\n}\nconst __SmVmt = struct { ti: i32, vi: i32 };\nfn __vmtOk(pend: []const u8, specs: []const __SmVmt, ti: i64) bool {\n    for (specs) |c| {\n        if (c.ti != ti) continue;\n        if (c.vi < 0 or @as(usize, @intCast(c.vi)) >= pend.len) return false;\n        if (pend[@intCast(c.vi)] == 0) return false;\n    }\n    return true;\n}\nconst __AbcSpec = struct { ti: i32, prop: u8, op: u8, val: f64 };\nfn __abcOk(specs: []const __AbcSpec, ti: i64, w: f64, h: f64) bool {\n    for (specs) |c| {\n        if (c.ti != ti) continue;\n        const lhs = switch (c.prop) { 0 => w, 1 => h, 2 => w / h, else => return false };\n        const r = switch (c.op) { 0 => lhs == c.val, 1 => lhs != c.val, 2 => lhs <= c.val, 3 => lhs >= c.val, 4 => lhs < c.val, else => lhs > c.val };\n        if (!r) return false;\n    }\n    return true;\n}\nfn __numCondOk(op: u8, v: f64, c: f64) bool {\n    return switch (op) { 0 => v == c, 1 => v != c, 2 => v <= c, 3 => v >= c, 4 => v < c, else => v > c };\n}\nconst __vm_init = [_]f64{") catch unreachable;
             if (vmTab) |vt| for (vt.vals) |v| sc.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
+            for (rowValues.items) |v| sc.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s},", .{ff(allocator, v)}) catch unreachable) catch unreachable;
             sc.appendSlice(allocator, " };\n") catch unreachable;
         }
         // Script payloads are compiler inputs. Emit a native type per layout.
@@ -8960,7 +9114,7 @@ const ChildIndex = struct {
             }
         }
         {
-            const vn: usize = if (vmTab) |vt| vt.vals.len else 0;
+            const vn = rootVmCount + rowValues.items.len;
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_vm: [{d}]f64 = __vm_init", .{vn}) catch unreachable) catch unreachable;
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_vmpend: [{d}]u8 = @splat(0)", .{vn}) catch unreachable) catch unreachable;
         }
@@ -9309,6 +9463,9 @@ const ChildIndex = struct {
                     if (propU(dec.objects[cs.abObj].props, 583, ~@as(u64, 0)) == ~@as(u64, 0)) break :blk -1;
                     const vmId = @as(i64, @bitCast(key >> 32));
                     const propId = @as(i64, @bitCast(key & 0xFFFFFFFF));
+                    if (maybePair == null) {
+                        if (rowSlots.get(.{ k, key })) |slot| break :blk slot;
+                    }
                     if (maybePair == null and smCondVmValueSpike(&dec, vmId, propId, cs.abObj) == null) break :blk -1;
                     break :blk vmKeyToVi.get(key) orelse -1;
                 };
@@ -9373,7 +9530,7 @@ const ChildIndex = struct {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nconst {s}_abw: f64 = {s};\nconst {s}_abh: f64 = {s};\nvar {s}_listen = [_]__SmListen{{", .{ pre, ff(allocator, abw), pre, ff(allocator, abh), pre }) catch unreachable) catch unreachable;
             }
             for (g.listeners) |L| {
-                const vi: i64 = vmKeyToVi.get(L.key) orelse -1;
+                const vi: i64 = rowSlots.get(.{ k, L.key }) orelse vmKeyToVi.get(L.key) orelse -1;
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " .{{ .event = {d}, .vi = {d}, .val = {s} }},", .{ L.event, vi, ff(allocator, L.val) }) catch unreachable) catch unreachable;
             }
             scode.appendSlice(allocator, " };\n") catch unreachable;
@@ -10718,9 +10875,7 @@ const ChildIndex = struct {
                 const ga = a.rankAnchor orelse a.idx;
                 const gb = b.rankAnchor orelse b.idx;
                 if (ga != gb) return ga < gb;
-                const ao = if (a.rowVm) |v| v.ord else 0;
-                const bo = if (b.rowVm) |v| v.ord else 0;
-                if (ao != bo) return ao < bo;
+                if (a.rankRow != b.rankRow) return a.rankRow < b.rankRow;
                 if (a.trank != b.trank) return a.trank < b.trank;
                 return a.seq < b.seq;
             }
@@ -12497,7 +12652,7 @@ const ChildIndex = struct {
             };
             if (paintHidden) continue;
             if (gradientOf(&dec, paintIdx0) == null) {
-                const color0 = paintColorBound(&dec, &cidx, paintIdx0);
+                const color0 = rowPaintColor(&dec, &cidx, paintIdx0, dc.rowVm);
                 if (((color0 >> 24) & 0xFF) == 0) {
                     const solid0 = solidColorIdx(&dec, paintIdx0);
                     const bc0 = if (solid0) |si0| animatedBoundColorObj(&dec, &trackEvals, si0) else null;
@@ -12695,7 +12850,7 @@ const ChildIndex = struct {
 
             // Cull transparent paints before emitting stroke state or path effects.
             const paintGradient = gradientOf(&dec, paintIdx);
-            const color = if (paintGradient != null) @as(u32, 0) else paintColorBound(&dec, &cidx, paintIdx);
+            const color = if (paintGradient != null) @as(u32, 0) else rowPaintColor(&dec, &cidx, paintIdx, dc.rowVm);
             const solidIdx = if (paintGradient != null) null else solidColorIdx(&dec, paintIdx);
             // VM-bound fill driven by an animated custom property: the
             // channel evals live on the custom property object (prop 836),
@@ -12729,7 +12884,7 @@ const ChildIndex = struct {
             // otherwise skip feather.pop/clip.pop and leak the masks for the
             // rest of the frame.
             if (gradientOf(&dec, paintIdx) == null) {
-                const invColor = paintColorBound(&dec, &cidx, paintIdx);
+                const invColor = rowPaintColor(&dec, &cidx, paintIdx, dc.rowVm);
                 const invSolid = solidColorIdx(&dec, paintIdx);
                 const invBc = if (invSolid) |si| animatedBoundColorObj(&dec, &trackEvals, si) else null;
                 const invAX = colorChannelExpr(&trackEvals, allocator, invSolid, invBc, 3, dc.anim orelse smAnimArg);
