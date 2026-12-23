@@ -932,7 +932,40 @@ const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: 
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
-const DmatSpec = struct { id: usize, idx: usize, base: Mat2, anim: ?[]const u8, spine: []const SpineEntry };
+// Register and call the same live mount chain for paint and shape clips.
+// The source world belongs to the child. Each crossing uses its parent's mask.
+fn mountedMatrixCall(allocator: std.mem.Allocator, dec: *const core.Decoded, evals: *const std.AutoHashMap(u64, []const u8), nmatIdxs: *std.ArrayList(usize), did: usize, clock: []const u8, anim: []const u8, spine: []const SpineEntry) []const u8 {
+    for (spine) |se| {
+        var sn = se.instIdx;
+        var sdepth: usize = 0;
+        while (sdepth < 33) : (sdepth += 1) {
+            if (nodeXformAnimB(dec, evals, sn)) {
+                var seen = false;
+                for (nmatIdxs.items) |x| {
+                    if (x == sn) { seen = true; break; }
+                }
+                if (!seen) nmatIdxs.append(allocator, sn) catch unreachable;
+            }
+            const spo = dec.objects[sn].parent_obj;
+            if (spo < 0) break;
+            if (dec.objects[@intCast(spo)].type_key == 1) break;
+            sn = @intCast(spo);
+        }
+    }
+    // Call prefix: __dmat_<id>(clock, anim0=dAnim, then spine
+    // entries innermost→outermost — spine is stored outermost first).
+    var callPre = std.ArrayList(u8).empty;
+    callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, "__dmat_{d}({s}, {s}", .{ did, clock, anim }) catch unreachable) catch unreachable;
+    var sj = spine.len;
+    while (sj > 0) {
+        sj -= 1;
+        callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, ", {s}", .{spine[sj].anim orelse "0"}) catch unreachable) catch unreachable;
+    }
+    callPre.appendSlice(allocator, ")") catch unreachable;
+    return callPre.items;
+}
+
+const DmatSpec = struct { id: usize, idx: usize, base: Mat2, anim: ?[]const u8, spine: []const SpineEntry, sourceWorld: bool = false };
 // Instance spine: one entry per type-92 crossing on the path from the root
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
@@ -11170,11 +11203,22 @@ const ChildIndex = struct {
                         clipPaths.append(allocator, .{ .ptStart = range.start, .count = range.count, .name = name }) catch unreachable;
                     }
                 };
-                if (inverseSource != null and (clipPaths.items.len > 0 or chainXformAnim(&trackEvals, &dec, srcIdx) or chainHasCons(&dec, &consByNode, srcIdx))) {
+                const movingMount = for (dc.spine) |mount| {
+                    if (mount.chainAnim or mount.originRt != null or chainHasCons(&dec, &consByNode, mount.instIdx)) break true;
+                } else false;
+                if (inverseSource != null and (movingMount or clipPaths.items.len > 0 or chainXformAnim(&trackEvals, &dec, srcIdx) or chainHasCons(&dec, &consByNode, srcIdx))) {
                     xformPts(&cPts, inverseSource.?);
                     cwExtra.put(srcIdx, {}) catch unreachable;
                     const mask = dc.anim orelse smAnimArg orelse "0";
-                    live = std.fmt.allocPrint(allocator, "__mm6({s}, __cw_{d}({s}, {s}))", .{worldLitExpr(allocator, dc.base), srcIdx, clock, mask}) catch unreachable;
+                    if (movingMount) {
+                        // Replace the baked parent placement, preserving the source's
+                        // own world (including its origin) and the clip-local points.
+                        const did = dmatSpecs.items.len;
+                        dmatSpecs.append(allocator, .{ .id = did, .idx = srcIdx, .base = dc.spine[0].crossBase, .anim = mask, .spine = dc.spine, .sourceWorld = true }) catch unreachable;
+                        live = mountedMatrixCall(allocator, &dec, &trackEvals, &nmatIdxs, did, clock, mask, dc.spine);
+                    } else {
+                        live = std.fmt.allocPrint(allocator, "__mm6({s}, __cw_{d}({s}, {s}))", .{worldLitExpr(allocator, dc.base), srcIdx, clock, mask}) catch unreachable;
+                    }
                 }
             }
             const moving = live != null;
@@ -12478,36 +12522,10 @@ const ChildIndex = struct {
                     if (poo.type_key == 1) break;
                     cn = @intCast(po);
                 }
-                for (dc.spine) |se| {
-                    var sn = se.instIdx;
-                    var sdepth: usize = 0;
-                    while (sdepth < 33) : (sdepth += 1) {
-                        if (nodeXformAnimB(&dec, &trackEvals, sn)) {
-                            var seen = false;
-                            for (nmatIdxs.items) |x| {
-                                if (x == sn) { seen = true; break; }
-                            }
-                            if (!seen) nmatIdxs.append(allocator, sn) catch unreachable;
-                        }
-                        const spo = dec.objects[sn].parent_obj;
-                        if (spo < 0) break;
-                        if (dec.objects[@intCast(spo)].type_key == 1) break;
-                        sn = @intCast(spo);
-                    }
-                }
-                // Call prefix: __dmat_<id>(clock, anim0=dAnim, then spine
-                // entries innermost→outermost — spine is stored outermost first).
-                var callPre = std.ArrayList(u8).empty;
-                callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, "__dmat_{d}({s}, {s}", .{ did, clock, dAnim orelse "0" }) catch unreachable) catch unreachable;
-                var sj = dc.spine.len;
-                while (sj > 0) {
-                    sj -= 1;
-                    callPre.appendSlice(allocator, std.fmt.allocPrint(allocator, ", {s}", .{dc.spine[sj].anim orelse "0"}) catch unreachable) catch unreachable;
-                }
-                callPre.appendSlice(allocator, ")") catch unreachable;
+                const call = mountedMatrixCall(allocator, &dec, &trackEvals, &nmatIdxs, did, clock, dAnim orelse "0", dc.spine);
                 const argNames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
                 for (argNames, 0..) |an, j| {
-                    const expr = std.fmt.allocPrint(allocator, "{s}[{d}]", .{ callPre.items, j }) catch unreachable;
+                    const expr = std.fmt.allocPrint(allocator, "{s}[{d}]", .{ call, j }) catch unreachable;
                     args[1 + j] = mkArg.f(allocator, an, expr);
                     bindVals.put(expr, ff(allocator, dc.wm[j])) catch {};
                 }
@@ -13414,8 +13432,10 @@ const ChildIndex = struct {
             // no emitted call references.
             const hasCons = consByNode.count() > 0;
             var anim0Used = false;
-            var selfByCw = false;
-            if (hasCons) {
+            var selfByCw = sp.sourceWorld;
+            if (sp.sourceWorld) {
+                anim0Used = true;
+            } else if (hasCons) {
                 if (consByNode.contains(sp.idx)) {
                     selfByCw = true;
                     anim0Used = true;
