@@ -1531,6 +1531,72 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     return geometry;
 }
 
+// A solid rectangle whose pixel footprint fills the viewport can have
+// fractional coverage in the outermost rows and columns. Four binary MSAA
+// samples cannot represent that area (e.g. 5/8). Partition it into disjoint
+// pixel-aligned strips and corners, weighting source alpha before blending.
+fn drawViewportBounds(color: [4]f32) bool {
+    const path = cur_path.segs.items;
+    if (path.len != 5 and path.len != 6) return false;
+    if (path[0].verb != 0 or path[path.len - 1].verb != 4) return false;
+    for (path[1 .. path.len - 1]) |seg| if (seg.verb != 1) return false;
+    if (path.len == 6 and !std.mem.eql(f64, path[0].pts[0..2], path[4].pts[0..2])) return false;
+
+    // Check the actual four edges before snapping. A bounding box alone
+    // would also match a rotated quad or a self-intersecting contour.
+    const m = currentCtm();
+    var x: [4]f64 = undefined;
+    var y: [4]f64 = undefined;
+    for (path[0..4], 0..) |seg, i| {
+        x[i] = m[0] * seg.pts[0] + m[2] * seg.pts[1] + m[4];
+        y[i] = m[1] * seg.pts[0] + m[3] * seg.pts[1] + m[5];
+    }
+    const horizontal = y[0] == y[1] and x[1] == x[2] and y[2] == y[3] and x[3] == x[0];
+    const vertical = x[0] == x[1] and y[1] == y[2] and x[2] == x[3] and y[3] == y[0];
+    if (!horizontal and !vertical) return false;
+
+    const w: f64 = @floatFromInt(FB_W);
+    const h: f64 = @floatFromInt(FB_H);
+    const left = @round(@min(x[0], x[2]) * 16) / 16;
+    const right = @round(@max(x[0], x[2]) * 16) / 16;
+    const top = @round(@min(y[0], y[2]) * 16) / 16;
+    const bottom = @round(@max(y[0], y[2]) * 16) / 16;
+    if (w < 2 or h < 2 or left < 0 or left >= 1 or right <= w - 1 or right > w or
+        top < 0 or top >= 1 or bottom <= h - 1 or bottom > h) return false;
+    // Keep the normal path if every 4x sample is covered. The closest
+    // sample to each framebuffer edge is 1/8 px away, including corners.
+    if (MSAA_SAMPLES != 4 or @max(left, w - right, top, h - bottom) < 0.125) return false;
+
+    const xs = [_]f64{ 0, @ceil(left), @floor(right), w };
+    const ys = [_]f64{ 0, @ceil(top), @floor(bottom), h };
+    const coverageX = [_]f64{ 1 - left, 1, right - @floor(right) };
+    const coverageY = [_]f64{ 1 - top, 1, bottom - @floor(bottom) };
+    var vertices: [9 * 6]MVtx = undefined;
+    var n: usize = 0;
+    for (0..3) |j| {
+        if (ys[j] == ys[j + 1]) continue;
+        for (0..3) |i| {
+            if (xs[i] == xs[i + 1]) continue;
+            const area = coverageX[i] * coverageY[j];
+            for ([_]usize{ 0, 1, 2, 2, 1, 3 }) |corner| {
+                vertices[n] = .{
+                    .x = @floatCast(xs[i + (corner & 1)] * 2 / w - 1),
+                    .y = @floatCast(1 - ys[j + (corner >> 1)] * 2 / h),
+                    .r = color[0], .g = color[1], .b = color[2], .a = color[3] * @as(f32, @floatCast(area)),
+                };
+                n += 1;
+            }
+        }
+    }
+    const enc = getFbEnc();
+    bindVertices(enc, @ptrCast(&vertices), n * @sizeOf(MVtx));
+    setEncClip(enc, clipBound());
+    setEncPipe(enc, mtl_pipe);
+    setEncDs(enc, mtl_ds_always);
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, n));
+    return true;
+}
+
 fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
@@ -1550,6 +1616,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
         std.debug.print("drawSolid ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) col=({d:.2},{d:.2},{d:.2},{d:.2}) bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], r, g, b, a, x0, y0, x1, y1 });
         std.debug.print("  tris={d} pts={d}\n", .{ nv, flat_pts.items.len });
     }
+    if (blend == 3 and clip_depth == 0 and !source_active and drawViewportBounds(color)) return;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
