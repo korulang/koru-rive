@@ -3176,6 +3176,15 @@ fn scrollSpecSpike(dec: *const core.Decoded, cidx: *const ChildIndex, alloc: std
     if (spec.sx == null and spec.sy == null) return null;
     return spec;
 }
+fn backgroundPaintVisible(props: []const core.Prop) bool {
+    return if (propByKey(props, 41)) |v| switch (v) {
+        .boolean => |b| b,
+        .dbl => |x| x != 0,
+        .uint => |u| u != 0,
+        else => true,
+    } else true;
+}
+
 // Item artboard background: Fill(20)/Stroke(24) direct children -> bounds rect.
 fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?BgRect {
     const ab = &dec.objects[abIdx];
@@ -3184,15 +3193,7 @@ fn itemBgRect(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize) ?
     for (cidx.get(@intCast(abIdx))) |spi| {
         const sp = &dec.objects[spi];
         if (sp.type_key != 20 and sp.type_key != 24) continue;
-        // ShapePaint.isVisible(41): false/0 paints emit nothing — same cull
-        // the Shape path and artboard-bg path already apply (scroll_test's
-        // 32x32 LC fill is flagged invisible; rive-cpp draws no rect for it).
-        if (propByKey(sp.props, 41)) |v| switch (v) {
-            .boolean => |b| if (!b) continue,
-            .dbl => |x| if (x == 0) continue,
-            .uint => |u| if (u == 0) continue,
-            else => {},
-        };
+        if (!backgroundPaintVisible(sp.props)) continue;
         const color = paintColorBound(dec, cidx, spi);
         // Shader paints (Linear/Radial/AngularGradient child) carry no usable
         // solid color — paintColor reads alpha-0 and the rect would be culled.
@@ -10457,6 +10458,19 @@ const ChildIndex = struct {
     // it off before frame.flush so it only runs inside the placement effect.
     var childStart: ?usize = null;
     var activeSource: ?usize = null;
+    // Keep each painted layout's local contour with its mounted world matrix.
+    // Descendants use the normal clip stack, including when a sibling follows.
+    const LayoutClip = struct {
+        owner: HeldClip, verbs: []const u8, pts: []const V2, world: []const u8,
+        fn contains(self: @This(), tree: *const core.Decoded, draw: DrawCmd) bool {
+            const depth = self.owner.spine.len;
+            if (draw.spine.len < depth or !self.owner.matches(self.owner.idx, draw.spine[0..depth])) return false;
+            const node = if (draw.spine.len == depth) draw.idx else draw.spine[depth].instIdx;
+            return node != self.owner.idx and isAncestorOrSelf(tree, node, self.owner.idx);
+        }
+    };
+    var layoutClips = std.ArrayList(LayoutClip).empty;
+    defer layoutClips.deinit(allocator);
     for (if (useGpuScripts or childTemplate != null or backgroundTemplate != null) expanded.items else finalDraws.items, 0..) |dc, drawIndex| {
         if (drawIndex == mainDraws) {
             if (clipStack.items.len != 0 or curClip != null or curScrollX != null or curScrollY != null or activeSource != null) @panic("Unclosed script child scope");
@@ -10531,204 +10545,29 @@ const ChildIndex = struct {
             }
         }
 
-        // Component-list item artboard background: filled rect of the
-        // artboard bounds in the row's world transform.
-        if (dc.bg) |bg| {
-            const selected = backgroundTemplate != null and drawIndex >= mainDraws;
-            const wm = dc.wm;
-            const c = bg.color;
-            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("bg idx={} color={x} w={d} h={d} wm=({d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2})\n", .{ i, c, bg.w, bg.h, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5] });
-            const r = @as(f64, @floatFromInt((c >> 16) & 0xFF)) / 255.0;
-            const g = @as(f64, @floatFromInt((c >> 8) & 0xFF)) / 255.0;
-            const b = @as(f64, @floatFromInt(c & 0xFF)) / 255.0;
-            const a = @as(f64, @floatFromInt((c >> 24) & 0xFF)) / 255.0;
-            const bpts = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bg.w, .y = 0 }, .{ .x = bg.w, .y = bg.h }, .{ .x = 0, .y = bg.h } };
-            const bverb = [_]u8{ 0, 1, 1, 1, 5 };
-            {
-                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                const live = dc.bgWorld orelse if (dc.lwm) |lfn| blk: {
-                    const lAnim = dc.lwmAnim orelse (dc.anim orelse smAnimArg) orelse "0";
-                    break :blk std.fmt.allocPrint(allocator, "({s}({s}, {s}))", .{ lfn, clock, lAnim }) catch unreachable;
-                } else null;
-                if (live) |lcall| {
-                    const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
-                    for (mnames, 0..) |mn, j| {
-                        args[j + 1] = mkArg.f(allocator, mn, std.fmt.allocPrint(allocator, "{s}[{d}]", .{ lcall, j }) catch unreachable);
-                    }
-                } else {
-                    args[1] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.size[0]" else ff(allocator, wm[0]));
-                    args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
-                    args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
-                    args[4] = mkArg.f(allocator, "d", if (selected) "s.child_board.?.size[1]" else ff(allocator, wm[3]));
-                    args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
-                    args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
-                }
-                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
-            }
-            // Radii are in resolved local units. Runtime-sized backgrounds
-            // use a unit quad stretched by the transform, not local bounds.
-            const radii = if (dc.lwm == null and !selected) backgroundRadii(&dec, &cidx, i) else null;
-            if (radii) |rr| {
-                var ring: [4]PV = undefined;
-                for (&ring, bpts, rr) |*v, pos, radius| {
-                    v.* = .{ .pos = pos, .is_cubic = false, .in_p = pos, .out_p = pos, .radius = radius };
-                }
-                var bgVerbs = std.ArrayList(u8).empty;
-                var bgPts = std.ArrayList(V2).empty;
-                buildPath(&ring, true, &bgVerbs, &bgPts, allocator);
-                emitPath.f(&invs, home, frame, allocator, bgVerbs.items, bgPts.items, &.{}, "", null);
-            } else {
-                emitPath.f(&invs, home, frame, allocator, &bverb, &bpts, &.{}, "", null);
-            }
-            if (bg.grad) |gi| {
-                // Shader-painted component background: bake stops and emit the
-                // same gradient verbs the Shape path uses (fill only — bg rects
-                // approximate Stroke(24) paints as fills, as the solid path does).
-                const stops = gradientStops(&dec, gi.grad_idx, allocator);
-                const gAnimE = dc.anim orelse smAnimArg;
-                const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
-                const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
-                const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
-                const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
-                var gcode = std.ArrayList(u8).empty;
-                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
-                for (stops) |s| {
-                    const cr = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
-                    const cg = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
-                    const cb = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
-                    const ca = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
-                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, cr), ff(allocator, cg), ff(allocator, cb), ff(allocator, ca), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
-                }
-                gcode.appendSlice(allocator, " };\n") catch unreachable;
-                const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
-                var gAnimAny = false;
-                var gexprs = std.ArrayList([]const u8).empty;
-                for (stops) |s| {
-                    const cr = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
-                    const cg = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
-                    const cb = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
-                    const ca = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
-                    const lcr = ff(allocator, cr); const lcg = ff(allocator, cg);
-                    const lcb = ff(allocator, cb); const lca = ff(allocator, ca);
-                    const lp = ff(allocator, s.pos);
-                    const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
-                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x9026, "s", gstopAnimStr);
-                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0xA026, "s", gstopAnimStr);
-                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0xB026, "s", gstopAnimStr);
-                    const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
-                    if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
-                    gexprs.appendSlice(allocator, &.{ erO orelse lcr, egO orelse lcg, ebO orelse lcb, eaO orelse lca, epO orelse lp }) catch unreachable;
-                }
-                if (gAnimAny) {
-                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __gstop_{d}(s: *Scene, anim: u64) []f64 {{\n", .{gradCount}) catch unreachable) catch unreachable;
-                    if (gstopAnimStr == null) gcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
-                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
-                    for (gexprs.items, 0..) |e, ei| {
-                        if (ei > 0) gcode.appendSlice(allocator, ", ") catch unreachable;
-                        gcode.appendSlice(allocator, e) catch unreachable;
-                    }
-                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\n    return &__grad_{d}_stops;\n}}\n", .{gradCount}) catch unreachable) catch unreachable;
-                }
-                const gItem = allocator.create(ast.Item) catch unreachable;
-                gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
-                appended.append(allocator, gItem.*) catch unreachable;
-                const stopsRef = if (gAnimAny)
-                    std.fmt.allocPrint(allocator, "__gstop_{d}(s, {s})", .{ gradCount, gAnimE orelse "0" }) catch unreachable
-                else
-                    std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
-                if (gi.kind == 22) {
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
-                } else if (gi.kind == 17) {
-                    const gdx = gi.ex - gi.sx;
-                    const gdy = gi.ey - gi.sy;
-                    const gradR = @sqrt(gdx * gdx + gdy * gdy);
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
-                } else {
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\"/>", .{gradCount}) catch unreachable) catch unreachable;
-                }
-                for (stops) |s| {
-                    const sr = (s.color >> 16) & 0xFF;
-                    const sg = (s.color >> 8) & 0xFF;
-                    const sb = s.color & 0xFF;
-                    const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
-                }
-                if (gi.kind == 22 or gi.kind == 17) {
-                    gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
-                }
-                gradCount += 1;
-                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
-                if (gi.kind == 1089) {
-                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
-                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
-                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
-                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
-                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
-                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
-                    args[7] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
-                } else {
-                    const gkind: i64 = if (gi.kind == 17) 1 else 0;
-                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
-                    args[0] = mkArg.f(allocator, "f", frame);
-                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gkind}) catch unreachable);
-                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
-                    args[3] = mkArg.f(allocator, "sx", sxE);
-                    args[4] = mkArg.f(allocator, "sy", syE);
-                    args[5] = mkArg.f(allocator, "ex", exE);
-                    args[6] = mkArg.f(allocator, "ey", eyE);
-                    args[7] = mkArg.f(allocator, "stops", stopsRef);
-                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
-                }
-            } else {
-                // Keyframed SolidColor channels ride __eval_N like the Shape
-                // paint path — a list-item artboard's bg fill is exactly where
-                // virtualize_blendmode's red/green blend anims land.
-                const bAnimE = dc.anim orelse smAnimArg;
-                const brX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", bAnimE) else null;
-                if (std.posix.getenv("SPIKE3_DEBUG_BG") != null) std.debug.print("BGEMIT idx={d} solid={?d} rX={} gX={} bX={} aX={}\n", .{ dc.idx, bg.solid, brX != null, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) != null else false });
-                const bgX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) else null;
-                const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
-                const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
-                const aBase: []const u8 = baX orelse ff(allocator, a);
-                const localAlpha = opacityProduct(&trackEvals, allocator, &dec, i, clock, bAnimE);
-                const aFinal = paintAlpha(allocator, aBase, localAlpha, dc.opq);
-                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "r", if (selected) "s.child_board.?.channel(16)" else brX orelse ff(allocator, r));
-                args[2] = mkArg.f(allocator, "g", if (selected) "s.child_board.?.channel(8)" else bgX orelse ff(allocator, g));
-                args[3] = mkArg.f(allocator, "b", if (selected) "s.child_board.?.channel(0)" else bbX orelse ff(allocator, b));
-                args[4] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.channel(24) * s.script_opacity" else aFinal);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
-            }
-            {
-                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
-                args[0] = mkArg.f(allocator, "f", frame);
-                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
-            }
-            continue;
+        // Backgrounds bypass shape masks, but can enter and leave layout masks.
+        var wantCs = std.ArrayList(usize).empty;
+        defer wantCs.deinit(allocator);
+        for (layoutClips.items, 0..) |lc, n| {
+            if (lc.contains(&dec, dc)) wantCs.append(allocator, dec.objects.len + n) catch unreachable;
         }
-
         // ClippingShape(42) clip stack: a CS clips every drawable that is a
         // descendant-or-self of its parent. Compute this drawable's wanted CS
         // set (stream order == sorted by object index), diff against the held
         // stack, and emit clip.pop/clip.push transitions. Each pushed clip's
         // source path (sourceId shape) is built in WORLD space and baked.
-        // Runs for image/text/shape draws (bg continued above) — images and
-        // text previously skipped this and rendered unclipped (cdo_host bleed).
-        var wantCs = std.ArrayList(usize).empty;
-        defer wantCs.deinit(allocator);
+        // A background outside a layout mask leaves existing shape clips
+        // untouched. Layout entries occupy the prefix above the object IDs.
+        const transition = dc.bg == null or wantCs.items.len != 0 or
+            (clipStack.items.len != 0 and clipStack.items[0].idx >= dec.objects.len);
         // A hosted artboard can clip its own content. Keep this outside
         // descendant ClippingShapes and share it across consecutive draws.
-        for (dc.spine) |mount| {
+        if (dc.bg == null) for (dc.spine) |mount| {
             if (dec.objects[mount.instIdx].type_key != 92) continue;
             const child = resolveNestedArtboard(&dec, mount.instIdx) orelse continue;
             if (propB(dec.objects[child].props, 196, true)) wantCs.append(allocator, mount.instIdx) catch unreachable;
-        }
-        for (dec.objects, 0..) |*cc, ci| {
+        };
+        if (dc.bg == null) for (dec.objects, 0..) |*cc, ci| {
             if (cc.type_key != 42) continue;
             if (cc.parent_obj < 0) continue;
             if (clipSourceIdx(&dec, ci) == null) continue;
@@ -10746,13 +10585,14 @@ const ChildIndex = struct {
             if (isAncestorOrSelf(&dec, i, @intCast(cc.parent_obj))) {
                 wantCs.append(allocator, ci) catch unreachable;
             }
-        }
+        };
         // A wanted clip whose source path is entirely hidden contours has an
         // EMPTY clip region — the intersection masks everything, so this
         // drawable renders nothing. Skip it outright (clip_tests
         // Empty-Shape / One-Clipping-Shape-Visible-One-Hidden -> blank ref).
         var fullyClipped = false;
         for (wantCs.items) |wci| {
+            if (wci >= dec.objects.len) continue;
             if (clipSourceIdx(&dec, wci)) |srcIdx| {
                 if (walkClip(&dec, &cidx, srcIdx, 0, null) == .hidden) { fullyClipped = true; break; }
             }
@@ -10760,21 +10600,22 @@ const ChildIndex = struct {
         if (fullyClipped) continue;
         var csCommon: usize = 0;
         while (csCommon < clipStack.items.len and csCommon < wantCs.items.len and clipStack.items[csCommon].matches(wantCs.items[csCommon], dc.spine)) csCommon += 1;
-        var popI = clipStack.items.len;
+        var popI = if (transition) clipStack.items.len else 0;
         while (popI > csCommon) {
             popI -= 1;
             const popArgs = allocator.alloc(ast.Arg, 1) catch unreachable;
             popArgs[0] = mkArg.f(allocator, "f", frame);
             invs.append(allocator, mkInv.f(allocator, home, "clip.pop", popArgs)) catch unreachable;
         }
-        clipStack.items.len = csCommon;
+        if (transition) clipStack.items.len = csCommon;
         for (wantCs.items[csCommon..]) |wci| {
-            const hosted = dec.objects[wci].type_key == 92;
-            const odd = !hosted and propU(dec.objects[wci].props, 93, 0) == 1;
+            const layout = wci >= dec.objects.len;
+            const hosted = !layout and dec.objects[wci].type_key == 92;
+            const odd = !layout and !hosted and propU(dec.objects[wci].props, 93, 0) == 1;
             // Rive ClippingShape::addFillPaths reads every fill, including
             // invisible ones. A stroke never supplies mask geometry. Only
             // include raw contours when a fill needs them or no fill resolved.
-            if (!hosted and fillStages.count() != 0) effectClip: {
+            if (!layout and !hosted and fillStages.count() != 0) effectClip: {
                 const root = clipSourceIdx(&dec, wci).?;
                 // Keep ordinary clips on the existing static / vertex path.
                 var fills = fillStages.keyIterator();
@@ -10863,7 +10704,12 @@ const ChildIndex = struct {
             defer clipRanges.deinit(allocator);
             var clipPaths = std.ArrayList(APt).empty;
             defer clipPaths.deinit(allocator);
-            if (hosted) {
+            if (layout) {
+                const lc = layoutClips.items[wci - dec.objects.len];
+                cVerbs.appendSlice(allocator, lc.verbs) catch unreachable;
+                cPts.appendSlice(allocator, lc.pts) catch unreachable;
+                live = lc.world;
+            } else if (hosted) {
                 const props = dec.objects[resolveNestedArtboard(&dec, wci).?].props;
                 const w = propF(props, 7, 0);
                 const h = propF(props, 8, 0);
@@ -10972,6 +10818,228 @@ const ChildIndex = struct {
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", pop)) catch unreachable;
             }
             clipStack.append(allocator, .{ .idx = wci, .spine = dc.spine }) catch unreachable;
+        }
+
+        // Component-list item artboard background: filled rect of the
+        // artboard bounds in the row's world transform.
+        if (dc.bg) |bg| {
+            const selected = backgroundTemplate != null and drawIndex >= mainDraws;
+            const wm = dc.wm;
+            const c = bg.color;
+            if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("bg idx={} color={x} w={d} h={d} wm=({d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2})\n", .{ i, c, bg.w, bg.h, wm[0], wm[1], wm[2], wm[3], wm[4], wm[5] });
+            const r = @as(f64, @floatFromInt((c >> 16) & 0xFF)) / 255.0;
+            const g = @as(f64, @floatFromInt((c >> 8) & 0xFF)) / 255.0;
+            const b = @as(f64, @floatFromInt(c & 0xFF)) / 255.0;
+            const a = @as(f64, @floatFromInt((c >> 24) & 0xFF)) / 255.0;
+            const bpts = [_]V2{ .{ .x = 0, .y = 0 }, .{ .x = bg.w, .y = 0 }, .{ .x = bg.w, .y = bg.h }, .{ .x = 0, .y = bg.h } };
+            const bverb = [_]u8{ 0, 1, 1, 1, 5 };
+            {
+                const args = allocator.alloc(ast.Arg, 7) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                const live = dc.bgWorld orelse if (dc.lwm) |lfn| blk: {
+                    const lAnim = dc.lwmAnim orelse (dc.anim orelse smAnimArg) orelse "0";
+                    break :blk std.fmt.allocPrint(allocator, "({s}({s}, {s}))", .{ lfn, clock, lAnim }) catch unreachable;
+                } else null;
+                if (live) |lcall| {
+                    const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
+                    for (mnames, 0..) |mn, j| {
+                        args[j + 1] = mkArg.f(allocator, mn, std.fmt.allocPrint(allocator, "{s}[{d}]", .{ lcall, j }) catch unreachable);
+                    }
+                } else {
+                    args[1] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.size[0]" else ff(allocator, wm[0]));
+                    args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
+                    args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
+                    args[4] = mkArg.f(allocator, "d", if (selected) "s.child_board.?.size[1]" else ff(allocator, wm[3]));
+                    args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                    args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
+                }
+                invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
+            }
+            // Radii are in resolved local units. Runtime-sized backgrounds
+            // use a unit quad stretched by the transform, not local bounds.
+            const radii = if (dc.lwm == null and !selected) backgroundRadii(&dec, &cidx, i) else null;
+            if (radii) |rr| {
+                var ring: [4]PV = undefined;
+                for (&ring, bpts, rr) |*v, pos, radius| {
+                    v.* = .{ .pos = pos, .is_cubic = false, .in_p = pos, .out_p = pos, .radius = radius };
+                }
+                var bgVerbs = std.ArrayList(u8).empty;
+                var bgPts = std.ArrayList(V2).empty;
+                buildPath(&ring, true, &bgVerbs, &bgPts, allocator);
+                if (o.type_key == 409 and propB(o.props, 196, false)) {
+                    const mask = LayoutClip{
+                        .owner = .{ .idx = i, .spine = dc.spine },
+                        .verbs = bgVerbs.items, .pts = bgPts.items,
+                        .world = dc.bgWorld orelse worldLitExpr(allocator, wm),
+                    };
+                    // Repeated list rows can share the same mount spine.
+                    for (layoutClips.items) |*old| {
+                        if (!old.owner.matches(i, dc.spine)) continue;
+                        old.* = mask;
+                        break;
+                    } else layoutClips.append(allocator, mask) catch unreachable;
+                }
+                emitPath.f(&invs, home, frame, allocator, bgVerbs.items, bgPts.items, &.{}, "", null);
+            } else {
+                emitPath.f(&invs, home, frame, allocator, &bverb, &bpts, &.{}, "", null);
+            }
+            if (bg.grad == null) {
+                // Keyframed SolidColor channels ride __eval_N like the Shape
+                // paint path — a list-item artboard's bg fill is exactly where
+                // virtualize_blendmode's red/green blend anims land.
+                const bAnimE = dc.anim orelse smAnimArg;
+                const brX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", bAnimE) else null;
+                if (std.posix.getenv("SPIKE3_DEBUG_BG") != null) std.debug.print("BGEMIT idx={d} solid={?d} rX={} gX={} bX={} aX={}\n", .{ dc.idx, bg.solid, brX != null, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) != null else false });
+                const bgX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) else null;
+                const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
+                const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
+                const aBase: []const u8 = baX orelse ff(allocator, a);
+                const localAlpha = opacityProduct(&trackEvals, allocator, &dec, i, clock, bAnimE);
+                const aFinal = paintAlpha(allocator, aBase, localAlpha, dc.opq);
+                const args = allocator.alloc(ast.Arg, 5) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                args[1] = mkArg.f(allocator, "r", if (selected) "s.child_board.?.channel(16)" else brX orelse ff(allocator, r));
+                args[2] = mkArg.f(allocator, "g", if (selected) "s.child_board.?.channel(8)" else bgX orelse ff(allocator, g));
+                args[3] = mkArg.f(allocator, "b", if (selected) "s.child_board.?.channel(0)" else bbX orelse ff(allocator, b));
+                args[4] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.channel(24) * s.script_opacity" else aFinal);
+                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+            }
+            // itemBgRect selects the first usable paint. Replay subsequent
+            // visible gradient fills on the same path in authored order.
+            var gradients = std.ArrayList(GradInfo).empty;
+            defer gradients.deinit(allocator);
+            if (bg.grad) |gi| gradients.append(allocator, gi) catch unreachable;
+            const layoutPaint = o.type_key == 409 and !selected and dc.lwm == null;
+            if (layoutPaint) {
+                const first = if (bg.grad) |gi| gi.grad_idx else bg.solid;
+                if (first) |child| {
+                    const paint = dec.objects[child].parent_obj;
+                    for (cidx.get(@intCast(i))) |pi| {
+                        const sp = &dec.objects[pi];
+                        if (paint < 0 or pi <= paint or sp.type_key != 20 or !backgroundPaintVisible(sp.props)) continue;
+                        if (featherOf(&dec, &cidx, pi) != null) continue;
+                        const gi = gradientOf(&dec, pi) orelse continue;
+                        if (dec.objects[gi.grad_idx].parent_obj == pi) gradients.append(allocator, gi) catch unreachable;
+                    }
+                }
+            }
+            for (gradients.items) |gi| {
+                // Shader-painted component background: bake stops and emit the
+                // same gradient verbs the Shape path uses (fill only — bg rects
+                // approximate Stroke(24) paints as fills, as the solid path does).
+                const stops = gradientStops(&dec, gi.grad_idx, allocator);
+                const gAnimE = dc.anim orelse smAnimArg;
+                const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
+                const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
+                const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
+                const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
+                var gcode = std.ArrayList(u8).empty;
+                gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+                for (stops) |s| {
+                    const cr = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                    const cg = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                    const cb = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                    const ca = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, cr), ff(allocator, cg), ff(allocator, cb), ff(allocator, ca), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
+                }
+                gcode.appendSlice(allocator, " };\n") catch unreachable;
+                const gstopAnimStr: ?[]const u8 = if (anySm) "anim" else null;
+                var gAnimAny = false;
+                var gexprs = std.ArrayList([]const u8).empty;
+                for (stops) |s| {
+                    const cr = @as(f64, @floatFromInt((s.color >> 16) & 0xFF)) / 255.0;
+                    const cg = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
+                    const cb = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
+                    const ca = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                    const lcr = ff(allocator, cr); const lcg = ff(allocator, cg);
+                    const lcb = ff(allocator, cb); const lca = ff(allocator, ca);
+                    const lp = ff(allocator, s.pos);
+                    const erO = kfExpr(&trackEvals, allocator, s.vobj, 0x8026, "s", gstopAnimStr);
+                    const egO = kfExpr(&trackEvals, allocator, s.vobj, 0x9026, "s", gstopAnimStr);
+                    const ebO = kfExpr(&trackEvals, allocator, s.vobj, 0xA026, "s", gstopAnimStr);
+                    const eaO = kfExpr(&trackEvals, allocator, s.vobj, 0xB026, "s", gstopAnimStr);
+                    const epO = kfExpr(&trackEvals, allocator, s.vobj, 39, "s", gstopAnimStr);
+                    if (erO != null or egO != null or ebO != null or eaO != null or epO != null) gAnimAny = true;
+                    gexprs.appendSlice(allocator, &.{ erO orelse lcr, egO orelse lcg, ebO orelse lcb, eaO orelse lca, epO orelse lp }) catch unreachable;
+                }
+                if (gAnimAny) {
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __gstop_{d}(s: *Scene, anim: u64) []f64 {{\n", .{gradCount}) catch unreachable) catch unreachable;
+                    if (gstopAnimStr == null) gcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
+                    for (gexprs.items, 0..) |e, ei| {
+                        if (ei > 0) gcode.appendSlice(allocator, ", ") catch unreachable;
+                        gcode.appendSlice(allocator, e) catch unreachable;
+                    }
+                    gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\n    return &__grad_{d}_stops;\n}}\n", .{gradCount}) catch unreachable) catch unreachable;
+                }
+                const gItem = allocator.create(ast.Item) catch unreachable;
+                gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                appended.append(allocator, gItem.*) catch unreachable;
+                const stopsRef = if (gAnimAny)
+                    std.fmt.allocPrint(allocator, "__gstop_{d}(s, {s})", .{ gradCount, gAnimE orelse "0" }) catch unreachable
+                else
+                    std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
+                if (gi.kind == 22) {
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
+                } else if (gi.kind == 17) {
+                    const gdx = gi.ex - gi.sx;
+                    const gdy = gi.ey - gi.sy;
+                    const gradR = @sqrt(gdx * gdx + gdy * gdy);
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
+                } else {
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\"/>", .{gradCount}) catch unreachable) catch unreachable;
+                }
+                for (stops) |s| {
+                    const sr = (s.color >> 16) & 0xFF;
+                    const sg = (s.color >> 8) & 0xFF;
+                    const sb = s.color & 0xFF;
+                    const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
+                }
+                if (gi.kind == 22 or gi.kind == 17) {
+                    gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
+                }
+                gradCount += 1;
+                const gOpacity = gradOpacityArg(allocator, &trackEvals, &dec, i, gi.grad_idx, gi.opacity, clock, dc.anim orelse smAnimArg, dc.opq);
+                if (gi.kind == 1089) {
+                    const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[2] = mkArg.f(allocator, "tx", ff(allocator, gi.tx));
+                    args[3] = mkArg.f(allocator, "ty", ff(allocator, gi.ty));
+                    args[4] = mkArg.f(allocator, "rot", ff(allocator, gi.rot));
+                    args[5] = mkArg.f(allocator, "scx", ff(allocator, gi.scx));
+                    args[6] = mkArg.f(allocator, "scy", ff(allocator, gi.scy));
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fillAngularGradient", args)) catch unreachable;
+                } else {
+                    const gkind: i64 = if (gi.kind == 17) 1 else 0;
+                    const paint = dec.objects[gi.grad_idx].parent_obj;
+                    const be: BlendEmit = if (layoutPaint and paint >= 0)
+                        blendEmit(allocator, &dec, &trackEvals, @intCast(paint), i, clock, gAnimE)
+                    else .{ .on = false, .mode = 3, .amt = "0" };
+                    const args = allocator.alloc(ast.Arg, if (be.on) 10 else 8) catch unreachable;
+                    args[0] = mkArg.f(allocator, "f", frame);
+                    args[1] = mkArg.f(allocator, "kind", std.fmt.allocPrint(allocator, "{d}", .{gkind}) catch unreachable);
+                    args[2] = mkArg.f(allocator, "opacity", gOpacity);
+                    args[3] = mkArg.f(allocator, "sx", sxE);
+                    args[4] = mkArg.f(allocator, "sy", syE);
+                    args[5] = mkArg.f(allocator, "ex", exE);
+                    args[6] = mkArg.f(allocator, "ey", eyE);
+                    args[7] = mkArg.f(allocator, "stops", stopsRef);
+                    if (be.on) {
+                        args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                        args[9] = mkArg.f(allocator, "amt", be.amt);
+                    }
+                    invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillGradientBlend" else "draw.fillGradient", args)) catch unreachable;
+                }
+            }
+            {
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "f", frame);
+                invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args)) catch unreachable;
+            }
+            continue;
         }
 
         // Image(100) drawable: transform.push + draw.image + transform.pop.
