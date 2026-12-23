@@ -995,6 +995,18 @@ const VpathSpec = struct { skin: ?PathSkin, id: usize, pathIdx: usize, closed: b
 // Animated-pt range inside a draw's concatenated pts array: emitPath swaps
 // literal coords for __vpts_<name> exprs while pp walks [ptStart, +count).
 const APt = struct { ptStart: usize, count: usize, name: []const u8 };
+
+// Start with every subpath, then replace just the animated ranges. The
+// caller supplies the literal's id separately: two skinned shapes can
+// share identical rest points but use different vertex evaluators.
+fn emitLiveClipPoints(out: anytype, id: usize, prefix: []const u8, literal: usize, count: usize, ranges: []const APt) void {
+    out.print("fn __clip_pts_{d}(s: *Scene, anim: u64) []f64 {{\n    const dst = s.clip_coords[0..{d}];\n    @memcpy(dst, &__{s}_{d}_pts);\n", .{id, count * 2, prefix, literal}) catch unreachable;
+    for (ranges) |ap| {
+        out.print("    dst[{d}..{d}].* = @bitCast({s}(s, anim));\n", .{ap.ptStart * 2, (ap.ptStart + ap.count) * 2, ap.name}) catch unreachable;
+    }
+    out.writeAll("    return dst;\n}\n") catch unreachable;
+}
+
 fn verbChain(allocator: std.mem.Allocator, owned: []const @import("ast").Invocation, location: anytype) @import("ast").Continuation {
     const ast = @import("ast");
     const n = owned.len;
@@ -11125,12 +11137,7 @@ const ChildIndex = struct {
             ccode.appendSlice(allocator, " };\n") catch unreachable;
             if (clipPaths.items.len != 0) {
                 clipCapacity = @max(clipCapacity, cPts.items.len * 2);
-                const out = ccode.writer(allocator);
-                out.print("fn __clip_pts_{d}(s: *Scene, anim: u64) []f64 {{\n    const dst = s.clip_coords[0..{d}];\n    @memcpy(dst, &__clip_{d}_pts);\n", .{clipCount, cPts.items.len * 2, clipCount}) catch unreachable;
-                for (clipPaths.items) |ap| {
-                    out.print("    dst[{d}..{d}].* = @bitCast({s}(s, anim));\n", .{ap.ptStart * 2, (ap.ptStart + ap.count) * 2, ap.name}) catch unreachable;
-                }
-                out.writeAll("    return dst;\n}\n") catch unreachable;
+                emitLiveClipPoints(ccode.writer(allocator), clipCount, "clip", clipCount, cPts.items.len, clipPaths.items);
             }
             const cItem = allocator.create(ast.Item) catch unreachable;
             cItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = ccode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
@@ -12306,6 +12313,7 @@ const ChildIndex = struct {
         defer verbs.deinit(allocator);
         var pts = std.ArrayList(V2).empty;
         defer pts.deinit(allocator);
+        var liveFeatherPoints: ?[]const u8 = null;
         var apRanges = std.ArrayList(APt).empty;
         defer apRanges.deinit(allocator);
         var backwards = std.ArrayList([2]usize).empty;
@@ -12600,14 +12608,16 @@ const ChildIndex = struct {
             }
             if (feathered) {
                 const f = feather.?;
-                // clip.push (shape path in world space)
+                // A live path must clip and offset the same local contour
+                // as the fill. Trims supply their own effect geometry.
+                const liveInner = !shapeTrimmed and apRanges.items.len != 0;
                 var cV = std.ArrayList(u8).empty;
                 defer cV.deinit(allocator);
                 var cP = std.ArrayList(V2).empty;
                 defer cP.deinit(allocator);
                 cV.appendSlice(allocator, verbs.items) catch unreachable;
                 cP.appendSlice(allocator, pts.items) catch unreachable;
-                xformPts(&cP, wm);
+                if (!liveInner) xformPts(&cP, wm);
                 var clipIdx: usize = 0;
                 {
                     var h = std.hash.Wyhash.hash(0, cV.items);
@@ -12632,13 +12642,23 @@ const ChildIndex = struct {
                     }
                 }
                 const fvref = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{clipIdx}) catch unreachable;
-                const fpref = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{clipIdx}) catch unreachable;
+                if (liveInner and liveFeatherPoints == null) {
+                    clipCapacity = @max(clipCapacity, pts.items.len * 2);
+                    var code = std.ArrayList(u8).empty;
+                    emitLiveClipPoints(code.writer(allocator), clipCount, "feather", clipIdx, pts.items.len, apRanges.items);
+                    const liveItem = allocator.create(ast.Item) catch unreachable;
+                    liveItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
+                    appended.append(allocator, liveItem.*) catch unreachable;
+                    liveFeatherPoints = std.fmt.allocPrint(allocator, "__clip_pts_{d}({s}, {s})", .{clipCount, clock, dc.anim orelse smAnimArg orelse "0"}) catch unreachable;
+                    clipCount += 1;
+                }
+                const fpref = liveFeatherPoints orelse std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{clipIdx}) catch unreachable;
                 {
                     const args = allocator.alloc(ast.Arg, 3) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
                     args[1] = mkArg.f(allocator, "verbs", fvref);
                     args[2] = mkArg.f(allocator, "pts", fpref);
-                    invs.append(allocator, mkInv.f(allocator, home, "clip.push", args)) catch unreachable;
+                    invs.append(allocator, mkInv.f(allocator, home, if (liveInner) "clip.pushLocal" else "clip.push", args)) catch unreachable;
                 }
                 // Keyframed feather props (749 strength / 750-751 offset)
                 // rebuild the inner path per frame — route through the
@@ -12682,7 +12702,7 @@ const ChildIndex = struct {
                         }
                     }
                     const fvref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_verbs", .{localIdx}) catch unreachable;
-                    const fpref4 = std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{localIdx}) catch unreachable;
+                    const fpref4 = liveFeatherPoints orelse std.fmt.allocPrint(allocator, "&__feather_{d}_pts", .{localIdx}) catch unreachable;
                     const swArg = if (f.space_world) "1" else "0";
                     var offset = [2][]const u8{ offXE orelse ff(allocator, f.offX), offYE orelse ff(allocator, f.offY) };
                     // The mask builder inverts the full surface CTM. World
