@@ -62,6 +62,128 @@ fn mapPoint(m: Transform, p: Point) Point {
     return .{ m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5] };
 }
 
+// A Lua contour owns a snapshot, and shares a forward iterator with its
+// siblings. Keep parameter intervals so sampling evaluates the actual curve.
+const Vec = @Vector(2, f32);
+fn vec(p: Point) Vec {
+    return .{ @floatCast(p[0]), @floatCast(p[1]) };
+}
+fn scaleVec(v: Vec, s: f32) Vec {
+    return v * @as(Vec, @splat(s));
+}
+fn magnitude(v: Vec) f32 {
+    return @sqrt(@reduce(.Add, v * v));
+}
+fn normalized(v: Vec) Vec {
+    const len = magnitude(v);
+    return if (len > 0) v / @as(Vec, @splat(len)) else @splat(0);
+}
+fn vectorValue(v: Vec) Value {
+    return .{ .vector = .{ v[0], v[1] } };
+}
+
+const Curve = struct {
+    p: Vec,
+    end: Vec,
+    controls: ?[2]Vec,
+    fn count(self: Curve) usize {
+        const c = self.controls orelse return 1;
+        // Wang's cubic estimate, default contour tolerance 0.5.
+        const u = self.p - scaleVec(c[0], 2) + c[1];
+        const v = c[0] - scaleVec(c[1], 2) + self.end;
+        const n = @sqrt(@sqrt(2.25 * @max(@reduce(.Add, u * u), @reduce(.Add, v * v))));
+        return @intFromFloat(@min(100, @ceil(n)));
+    }
+    fn eval(self: Curve, t: f32) struct { pos: Vec, tan: Vec } {
+        const q = self.controls orelse return .{ .pos = self.p + scaleVec(self.end - self.p, t), .tan = normalized(self.end - self.p) };
+        if (t == 0) return .{ .pos = self.p, .tan = (if (@reduce(.Or, self.p != q[0])) q[0] else if (@reduce(.Or, self.p != q[1])) q[1] else self.end) - self.p };
+        if (t == 1) return .{ .pos = self.end, .tan = self.end - (if (@reduce(.Or, self.end != q[1])) q[1] else if (@reduce(.Or, self.end != q[0])) q[0] else self.p) };
+        const a = self.end + scaleVec(q[0] - q[1], 3) - self.p;
+        const b = scaleVec(q[1] - scaleVec(q[0], 2) + self.p, 3);
+        const c = scaleVec(q[0] - self.p, 3);
+        return .{ .pos = scaleVec(scaleVec(scaleVec(a, t) + b, t) + c, t) + self.p, .tan = normalized(scaleVec(scaleVec(a, 3 * t) + scaleVec(b, 2), t) + c) };
+    }
+};
+const Measure = struct {
+    const Segment = struct { curve: Curve, distance: f32, t0: f32, t1: f32 };
+    const Range = struct { start: usize, end: usize, closed: bool };
+    segments: std.ArrayList(Segment) = .empty,
+    ranges: std.ArrayList(Range) = .empty,
+    cursor: usize = 0,
+    retained: bool = false,
+    fn next(self: *Measure) Value {
+        if (self.cursor == self.ranges.items.len) return .nil;
+        defer self.cursor += 1;
+        return .{ .contour = .{ .owner = self, .range = self.ranges.items[self.cursor] } };
+    }
+    fn build(self: *Measure, a: Alloc, commands: []const Command) Err!Value {
+        self.cursor = 0;
+        self.segments.clearRetainingCapacity();
+        self.ranges.clearRetainingCapacity();
+        var first: Vec = @splat(0);
+        var prev = first;
+        var start: usize = 0;
+        var distance: f32 = 0;
+        var closed = false;
+        for (commands) |cmd| {
+            if (cmd == .move) {
+                if (distance > 0) try self.ranges.append(a, .{ .start = start, .end = self.segments.items.len, .closed = closed });
+                start = self.segments.items.len;
+                distance = 0;
+                closed = false;
+                first = vec(cmd.move);
+                prev = first;
+                continue;
+            }
+            const end = switch (cmd) {
+                .move => unreachable,
+                .line => |pt| vec(pt),
+                .cubic => |c| vec(c[2]),
+                .close => first,
+            };
+            if (cmd == .close) closed = true;
+            const curve = Curve{ .p = prev, .end = end, .controls = if (cmd == .cubic) .{ vec(cmd.cubic[0]), vec(cmd.cubic[1]) } else null };
+            const n = curve.count();
+            var t: f32 = 0;
+            for (0..n) |j| {
+                const next_t = if (j + 1 == n) 1 else t + 1 / @as(f32, @floatFromInt(n));
+                const p = curve.eval(next_t).pos;
+                const d = distance + magnitude(p - prev);
+                if (!std.math.isFinite(d)) return error.Invalid;
+                if (d > distance) try self.segments.append(a, .{ .curve = curve, .distance = d, .t0 = t, .t1 = next_t });
+                distance = d;
+                t = next_t;
+                prev = p;
+            }
+            prev = end;
+        }
+        if (distance > 0) try self.ranges.append(a, .{ .start = start, .end = self.segments.items.len, .closed = closed });
+        return self.next();
+    }
+};
+const Contour = struct {
+    owner: *Measure,
+    range: Measure.Range,
+    fn length(self: Contour) f32 {
+        return self.owner.segments.items[self.range.end - 1].distance;
+    }
+    fn sample(self: Contour, d: f64) [2]Value {
+        const segs = self.owner.segments.items[self.range.start..self.range.end];
+        const distance: f32 = @floatCast(std.math.clamp(d, 0, self.length()));
+        var lo: usize = 0;
+        var hi = segs.len - 1;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (segs[mid].distance < distance) lo = mid + 1 else hi = mid;
+        }
+        const seg = segs[lo];
+        const prev = if (lo == 0) 0 else segs[lo - 1].distance;
+        const ratio = (distance - prev) / (seg.distance - prev);
+        const result = seg.curve.eval(seg.t0 + (seg.t1 - seg.t0) * ratio);
+        return .{ vectorValue(result.pos), vectorValue(result.tan) };
+    }
+};
+
 const Path = struct {
     retained: bool = false,
     commands: std.ArrayList(Command) = .empty,
@@ -207,6 +329,9 @@ pub const Builtin = enum {
     @"math.abs",
     @"math.clamp",
     @"math.cos",
+    contours,
+    positionAndTangent,
+    @"math.ceil",
     @"math.floor",
     @"math.max",
     @"math.min",
@@ -268,6 +393,7 @@ pub const Value = union(enum) {
     table: *Table,
 
     path: *Path,
+    contour: Contour,
     path_data: *const std.ArrayList(Command),
     command: Command,
     node: *PaintNode,
@@ -308,7 +434,12 @@ pub const Value = union(enum) {
         };
     }
 
+    pub fn add(lhs: Value, rhs: Value) Err!Value {
+        if (lhs == .vector and rhs == .vector) return vectorValue(vec(lhs.vector) + vec(rhs.vector));
+        return num(try lhs.n() + try rhs.n());
+    }
     pub fn multiply(lhs: Value, rhs: Value) Err!Value {
+        if (lhs == .vector and rhs == .number) return vectorValue(scaleVec(vec(lhs.vector), @floatCast(try rhs.n())));
         if (lhs == .number) return num(try lhs.n() * try rhs.n());
         const m = try lhs.affine();
         if (rhs == .vector) return .{ .vector = mapPoint(m, rhs.vector) };
@@ -371,6 +502,12 @@ pub const Value = union(enum) {
         };
     }
     pub fn field(v: Value, comptime key: Str) Err!Value {
+        if (v == .contour) {
+            if (eq(key, "length")) return num(v.contour.length());
+            if (eq(key, "isClosed")) return .{ .boolean = v.contour.range.closed };
+            if (eq(key, "next")) return v.contour.owner.next();
+            return error.Unsupported;
+        }
         if (v == .node) {
             if (eq(key, "paint")) return .{ .paint = &v.node.paint };
             if (eq(key, "x")) return num(v.node.x);
@@ -467,6 +604,8 @@ pub const Instance = struct {
     transform: Transform = identity,
     saves: std.ArrayList(Transform) = .empty,
     captures: []Value = &.{},
+    measures: std.ArrayList(*Measure) = .empty,
+    next_measure: usize = 0,
     update_paths: std.ArrayList(*Path) = .empty,
     next_path: ?usize = null,
     effects: std.AutoHashMapUnmanaged(usize, *EffectPath) = .empty,
@@ -517,6 +656,7 @@ pub const Instance = struct {
     }
     fn writeAllocator(self: *Instance, t: *Table, value: Value) Err!Alloc {
         // A script can retain a newly created path in its own state.
+        if (value == .contour) value.contour.owner.retained = true;
         if (value == .path) value.path.retained = true;
         if (t.temporary) return self.tempAllocator();
         if (self.in_frame) switch (value) {
@@ -593,6 +733,7 @@ pub const Instance = struct {
             scratch.reset();
             self.in_frame = true;
         }
+        self.next_measure = 0;
         self.remaining_iterations = 2_000_000;
     }
     pub fn iteration(self: *Instance) Err!void {
@@ -712,6 +853,28 @@ pub const Instance = struct {
         if (name == .@"math.sqrt") return num(@sqrt(try x.n()));
         if (name == .@"math.sin") return num(@sin(try x.n()));
         if (name == .@"math.cos") return num(@cos(try x.n()));
+        if (name == .contours) {
+            const commands = switch (x) {
+                .path => |p| p.commands.items,
+                .path_data => |p| p.items,
+                else => return error.Invalid,
+            };
+            const i = self.next_measure;
+            self.next_measure += 1;
+            if (i == self.measures.items.len or self.measures.items[i].retained) {
+                const fresh = try a.create(Measure);
+                fresh.* = .{};
+                if (i == self.measures.items.len) try self.measures.append(a, fresh) else self.measures.items[i] = fresh;
+            }
+            return self.measures.items[i].build(a, commands);
+        }
+        if (name == .positionAndTangent) {
+            if (x != .contour) return error.Invalid;
+            const pair = x.contour.sample(try y.n());
+            self.results[0] = pair[1];
+            return pair[0];
+        }
+        if (name == .@"math.ceil") return num(@ceil(try x.n()));
         if (name == .@"math.floor") return num(@floor(try x.n()));
         if (name == .@"math.abs") return num(@abs(try x.n()));
         if (name == .@"Vector.xy") return .{ .vector = .{ @as(f32, @floatCast(try x.n())), @as(f32, @floatCast(try y.n())) } };
@@ -1554,4 +1717,91 @@ test "compose repeater transforms and append PathData without retaining update p
     try std.testing.expect(saved != s.update_paths.items[0]);
     try std.testing.expectEqual(src.len, saved.commands.items.len);
     try std.testing.expectEqual(@as(f64, -6), (try num(2).multiply(num(-3))).number);
+}
+
+// Clip pushes synchronously consume the two packed slices. Reuse their
+// storage on the next push, independent of the paint's cached commands.
+pub const ClipBuffer = struct {
+    verbs: std.ArrayList(f64) = .empty,
+    pts: std.ArrayList(f64) = .empty,
+    pub fn reset(self: *ClipBuffer) void {
+        self.verbs.clearRetainingCapacity();
+        self.pts.clearRetainingCapacity();
+    }
+    pub fn deinit(self: *ClipBuffer) void {
+        self.verbs.deinit(std.heap.page_allocator);
+        self.pts.deinit(std.heap.page_allocator);
+    }
+    pub fn append(self: *ClipBuffer, m: Transform, commands: []const Command) Err!void {
+        const a = std.heap.page_allocator;
+        for (commands) |*cmd| {
+            try self.verbs.append(a, switch (cmd.*) {
+                .move => 0,
+                .line => 1,
+                .cubic => 4,
+                .close => 5,
+            });
+            const pts: []const Point = switch (cmd.*) {
+                .move => |p| &.{p},
+                .line => |p| &.{p},
+                .cubic => |*c| c,
+                .close => continue,
+            };
+            for (pts) |p| try self.pts.appendSlice(a, &mapPoint(m, p));
+        }
+    }
+};
+
+test "contours skip empty paths, retain geometry and share a terminating iterator" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.newTable();
+    const p = try s.native(.@"Path.new", &.{});
+    try std.testing.expect(try s.native(.contours, &.{p}) == .nil);
+    const a = s.heap.allocator();
+    for ([_]Command{
+        .{ .move = .{ 0, 0 } }, .{ .line = .{ 0, 0 } },                                 .close,
+        .{ .move = .{ 1, 2 } }, .{ .line = .{ 4, 6 } },                                 .close,
+        .{ .move = .{ 0, 0 } }, .{ .cubic = .{ .{ 0, 10 }, .{ 10, 10 }, .{ 10, 0 } } },
+    }) |cmd| try p.path.append(a, cmd);
+    const first = try s.native(.contours, &.{p});
+    try std.testing.expect((try first.field("isClosed")).boolean);
+    try std.testing.expectEqual(@as(f64, 10), (try first.field("length")).number);
+    try s.set(s.state, "saved", first);
+    _ = try s.native(.reset, &.{p});
+    s.begin();
+    try std.testing.expect(try s.native(.contours, &.{p}) == .nil);
+    const saved = try s.state.field("saved");
+    const pos = try s.native(.positionAndTangent, &.{ saved, num(7.5) });
+    try std.testing.expectEqual(Point{ 2.5, 4 }, pos.vector);
+    try std.testing.expectApproxEqAbs(@as(f64, -0.6), s.results[0].vector[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -0.8), s.results[0].vector[1], 1e-6);
+    const second = try saved.field("next");
+    try std.testing.expect(!(try second.field("isClosed")).boolean);
+    const mid = try s.native(.positionAndTangent, &.{ second, num((try second.field("length")).number / 2) });
+    try std.testing.expectApproxEqAbs(@as(f64, 5), mid.vector[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 7.5), mid.vector[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), s.results[0].vector[0], 1e-5);
+    try std.testing.expectEqual(Point{ 0, 0 }, (try s.native(.positionAndTangent, &.{ second, num(-1) })).vector);
+    try std.testing.expectEqual(Point{ 10, 0 }, (try s.native(.positionAndTangent, &.{ second, num(100) })).vector);
+    try std.testing.expect(try first.field("next") == .nil and try second.field("next") == .nil);
+}
+
+test "wave vector arithmetic and repeated contour updates stay bounded" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    const v = Value{ .vector = .{ -2, 3 } };
+    try std.testing.expectEqual(Point{ -1, 1.5 }, (try v.add(try v.multiply(num(-0.5)))).vector);
+    try std.testing.expectEqual(@as(f64, 5), (try num(2).add(num(3))).number);
+    try std.testing.expectError(error.Invalid, v.add(num(3)));
+    const p = try s.native(.@"Path.new", &.{});
+    try p.path.append(s.heap.allocator(), .{ .move = .{ 0, 0 } });
+    try p.path.append(s.heap.allocator(), .{ .line = .{ 2, 0 } });
+    var size: usize = 0;
+    for (0..100) |i| {
+        s.begin();
+        _ = try s.native(.contours, &.{p});
+        if (i == 0) size = s.heap.end_index;
+        try std.testing.expectEqual(size, s.heap.end_index);
+    }
 }

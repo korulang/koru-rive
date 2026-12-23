@@ -4728,6 +4728,65 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
     return std.fmt.allocPrint(alloc, "__vpts_{d}", .{id}) catch unreachable;
 }
 
+// Clip providers can run before their source is drawn, or without any
+// visible source paint. Both consumers need identical shape-local geometry.
+fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx: *const ChildIndex,
+    trackEvals: *const std.AutoHashMap(u64, []const u8), cwExtra: *std.AutoHashMap(usize, void),
+    vpathSpecs: *std.ArrayList(VpathSpec), initialPose: RigPose, anySm: bool, i: usize, needWinding: bool,
+    verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), apRanges: *std.ArrayList(APt), backwards: *std.ArrayList([2]usize)) void {
+    for (dec.objects, 0..) |*pc, pci| {
+        if (pc.parent_obj != @as(i64, @intCast(i))) continue;
+        if (!(pc.type_key == 4 or pc.type_key == 7 or pc.type_key == 8 or pc.type_key == 16 or pc.type_key == 51 or pc.type_key == 52)) continue;
+        if ((propU(pc.props, 128, 0) & 1) != 0) continue;
+        var cpvs = std.ArrayList(PV).empty;
+        defer cpvs.deinit(allocator);
+        var cclosed = true;
+        if (pc.type_key == 16) {
+            cclosed = propB(pc.props, 32, false);
+            for (dec.objects, 0..) |*v, vi| {
+                if (v.parent_obj == @as(i64, @intCast(pci)) and isVertexType(v.type_key)) {
+                    cpvs.append(allocator, fileVert(v, vi)) catch unreachable;
+                }
+            }
+        } else {
+            if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(dec, cidx, i, pci))) continue;
+        }
+        const skinned = if (!anySm and pc.type_key == 16) staticSkin(dec, cidx, pci, allocator, initialPose) else null;
+        if (skinned) |skin| {
+            defer allocator.free(skin.bones);
+            for (cpvs.items) |*pv| skin.deform(dec, cidx, pv);
+        }
+        var cverbs = std.ArrayList(u8).empty;
+        defer cverbs.deinit(allocator);
+        var cpts = std.ArrayList(V2).empty;
+        defer cpts.deinit(allocator);
+        buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
+        // buildPath emits path-local coordinates. Place the finished
+        // contour (including rounded corners) inside its parent shape.
+        const pathMat = localMat(pc);
+        for (cpts.items) |*pt| pt.* = xformV(pt.*, pathMat);
+        deformSlicedPath(dec, cidx, i, cpts.items, allocator);
+        if (cverbs.items.len > 0) {
+            if (needWinding) {
+                const det = pathMat[0] * pathMat[3] - pathMat[1] * pathMat[2];
+                const winding: f32 = if ((propU(pc.props, 128, 0) & 2) != 0) -1 else 1;
+                const ccw = pc.type_key == 16 and det * winding < 0;
+                if (ccw != propB(pc.props, 770, false)) {
+                    backwards.append(allocator, .{ verbs.items.len, verbs.items.len + cverbs.items.len }) catch unreachable;
+                }
+            }
+            const ptStart = pts.items.len;
+            verbs.appendSlice(allocator, cverbs.items) catch unreachable;
+            pts.appendSlice(allocator, cpts.items) catch unreachable;
+            if (skinned == null and cpts.items.len > 0) {
+                if (registerVpath(allocator, dec, cidx, trackEvals, cwExtra, vpathSpecs, i, pci, cclosed, cpvs.items, cpts.items, anySm)) |name| {
+                    apRanges.append(allocator, .{ .ptStart = ptStart, .count = cpts.items.len, .name = name }) catch unreachable;
+                }
+            }
+        }
+    }
+}
+
 const ClipRange = struct { shape: usize, path: usize, start: usize, count: usize };
 const ClipOutput = struct {
     ranges: ?*std.ArrayList(ClipRange) = null,
@@ -8271,7 +8330,7 @@ const ChildIndex = struct {
             const dflt = if (inp.kind == 1) ff(allocator, inp.value) else if (inp.value != 0.0) "true" else "false";
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    input_{s}: {s} = {s}", .{ nm, ty, dflt }) catch unreachable) catch unreachable;
         }
-        sc.appendSlice(allocator, ", clip_coords: [__clip_capacity]f64 = undefined") catch unreachable;
+        sc.appendSlice(allocator, ", clip_coords: [__clip_capacity]f64 = undefined, effect_clip: __vector.ClipBuffer = .{}") catch unreachable;
         if (drawTimeline != null) sc.appendSlice(allocator, ", draw_seconds: f32 = 0, draw_direction: f32 = 1") catch unreachable;
         if (!anySm or rootTimeline != null) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
@@ -9196,6 +9255,41 @@ const ChildIndex = struct {
     };
     // Emit a path (verbs + points) as path.move/line/cubic/close invocations.
     const emitPath = struct {
+        fn node(effectWriter: anytype, alloc: std.mem.Allocator, shape: *const core.RivObj, paint: *const core.RivObj, color: u32, feather: ?FeatherInfo) void {
+            effectWriter.print("const node = __vector.PaintNode{{.x={s},.y={s},.paint=.{{.stroke={},.color={d},.thickness={s},.cap=@enumFromInt({d}),.join=@enumFromInt({d}),.feather={s}}}}};\n", .{
+                ff(alloc, propF(shape.props, 13, 0)), ff(alloc, propF(shape.props, 14, 0)), paint.type_key == 24, color,
+                ff(alloc, propF(paint.props, 47, 1)), @min(2, propU(paint.props, 48, 0)), @min(2, propU(paint.props, 49, 0)),
+                ff(alloc, if (feather) |blur| blur.strength else @as(f32, 0)),
+            }) catch unreachable;
+        }
+        fn commands(effectWriter: anytype, alloc: std.mem.Allocator, verbs: []const u8, pts: []const V2, apRanges: []const APt, backwards: []const [2]usize, reverse: bool, anim: ?[]const u8) void {
+            var point: usize = 0;
+            for (verbs) |verb| {
+                if (verb == 5) {
+                    effectWriter.writeAll(".close,\n") catch unreachable;
+                    continue;
+                }
+                effectWriter.writeAll(switch (verb) {
+                    0 => ".{.move=",
+                    1 => ".{.line=",
+                    4 => ".{.cubic=.{",
+                    else => unreachable,
+                }) catch unreachable;
+                const count: usize = if (verb == 4) 3 else 1;
+                for (0..count) |j| {
+                    const pt = pts[point];
+                    const x = coordExpr(apRanges, point, "s", anim, alloc, 0) orelse ff(alloc, pt.x);
+                    const y = coordExpr(apRanges, point, "s", anim, alloc, 1) orelse ff(alloc, pt.y);
+                    effectWriter.print("{s}.{{{s},{s}}}", .{if (j == 0) "" else ",", x, y}) catch unreachable;
+                    point += 1;
+                }
+                effectWriter.writeAll(if (verb == 4) "}},\n" else "},\n") catch unreachable;
+            }
+            effectWriter.writeAll("};\n") catch unreachable;
+            if (reverse) for (backwards) |range| {
+                effectWriter.print("__vector.reverseContour(source[{d}..{d}]);\n", .{range[0],range[1]}) catch unreachable;
+            };
+        }
         // coordExpr resolves a pts index to a runtime __vpts_<id> call when it
         // falls inside an animated contour range; null -> caller emits literal.
         fn coordExpr(ap: []const APt, pp: usize, clockE: []const u8, animE: ?[]const u8, alloc: std.mem.Allocator, coord: u8) ?[]const u8 {
@@ -9718,7 +9812,32 @@ const ChildIndex = struct {
     // paint's existing direct trim/dash behavior without applying half a group.
     var chains = std.AutoHashMap(usize, []const usize).init(allocator);
     defer chains.deinit();
-    var providerCount: usize = 0;
+    // The same fill may feed a clip before it is painted, and may be read
+    // by several clips. Share its per-stage cache without aliasing repeated
+    // uses of a TargetEffect in the same chain.
+    const Providers = struct {
+        ids: std.AutoHashMap([2]usize, usize),
+        fn emit(self: *@This(), writer: anytype, paint: usize, pos: usize, slot: usize) void {
+            const entry = self.ids.getOrPut(.{paint, pos}) catch unreachable;
+            if (!entry.found_existing) entry.value_ptr.* = self.ids.count() - 1;
+            writer.print("result = __Script{d}.applyPath(s.scripts[{d}],{d},result,node) catch |err| std.debug.panic(\"Path effect failed: {{}}\",.{{err}});\n", .{slot,slot,entry.value_ptr.*}) catch unreachable;
+        }
+    };
+    var providers = Providers{ .ids = std.AutoHashMap([2]usize, usize).init(allocator) };
+    defer providers.ids.deinit();
+    var effectFnCount: usize = 0;
+    // A rejected chain must not be partially replayed by a clip. Preserve
+    // the same direct trim fallback as paint emission.
+    const FillStages = struct {
+        scripted: bool = false,
+        trimmed: bool = false,
+        fn validTrim(obj: *const core.RivObj) bool {
+            const mode = propU(obj.props, 117, 0);
+            return obj.type_key == 47 and (mode == 1 or mode == 2);
+        }
+    };
+    var fillStages = std.AutoHashMap(usize, FillStages).init(allocator);
+    defer fillStages.deinit();
     for (dec.objects, 0..) |paint, pi| {
         if (paint.type_key != 20 and paint.type_key != 24) continue;
         for (cidx.get(@intCast(pi))) |child| {
@@ -9748,6 +9867,18 @@ const ChildIndex = struct {
             }
             tpar = tpo.parent_obj;
         }
+    }
+    var paintIt = trimmedPaints.keyIterator();
+    while (paintIt.next()) |pi| {
+        if (dec.objects[pi.*].type_key != 20) continue;
+        var stages = FillStages{};
+        const chain = chains.get(pi.*);
+        for (chain orelse cidx.get(@intCast(pi.*))) |ei| {
+            const effect = &dec.objects[ei];
+            if (chain != null and effect.type_key == 640) stages.scripted = true;
+            if (FillStages.validTrim(effect)) stages.trimmed = true;
+        }
+        if (stages.scripted or stages.trimmed) fillStages.put(pi.*, stages) catch unreachable;
     }
     // __mm6: runtime 2D-affine multiply for ancestor-chain transform
     // composition (spec §11). Always emitted — ancestorMatExpr consumers now
@@ -10366,6 +10497,89 @@ const ChildIndex = struct {
         for (wantCs.items[csCommon..]) |wci| {
             const hosted = dec.objects[wci].type_key == 92;
             const odd = !hosted and propU(dec.objects[wci].props, 93, 0) == 1;
+            // Rive ClippingShape::addFillPaths reads every fill, including
+            // invisible ones. A stroke never supplies mask geometry. Only
+            // include raw contours when a fill needs them or no fill resolved.
+            if (!hosted and fillStages.count() != 0) effectClip: {
+                const root = clipSourceIdx(&dec, wci).?;
+                // Keep ordinary clips on the existing static / vertex path.
+                var fills = fillStages.keyIterator();
+                while (fills.next()) |pi| {
+                    const parent = dec.objects[pi.*].parent_obj;
+                    if (parent >= 0 and isAncestorOrSelf(&dec, @intCast(parent), root)) break;
+                } else break :effectClip;
+                var code = std.ArrayList(u8).empty;
+                const out = code.writer(allocator);
+                out.print("fn __effectClip_{d}(s:*Scene) EffectClip {{\n", .{clipCount}) catch unreachable;
+                out.writeAll("const buf=&s.effect_clip; buf.reset();\n") catch unreachable;
+                const anim = dc.anim orelse smAnimArg;
+                for (dec.objects, 0..) |*shape, si| {
+                    if (shape.type_key != 3 or !isAncestorOrSelf(&dec, si, root)) continue;
+                    var cv = std.ArrayList(u8).empty;
+                    defer cv.deinit(allocator);
+                    var cp = std.ArrayList(V2).empty;
+                    defer cp.deinit(allocator);
+                    var ap = std.ArrayList(APt).empty;
+                    defer ap.deinit(allocator);
+                    var rev = std.ArrayList([2]usize).empty;
+                    defer rev.deinit(allocator);
+                    collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, anySm, si, true, &cv, &cp, &ap, &rev);
+                    if (cv.items.len == 0) continue;
+                    const world = if (chainXformAnim(&trackEvals, &dec, si) or chainHasCons(&dec, &consByNode, si)) blk: {
+                        cwExtra.put(si, {}) catch unreachable;
+                        break :blk std.fmt.allocPrint(allocator, "__mm6({s}, __cw_{d}(s, {s}))", .{ worldLitExpr(allocator, dc.base), si, anim orelse "0" }) catch unreachable;
+                    } else worldLitExpr(allocator, matMul(dc.base, worldMatB(&dec, si, &bindMap)));
+                    var raw = false;
+                    var effected = false;
+                    for (cidx.get(@intCast(si))) |pi| {
+                        const fill = &dec.objects[pi];
+                        if (fill.type_key != 20) continue;
+                        const effects = chains.get(pi) orelse cidx.get(@intCast(pi));
+                        const stages = fillStages.get(pi) orelse {
+                            raw = true;
+                            continue;
+                        };
+                        effected = true;
+                        const reverse = propU(fill.props, 40, 0) == 2 and rev.items.len != 0;
+                        out.print("{{ {s} source = [_]__vector.Command{{\n", .{if (reverse) "var" else "const"}) catch unreachable;
+                        emitPath.commands(out, allocator, cv.items, cp.items, ap.items, rev.items, reverse, anim);
+                        if (stages.scripted) {
+                            const color = if (gradientOf(&dec, pi) != null) @as(u32, 0) else paintColorBound(&dec, &cidx, pi);
+                            emitPath.node(out, allocator, shape, fill, color, featherOf(&dec, &cidx, pi));
+                        }
+                        if (stages.trimmed) out.writeAll("var cuts=std.heap.ArenaAllocator.init(std.heap.page_allocator); defer cuts.deinit();\n") catch unreachable;
+                        out.writeAll("var result:EffectCommands=&source;\n") catch unreachable;
+                        for (effects, 0..) |ei, pos| {
+                            const effect = &dec.objects[ei];
+                            if (stages.scripted and effect.type_key == 640) {
+                                const slot = cidx.pathScripts.get(ei).?;
+                                providers.emit(out, pi, pos, slot);
+                            } else if (FillStages.validTrim(effect)) {
+                                var fields: [4][]const u8 = undefined;
+                                for (&fields, 0..) |*field, j| {
+                                    const key: u16 = @intCast(114 + j);
+                                    field.* = kfExpr(&trackEvals, allocator, ei, key, "s", anim) orelse ff(allocator, if (j == 3) @as(f32, @floatFromInt(propU(effect.props, key, 0))) else propF(effect.props, key, 0));
+                                }
+                                out.print("result=__vector.cutPath(koru_kr.koru_trim,cuts.allocator(),result,.{{.start={s},.end={s},.offset={s},.mode={s},.fill=true}}) catch @panic(\"clip trim\");\n", .{ fields[0], fields[1], fields[2], fields[3] }) catch unreachable;
+                            }
+                        }
+                        out.print("buf.append({s},result) catch @panic(\"clip storage\"); }}\n", .{world}) catch unreachable;
+                    }
+                    if (raw or !effected) {
+                        out.writeAll("{ const source=[_]__vector.Command{\n") catch unreachable;
+                        emitPath.commands(out, allocator, cv.items, cp.items, ap.items, rev.items, false, anim);
+                        out.print("buf.append({s},&source) catch @panic(\"clip storage\"); }}\n", .{world}) catch unreachable;
+                    }
+                }
+                out.print("return .{{.f=s.f,.verbs=buf.verbs.items,.pts=buf.pts.items,.odd={}}}; }}\n", .{odd}) catch unreachable;
+                appended.append(allocator, .{ .inline_code = .{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
+                const args = allocator.alloc(ast.Arg, 1) catch unreachable;
+                args[0] = mkArg.f(allocator, "mask", std.fmt.allocPrint(allocator, "__effectClip_{d}({s})", .{ clipCount, scene }) catch unreachable);
+                invs.append(allocator, mkInv.f(allocator, home, "effectClip", args)) catch unreachable;
+                clipCount += 1;
+                clipStack.append(allocator, wci) catch unreachable;
+                continue;
+            }
             var cVerbs = std.ArrayList(u8).empty;
             defer cVerbs.deinit(allocator);
             var cPts = std.ArrayList(V2).empty;
@@ -11187,6 +11401,7 @@ const ChildIndex = struct {
                 for (cidx.get(@intCast(glyphs.style))) |paintIdx| {
                     const pt = dec.objects[paintIdx].type_key;
                     if (pt != 20 and pt != 24) continue;
+                    if (!propB(dec.objects[paintIdx].props, 41, true)) continue;
                     var dx = -line.width * propF(o.props, 366, 0);
                     var dy = -(line.ascent + line.below) * propF(o.props, 367, 0);
                     var wm = textWorld;
@@ -11336,7 +11551,6 @@ const ChildIndex = struct {
         defer verbs.deinit(allocator);
         var pts = std.ArrayList(V2).empty;
         defer pts.deinit(allocator);
-        var anyPath = false;
         var apRanges = std.ArrayList(APt).empty;
         defer apRanges.deinit(allocator);
         var backwards = std.ArrayList([2]usize).empty;
@@ -11348,58 +11562,8 @@ const ChildIndex = struct {
                 break;
             }
         }
-        for (dec.objects, 0..) |*pc, pci| {
-            if (pc.parent_obj != @as(i64, @intCast(i))) continue;
-            if (!(pc.type_key == 4 or pc.type_key == 7 or pc.type_key == 8 or pc.type_key == 16 or pc.type_key == 51 or pc.type_key == 52)) continue;
-            if ((propU(pc.props, 128, 0) & 1) != 0) continue;
-            var cpvs = std.ArrayList(PV).empty;
-            defer cpvs.deinit(allocator);
-            var cclosed = true;
-            if (pc.type_key == 16) {
-                cclosed = propB(pc.props, 32, false);
-                for (dec.objects, 0..) |*v, vi| {
-                    if (v.parent_obj == @as(i64, @intCast(pci)) and isVertexType(v.type_key)) {
-                        cpvs.append(allocator, fileVert(v, vi)) catch unreachable;
-                    }
-                }
-            } else {
-                if (!synthParametric(pc, &cpvs, allocator, layoutPathSizeOverride(&dec, &cidx, i, pci))) continue;
-            }
-            const skinned = if (!anySm and pc.type_key == 16) staticSkin(&dec, &cidx, pci, allocator, initialPose) else null;
-            if (skinned) |skin| {
-                defer allocator.free(skin.bones);
-                for (cpvs.items) |*pv| skin.deform(&dec, &cidx, pv);
-            }
-            var cverbs = std.ArrayList(u8).empty;
-            defer cverbs.deinit(allocator);
-            var cpts = std.ArrayList(V2).empty;
-            defer cpts.deinit(allocator);
-            buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
-            // buildPath emits path-local coordinates. Place the finished
-            // contour (including rounded corners) inside its parent shape.
-            const pathMat = localMat(pc);
-            for (cpts.items) |*pt| pt.* = xformV(pt.*, pathMat);
-            deformSlicedPath(&dec, &cidx, i, cpts.items, allocator);
-            if (cverbs.items.len > 0) {
-                if (shapeTrimmed and chains.count() != 0) {
-                    const det = pathMat[0] * pathMat[3] - pathMat[1] * pathMat[2];
-                    const winding: f32 = if ((propU(pc.props, 128, 0) & 2) != 0) -1 else 1;
-                    const ccw = pc.type_key == 16 and det * winding < 0;
-                    if (ccw != propB(pc.props, 770, false)) {
-                        backwards.append(allocator, .{ verbs.items.len, verbs.items.len + cverbs.items.len }) catch unreachable;
-                    }
-                }
-                const ptStart = pts.items.len;
-                verbs.appendSlice(allocator, cverbs.items) catch unreachable;
-                pts.appendSlice(allocator, cpts.items) catch unreachable;
-                anyPath = true;
-                if (skinned == null and cpts.items.len > 0) {
-                    if (registerVpath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, i, pci, cclosed, cpvs.items, cpts.items, anySm)) |name| {
-                        apRanges.append(allocator, .{ .ptStart = ptStart, .count = cpts.items.len, .name = name }) catch unreachable;
-                    }
-                }
-            }
-        }
+        collectShapePath(allocator, &dec, &cidx, &trackEvals, &cwExtra, &vpathSpecs, initialPose, anySm, i, shapeTrimmed and chains.count() != 0, &verbs, &pts, &apRanges, &backwards);
+        const anyPath = verbs.items.len != 0;
         if (!anyPath and !cidx.scripts.contains(i)) continue;
 
         var hasVisiblePaint = false;
@@ -11847,43 +12011,14 @@ const ChildIndex = struct {
             }
             var effectCode = std.ArrayList(u8).empty;
             const effectWriter = effectCode.writer(allocator);
-            const firstProvider = providerCount;
+            const effectFn = effectFnCount;
             if (prefix != 0) {
                 const anim = dc.anim orelse smAnimArg;
                 const clockwise = isFill and propU(paint.props, 40, 0) == 2;
                 const reverse = clockwise and backwards.items.len != 0;
-                effectWriter.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{firstProvider, if (reverse) "var" else "const"}) catch unreachable;
-                var point: usize = 0;
-                for (verbs.items) |verb| {
-                    if (verb == 5) {
-                        effectWriter.writeAll(".close,\n") catch unreachable;
-                        continue;
-                    }
-                    effectWriter.writeAll(switch (verb) {
-                        0 => ".{.move=",
-                        1 => ".{.line=",
-                        4 => ".{.cubic=.{",
-                        else => unreachable,
-                    }) catch unreachable;
-                    const count: usize = if (verb == 4) 3 else 1;
-                    for (0..count) |j| {
-                        const pt = pts.items[point];
-                        const x = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 0) orelse ff(allocator, pt.x);
-                        const y = emitPath.coordExpr(apRanges.items, point, "s", anim, allocator, 1) orelse ff(allocator, pt.y);
-                        effectWriter.print("{s}.{{{s},{s}}}", .{if (j == 0) "" else ",", x, y}) catch unreachable;
-                        point += 1;
-                    }
-                    effectWriter.writeAll(if (verb == 4) "}},\n" else "},\n") catch unreachable;
-                }
-                effectWriter.writeAll("};\n") catch unreachable;
-                if (reverse) for (backwards.items) |range| {
-                    effectWriter.print("__vector.reverseContour(source[{d}..{d}]);\n", .{range[0],range[1]}) catch unreachable;
-                };
-                effectWriter.print("const node = __vector.PaintNode{{.x={s},.y={s},.paint=.{{.stroke={},.color={d},.thickness={s},.cap=@enumFromInt({d}),.join=@enumFromInt({d}),.feather={s}}}}};\n", .{
-                    ff(allocator, propF(o.props, 13, 0)), ff(allocator, propF(o.props, 14, 0)), isStroke, color,
-                    ff(allocator, propF(paint.props, 47, 1)), @min(2, propU(paint.props, 48, 0)), @min(2, propU(paint.props, 49, 0)),
-                    ff(allocator, if (feather) |f| f.strength else @as(f32, 0)),
-                }) catch unreachable;
+                effectWriter.print("fn __effect_{d}(s:*Scene) EffectCommands {{\n{s} source = [_]__vector.Command{{\n", .{effectFn, if (reverse) "var" else "const"}) catch unreachable;
+                emitPath.commands(effectWriter, allocator, verbs.items, pts.items, apRanges.items, backwards.items, reverse, anim);
+                emitPath.node(effectWriter, allocator, o, paint, color, feather);
                 effectWriter.writeAll("var result: EffectCommands = &source;\n") catch unreachable;
                 for (effects[0..prefix]) |idx| {
                     const kind = dec.objects[idx].type_key;
@@ -11894,7 +12029,7 @@ const ChildIndex = struct {
                 }
                 const args = allocator.alloc(ast.Arg, 2) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                args[1] = mkArg.f(allocator, "commands", std.fmt.allocPrint(allocator, "__effect_{d}({s})", .{firstProvider, scene}) catch unreachable);
+                args[1] = mkArg.f(allocator, "commands", std.fmt.allocPrint(allocator, "__effect_{d}({s})", .{effectFn, scene}) catch unreachable);
                 invs.append(allocator, mkInv.f(allocator, home, "effectPath", args)) catch unreachable;
             } else if (shapeTrimmed and !bakedTrim) {
                 emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
@@ -11904,8 +12039,7 @@ const ChildIndex = struct {
                 const effect = &dec.objects[effectIdx];
                 if (pos < prefix and effect.type_key == 640) {
                     const slot = cidx.pathScripts.get(effectIdx).?;
-                    effectWriter.print("result = __Script{d}.applyPath(s.scripts[{d}],{d},result,node) catch |err| std.debug.panic(\"Path effect failed: {{}}\",.{{err}});\n", .{slot,slot,providerCount}) catch unreachable;
-                    providerCount += 1;
+                    providers.emit(effectWriter, paintIdx, pos, slot);
                     continue;
                 }
                 if (effect.type_key == 506 and isStroke) {
@@ -11971,6 +12105,7 @@ const ChildIndex = struct {
             }
 
             if (prefix != 0) {
+                effectFnCount += 1;
                 effectWriter.writeAll("return result;\n}\n") catch unreachable;
                 appended.append(allocator, .{ .inline_code = .{ .code = effectCode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
             }
@@ -12985,6 +13120,21 @@ const ScriptGradient = struct { f: i64, kind: i64, opacity: f64, sx: f64, sy: f6
 
 const EffectCommands = []const @import("rive/vector_script.zig").Command;
 
+const EffectClip = struct { f: i64, verbs: []f64, pts: []f64, odd: bool };
+~tor clipCommands { mask: EffectClip }
+! winding EffectClip
+! evenOdd EffectClip
+| done usize
+~proc clipCommands|zig {
+    if (mask.odd) { evenOdd(mask); } else { winding(mask); }
+    return .{ .done = mask.verbs.len };
+}
+~pub tor effectClip { mask: EffectClip }
+~effectClip = clipCommands(mask)
+    ! winding p |> clip.push(p.f, p.verbs, p.pts)
+    ! evenOdd p |> clip.pushEvenOdd(p.f, p.verbs, p.pts)
+    | done _ |> _
+
 ~tor effectCommands { frame: i64, source: EffectCommands }
 ! move ScriptPoint
 ! line ScriptPoint
@@ -13215,6 +13365,7 @@ const FrameSave = struct { dir: []const u8, index: usize };
 
 ~tor destroyScene { s: *Scene<!instance> }
 ~proc destroyScene|zig {
+    s.effect_clip.deinit();
     for (s.scripts) |script| {
         script.destroy();
     }
