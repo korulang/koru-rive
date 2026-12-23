@@ -22,6 +22,11 @@ fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[textur
     float2 c = in.pos.xy - bp->origin;
     float sigma = max(bp->sigma, 0.35);
     int R = int(bp->radius + 0.5);
+    // A hard inner mask is empty where both silhouettes cover the
+    // same samples. Multiplying resolved masks would leak p * (1-p).
+    if (R == 0 && bp->applyParent == 3.0 &&
+        floor(c.y) >= bp->dir.x && floor(c.y) + 1.0 <= bp->dir.y)
+        return float4(0.0);
     float s2 = sigma * sigma;
     float acc = 0.0;
     float wsum = 0.0;

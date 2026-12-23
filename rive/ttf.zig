@@ -3,6 +3,7 @@
 // now). Big-endian per the TTF spec.
 const std = @import("std");
 const Variation = @import("kerning.zig").Variation;
+const Grid = @import("kerning.zig").Grid;
 const Kerning = @import("kerning.zig").Kerning;
 
 pub const Pt = struct { x: f32, y: f32, on: bool };
@@ -23,6 +24,8 @@ pub const Font = struct {
     weight: ?Weight = null,
     kerning: ?Kerning = null,
     multi_run: bool = false,
+    grid: ?Grid = null,
+    calt: ?@import("kerning.zig").LayoutFeature = null,
 };
 
 fn u16be(d: []const u8, o: usize) u16 {
@@ -177,6 +180,8 @@ fn mapCoordinate(d: []const u8, axis: usize, value: f32) f32 {
 }
 
 pub fn setWeight(font: *Font, value: f32) void {
+    font.grid = null;
+    font.calt = null;
     font.weight = null;
     const f = tableBytes(font.data, "fvar") orelse return;
     const g = tableBytes(font.data, "gvar") orelse return;
@@ -427,6 +432,51 @@ pub fn advance(font: *const Font, gid: u16) f32 {
     return @as(f32, @floatFromInt(u16be(d, font.hmtx_off + @as(usize, n) * 4))) + vary(font, gid, null);
 }
 
+// Use the same grid for the entire run. Keep raw design units for
+// callers that have no shaping context, including legacy pair users.
+pub fn useRunGrid(font: *Font) void {
+    if (font.weight == null or font.units_per_em < 16) return;
+    font.grid = .{ .upem = font.units_per_em };
+    if (tableBytes(font.data, "GSUB")) |d| font.calt = @import("kerning.zig").LayoutFeature.init(d, "calt".*);
+}
+
+pub fn runUnits(font: *const Font) f32 {
+    return if (font.grid != null) Grid.size else @floatFromInt(font.units_per_em);
+}
+
+pub fn runMetric(font: *const Font, value: i16) f32 {
+    return if (font.grid) |grid| @floatFromInt(grid.units(value)) else @floatFromInt(value);
+}
+
+// A translated copy with USE_MY_METRICS reuses the original varied
+// outline and advance. Other composite substitutions need a full decoder.
+const RunGlyph = struct { id: u16, x: f32 = 0, y: f32 = 0 };
+
+pub fn runGlyph(font: *const Font, gid: u16, bytes: []const u8, index: usize) RunGlyph {
+    const original: RunGlyph = .{ .id = gid };
+    const calt = font.calt orelse return original;
+    if (index >= bytes.len or !std.ascii.isPrint(bytes[index])) return original;
+    var next: [2]u16 = undefined;
+    var n: usize = 0;
+    for (bytes[index + 1 ..]) |byte| {
+        if (n == next.len or !std.ascii.isPrint(byte)) break;
+        next[n] = glyphIndex(font, byte) orelse break;
+        n += 1;
+    }
+    const alt = calt.alternate(gid, next[0..n]) orelse return original;
+    if (alt >= font.num_glyphs) return original;
+    const r = glyphRange(font, alt) orelse return original;
+    if (r.end < r.start + 16 or font.glyf_off + r.end > font.data.len) return original;
+    const d = font.data[font.glyf_off + r.start .. font.glyf_off + r.end];
+    const flags = u16be(d, 10);
+    if (i16be(d, 0) != -1 or u16be(d, 12) != gid or flags & 0x202 != 0x202 or flags & 0x8e8 != 0) return original;
+    if (flags & 1 != 0) {
+        if (d.len < 18) return original;
+        return .{ .id = alt, .x = @floatFromInt(i16be(d, 14)), .y = @floatFromInt(i16be(d, 16)) };
+    }
+    return .{ .id = alt, .x = @floatFromInt(@as(i8, @bitCast(d[14]))), .y = @floatFromInt(@as(i8, @bitCast(d[15]))) };
+}
+
 // Measure and draw with the same step between visible origins. Applying
 // the full legacy pair to the preceding step also preserves line width.
 pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) f32 {
@@ -436,12 +486,19 @@ pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) 
     // Preserve the existing design-unit layout for standalone runs.
     const snap = font.multi_run and font.units_per_em != 0;
     const scale = if (snap) 2048.0 / @as(f32, @floatFromInt(font.units_per_em)) else 1;
-    const base = if (snap) @round(@round(raw) * scale) / scale else raw;
+    const base: f32 = if (font.grid) |grid|
+        @floatFromInt(grid.units(@intFromFloat(@round(raw))))
+    else if (snap) @round(@round(raw) * scale) / scale else raw;
     const kern = font.kerning orelse return base;
     if (index + 1 >= bytes.len or !std.ascii.isPrint(bytes[index]) or !std.ascii.isPrint(bytes[index + 1])) return base;
     const next = glyphIndex(font, bytes[index + 1]) orelse return base;
     if (gid == 0 or next == 0) return base;
     const variation = if (font.weight) |w| w.positioning else null;
+    if (font.grid) |grid| {
+        const left = runGlyph(font, gid, bytes, index).id;
+        const right = runGlyph(font, next, bytes, index + 1).id;
+        return base + @as(f32, @floatFromInt(kern.adjustScaled(left, right, variation, grid)));
+    }
     const pair: f32 = @floatFromInt(kern.adjustAt(gid, next, variation));
     if (!snap) return base + pair;
 
@@ -681,10 +738,26 @@ test "Manrope variable GPOS advances follow weight and reset to default" {
                 try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(step)), runAdvance(&font, gid, text, index) * 1.024, 0.001);
             }
             const space = glyphIndex(&font, ' ') orelse return error.MissingGlyph;
+            const savedKerning = font.kerning;
             font.kerning = null;
             try std.testing.expectApproxEqAbs(@as(f32, 410), runAdvance(&font, space, " ", 0) * 1.024, 0.001);
             font.multi_run = false;
             try std.testing.expectEqual(@as(f32, 400), runAdvance(&font, space, " ", 0));
+            font.kerning = savedKerning;
+
+            setWeight(&font, 400);
+            useRunGrid(&font);
+            try std.testing.expectEqual(2183, runMetric(&font, font.ascent));
+            try std.testing.expectEqual(-614, runMetric(&font, font.descent));
+            const left = glyphIndex(&font, '(').?;
+            try std.testing.expectEqual(left, runGlyph(&font, left, "(a", 0).id);
+            const caps = runGlyph(&font, left, "(4", 0);
+            try std.testing.expectEqual(610, caps.id);
+            try std.testing.expectEqual(60, caps.y);
+            try std.testing.expectEqual(872, runAdvance(&font, left, "(4", 0));
+            setWeight(&font, 600);
+            useRunGrid(&font);
+            try std.testing.expectEqual(1792, runAdvance(&font, glyphIndex(&font, 'm').?, "me", 0));
             return;
         }
     }

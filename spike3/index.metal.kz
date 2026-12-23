@@ -139,6 +139,8 @@ var clip_full_tex: MTLId = null;
 var clip_stack: [16]MTLId = @splat(null);
 var clip_pool: [16]MTLId = @splat(null);
 var clip_depth: usize = 0;
+const SideBand = @import("rive/inner_mask.zig").SideBand;
+var root_band: ?SideBand = null;
 var clip_pool_n: usize = 0;
 
 const RecOp = struct {
@@ -581,6 +583,7 @@ fn ensureFrame() void {
     const region = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = 1, .height = 1, .depth = 1 } };
     mtlSend4(void, Region, u64, [*]const u8, u64, clip_full_tex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, @as(u64, 0), @ptrCast(&wpx), @as(u64, 4));
     clip_depth = 0;
+    root_band = null;
     clip_pool_n = 0;
     clearFrame();
 }
@@ -1314,6 +1317,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     mtlSend(void, cb, mtlSel("commit"));
     submit(cb);
     if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, verbs, pts);
+    if (clip_depth == 0 and useCtm) root_band = SideBand.capture(verbs, pts, currentCtm());
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1341,6 +1345,7 @@ fn clipPop() void {
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
     clip_depth -= 1;
+    if (clip_depth == 0) root_band = null;
     // Draws bind the current clip in setEncClip. Changing an immutable
     // binding does not require resolving the framebuffer or ending its pass.
     if (immutableClip(clip_stack[clip_depth])) return;
@@ -1393,10 +1398,16 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
 
 // Horizontal then vertical gaussian over a coverage texture; the vertical pass
 // folds in the parent clip so the result is blur(path) ∩ clipBound().
-fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: bool) MTLId {
+fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: bool, overlap: ?[2]f32) MTLId {
     const dst = clipNewMask() orelse return src;
     if (radius == 0) {
-        blurOnePass(src, dst, 0, 1, sigma, 0, if (inner) 2 else 1, parentTex);
+        // With no convolution the direction slots can carry the bounds
+        // of the identical sample rows (hard inner mode 3).
+        if (overlap) |band| {
+            blurOnePass(src, dst, band[0], band[1], sigma, 0, 3, parentTex);
+        } else {
+            blurOnePass(src, dst, 0, 1, sigma, 0, if (inner) 2 else 1, parentTex);
+        }
         return dst;
     }
     const tmp = clipNewMask() orelse return src;
@@ -1428,7 +1439,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     const scale = @sqrt(@max(m[0]*m[0] + m[1]*m[1], m[2]*m[2] + m[3]*m[3]));
     const strength: f32 = @floatCast(outer_strength * scale);
     const src = geometryMask(geometry, stroke, clip_full_tex) orelse @panic("feather coverage allocation failed");
-    const mask = blurTexture(src, featherSigma(strength), featherRadius(strength), clipBound(), false);
+    const mask = blurTexture(src, featherSigma(strength), featherRadius(strength), clipBound(), false, null);
     if (mask == src) @panic("feather blur allocation failed");
     const v = MVtx{ .x = -1, .y = -1, .r = color[0], .g = color[1], .b = color[2], .a = color[3] };
     var cover = [_]MVtx{ v, v, v };
@@ -1474,7 +1485,8 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     if (src == null) return;
     // A hard inner edge still needs the exterior and the parent clip.
     const radius = if (std.posix.getenv("SPIKE3_NO_BLUR") != null or strength <= 0) 0 else featherRadius(strength);
-    const blurred = blurTexture(src, featherSigma(strength), radius, parent, true);
+    const overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
+    const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap);
     if (blurred != src and clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = src;
         clip_pool_n += 1;
@@ -1601,7 +1613,7 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
 // destination. Shared MSAA samples instead resolve only the final owner
 // of each sample. Split a rectangle into disjoint pixel-aligned strips
 // and corners, weighting source alpha before each source-over.
-fn drawFractionalRect(color: [4]f32) bool {
+fn drawFractionalRect(color: [4]f32, blend: u8, amt: f64) bool {
     if (MSAA_SAMPLES != 4) return false;
     const path = cur_path.segs.items;
     if (path.len != 5 and path.len != 6) return false;
@@ -1611,7 +1623,7 @@ fn drawFractionalRect(color: [4]f32) bool {
 
     var corners: [4][2]f64 = undefined;
     for (path[0..4], 0..) |seg, i| corners[i] = seg.pts[0..2].*;
-    return drawFractionalBox(color, corners);
+    return drawFractionalBox(color, corners, blend, amt);
 }
 
 // A single axis-aligned butt stroke is a rectangle in shape space.
@@ -1629,7 +1641,7 @@ fn buttCorners(path: []const PathSeg, half: f64) ?[4][2]f64 {
     };
 }
 
-fn drawFractionalBox(color: [4]f32, corners: [4][2]f64) bool {
+fn drawFractionalBox(color: [4]f32, corners: [4][2]f64, blend: u8, amt: f64) bool {
     // Check the actual four edges before snapping. A bounding box alone
     // would also match a rotated quad or a self-intersecting contour.
     const m = currentCtm();
@@ -1680,7 +1692,14 @@ fn drawFractionalBox(color: [4]f32, corners: [4][2]f64) bool {
     const enc = getFbEnc();
     bindVertices(enc, @ptrCast(&vertices), n * @sizeOf(MVtx));
     setEncClip(enc, clipBound());
-    setEncPipe(enc, mtl_pipe);
+    // Dodge also needs fractional source alpha before the nonlinear
+    // blend. Keep the original mode and destination read for every strip.
+    if (blend == 3) {
+        setEncPipe(enc, mtl_pipe);
+    } else {
+        setEncPipe(enc, mtl_pipe_blend);
+        setBlendParams(enc, blend, amt, 0);
+    }
     setEncDs(enc, mtl_ds_always);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, n));
     return true;
@@ -1705,7 +1724,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
         std.debug.print("drawSolid ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) col=({d:.2},{d:.2},{d:.2},{d:.2}) bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], r, g, b, a, x0, y0, x1, y1 });
         std.debug.print("  tris={d} pts={d}\n", .{ nv, flat_pts.items.len });
     }
-    if (blend == 3 and clip_depth == 0 and !source_active and drawFractionalRect(color)) return;
+    if ((blend == 3 or blend == 18) and clip_depth == 0 and !source_active and drawFractionalRect(color, blend, amt)) return;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
@@ -2190,7 +2209,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 0 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active) {
         if (buttCorners(cur_path.segs.items, thickness / 2)) |corners| {
-            if (drawFractionalBox(color, corners)) return;
+            if (drawFractionalBox(color, corners, blend, amt)) return;
         }
     }
     renderTriangles(geometry, null, blend, amt, clipBound(), a < 1 or blend != 3);
@@ -3173,6 +3192,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     frame_h_req = height;
     clearFrame();
     clip_depth = 0;
+    root_band = null;
     // ensureFrame resets the mask pool on size changes. Reuse it otherwise.
 }
 

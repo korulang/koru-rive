@@ -18,7 +18,7 @@ fn off32(d: []const u8, base: usize, rel: usize) ?usize {
 }
 
 fn tagIs(d: []const u8, o: usize, tag: [4]u8) bool {
-    return o + 4 <= d.len and std.mem.eql(u8, d[o..o + 4], &tag);
+    return o + 4 <= d.len and std.mem.eql(u8, d[o .. o + 4], &tag);
 }
 
 // Coverage table -> coverage index of gid (the index PairPos fmt1 uses to
@@ -117,6 +117,10 @@ pub const Variation = struct {
     }
 
     fn delta(self: Variation, outer: usize, inner: usize) ?i32 {
+        return @intFromFloat(@floor((self.rawDelta(outer, inner) orelse return null) + 0.5));
+    }
+
+    fn rawDelta(self: Variation, outer: usize, inner: usize) ?f32 {
         const d = self.store;
         if (outer >= (be16(d, 6) orelse return null)) return null;
         const p: usize = be32(d, 8 + outer * 4) orelse return null;
@@ -144,21 +148,48 @@ pub const Variation = struct {
             pos += width;
         }
         if (!std.math.isFinite(sum) or @abs(sum) >= 2147483648.0) return null;
-        // HarfBuzz rounds half units toward positive infinity, including negative deltas.
-        return @intFromFloat(@floor(sum + 0.5));
+        return sum;
     }
 };
 
-fn pairAdvance(d: []const u8, base: usize, rec: usize, format: u16, variation: ?Variation) ?i32 {
+// Rive sets HarfBuzz's font scale to 2048. Integer design metrics
+// use its truncated 16.16 multiplier, while VariationIndex adjustments
+// use the floating multiplier and are rounded separately.
+pub const Grid = struct {
+    upem: u16,
+    pub const size = 2048;
+
+    pub fn units(self: Grid, value: i32) i32 {
+        const mul = (size << 16) / @as(u32, self.upem);
+        return @intCast((@as(i64, value) * mul + 32768) >> 16);
+    }
+
+    fn pair(self: Grid, value: i32, variation: ?Variation, device: ?[2]u16) i32 {
+        const base = self.units(value);
+        const v = variation orelse return base;
+        const index = device orelse return base;
+        const delta = v.rawDelta(index[0], index[1]) orelse return base;
+        const scaled = delta * (@as(f32, size) / @as(f32, @floatFromInt(self.upem)));
+        if (@abs(scaled) >= 2147483648.0) return base;
+        return base +| @as(i32, @intFromFloat(@round(scaled)));
+    }
+};
+
+fn pairAdvance(d: []const u8, base: usize, rec: usize, format: u16, variation: ?Variation, grid: ?Grid) ?i32 {
     const advance: i32 = @as(i16, @bitCast(be16(d, rec) orelse return null));
+    const index: ?[2]u16 = device: {
+        if (format != 0x44) break :device null;
+        const pos = base + @as(usize, be16(d, rec + 2) orelse break :device null);
+        if (pos == base or be16(d, pos + 4) != 0x8000) break :device null;
+        break :device .{ be16(d, pos).?, be16(d, pos + 2).? };
+    };
+    if (grid) |scale| return scale.pair(advance, variation, index);
     const v = variation orelse return advance;
-    if (format != 0x44) return advance;
-    const device = base + @as(usize, be16(d, rec + 2) orelse return advance);
-    if (device == base or be16(d, device + 4) != 0x8000) return advance;
-    return advance +| (v.delta(be16(d, device).?, be16(d, device + 2).?) orelse 0);
+    const ids = index orelse return advance;
+    return advance +| (v.delta(ids[0], ids[1]) orelse 0);
 }
 
-fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16, variation: ?Variation) ?i32 {
+fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16, variation: ?Variation, grid: ?Grid) ?i32 {
     const cov = off16(d, pp, 2) orelse return null;
     const covIdx = coverageIndex(d, cov, first) orelse return null;
     const fmt = be16(d, pp) orelse return null;
@@ -179,7 +210,7 @@ fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16, variation: ?
             const rec = ps + 2 + i * stride;
             const g2 = be16(d, rec) orelse return null;
             if (g2 == second) {
-                return pairAdvance(d, ps, rec + 2, vf1, variation);
+                return pairAdvance(d, ps, rec + 2, vf1, variation, grid);
             }
         }
         // First glyph covered but the pair is absent: this subtable does not
@@ -196,7 +227,7 @@ fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16, variation: ?
         if (c1 >= c1n or c2 >= c2n) return null;
         const stride = size;
         const rec = pp + 16 + (@as(usize, c1) * @as(usize, c2n) + @as(usize, c2)) * stride;
-        return pairAdvance(d, pp, rec, vf1, variation);
+        return pairAdvance(d, pp, rec, vf1, variation, grid);
     }
     return null;
 }
@@ -213,11 +244,11 @@ fn tagged(d: []const u8, list: usize, tag: [4]u8) ?usize {
 }
 
 pub const Kerning = union(enum) {
-    gpos: Gpos,
+    gpos: LayoutFeature,
     pairs: []const u8,
 
     pub fn init(d: []const u8) ?Kerning {
-        return .{ .gpos = Gpos.init(d) orelse return null };
+        return .{ .gpos = LayoutFeature.init(d, "kern".*) orelse return null };
     }
 
     // Only version 0 with one horizontal format-0 subtable. Exclude
@@ -235,8 +266,12 @@ pub const Kerning = union(enum) {
     }
 
     pub fn adjustAt(self: Kerning, first: u16, second: u16, variation: ?Variation) i32 {
+        return self.adjustScaled(first, second, variation, null);
+    }
+
+    pub fn adjustScaled(self: Kerning, first: u16, second: u16, variation: ?Variation, grid: ?Grid) i32 {
         const pairs = switch (self) {
-            .gpos => |g| return g.adjust(first, second, variation),
+            .gpos => |g| return g.adjust(first, second, variation, grid),
             .pairs => |p| p,
         };
         const key = (@as(u32, first) << 16) | second;
@@ -252,12 +287,12 @@ pub const Kerning = union(enum) {
     }
 };
 
-const Gpos = struct {
+pub const LayoutFeature = struct {
     data: []const u8,
     feature: usize,
     lookups: usize,
 
-    pub fn init(d: []const u8) ?Gpos {
+    pub fn init(d: []const u8, tag: [4]u8) ?LayoutFeature {
         const scripts = off16(d, 0, 4) orelse return null;
         const features = off16(d, 0, 6) orelse return null;
         const lookups = off16(d, 0, 8) orelse return null;
@@ -270,14 +305,54 @@ const Gpos = struct {
             const index: usize = be16(d, lang + 6 + i * 2) orelse return null;
             if (index >= count) return null;
             const record = 2 + index * 6;
-            if (!tagIs(d, features + record, "kern".*)) continue;
+            if (!tagIs(d, features + record, tag)) continue;
             const feature = off16(d, features, record + 4) orelse return null;
             return .{ .data = d, .feature = feature, .lookups = lookups };
         }
         return null;
     }
 
-    pub fn adjust(self: Gpos, first: u16, second: u16, variation: ?Variation) i32 {
+    fn lookupAt(self: LayoutFeature, index: usize, kind: u16) ?usize {
+        const d = self.data;
+        if (index >= (be16(d, self.lookups) orelse return null)) return null;
+        const pos = off16(d, self.lookups, 2 + index * 2) orelse return null;
+        if (be16(d, pos) != kind or be16(d, pos + 2) != 0) return null;
+        return pos;
+    }
+
+    // GSUB calt subset: one unfiltered chaining lookup, format 3,
+    // one input followed by lookahead, invoking a single substitution.
+    pub fn alternate(self: LayoutFeature, gid: u16, following: []const u16) ?u16 {
+        const d = self.data;
+        if (be16(d, self.feature + 2) != 1) return null;
+        const chain = self.lookupAt(be16(d, self.feature + 4) orelse return null, 6) orelse return null;
+        rules: for (0..be16(d, chain + 4) orelse return null) |i| {
+            const r = off16(d, chain, 6 + 2 * i) orelse return null;
+            if (be16(d, r) != 3 or be16(d, r + 2) != 0 or be16(d, r + 4) != 1) continue;
+            _ = coverageIndex(d, off16(d, r, 6) orelse return null, gid) orelse continue;
+            const n: usize = be16(d, r + 8) orelse return null;
+            if (n > following.len) continue;
+            for (following[0..n], 0..) |next, j| {
+                _ = coverageIndex(d, off16(d, r, 10 + 2 * j) orelse return null, next) orelse continue :rules;
+            }
+            const rec = r + 10 + 2 * n;
+            if (be16(d, rec) != 1 or be16(d, rec + 2) != 0) return null;
+            const single = self.lookupAt(be16(d, rec + 4) orelse return null, 1) orelse return null;
+            for (0..be16(d, single + 4) orelse return null) |j| {
+                const sub = off16(d, single, 6 + 2 * j) orelse return null;
+                const k: usize = coverageIndex(d, off16(d, sub, 2) orelse return null, gid) orelse continue;
+                return switch (be16(d, sub) orelse return null) {
+                    1 => gid +% (be16(d, sub + 4) orelse return null),
+                    2 => if (k < (be16(d, sub + 4) orelse return null)) be16(d, sub + 6 + 2 * k) else null,
+                    else => null,
+                };
+            }
+            return null;
+        }
+        return null;
+    }
+
+    pub fn adjust(self: LayoutFeature, first: u16, second: u16, variation: ?Variation, grid: ?Grid) i32 {
         const d = self.data;
         const count = be16(d, self.lookups) orelse return 0;
         const n = be16(d, self.feature + 2) orelse return 0;
@@ -295,7 +370,7 @@ const Gpos = struct {
                     if (be16(d, sub) != 1 or be16(d, sub + 2) != 2) continue;
                     sub = off32(d, sub, 4) orelse return 0;
                 }
-                if (pairPosAdjust(d, sub, first, second, variation)) |delta| {
+                if (pairPosAdjust(d, sub, first, second, variation, grid)) |delta| {
                     total +|= delta;
                     break;
                 }
@@ -331,26 +406,26 @@ test "PairSet devices use the set base, partial variation data keeps static kern
         0x80, 0, 0, 1,  0,    1,    0, 3,
     };
     const v = Variation.init(&gdef, 1, 0, 0.5).?;
-    try std.testing.expectEqual(-25, pairPosAdjust(&pp, 0, 3, 4, v).?);
+    try std.testing.expectEqual(-25, pairPosAdjust(&pp, 0, 3, 4, v, null).?);
     for (0..gdef.len) |n| {
         const truncated = Variation.init(gdef[0..n], 1, 0, 0.5);
-        try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, truncated).?);
+        try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, truncated, null).?);
     }
     pp[23] = 2; // Bad inner index.
-    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v).?);
+    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v, null).?);
     pp[23] = 1;
     pp[24] = 0; // Non-variation Device table.
     pp[25] = 1;
-    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v).?);
+    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v, null).?);
 }
 
 test "variation rows combine long and short deltas before rounding" {
     // Two regions, one flat on the active axis and one at half support.
     const regions = [_]u8{ 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0xc0, 0, 0, 0 };
     const store = [_]u8{
-        0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 12,
-        0, 1, 0x80, 1, 0, 2, 0, 0, 0, 1,
-        0, 1, 0, 0, 0xff, 0xfd,
+        0, 1, 0,    0,    0, 0, 0, 1, 0, 0, 0, 12,
+        0, 1, 0x80, 1,    0, 2, 0, 0, 0, 1, 0, 1,
+        0, 0, 0xff, 0xfd,
     };
     var v = Variation{ .store = &store, .regions = &regions, .axes = 1, .axis = 0, .coord = -8192 };
     try std.testing.expectEqual(65535, v.delta(0, 0).?);
