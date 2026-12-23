@@ -613,6 +613,7 @@ fn metalMatInverse(m: [6]f64) ?[6]f64 {
 
 const PathSeg = struct { verb: u8, pts: [6]f64 };
 const PathData = struct {
+    scripted: bool = false,
     segs: std.ArrayList(PathSeg) = .empty,
     cur: [2]f64 = .{ 0, 0 },
     start: [2]f64 = .{ 0, 0 },
@@ -626,7 +627,11 @@ fn pushSeg(verb: u8, pts: []const f64) void {
     if (cur_path.segs.items.len == cur_path.segs.capacity) growList(&cur_path.segs, 1);
     cur_path.segs.appendAssumeCapacity(s);
 }
+fn finishScriptPath() void {
+    if (!checkCpuRecord()) cur_path.scripted = true;
+}
 fn resetPath() void {
+    cur_path.scripted = false;
     cur_path.segs.clearRetainingCapacity();
     cur_path.cur = .{ 0, 0 };
     cur_path.start = .{ 0, 0 };
@@ -1482,7 +1487,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
 // A stable draw position is only a lookup hint. Check the path and every
 // vertex input, including the non-scaling stroke transform, on each hit.
 // Gradient parameters, blend and clip bindings remain live at draw time.
-const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64 };
+const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool };
 const Geometry = struct {
     len: usize,
     bytes: []const MVtx = &.{},
@@ -1551,9 +1556,15 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         }
     }
     const verts = if (stroke) |style| blk: {
+        var grid = false;
+        if (style.scripted and style.base == null and style.thickness > 0) {
+            stroke_xy.clearRetainingCapacity();
+            if (scriptedCubicStroke(style.thickness / 2, style.join)) break :blk strokeVertices(color, true);
+            grid = scriptedLineStroke();
+        }
         const outline = buildStrokeGeometry(style.thickness, style.join, style.cap) orelse return null;
         if (stroke_xy.items.len < 6) return null;
-        break :blk strokeVertices(color, outline);
+        break :blk strokeVertices(color, grid or outline == .tangent or outline == .local_curve);
     } else blk: {
         flattenCurrentPath();
         if (flat_pts.items.len < 6) return null;
@@ -1835,7 +1846,7 @@ fn strokeDisc(cx: f64, cy: f64, radius: f64) void {
         y = ny;
     }
 }
-fn strokeVertices(color: [4]f32, outline: StrokeOutline) []MVtx {
+fn strokeVertices(color: [4]f32, grid: bool) []MVtx {
     const nv = stroke_xy.items.len / 2;
     const vbuf = vertexScratch(nv);
     const m = strokeBase orelse currentCtm();
@@ -1845,9 +1856,8 @@ fn strokeVertices(color: [4]f32, outline: StrokeOutline) []MVtx {
         const y = stroke_xy.items[vi * 2 + 1];
         var px = m[0] * x + m[2] * y + m[4];
         var py = m[1] * x + m[3] * y + m[5];
-        // Match the 4x coverage grid only after expansion and projection
-        // into framebuffer pixels. Keep path lengths and gradients continuous.
-        if (outline == .tangent or outline == .local_curve) {
+        // Match the projected fill grid without moving source points or dash cuts.
+        if (grid) {
             px = @round(px * 16) / 16;
             py = @round(py * 16) / 16;
         }
@@ -1923,6 +1933,58 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
         const tip = p + (a + b) / @as(StrokeVec, @splat(denom));
         strokeTri(u[0], u[1], tip[0], tip[1], v[0], v[1]);
     }
+}
+
+// Preserve command boundaries. A subdivision sample belongs to the strip,
+// never to the authored join list. Reject the entire outline if any span
+// requires the legacy fallback (including cusps or mixed commands).
+fn scriptedCubicStroke(half: f64, join: i64) bool {
+    const path = cur_path.segs.items;
+    if (path.len < 3 or path[0].verb != 0 or path[path.len-1].verb != 4) return false;
+    const m = currentCtm();
+    const xx = m[0]*m[0] + m[1]*m[1];
+    const yy = m[2]*m[2] + m[3]*m[3];
+    const xy = m[0]*m[2] + m[1]*m[3];
+    const scale = @sqrt(@max(xx, yy) + @abs(xy));
+    const start = StrokeVec{ path[0].pts[0], path[0].pts[1] };
+    var point = start;
+    var first: ?StrokeVec = null;
+    var last: StrokeVec = undefined;
+    var buffer = @import("rive/stroke_samples.zig").Samples{};
+    for (path[1..path.len-1]) |seg| {
+        if (seg.verb != 3) return false;
+        const r = seg.pts;
+        const samples = buffer.build(.{ point, .{r[0], r[1]}, .{r[2], r[3]}, .{r[4], r[5]} }, scale, half) orelse return false;
+        const dir = samples[0].direction;
+        if (first == null) first = dir else strokeJoin(point, last, dir, half, join);
+        var top: StrokeVec = undefined;
+        var bottom: StrokeVec = undefined;
+        for (samples, 0..) |sample, i| {
+            const v = sample.direction;
+            const n = StrokeVec{ -v[1]*half, v[0]*half };
+            const a = sample.point + n;
+            const b = sample.point - n;
+            if (i != 0) {
+                strokeTri(top[0], top[1], bottom[0], bottom[1], a[0], a[1]);
+                strokeTri(bottom[0], bottom[1], a[0], a[1], b[0], b[1]);
+            }
+            top = a;
+            bottom = b;
+        }
+        point = .{r[4], r[5]};
+        last = samples[samples.len-1].direction;
+    }
+    // An implicit closing line needs its own strip and two joins.
+    if (!@reduce(.And, point == start)) return false;
+    strokeJoin(start, last, first.?, half, join);
+    return true;
+}
+
+fn scriptedLineStroke() bool {
+    for (cur_path.segs.items) |seg| {
+        if (seg.verb != 0 and seg.verb != 1 and seg.verb != 4) return false;
+    }
+    return true;
 }
 
 const StrokeOutline = enum { chords, tangent, local_curve };
@@ -2124,7 +2186,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 0 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active) {
         if (buttCorners(cur_path.segs.items, thickness / 2)) |corners| {
@@ -2142,7 +2204,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
         return;
     }
     const geometry = prepareGeometry(.{ 0, 0, 0, 0 },
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, .{1,1,1,1}, gd, gd.blend, gd.amt);
     renderTriangles(geometry, gd, gd.blend, gd.amt, clipBound(), true);
 }
