@@ -11980,6 +11980,7 @@ const ChildIndex = struct {
         // carry several fills/strokes. Gradient paints (LinearGradient 22 /
         // RadialGradient 17 / AngularGradient 1089 child) bake their stops as
         // data and emit a gradient verb instead of a solid fill/stroke.
+        var restoreAfterInner = false;
         for (dec.objects, 0..) |*paint, paintIdx| {
             if (paint.parent_obj != @as(i64, @intCast(i))) continue;
             const isFill = paint.type_key == 20;
@@ -12140,6 +12141,11 @@ const ChildIndex = struct {
                     // a ring (shape interior cancels) → zero coverage.
                     if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
                 }
+            } else if (restoreAfterInner) {
+                // Only a surviving sibling needs the original contours. Another
+                // inner fill builds its own above, and trims source each paint.
+                emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                restoreAfterInner = false;
             }
 
             // Outer feather belongs to the paint. Let the backend use the
@@ -12565,9 +12571,8 @@ const ChildIndex = struct {
             }
 
             if (feathered) {
-                // feather.pop (blurred inner-path mask), clip.pop (shape clip),
-                // then re-emit the shape path so later paints of the same shape
-                // draw it (not the inner path).
+                // A restore with no following paint leaves unpainted contours
+                // that the next shape's first move would append to.
                 {
                     const args = allocator.alloc(ast.Arg, 1) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
@@ -12578,7 +12583,16 @@ const ChildIndex = struct {
                     args[0] = mkArg.f(allocator, "f", frame);
                     invs.append(allocator, mkInv.f(allocator, home, "clip.pop", args)) catch unreachable;
                 }
-                if (!shapeTrimmed) emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                if (!shapeTrimmed) {
+                    // Limit deferral to baked contours. Runtime vertex paths
+                    // retain their existing replay until their deformation
+                    // matches the browser across frames (Coin).
+                    if (apRanges.items.len == 0) {
+                        restoreAfterInner = true;
+                    } else {
+                        emitPath.f(&invs, home, frame, allocator, verbs.items, pts.items, apRanges.items, clock, dc.anim orelse smAnimArg);
+                    }
+                }
             }
             if (outerFeathered) {
                 const args = allocator.alloc(ast.Arg, 2) catch unreachable;
