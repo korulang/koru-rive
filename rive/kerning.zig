@@ -1,4 +1,4 @@
-// Pair spacing for printable Latin text at default font coordinates.
+// Pair spacing for printable Latin text including variable pair advances.
 // All offsets are relative to the bounded table, never the whole font.
 const std = @import("std");
 
@@ -73,14 +73,99 @@ fn classOf(d: []const u8, cd: usize, gid: u16) ?u16 {
     return if (fmt == 2) 0 else null;
 }
 
-fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16) ?i32 {
+// One normalized axis is active, as in ttf.setWeight. GPOS VariationIndex
+// records address rows of the GDEF ItemVariationStore, not the gvar tuples.
+pub const Variation = struct {
+    store: []const u8,
+    regions: []const u8,
+    axes: usize,
+    axis: usize,
+    coord: f32,
+
+    pub fn init(gdef: []const u8, axes: usize, axis: usize, coord: f32) ?Variation {
+        if (axis >= axes or axes > 64 or coord == 0 or be32(gdef, 0) != 0x00010003) return null;
+        const offset = be32(gdef, 14) orelse return null;
+        if (offset < 18 or offset >= gdef.len) return null;
+        const store = gdef[offset..];
+        if (be16(store, 0) != 1) return null;
+        const ro = be32(store, 2) orelse return null;
+        if (ro == 0 or ro >= store.len) return null;
+        const regions = store[ro..];
+        if ((be16(regions, 0) orelse return null) != axes) return null;
+        return .{ .store = store, .regions = regions, .axes = axes, .axis = axis, .coord = @floor(coord * 16384 + 0.5) };
+    }
+
+    fn scalar(self: Variation, region: usize) ?f32 {
+        if (region >= (be16(self.regions, 2) orelse return null)) return null;
+        const base = 4 + region * self.axes * 6;
+        if (base + self.axes * 6 > self.regions.len) return null;
+        var factor: f32 = 1;
+        for (0..self.axes) |i| {
+            const p = base + i * 6;
+            const peak: f32 = @floatFromInt(@as(i16, @bitCast(be16(self.regions, p + 2).?)));
+            if (peak == 0) continue;
+            if (i != self.axis) return 0;
+            const x = self.coord;
+            if (x == peak) continue;
+            const lo: f32 = @floatFromInt(@as(i16, @bitCast(be16(self.regions, p).?)));
+            const hi: f32 = @floatFromInt(@as(i16, @bitCast(be16(self.regions, p + 4).?)));
+            if (lo > peak or peak > hi or (lo < 0 and hi > 0)) continue;
+            if (x <= lo or x >= hi) return 0;
+            factor = if (x < peak) (x - lo) / (peak - lo) else (hi - x) / (hi - peak);
+        }
+        return factor;
+    }
+
+    fn delta(self: Variation, outer: usize, inner: usize) ?i32 {
+        const d = self.store;
+        if (outer >= (be16(d, 6) orelse return null)) return null;
+        const p: usize = be32(d, 8 + outer * 4) orelse return null;
+        if (p == 0 or inner >= (be16(d, p) orelse return null)) return null;
+        const flags = be16(d, p + 2) orelse return null;
+        const words: usize = flags & 0x7fff;
+        const count: usize = be16(d, p + 4) orelse return null;
+        if (words > count) return null;
+        // LONG_WORDS switches the two signed widths from 16/8 to 32/16.
+        const unit: usize = if (flags & 0x8000 != 0) 2 else 1;
+        const stride = (words + count) * unit;
+        var pos = p + 6 + count * 2 + inner * stride;
+        if (pos + stride > d.len) return null;
+        var sum: f32 = 0;
+        for (0..count) |i| {
+            const region = be16(d, p + 6 + i * 2).?;
+            const width = if (i < words) 2 * unit else unit;
+            const value: i32 = switch (width) {
+                1 => @as(i8, @bitCast(d[pos])),
+                2 => @as(i16, @bitCast(be16(d, pos).?)),
+                4 => @bitCast(be32(d, pos).?),
+                else => unreachable,
+            };
+            sum += @as(f32, @floatFromInt(value)) * (self.scalar(region) orelse return null);
+            pos += width;
+        }
+        if (!std.math.isFinite(sum) or @abs(sum) >= 2147483648.0) return null;
+        // HarfBuzz rounds half units toward positive infinity, including negative deltas.
+        return @intFromFloat(@floor(sum + 0.5));
+    }
+};
+
+fn pairAdvance(d: []const u8, base: usize, rec: usize, format: u16, variation: ?Variation) ?i32 {
+    const advance: i32 = @as(i16, @bitCast(be16(d, rec) orelse return null));
+    const v = variation orelse return advance;
+    if (format != 0x44) return advance;
+    const device = base + @as(usize, be16(d, rec + 2) orelse return advance);
+    if (device == base or be16(d, device + 4) != 0x8000) return advance;
+    return advance +| (v.delta(be16(d, device).?, be16(d, device + 2).?) orelse 0);
+}
+
+fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16, variation: ?Variation) ?i32 {
     const cov = off16(d, pp, 2) orelse return null;
     const covIdx = coverageIndex(d, cov, first) orelse return null;
     const fmt = be16(d, pp) orelse return null;
     const vf1 = be16(d, pp + 4) orelse return null;
     const vf2 = be16(d, pp + 6) orelse return null;
     // Static horizontal advance, optionally followed by its device offset.
-    // Device/variation deltas and second-glyph positioning need a shaper.
+    // Device offsets are relative to the PairSet for format 1 and PairPos for format 2.
     if ((vf1 != 4 and vf1 != 0x44) or vf2 != 0) return null;
     const size: usize = if (vf1 == 4) 2 else 4;
     if (fmt == 1) {
@@ -94,8 +179,7 @@ fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16) ?i32 {
             const rec = ps + 2 + i * stride;
             const g2 = be16(d, rec) orelse return null;
             if (g2 == second) {
-                const val1 = rec + 2;
-                return @as(i16, @bitCast(be16(d, val1) orelse return null));
+                return pairAdvance(d, ps, rec + 2, vf1, variation);
             }
         }
         // First glyph covered but the pair is absent: this subtable does not
@@ -112,7 +196,7 @@ fn pairPosAdjust(d: []const u8, pp: usize, first: u16, second: u16) ?i32 {
         if (c1 >= c1n or c2 >= c2n) return null;
         const stride = size;
         const rec = pp + 16 + (@as(usize, c1) * @as(usize, c2n) + @as(usize, c2)) * stride;
-        return @as(i16, @bitCast(be16(d, rec) orelse return null));
+        return pairAdvance(d, pp, rec, vf1, variation);
     }
     return null;
 }
@@ -147,8 +231,12 @@ pub const Kerning = union(enum) {
     }
 
     pub fn adjust(self: Kerning, first: u16, second: u16) i32 {
+        return self.adjustAt(first, second, null);
+    }
+
+    pub fn adjustAt(self: Kerning, first: u16, second: u16, variation: ?Variation) i32 {
         const pairs = switch (self) {
-            .gpos => |g| return g.adjust(first, second),
+            .gpos => |g| return g.adjust(first, second, variation),
             .pairs => |p| p,
         };
         const key = (@as(u32, first) << 16) | second;
@@ -189,7 +277,7 @@ const Gpos = struct {
         return null;
     }
 
-    pub fn adjust(self: Gpos, first: u16, second: u16) i32 {
+    pub fn adjust(self: Gpos, first: u16, second: u16, variation: ?Variation) i32 {
         const d = self.data;
         const count = be16(d, self.lookups) orelse return 0;
         const n = be16(d, self.feature + 2) orelse return 0;
@@ -207,8 +295,8 @@ const Gpos = struct {
                     if (be16(d, sub) != 1 or be16(d, sub + 2) != 2) continue;
                     sub = off32(d, sub, 4) orelse return 0;
                 }
-                if (pairPosAdjust(d, sub, first, second)) |delta| {
-                    total += delta;
+                if (pairPosAdjust(d, sub, first, second, variation)) |delta| {
+                    total +|= delta;
                     break;
                 }
             }
@@ -228,4 +316,46 @@ test "legacy pairs respect subtable bounds and coverage" {
     d[7] = 20;
     d[9] = 5;
     try std.testing.expect(Kerning.legacy(&d) == null);
+}
+
+test "PairSet devices use the set base, partial variation data keeps static kerning" {
+    // One axis, one region peaking at +1. Item 1 has delta -30.
+    const gdef = [_]u8{
+        0,    1, 0,    3, 0, 0,  0, 0, 0, 0, 0, 0,  0,  0,   0, 0, 0, 18,
+        0,    1, 0,    0, 0, 12, 0, 1, 0, 0, 0, 22, 0,  1,   0, 1, 0, 0,
+        0x40, 0, 0x40, 0, 0, 2,  0, 0, 0, 1, 0, 0,  10, 226,
+    };
+    var pp = [_]u8{
+        0,    1, 0, 26, 0,    0x44, 0, 0, 0, 1, 0, 12,
+        0,    1, 0, 4,  0xff, 0xf6, 0, 8, 0, 0, 0, 1,
+        0x80, 0, 0, 1,  0,    1,    0, 3,
+    };
+    const v = Variation.init(&gdef, 1, 0, 0.5).?;
+    try std.testing.expectEqual(-25, pairPosAdjust(&pp, 0, 3, 4, v).?);
+    for (0..gdef.len) |n| {
+        const truncated = Variation.init(gdef[0..n], 1, 0, 0.5);
+        try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, truncated).?);
+    }
+    pp[23] = 2; // Bad inner index.
+    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v).?);
+    pp[23] = 1;
+    pp[24] = 0; // Non-variation Device table.
+    pp[25] = 1;
+    try std.testing.expectEqual(-10, pairPosAdjust(&pp, 0, 3, 4, v).?);
+}
+
+test "variation rows combine long and short deltas before rounding" {
+    // Two regions, one flat on the active axis and one at half support.
+    const regions = [_]u8{ 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0xc0, 0, 0, 0 };
+    const store = [_]u8{
+        0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 12,
+        0, 1, 0x80, 1, 0, 2, 0, 0, 0, 1,
+        0, 1, 0, 0, 0xff, 0xfd,
+    };
+    var v = Variation{ .store = &store, .regions = &regions, .axes = 1, .axis = 0, .coord = -8192 };
+    try std.testing.expectEqual(65535, v.delta(0, 0).?);
+    var negative = store;
+    @memset(negative[22..26], 0);
+    v.store = &negative;
+    try std.testing.expectEqual(-1, v.delta(0, 0).?);
 }

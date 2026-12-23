@@ -2,6 +2,7 @@
 // simple glyphs (compound glyphs and CFF/OTTO outlines are out of scope for
 // now). Big-endian per the TTF spec.
 const std = @import("std");
+const Variation = @import("kerning.zig").Variation;
 const Kerning = @import("kerning.zig").Kerning;
 
 pub const Pt = struct { x: f32, y: f32, on: bool };
@@ -133,7 +134,7 @@ pub fn glyphIndex(font: *const Font, cp: u21) ?u16 {
 
 // Compile a single active wght axis. Other axes stay at their defaults.
 // The font slices borrow the decoded asset and never enter the player.
-const Weight = struct { axis: usize, coordinate: f32, gvar: []const u8 };
+const Weight = struct { axis: usize, coordinate: f32, gvar: []const u8, positioning: ?Variation };
 
 fn tableBytes(data: []const u8, tag: *const [4]u8) ?[]const u8 {
     for (0..u16be(data, 4)) |i| {
@@ -188,7 +189,12 @@ pub fn setWeight(font: *Font, value: f32) void {
         if (value == base or limit == base) return;
         var coord = std.math.clamp((value - base) / @abs(limit - base), -1, 1);
         if (tableBytes(font.data, "avar")) |map| coord = mapCoordinate(map, axis, coord);
-        font.weight = .{ .axis = axis, .coordinate = coord, .gvar = g };
+        font.weight = .{
+            .axis = axis,
+            .coordinate = coord,
+            .gvar = g,
+            .positioning = if (tableBytes(font.data, "GDEF")) |d| Variation.init(d, axes, axis, coord) else null,
+        };
         return;
     }
 }
@@ -316,7 +322,7 @@ pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) 
     if (index + 1 >= bytes.len or !std.ascii.isPrint(bytes[index]) or !std.ascii.isPrint(bytes[index + 1])) return base;
     const next = glyphIndex(font, bytes[index + 1]) orelse return base;
     if (gid == 0 or next == 0) return base;
-    return base + @as(f32, @floatFromInt(kern.adjust(gid, next)));
+    return base + @as(f32, @floatFromInt(kern.adjustAt(gid, next, if (font.weight) |w| w.positioning else null)));
 }
 
 pub fn glyphRange(font: *const Font, gid: u16) ?struct { start: usize, end: usize } {
@@ -511,6 +517,36 @@ test "clock variable fonts apply weight to outlines and advances" {
             try std.testing.expectEqual(sample.width, @round(advance(&font, gid)));
             ordinal += 1;
             if (ordinal == samples.len) return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
+}
+
+test "Manrope variable GPOS advances follow weight and reset to default" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/bankcard.riv", 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    const text = "Create your card";
+    // hb-shape with default settings and --variations=wght=700.
+    const normal = [_]u16{ 1400, 650, 1126, 1084, 728, 1146, 400, 972, 1148, 1146, 670, 400, 1078, 1084, 650, 1152 };
+    const bold = [_]u16{ 1477, 778, 1184, 1152, 811, 1204, 400, 1079, 1236, 1251, 798, 400, 1134, 1152, 778, 1234 };
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            var font = parse(prop.value.bytes) orelse continue;
+            for ([_]f32{ 200, 700, 200 }) |weight| {
+                setWeight(&font, weight);
+                const steps = if (weight == 700) bold else normal;
+                for (text, steps, 0..) |byte, step, index| {
+                    const gid = glyphIndex(&font, byte) orelse return error.MissingGlyph;
+                    try std.testing.expectEqual(@as(f32, @floatFromInt(step)), @round(runAdvance(&font, gid, text, index)));
+                }
+            }
+            return;
         }
     }
     return error.NoEmbeddedTrueTypeFont;
