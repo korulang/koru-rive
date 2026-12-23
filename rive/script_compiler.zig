@@ -67,6 +67,7 @@ const Op = enum(u8) {
     SUB = 34,
     MUL = 35,
     DIV = 36,
+    MOD = 37,
     POW = 38,
     ADDK = 39,
     SUBK = 40,
@@ -366,7 +367,7 @@ const Emitter = struct {
             };
             const old = names[a];
             switch (i.op) {
-                .LOADNIL, .LOADB, .LOADN, .LOADK, .GETTABLE, .GETTABLEN, .GETTABLEKS, .NEWTABLE, .DUPTABLE, .MINUS, .LENGTH, .ADD, .SUB, .MUL, .DIV, .POW, .ADDK, .SUBK, .MULK, .DIVK, .POWK, .MODK, .SUBRK, .DIVRK, .CALL => names[a] = .data,
+                .LOADNIL, .LOADB, .LOADN, .LOADK, .GETTABLE, .GETTABLEN, .GETTABLEKS, .NEWTABLE, .DUPTABLE, .MINUS, .LENGTH, .ADD, .SUB, .MUL, .DIV, .MOD, .POW, .ADDK, .SUBK, .MULK, .DIVK, .POWK, .MODK, .SUBRK, .DIVRK, .CALL => names[a] = .data,
                 else => {},
             }
             switch (i.op) {
@@ -570,6 +571,7 @@ const Emitter = struct {
                     for (b..end, aux..) |j, index| try e.emit("try s.put(v[{d}],{d},v[{d}]);\n", .{ a, index, j });
                 },
                 .LENGTH => try e.emit("v[{d}]=try v[{d}].length();\n", .{ a, b }),
+                .MOD => try e.emit("v[{d}]=try v[{d}].modulo(v[{d}]);\n", .{ a, b, c }),
                 .MUL => try e.emit("v[{d}]=try v[{d}].multiply(v[{d}]);\n", .{ a, b, c }),
                 .MINUS => try e.emit("v[{d}]=N(-(try v[{d}].n()));\n", .{ a, b }),
                 .ADD => try e.emit("v[{d}]=try v[{d}].add(v[{d}]);\n", .{ a, b, c }),
@@ -763,6 +765,7 @@ test "emit native branches and arithmetic and reject dynamic calls" {
             4,  0, 7, 0,
             4,  1, 1, 0,
             33, 0, 0, 1,
+            37, 0, 0, 1,
             22, 0, 2, 0,
         },
         .constants = &.{},
@@ -772,6 +775,7 @@ test "emit native branches and arithmetic and reject dynamic calls" {
     try e.function(0);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "break :L2") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try v[0].add(v[1])") != null);
+    try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try v[0].modulo(v[1])") != null);
     var diag = Diagnostic{};
     e.diagnostic = &diag;
     functions[0].code = &.{ 21, 0, 1, 2, 22, 0, 2, 0 };

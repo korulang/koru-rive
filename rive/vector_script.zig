@@ -105,7 +105,7 @@ const Curve = struct {
     }
 };
 const Measure = struct {
-    const Segment = struct { curve: Curve, distance: f32, t0: f32, t1: f32 };
+    const Segment = struct { curve: Curve, command: usize, distance: f32, t0: f32, t1: f32 };
     const Range = struct { start: usize, end: usize, closed: bool };
     segments: std.ArrayList(Segment) = .empty,
     ranges: std.ArrayList(Range) = .empty,
@@ -125,7 +125,7 @@ const Measure = struct {
         var start: usize = 0;
         var distance: f32 = 0;
         var closed = false;
-        for (commands) |cmd| {
+        for (commands, 0..) |cmd, index| {
             if (cmd == .move) {
                 if (distance > 0) try self.ranges.append(a, .{ .start = start, .end = self.segments.items.len, .closed = closed });
                 start = self.segments.items.len;
@@ -150,7 +150,7 @@ const Measure = struct {
                 const p = curve.eval(next_t).pos;
                 const d = distance + magnitude(p - prev);
                 if (!std.math.isFinite(d)) return error.Invalid;
-                if (d > distance) try self.segments.append(a, .{ .curve = curve, .distance = d, .t0 = t, .t1 = next_t });
+                if (d > distance) try self.segments.append(a, .{ .curve = curve, .command = index, .distance = d, .t0 = t, .t1 = next_t });
                 distance = d;
                 t = next_t;
                 prev = p;
@@ -167,7 +167,8 @@ const Contour = struct {
     fn length(self: Contour) f32 {
         return self.owner.segments.items[self.range.end - 1].distance;
     }
-    fn sample(self: Contour, d: f64) [2]Value {
+    const Location = struct { index: usize, t: f32 };
+    fn locate(self: Contour, d: f64) Location {
         const segs = self.owner.segments.items[self.range.start..self.range.end];
         const distance: f32 = @floatCast(std.math.clamp(d, 0, self.length()));
         var lo: usize = 0;
@@ -179,8 +180,47 @@ const Contour = struct {
         const seg = segs[lo];
         const prev = if (lo == 0) 0 else segs[lo - 1].distance;
         const ratio = (distance - prev) / (seg.distance - prev);
-        const result = seg.curve.eval(seg.t0 + (seg.t1 - seg.t0) * ratio);
+        return .{ .index = self.range.start + lo, .t = seg.t0 + (seg.t1 - seg.t0) * ratio };
+    }
+    fn sample(self: Contour, d: f64) [2]Value {
+        const loc = self.locate(d);
+        const result = self.owner.segments.items[loc.index].curve.eval(loc.t);
         return .{ vectorValue(result.pos), vectorValue(result.tan) };
+    }
+    fn extract(self: Contour, a: Alloc, from: f64, to: f64, dest: *Path, move: bool) Err!void {
+        const start: f32 = @floatCast(@max(0, from));
+        const end: f32 = @floatCast(@min(self.length(), to));
+        if (start >= end) return;
+        const segs = self.owner.segments.items;
+        var first = self.locate(start);
+        const last = self.locate(end);
+        // Match ContourMeasure::getSegment at nearly coincident endcaps.
+        if (1 - first.t < 1.0 / 4096.0 and first.index < last.index) {
+            first.index += 1;
+            first.t = 0;
+        }
+        if (move) try dest.append(a, .{ .move = vectorValue(segs[first.index].curve.eval(first.t).pos).vector });
+        // Measurement chords locate the cut points. Emit each original curve
+        // just once, preserving its controls even across several chords.
+        var i = first.index;
+        while (i <= last.index) {
+            const curve = segs[i].curve;
+            const t0 = if (i == first.index) first.t else 0;
+            const command = segs[i].command;
+            while (i <= last.index and segs[i].command == command) i += 1;
+            const t1 = if (i > last.index) last.t else 1;
+            if (curve.controls) |q| {
+                // The two inner controls of a restricted cubic are the
+                // de Casteljau points at (t0,t0,t1) and (t0,t1,t1).
+                const u = mix(mix(curve.p, q[0], t0), mix(q[0], q[1], t0), t1);
+                const v = mix(mix(q[0], q[1], t0), mix(q[1], curve.end, t0), t1);
+                try dest.append(a, .{ .cubic = .{ vectorValue(mix(u, v, t0)).vector, vectorValue(mix(u, v, t1)).vector, vectorValue(curve.eval(t1).pos).vector } });
+            } else try dest.append(a, .{ .line = vectorValue(curve.eval(t1).pos).vector });
+        }
+    }
+    fn mix(a: Vec, b: Vec, t: f32) Vec {
+        if (t == 1) return b;
+        return a + scaleVec(b - a, t);
     }
 };
 
@@ -331,6 +371,7 @@ pub const Builtin = enum {
     @"math.cos",
     contours,
     positionAndTangent,
+    extract,
     @"math.ceil",
     @"math.floor",
     @"math.max",
@@ -437,6 +478,13 @@ pub const Value = union(enum) {
     pub fn add(lhs: Value, rhs: Value) Err!Value {
         if (lhs == .vector and rhs == .vector) return vectorValue(vec(lhs.vector) + vec(rhs.vector));
         return num(try lhs.n() + try rhs.n());
+    }
+    pub fn modulo(lhs: Value, rhs: Value) Err!Value {
+        const x = try lhs.n();
+        const y = try rhs.n();
+        if (y == 0) return error.Invalid;
+        // Luau uses floor division, so the remainder has the divisor's sign.
+        return num(if (y > 0) @mod(x, y) else -@mod(-x, -y));
     }
     pub fn multiply(lhs: Value, rhs: Value) Err!Value {
         if (lhs == .vector and rhs == .number) return vectorValue(scaleVec(vec(lhs.vector), @floatCast(try rhs.n())));
@@ -867,6 +915,13 @@ pub const Instance = struct {
                 if (i == self.measures.items.len) try self.measures.append(a, fresh) else self.measures.items[i] = fresh;
             }
             return self.measures.items[i].build(a, commands);
+        }
+        if (name == .extract) {
+            const dest = try at(args, 3);
+            if (x != .contour or dest != .path) return error.Invalid;
+            const move = args.len < 5 or args[4] != .boolean or args[4].boolean;
+            try x.contour.extract(a, try y.n(), try z.n(), dest.path, move);
+            return .nil;
         }
         if (name == .positionAndTangent) {
             if (x != .contour) return error.Invalid;
@@ -1803,5 +1858,49 @@ test "wave vector arithmetic and repeated contour updates stay bounded" {
         _ = try s.native(.contours, &.{p});
         if (i == 0) size = s.heap.end_index;
         try std.testing.expectEqual(size, s.heap.end_index);
+    }
+}
+
+test "script inputs override constructor defaults and modulo follows the divisor" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    s.state = try s.newTable();
+    try s.set(s.state, "sharp", .{ .boolean = true });
+    try s.bind(.{ .name = "sharp", .boolean = false });
+    try std.testing.expect(!(try s.state.field("sharp")).truth());
+    try std.testing.expectEqual(@as(f64, 5.5), (try num(-0.5).modulo(num(6))).number);
+    try std.testing.expectEqual(@as(f64, -2), (try num(4).modulo(num(-6))).number);
+    try std.testing.expectError(error.Invalid, num(1).modulo(num(0)));
+}
+
+test "extract appends clipped spans across corners and preserves cubic commands" {
+    const s = try Instance.create(&.{}, 0);
+    defer s.destroy();
+    const src = try s.native(.@"Path.new", &.{});
+    const dst = try s.native(.@"Path.new", &.{});
+    for ([_]Command{
+        .{ .move = .{ 0, 0 } }, .{ .line = .{ 10, 0 } },                                .{ .line = .{ 10, 10 } },
+        .{ .move = .{ 0, 0 } }, .{ .cubic = .{ .{ 0, 10 }, .{ 10, 10 }, .{ 10, 0 } } },
+    }) |cmd| try src.path.append(s.heap.allocator(), cmd);
+    const first = try s.native(.contours, &.{src});
+    _ = try s.native(.extract, &.{ first, num(-5), num(10), dst });
+    _ = try s.native(.extract, &.{ first, num(10), num(30), dst, Value{ .boolean = false } });
+    _ = try s.native(.extract, &.{ first, num(8), num(8), dst });
+    _ = try s.native(.extract, &.{ first, num(9), num(11), dst });
+    const cmds = dst.path.commands.items;
+    try std.testing.expectEqual(6, cmds.len);
+    try std.testing.expectEqual(Point{ 0, 0 }, cmds[0].move);
+    try std.testing.expectEqual(Point{ 10, 0 }, cmds[1].line);
+    try std.testing.expectEqual(Point{ 10, 10 }, cmds[2].line);
+    try std.testing.expectEqual(Point{ 9, 0 }, cmds[3].move);
+    try std.testing.expectEqual(Point{ 10, 0 }, cmds[4].line);
+    try std.testing.expectEqual(Point{ 10, 1 }, cmds[5].line);
+    const second = try first.field("next");
+    const half = num((try second.field("length")).number / 2);
+    _ = try s.native(.extract, &.{ second, num(0), half, dst });
+    try std.testing.expectEqual(8, dst.path.commands.items.len);
+    const c = dst.path.commands.items[7].cubic;
+    for (c, [3]Point{ .{ 0, 5 }, .{ 2.5, 7.5 }, .{ 5, 7.5 } }) |actual, expected| {
+        for (actual, expected) |x, y| try std.testing.expectApproxEqAbs(y, x, 0.0001);
     }
 }
