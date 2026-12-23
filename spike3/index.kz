@@ -928,7 +928,7 @@ const BgRect = struct { w: f32, h: f32, color: u32, grad: ?GradInfo = null, soli
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
-const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
+const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -4233,7 +4233,54 @@ fn lrtEmitMountFns(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHas
     return .{ .mount = mnm, .bg = lrtEmitBgLwm(lrt, alloc, rnm, baseMat, oo.x, oo.y, occurrence) };
 }
 
-fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
+// A layout background's box is already in artboard space. Keep the live
+// mount separate from layout sizing so a scaled parent moves its origin
+// and corners without turning a fixed rounded path into a unit quad.
+fn bgCompose(alloc: std.mem.Allocator, parent: []const u8, local: []const u8) []const u8 {
+    return std.fmt.allocPrint(alloc, "__mm6({s}, {s})", .{ parent, local }) catch unreachable;
+}
+
+fn bgMount(alloc: std.mem.Allocator, dec: *const core.Decoded, evals: *std.AutoHashMap(u64, []const u8), parent: ?[]const u8, mount: SpineEntry, instWm: Mat2, clock: []const u8) ?[]const u8 {
+    // Start at the first scale track, using the baked prefix above it.
+    // Later crossings retain their own parent mask and frame origin.
+    if (parent == null) {
+        if (!mount.chainAnim) return null;
+        var node: i64 = @intCast(mount.instIdx);
+        var depth: usize = 0;
+        while (node >= 0 and depth < 32) : (depth += 1) {
+            if (dec.objects[@intCast(node)].type_key == 1) return null;
+            const key = @as(u64, @intCast(node)) << 16;
+            if (evals.contains(key | 16) or evals.contains(key | 17)) break;
+            node = dec.objects[@intCast(node)].parent_obj;
+        } else return null;
+    }
+    const prefix = parent orelse worldLitExpr(alloc, mount.crossBase);
+    if (mount.originRt) |solve| {
+        const box = std.fmt.allocPrint(alloc, "{s}({s}, {s})", .{ solve, clock, mount.anim orelse "0" }) catch unreachable;
+        return bgCompose(alloc, prefix, box);
+    }
+    var world = prefix;
+    if (mount.chainAnim) {
+        if (mount.layout) |offset| world = bgCompose(alloc, world, worldLitExpr(alloc, offset));
+        const chain = ancestorMatExpr(alloc, dec, evals, mount.instIdx, clock, mount.anim) orelse
+            levelMatExpr(alloc, dec, evals, mount.instIdx, clock, mount.anim);
+        world = bgCompose(alloc, world, chain);
+    } else {
+        world = bgCompose(alloc, world, worldLitExpr(alloc, instWm));
+    }
+    return bgCompose(alloc, world, worldLitExpr(alloc, mount.origin));
+}
+
+fn bgWorldExpr(alloc: std.mem.Allocator, parent: ?[]const u8, local: Mat2, solve: ?[]const u8, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
+    const prefix = parent orelse return null;
+    const box = if (solve) |name|
+        std.fmt.allocPrint(alloc, "{s}({s}, {s})", .{ name, clock, anim orelse "0" }) catch unreachable
+    else
+        worldLitExpr(alloc, local);
+    return bgCompose(alloc, prefix, box);
+}
+
+fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, bgBase: ?[]const u8, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
     if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
     if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
         for (dec.objects, 0..) |mo, mi| {
@@ -4426,6 +4473,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 }
                 if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWGO ab={d} list={d} itemAb={d} row={d} vp={any} slot=({d:.1},{d:.1}) base=({d:.1},{d:.1}) iw={d:.1} ih={d:.1}\n", .{ abIdx, i, itemAb, rowIdx, vp != null, slot[4], slot[5], baseMat[4], baseMat[5], iw2, ih2 });
                 const rowBase = matMul(baseMat, slot);
+                const rowBg = if (bgBase) |pre| bgCompose(alloc, pre, worldLitExpr(alloc, slot)) else null;
                 const rowStart = draws.items.len;
                 // Item-artboard SM mask: rows of a list whose item artboard
                 // carries its own SM (virtualize_blendmode's blend layers)
@@ -4446,7 +4494,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (itemBgRect(dec, cidx, itemAb)) |bg| {
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = bg, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, bindMap, lrt);
+                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, bindMap, lrt);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 // rankAnchor pins the whole row at the list's DFS z-slot:
@@ -4488,7 +4536,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (itemBgRect(dec, cidx, i)) |bg| {
                     const org = layoutOriginSpike(dec, cidx, i);
                     const lwm: Mat2 = .{ 1, 0, 0, 1, org[0] - abOrgOff[0], org[1] - abOrgOff[1] };
-                    draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
+                    draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, null, clock, anim), .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                 }
                 continue;
             }
@@ -4509,11 +4557,11 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             lrtMark(lrt, i, true, false);
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y, null);
+                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
                         }
                         const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0] - abOrgOff[0], fr[1] - abOrgOff[1] };
-                        draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
+                        draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, bgRt, clock, anim), .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
                 }
                 continue;
@@ -4551,11 +4599,11 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             lrtMark(lrt, i, false, true);
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y, null);
+                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
                         }
                         const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = lr[2], .h = lr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, lr[0] - abOrgOff[0], lr[1] - abOrgOff[1] };
-                        draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
+                        draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, bgRt, clock, anim), .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
                     continue;
                 }
@@ -4574,7 +4622,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const org = layoutOriginSpike(dec, cidx, pob);
                 const bg: BgRect = .{ .w = rw, .h = rh, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                 const lwm: Mat2 = .{ 1, 0, 0, 1, org[0] - abOrgOff[0], org[1] - abOrgOff[1] };
-                draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
+                draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, null, clock, anim), .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
             }
         } else if (o.type_key == 92 or o.type_key == 451 or o.type_key == 452) {
             // Drawable::willDraw applies to the mount before traversing its contents.
@@ -4708,6 +4756,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
                 const childBase = matMul(matMul(baseMat, instWm), origin);
+                const childBg = bgMount(alloc, dec, evals, bgBase, sentry, instWm, clock);
                 if (itemBgRect(dec, cidx, child)) |bg0| {
                     var bg = bg0;
                     var bgMat = childBase;
@@ -4730,7 +4779,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // parent LC's difference gradient painted over it.
                     draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .rankAnchor = i, .lwm = bgLwm, .lwmAnim = anim, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, child, rootAb, childBase, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childSm, childAnims, childSpine, bindMap, lrt);
+                collectArtboard(dec, cidx, child, rootAb, childBase, childBg, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childSm, childAnims, childSpine, bindMap, lrt);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
@@ -9887,7 +9936,7 @@ const ChildIndex = struct {
     defer draws.deinit(allocator);
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
-    collectArtboard(&dec, &cidx, ab, ab, cfRoot, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
+    collectArtboard(&dec, &cidx, ab, ab, cfRoot, null, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
     // Use the live constraint solver's position and tangent together.
     // Its matrices are artboard-relative, so apply the viewport fit once.
     if (initialPose.staticFollow) {
@@ -10385,7 +10434,7 @@ const ChildIndex = struct {
                 const props = dec.objects[child].props;
                 const origin: Mat2 = .{ 1, 0, 0, 1, propF(props, 7, 0) * propF(props, 11, 0), propF(props, 8, 0) * propF(props, 12, 0) };
                 const first = expanded.items.len;
-                collectArtboard(&dec, &cidx, child, child, origin, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
+                collectArtboard(&dec, &cidx, child, child, origin, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
                 if (expanded.items.len == first) @panic("Empty script source");
                 for (expanded.items[first..]) |*sub| {
                     if (sub.clip != null or sub.spine.len != 0 or cidx.scripts.contains(sub.idx)) @panic("Unsupported nested script source");
@@ -10401,7 +10450,7 @@ const ChildIndex = struct {
         expanded.append(allocator,.{ .idx=child, .base=matIdent(), .wm=matIdent(), .bg=.{.w=1,.h=1,.color=0xffffffff}, .opq="s.script_opacity" }) catch unreachable;
     } else if (childTemplate) |child| {
         if (!useGpuScripts) expanded.appendSlice(allocator, finalDraws.items) catch unreachable;
-        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", null, childAnims.items, &.{}, &bindMap, &lrtState);
+        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", null, childAnims.items, &.{}, &bindMap, &lrtState);
         if (expanded.items.len == mainDraws) @panic("Empty script child");
     }
     // Lower one reusable child body through the ordinary shape emitter. Split
@@ -10498,9 +10547,11 @@ const ChildIndex = struct {
             {
                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                 args[0] = mkArg.f(allocator, "f", frame);
-                if (dc.lwm) |lfn| {
+                const live = dc.bgWorld orelse if (dc.lwm) |lfn| blk: {
                     const lAnim = dc.lwmAnim orelse (dc.anim orelse smAnimArg) orelse "0";
-                    const lcall = std.fmt.allocPrint(allocator, "({s}({s}, {s}))", .{ lfn, clock, lAnim }) catch unreachable;
+                    break :blk std.fmt.allocPrint(allocator, "({s}({s}, {s}))", .{ lfn, clock, lAnim }) catch unreachable;
+                } else null;
+                if (live) |lcall| {
                     const mnames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
                     for (mnames, 0..) |mn, j| {
                         args[j + 1] = mkArg.f(allocator, mn, std.fmt.allocPrint(allocator, "{s}[{d}]", .{ lcall, j }) catch unreachable);
