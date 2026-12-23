@@ -986,7 +986,7 @@ fn listConditionKey(dec: *const core.Decoded, row: ListMount, pair: core.VmPrope
     return (@as(u64, number.vm) << 32) | number.prop;
 }
 
-const ChildAnimRef = struct { abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
+const ChildAnimRef = struct { layout: bool = false, abObj: usize, parentSm: ?usize = null, row: ?ListMount = null, mount: i64 = -1, inst: i64 = -1, arg: []const u8 };
 // Animated vertex path: one spec per PointsPath contour carrying keyed
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
@@ -4200,17 +4200,22 @@ fn lrtEmitImageLwm(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHas
 
 // Runtime bg rect: unit-square path scaled by the solved border box —
 // wm = base x [w,0,0,h, r.x-oox, r.y-ooy] where r = rectFn(s, anim).
-fn lrtEmitBgLwm(lrt: *LrtState, alloc: std.mem.Allocator, rectFn: []const u8, baseMat: Mat2, oox: []const u8, ooy: []const u8) []const u8 {
+fn lrtEmitBgLwm(lrt: *LrtState, alloc: std.mem.Allocator, rectFn: []const u8, baseMat: Mat2, oox: []const u8, ooy: []const u8, occurrence: ?usize) []const u8 {
     var bb = std.ArrayList(u8).empty;
     defer bb.deinit(alloc);
-    bb.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const r = {s}(s, anim);\n    return __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, [6]f64{{ r[2], 0, 0, r[3], r[0] - ({s}), r[1] - ({s}) }});\n", .{ rectFn, ff(alloc, baseMat[0]), ff(alloc, baseMat[1]), ff(alloc, baseMat[2]), ff(alloc, baseMat[3]), ff(alloc, baseMat[4]), ff(alloc, baseMat[5]), oox, ooy }) catch unreachable) catch unreachable;
+    if (occurrence) |k| {
+        bb.writer(alloc).print("    const r = s.mount_{d}.background({s}(s, anim));\n", .{ k, rectFn }) catch unreachable;
+    } else {
+        bb.writer(alloc).print("    const r = {s}(s, anim);\n", .{rectFn}) catch unreachable;
+    }
+    bb.appendSlice(alloc, std.fmt.allocPrint(alloc, "    return __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, [6]f64{{ r[2], 0, 0, r[3], r[0] - ({s}), r[1] - ({s}) }});\n", .{ ff(alloc, baseMat[0]), ff(alloc, baseMat[1]), ff(alloc, baseMat[2]), ff(alloc, baseMat[3]), ff(alloc, baseMat[4]), ff(alloc, baseMat[5]), oox, ooy }) catch unreachable) catch unreachable;
     return lrtAddFn(lrt, alloc, bb.items);
 }
 
 // Runtime 452-mount composition: instWm*origin as one translate —
 // T(fr.x-ooff.x+fr.w*ox, fr.y-ooff.y+fr.h*oy) — plus the mount's flex-box
 // background matrix base·[w,0,0,h,r.x-oox,r.y-ooy] (unit-square path).
-fn lrtEmitMountFns(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, cidx: *const ChildIndex, mountIdx: usize, baseMat: Mat2, parentAb: usize, ooff: [2]f32, childOx: f32, childOy: f32) struct { mount: []const u8, bg: []const u8 } {
+fn lrtEmitMountFns(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, cidx: *const ChildIndex, mountIdx: usize, baseMat: Mat2, parentAb: usize, ooff: [2]f32, childOx: f32, childOy: f32, occurrence: ?usize) struct { mount: []const u8, bg: []const u8 } {
     const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, parentAb, ooff);
     const oxE = ff(alloc, childOx);
     const oyE = ff(alloc, childOy);
@@ -4219,10 +4224,13 @@ fn lrtEmitMountFns(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHas
     defer mb.deinit(alloc);
     mb.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const r = {s}(s, anim);\n    return .{{ 1, 0, 0, 1, r[0] - ({s}) + r[2] * {s}, r[1] - ({s}) + r[3] * {s} }};\n", .{ rnm, oo.x, oxE, oo.y, oyE }) catch unreachable) catch unreachable;
     // __lmount_<M> is NOT an __lwm_ fn (different signature use) — emit raw.
-    const mnm = std.fmt.allocPrint(alloc, "__lmount_{d}", .{mountIdx}) catch unreachable;
+    const mnm = if (occurrence) |k|
+        std.fmt.allocPrint(alloc, "__lmount_{d}_{d}", .{ mountIdx, k }) catch unreachable
+    else
+        std.fmt.allocPrint(alloc, "__lmount_{d}", .{mountIdx}) catch unreachable;
     const mtxt = std.fmt.allocPrint(alloc, "fn {s}(s: *Scene, anim: u64) [6]f64 {{\n{s}}}\n", .{ mnm, mb.items }) catch unreachable;
     lrt.fns.append(alloc, mtxt) catch unreachable;
-    return .{ .mount = mnm, .bg = lrtEmitBgLwm(lrt, alloc, rnm, baseMat, oo.x, oo.y) };
+    return .{ .mount = mnm, .bg = lrtEmitBgLwm(lrt, alloc, rnm, baseMat, oo.x, oo.y, occurrence) };
 }
 
 fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
@@ -4501,7 +4509,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             lrtMark(lrt, i, true, false);
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y);
+                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y, null);
                         }
                         const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0] - abOrgOff[0], fr[1] - abOrgOff[1] };
@@ -4543,7 +4551,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             lrtMark(lrt, i, false, true);
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y);
+                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable, baseMat, oo.x, oo.y, null);
                         }
                         const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = lr[2], .h = lr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, lr[0] - abOrgOff[0], lr[1] - abOrgOff[1] };
@@ -4585,6 +4593,22 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const layout = if (o.type_key == 452) null else mountLayoutTranslation(dec, cidx, i, abOrgOff);
                 if (layout) |translation| instWm = matMul(translation, instWm);
                 const ip = dec.objects[i].parent_obj;
+                // Nested contents gate on the CHILD artboard's sm_anim_mask
+                // when it has its own SM; otherwise the parent arg passes
+                // through (ungated tracks ignore it either way).
+                var childAnim: ?[]const u8 = anim;
+                var childSm: ?usize = null;
+                for (childAnims, 0..) |ca, k| {
+                    // Per-mount instance state: each NestedArtboard mount
+                    // resolves ITS OWN childSms instance's mask (with the
+                    // inst tag for multi-mount children). Mounts of
+                    // SM-less children fall through to the parent arg.
+                    if (ca.mount != @as(i64, @intCast(i))) continue;
+                    if (ca.parentSm != null and ca.parentSm != ownerSm) continue;
+                    childSm = k;
+                    childAnim = ca.arg;
+                    break;
+                }
                 // Flex-mounted NestedArtboardLayout(452): the mount IS the
                 // flex item, so its border box (flexWorldRect, in the owning
                 // artboard's layout space) is the mounted artboard's layout
@@ -4595,7 +4619,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // frame origin uses the LAYOUT w/h, not authored —
                 // artboard.cpp:3347 layoutWidth()*originX(). Content stays
                 // authored-scale (layout size never rescales artboard
-                // content). flexWorldRect {0,0,0,0} = not flex-resolvable.
+                // content). An empty authored box can open during playback.
                 var flexBox: ?[4]f32 = null;
                 var mountRtName: ?[]const u8 = null;
                 var mountBgRt: ?[]const u8 = null;
@@ -4611,24 +4635,29 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     const declared = propByKey(o.props, 667) != null or propByKey(o.props, 668) != null;
                     const fr = if (declared) layoutWorldRect(dec, cidx, i) orelse .{ 0, 0, 0, 0 } else .{ 0, 0, 0, 0 };
                     var abp = ip;
+                    var layoutChain = ip >= 0 and dec.objects[@intCast(ip)].type_key == 409;
                     while (abp >= 0 and dec.objects[@intCast(abp)].type_key != 1) {
+                        if (dec.objects[@intCast(abp)].type_key != 409) layoutChain = false;
                         abp = dec.objects[@intCast(abp)].parent_obj;
                     }
                     const ooff = if (abp >= 0) layoutOriginOffsetForSpike(dec, cidx, @intCast(abp), rootAb, alloc) else .{ @as(f32, 0), @as(f32, 0) };
-                    if (fr[2] > 0 and fr[3] > 0) {
-                        if (abp >= 0) {
+                    // A sibling can consume 100% at author time and shrink on
+                    // the timeline. Use the same live box as the child SM even
+                    // when layoutWorldRect discarded the initial zero share.
+                    const hasBox = fr[2] > 0 and fr[3] > 0;
+                    const live = declared and abp >= 0 and (hasBox or layoutChain) and lrtNeeded(lrt, evals, dec, cidx, i, rootAb);
+                    if (hasBox or live) {
+                        if (hasBox) {
                             flexBox = fr;
                             instWm = .{ 1, 0, 0, 1, fr[0] - ooff[0], fr[1] - ooff[1] };
                             origin = [_]f32{ 1, 0, 0, 1, fr[2] * ox, fr[3] * oy };
-                            // Runtime flex solve: __lmount_<i> recomputes the
-                            // instWm*origin translate per frame; descendants
-                            // compose it through __dmat_ spine originRt.
-                            if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
-                                lrtMark(lrt, i, true, false);
-                                const mf = lrtEmitMountFns(lrt, alloc, evals, dec, cidx, i, baseMat, @intCast(abp), ooff, ox, oy);
-                                mountRtName = mf.mount;
-                                mountBgRt = mf.bg;
-                            }
+                        }
+                        if (live) {
+                            lrtMark(lrt, i, true, false);
+                            const occurrence = if (childSm != null and childAnims[childSm.?].layout) childSm else null;
+                            const mf = lrtEmitMountFns(lrt, alloc, evals, dec, cidx, i, baseMat, @intCast(abp), ooff, ox, oy, occurrence);
+                            mountRtName = mf.mount;
+                            mountBgRt = mf.bg;
                         }
                     } else if (ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
                         var org = layoutOriginSpike(dec, cidx, i);
@@ -4670,22 +4699,6 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (instOp) |io| break :blk std.fmt.allocPrint(alloc, "({s}) * ({s})", .{ pre, io }) catch pre;
                     break :blk pre;
                 } else instOp;
-                // Nested contents gate on the CHILD artboard's sm_anim_mask
-                // when it has its own SM; otherwise the parent arg passes
-                // through (ungated tracks ignore it either way).
-                var childAnim: ?[]const u8 = anim;
-                var childSm: ?usize = null;
-                for (childAnims, 0..) |ca, k| {
-                    // Per-mount instance state: each NestedArtboard mount
-                    // resolves ITS OWN childSms instance's mask (with the
-                    // inst tag for multi-mount children). Mounts of
-                    // SM-less children fall through to the parent arg.
-                    if (ca.mount != @as(i64, @intCast(i))) continue;
-                    if (ca.parentSm != null and ca.parentSm != ownerSm) continue;
-                    childSm = k;
-                    childAnim = ca.arg;
-                    break;
-                }
                 // Spine entry: this crossing's instance node, the child
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
@@ -4699,20 +4712,15 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     var bg = bg0;
                     var bgMat = childBase;
                     var bgLwm: ?[]const u8 = null;
-                    if (flexBox) |fb| {
-                        // Mounted artboard background covers its LAYOUT bounds:
-                        // the box w/h at content-local (-originX*bw,
-                        // -originY*bh) — updateRenderPath's bg AABB
-                        // (artboard.cpp:2372).
-                        if (mountBgRt) |lrtFn| {
-                            // Runtime box: unit-square path, __lwm_ carries
-                            // base·[w,0,0,h,x,y]; parent mask gates the solve.
-                            bg = .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
-                            bgLwm = lrtFn;
-                        } else {
-                            bg = .{ .w = fb[2], .h = fb[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
-                            bgMat = matMul(childBase, .{ 1, 0, 0, 1, -ox * fb[2], -oy * fb[3] });
-                        }
+                    if (mountBgRt) |lrtFn| {
+                        // Runtime box: unit-square path, __lwm_ carries
+                        // base·[w,0,0,h,x,y]; parent mask gates the solve.
+                        bg = .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        bgLwm = lrtFn;
+                    } else if (flexBox) |fb| {
+                        // Mounted background AABB in content space (artboard.cpp:2372).
+                        bg = .{ .w = fb[2], .h = fb[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        bgMat = matMul(childBase, .{ 1, 0, 0, 1, -ox * fb[2], -oy * fb[3] });
                     }
                     // The child artboard's ShapePaint bg draws inside its own
                     // drawInternal — at THIS crossing's z-position, not
@@ -8208,6 +8216,19 @@ const ChildIndex = struct {
         }
     }
 
+    // Runtime layout solve state: populated from trackEvals once (before SM
+    // emission so abc layoutWidth/Height can read it), then grown by
+    // collectArtboard's consumer sites and emitted post-draw-collection.
+    var lrtState = LrtState{
+        .props = std.AutoHashMap(u64, bool).init(allocator),
+        .lrects = std.AutoHashMap(u64, u8).init(allocator),
+        .flexes = std.AutoHashMap(u64, bool).init(allocator),
+        .lvalKeys = std.AutoHashMap(u64, u32).init(allocator),
+        .lvals = std.ArrayList([]const u8).empty,
+        .fns = std.ArrayList([]const u8).empty,
+    };
+    lrtBuild(&lrtState, allocator, &trackEvals, &dec);
+
     // ---- state-machine inputs: emit the typed setter surface ---------------
     // The Scene struct gains one typed field per SM input (input_<name>); each
     // bool/number input emits a `set.<name>` tor, each trigger emits
@@ -8464,6 +8485,20 @@ const ChildIndex = struct {
         if (drawTimeline != null) sc.appendSlice(allocator, ", draw_seconds: f32 = 0, draw_direction: f32 = 1") catch unreachable;
         if (!anySm or rootTimeline != null) sc.appendSlice(allocator, ", timeline_time: f64 = 0, timeline_started: bool = false") catch unreachable;
         for (childSms.items, 0..) |cs, k| {
+            // Artboard::advance runs one pass. A root machine instead settles
+            // nested state and layout together in advanceAndApply, so it uses
+            // the live box below. Index pending paths by child occurrence.
+            if (smGraph == null and cs.mount >= 0) {
+                const mi: usize = @intCast(cs.mount);
+                const mount = &dec.objects[mi];
+                if (mount.type_key == 452 and (propByKey(mount.props, 667) != null or propByKey(mount.props, 668) != null) and
+                    lrtNeeded(&lrtState, &trackEvals, &dec, &cidx, mi, ab))
+                {
+                    childAnims.items[k].layout = true;
+                    const props = dec.objects[cs.abObj].props;
+                    sc.writer(allocator).print(",\n    mount_{d}: __core.MountedLayout = .{{ .solved = .{{ {s}, {s} }} }}", .{ k, ff(allocator, propF(props, 7, 0)), ff(allocator, propF(props, 8, 0)) }) catch unreachable;
+                }
+            }
             const cl = @as(usize, @intCast(cs.graph.layers));
             sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_state_{d}: [{d}]i64 = @splat(-1), sm_anim_{d}: [{d}]i64 = @splat(-1), sm_state_time_{d}: [{d}]f64 = @splat(0.0), sm_anim_mask_{d}: u64 = 0, sm_mix_{d}: [{d}]f64 = @splat(0.0), sm_mix_early_{d}: [{d}]u8 = @splat(0), sm_fanim_{d}: [{d}]i64 = @splat(-1), sm_fanmw_{d}: [{d}]f64 = @splat(1.0), sm_mixease_{d}: [{d}]?__core.Ease = @splat(null), sm_mixw_{d}: [{d}]f64 = @splat(1.0), sm_mixt_{d}: [{d}]f64 = @splat(0.0), sm_fanimt_{d}: [{d}]f64 = @splat(0.0)", .{ k, cl, k, cl, k, cl, k, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl, k, cl }) catch unreachable) catch unreachable;
             for (childNests.items[k].items, 0..) |_, j| {
@@ -8599,18 +8634,6 @@ const ChildIndex = struct {
         appended.append(allocator, pdItem.*) catch unreachable;
     }
 
-    // Runtime layout solve state: populated from trackEvals once (before SM
-    // emission so abc layoutWidth/Height can read it), then grown by
-    // collectArtboard's consumer sites and emitted post-draw-collection.
-    var lrtState = LrtState{
-        .props = std.AutoHashMap(u64, bool).init(allocator),
-        .lrects = std.AutoHashMap(u64, u8).init(allocator),
-        .flexes = std.AutoHashMap(u64, bool).init(allocator),
-        .lvalKeys = std.AutoHashMap(u64, u32).init(allocator),
-        .lvals = std.ArrayList([]const u8).empty,
-        .fns = std.ArrayList([]const u8).empty,
-    };
-    lrtBuild(&lrtState, allocator, &trackEvals, &dec);
     var smAbwRt = std.AutoHashMap(usize, bool).init(allocator);
     var rootAbwRt = false;
 
@@ -8893,7 +8916,11 @@ const ChildIndex = struct {
                 const mi = @as(usize, @intCast(cs.mount));
                 lrtMark(&lrtState, mi, true, false);
                 smAbwRt.put(k, true) catch unreachable;
-                scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nfn {s}_abw(s: *Scene) f64 {{ return __lrect_{d}(s, s.sm_anim_mask)[2]; }}\nfn {s}_abh(s: *Scene) f64 {{ return __lrect_{d}(s, s.sm_anim_mask)[3]; }}\nvar {s}_listen = [_]__SmListen{{", .{ pre, mi, pre, mi, pre }) catch unreachable) catch unreachable;
+                if (childAnims.items[k].layout) {
+                    scode.writer(allocator).print(" }};\nfn {s}_abw(s: *Scene) f64 {{ return s.mount_{d}.solved[0]; }}\nfn {s}_abh(s: *Scene) f64 {{ return s.mount_{d}.solved[1]; }}\nvar {s}_listen = [_]__SmListen{{", .{ pre, k, pre, k, pre }) catch unreachable;
+                } else {
+                    scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nfn {s}_abw(s: *Scene) f64 {{ return __lrect_{d}(s, s.sm_anim_mask)[2]; }}\nfn {s}_abh(s: *Scene) f64 {{ return __lrect_{d}(s, s.sm_anim_mask)[3]; }}\nvar {s}_listen = [_]__SmListen{{", .{ pre, mi, pre, mi, pre }) catch unreachable) catch unreachable;
+                }
             } else {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, " }};\nconst {s}_abw: f64 = {s};\nconst {s}_abh: f64 = {s};\nvar {s}_listen = [_]__SmListen{{", .{ pre, ff(allocator, abw), pre, ff(allocator, abh), pre }) catch unreachable) catch unreachable;
             }
@@ -9357,6 +9384,12 @@ const ChildIndex = struct {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    __nest_{d}(s, dt);\n", .{k}) catch unreachable) catch unreachable;
             } else if (!childBound.items[k]) {
                 scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.sm_anim_mask_{d} = 0;\n", .{k}) catch unreachable) catch unreachable;
+            }
+            // Reflow after the child consumed the preceding layout. A hidden
+            // occurrence retains both its solve and its pending path refresh.
+            if (childAnims.items[k].layout) {
+                const parentMask = if (cs.parentSm) |parent| childAnims.items[parent].arg else "s.sm_anim_mask";
+                scode.writer(allocator).print("    s.mount_{d}.reflow(__lrect_{d}(s, {s}));\n", .{ k, cs.mount, parentMask }) catch unreachable;
             }
             if (guard != null) scode.appendSlice(allocator, "    }\n") catch unreachable;
         }

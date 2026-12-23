@@ -2676,6 +2676,43 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     };
 }
 
+/// Per occurrence of a flex-mounted child. The child advances against the
+/// previous solve. A resize dirties the background for the next advance,
+/// which rebuilds it from the then-current bounds (even at zero elapsed time).
+pub const MountedLayout = struct {
+    solved: [2]f64,
+    path: ?[2]f64 = null,
+
+    pub fn reflow(self: *MountedLayout, rect: [4]f64) void {
+        const size = [2]f64{ rect[2], rect[3] };
+        if (self.path == null or !std.mem.eql(f64, &self.path.?, &self.solved)) {
+            self.path = size;
+        }
+        self.solved = size;
+    }
+
+    pub fn background(self: *const MountedLayout, rect: [4]f64) [4]f64 {
+        const size = self.path orelse return rect;
+        return .{ rect[0], rect[1], size[0], size[1] };
+    }
+};
+
+test "mounted background refresh follows pending resize, not presentation count" {
+    var child = MountedLayout{ .solved = .{ 608, 391 } };
+    child.reflow(.{ 0, 0, 0, 0 });
+    child.reflow(.{ 957, 0, 26, 500 });
+    try std.testing.expectEqual([4]f64{ 957, 0, 0, 0 }, child.background(.{ 957, 0, 26, 500 }));
+    var held = child;
+    held.reflow(.{ 957, 0, 26, 500 });
+    try std.testing.expectEqual([2]f64{ 26, 500 }, held.path.?);
+    child.reflow(.{ 700, 0, 283, 500 });
+    child.reflow(.{ 675, 0, 308, 500 });
+    try std.testing.expect(child.solved[0] > 300 and child.path.?[0] < 300);
+    child.reflow(.{ 720, 0, 263, 500 });
+    try std.testing.expectEqual([2]f64{ 263, 500 }, child.path.?);
+    try std.testing.expectEqual([2]f64{ 26, 500 }, held.solved);
+}
+
 test "quantized playback holds authored poses without retiming continuous tracks" {
     var keys = [_]KfKey{
         .{ .frame = 0, .value = 0, .interp = 1, .ease = null },
