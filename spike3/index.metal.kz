@@ -2355,7 +2355,10 @@ fn fillGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: 
 
 // ---- draw.image: data-URI decode -> CGImage -> RGBA8 texture, cached ------
 const DecodedImg = struct { tex: MTLId, sampler: MTLId = null, w: u32, h: u32 };
-var img_cache = std.AutoHashMap(u64, DecodedImg).init(std.heap.page_allocator);
+// A single asset can be drawn as both a quad and a minified mesh.
+// Cache the two texture layouts independently of which draw runs first.
+const ImageKey = struct { hash: u64, mipmapped: bool };
+var img_cache = std.AutoHashMap(ImageKey, DecodedImg).init(std.heap.page_allocator);
 
 fn imgHash(bytes: []const u8) u64 {
     var h: u64 = 1469598103934665603;
@@ -2364,9 +2367,13 @@ fn imgHash(bytes: []const u8) u64 {
 }
 
 fn decodeImage(bytes: []const u8) ?DecodedImg {
+    return decodeTexture(bytes, false);
+}
+
+fn decodeTexture(bytes: []const u8, mipmapped: bool) ?DecodedImg {
     var s = bytes;
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') s = s[1 .. s.len - 1];
-    const key = imgHash(s);
+    const key = ImageKey{ .hash = imgHash(s), .mipmapped = mipmapped };
     if (img_cache.get(key)) |e| return e;
     const marker = std.mem.indexOf(u8, s, ";base64,") orelse return null;
     const payload = std.mem.trimRight(u8, s[marker + 8 ..], "\" \t\r\n");
@@ -2403,7 +2410,7 @@ fn decodeImage(bytes: []const u8) ?DecodedImg {
     CGContextDrawImage(ctx, ImgRect{ .x = 0, .y = 0, .w = @floatFromInt(iw), .h = @floatFromInt(ih) }, cgimg);
     @memcpy(buf[0..n], @as([*]const u8, @ptrCast(dataPtr))[0..n]);
     ensureFrame();
-    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, @as(u64, iw), @as(u64, ih), false);
+    const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, @as(u64, iw), @as(u64, ih), mipmapped);
     mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 5));
     mtlSend1(void, u64, tdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     const itex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), tdesc);
@@ -2411,6 +2418,15 @@ fn decodeImage(bytes: []const u8) ?DecodedImg {
     const ireg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = iw, .height = ih, .depth = 1 } };
     mtlSend4(void, Region, u64, [*]const u8, u64, itex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), ireg, @as(u64, 0), buf.ptr, @as(u64, iw * 4));
     std.heap.page_allocator.free(buf);
+    if (mipmapped and (iw > 1 or ih > 1)) {
+        // The framebuffer command buffer is committed later on this same
+        // queue. Submit the upload blit first, without a CPU wait or pass split.
+        const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("mesh mip command buffer failed");
+        const blit = mtlSend(MTLId, cb, mtlSel("blitCommandEncoder")) orelse @panic("mesh mip encoder failed");
+        mtlSend1(void, MTLId, blit, mtlSel("generateMipmapsForTexture:"), itex);
+        mtlSend(void, blit, mtlSel("endEncoding"));
+        mtlSend(void, cb, mtlSel("commit"));
+    }
     const img = DecodedImg{ .tex = itex, .w = @intCast(iw), .h = @intCast(ih) };
     img_cache.put(key, img) catch {};
     return img;
@@ -2751,6 +2767,7 @@ fn texturedMeshSampler() MTLId {
         mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), 1);
         mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), 2);
         mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), 2);
+        mtlSend1(void, u64, sd, mtlSel("setMipFilter:"), 2); // MTLSamplerMipFilterLinear
         meshSampler = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd) orelse @panic("mesh sampler failed");
     }
     return meshSampler;
@@ -2763,7 +2780,7 @@ fn texturedMeshSampler() MTLId {
 // mtl_pipe_tex (mtlFragT) exactly like drawImageQuad but for arbitrary tris.
 // Shared by draw.texturedMesh (blend=srcOver) and draw.texturedMeshBlend.
 fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f64) void {
-    const img = decodeImage(bytes) orelse return;
+    const img = decodeTexture(bytes, true) orelse return;
     const nv = verts.len / 2;
     const ntri = tris.len / 3;
     if (ntri == 0 or uvs.len < nv * 2) return;
