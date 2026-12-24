@@ -2046,7 +2046,46 @@ fn scriptedLineStroke() bool {
     return true;
 }
 
-const StrokeOutline = enum { chords, tangent, local_curve, projected_lines };
+const StrokeOutline = enum { chords, tangent, local_curve, projected_lines, round_polygon };
+
+const WideContour = enum { other, round_polygon, arcs, mixed };
+
+// Only classify one closed, shape-local contour. A closing edge counts
+// as a line even when it is implicit in the close command.
+fn wideContour(join: i64) WideContour {
+    const path = cur_path.segs.items;
+    if (cur_path.scripted or path.len < 3 or path[0].verb != 0 or path[path.len-1].verb != 4) return .other;
+    const start = StrokeVec{ path[0].pts[0], path[0].pts[1] };
+    var point = start;
+    var lines = false;
+    var curves = false;
+    for (path[1..path.len-1]) |seg| {
+        const r = seg.pts;
+        switch (seg.verb) {
+            1 => {
+                point = .{ r[0], r[1] };
+                lines = true;
+            },
+            3 => {
+                if (join != 0) return .other;
+                const end = StrokeVec{ r[4], r[5] };
+                const chord = end - point;
+                if (@reduce(.Add, chord*chord) <= 1e-16) return .other;
+                const a = StrokeVec{ r[0], r[1] };
+                const b = StrokeVec{ r[2], r[3] };
+                for ([_]StrokeVec{ a-point, b-a, end-b }) |edge| {
+                    if (@reduce(.Add, edge*chord) < 0) return .other;
+                }
+                if (!(cubicStepBound(point[0], point[1], &r) <= 256)) return .other;
+                point = end;
+                curves = true;
+            },
+            else => return .other,
+        }
+    }
+    if (!curves) return if (join == 1 and lines) .round_polygon else .other;
+    return if (lines or !@reduce(.And, point == start)) .mixed else .arcs;
+}
 
 fn strokePoint(m: [6]f64, x: f64, y: f64) StrokeVec {
     return .{ m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5] };
@@ -2160,10 +2199,8 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
         if (join == 0 and cap == 0 and thinCubicPath(m, outer, half)) return .tangent;
         stroke_xy.clearRetainingCapacity();
     }
-    // Limit the centerline-based estimate to ordinary outlines. Hairlines
-    // need a tighter positional tolerance and wide strokes need additional
-    // subdivision for offset curvature. Bound both device widths using
-    // the Gram matrix so that a shear cannot hide a narrow or wide axis.
+    // Bound both device widths using the Gram matrix. Keep hairlines,
+    // non-scaling strokes and widths straddling the wide cutoff unchanged.
     const ctm = currentCtm();
     const xx = ctm[0]*ctm[0] + ctm[1]*ctm[1];
     const yy = ctm[2]*ctm[2] + ctm[3]*ctm[3];
@@ -2184,7 +2221,21 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     }
     const local_curve = strokeBase == null and thickness*thickness*min_scale_sq > 1 + 1e-6 and
         (thickness*thickness*max_scale_sq <= 4*4 or projected_trim);
-    flattenPath(if (local_curve) .local_curve else .stroke);
+    // With unequal axis scales a single device-space width cannot
+    // describe both sides of the local outline. Limit the new curved
+    // routes to this case. Preserve uniform-scale and sheared curves.
+    const epsilon = 1e-6 * max_scale_sq;
+    const stretched = @abs(xy) <= epsilon and @abs(xx - yy) > epsilon;
+    const wide = if (!projected_trim and strokeBase == null and thickness*thickness*min_scale_sq > 4*4 and
+        (join == 1 or (join == 0 and stretched))) wideContour(join) else WideContour.other;
+    // A closed chain of arcs shares the fill's dyadic chord partition.
+    // On mixed contours use endpoint normals to meet the straight edges.
+    const mode: FlattenMode = switch (wide) {
+        .arcs => .fill,
+        .mixed => .local_curve,
+        else => if (local_curve) .local_curve else .stroke,
+    };
+    flattenPath(mode);
     if (flat_pts.items.len < 4) return null;
     var cubic: usize = 0;
     var base: usize = 0;
@@ -2250,6 +2301,8 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
         }
         base += nc;
     }
+    // Snap the projected sides and round joins together.
+    if (wide == .round_polygon) return .round_polygon;
     // Keep joins and connecting edges on the same grid as the analytic spans.
     if (stroke_cubics.items.len != 0) return .local_curve;
     if (projected_trim) {
