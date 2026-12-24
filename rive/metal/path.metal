@@ -24,9 +24,19 @@ fragment float4 mtlClipFrag(VOut in [[stage_in]], texture2d<float> clipTex [[tex
     float c = clipCoverage(clipTex, in.pos.xy);
     return float4(c, c, c, c);
 }
+// The root clip is opaque at each covered sample. BGRA8 resolve
+// divides by four, so each sample contributes a distinct bit to red.
+// Keep alpha as ordinary coverage for all other consumers.
+fragment float4 mtlMajorityClip(VOut in [[stage_in]], uint sid [[sample_id]]) {
+    return float4(float(4u << sid) / 255.0, 0, 0, 1);
+}
+static inline float majorityCoverage(texture2d<float> t, float2 p, uint sid) {
+    float4 mask = t.read(uint2(p));
+    uint bits = uint(round(mask.r * 255));
+    return popcount(bits) == 3 ? float((bits >> sid) & 1u) : mask.a;
+}
 struct GradParams { float4 inv0; float4 inv1; float4 grad; float4 misc; };
-fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
-    float clip = clipCoverage(clipTex, in.pos.xy);
+static inline float4 gradient(VOut in, constant GradParams* gp, constant float* stops, float clip) {
     float2 f = in.pos.xy;
     float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
                       gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
@@ -55,6 +65,12 @@ fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[tex
     float u = pj > pi ? clamp((t - pi) / (pj - pi), 0.0, 1.0) : 0.0;
     float4 c = mix(c0, c1, u);
     return float4(c.rgb, c.a * gp->misc.x * clip);
+}
+fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+    return gradient(in, gp, stops, clipCoverage(clipTex, in.pos.xy));
+}
+fragment float4 mtlMajorityGrad(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+    return gradient(in, gp, stops, majorityCoverage(clipTex, in.pos.xy, sid));
 }
 
 // ---- programmable blending (LEG 2) -------------------------------------
@@ -133,8 +149,7 @@ fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], textu
     float aS = in.col.a * coverage;
     return blendCompose(*bp, in.col.rgb, aS, dst);
 }
-fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
-    float clip = clipCoverage(clipTex, in.pos.xy);
+static inline float4 gradientBlend(VOut in, constant GradParams* gp, constant float* stops, float clip, constant BlendParams* bp, float4 dst) {
     float2 f = in.pos.xy;
     float2 l = float2(gp->inv0.x * f.x + gp->inv0.z * f.y + gp->inv1.x,
                       gp->inv0.y * f.x + gp->inv0.w * f.y + gp->inv1.y);
@@ -167,6 +182,12 @@ fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], t
     float4 c = mix(c0, c1, u);
     float4 cs = float4(c.rgb, c.a * gp->misc.x * clip);
     return blendCompose(*bp, cs.rgb, cs.a, dst);
+}
+fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, clipCoverage(clipTex, in.pos.xy), bp, dst);
+}
+fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, majorityCoverage(clipTex, in.pos.xy, sid), bp, dst);
 }
 
 // Sum resolved premultiplied bytes exactly. 32 * 255 fits in ushort.

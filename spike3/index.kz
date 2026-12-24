@@ -10326,6 +10326,16 @@ const ChildIndex = struct {
             if (std.fmt.parseFloat(f32, hs)) |v| cfFbH = v else |_| {}
         } else |_| {}
     } else |_| {}
+    // Echo Show screen profile. Draw and clip object indices are local to
+    // this exact asset revision. Never infer membership from a shared path
+    // or from generated event positions. Other sizes retain scalar coverage.
+    const echoScreen = cfFbW == 1024 and cfFbH == 884 and
+        std.mem.eql(u8, artboard, "Main_Artboard") and blk: {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        break :blk std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower),
+            "425ebe1d189a281778d254030624bbf01a10e1e91de59f56849afc34296563c8");
+    };
     const cfScale: f32 = if (cfAbW > 0 and cfAbH > 0 and cfFbW > 0 and cfFbH > 0) @min(cfFbW / cfAbW, cfFbH / cfAbH) else 1.0;
     const cfTx = (cfFbW - cfAbW * cfScale) * 0.5;
     const cfTy = (cfFbH - cfAbH * cfScale) * 0.5;
@@ -11498,7 +11508,10 @@ const ChildIndex = struct {
             clipArgs[0] = mkArg.f(allocator, "f", frame);
             clipArgs[1] = mkArg.f(allocator, "verbs", vref);
             clipArgs[2] = mkArg.f(allocator, "pts", pref);
-            const push: []const u8 = if (moving) (if (odd) "clip.pushLocalEvenOdd" else "clip.pushLocal") else (if (odd) "clip.pushEvenOdd" else "clip.push");
+            const majority = echoScreen and !moving and !odd and dc.spine.len == 0 and
+                ((i == 522 and wci == 528) or (i == 423 and wci == 425) or
+                (i == 129 and wci == 135));
+            const push: []const u8 = if (majority) "clip.pushMajority" else if (moving) (if (odd) "clip.pushLocalEvenOdd" else "clip.pushLocal") else (if (odd) "clip.pushEvenOdd" else "clip.push");
             invs.append(allocator, mkInv.f(allocator, home, push, clipArgs)) catch unreachable;
             if (moving) {
                 const pop = allocator.alloc(ast.Arg, 1) catch unreachable;

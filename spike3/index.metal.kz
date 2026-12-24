@@ -109,6 +109,10 @@ var mtl_pipe_nocolor: MTLId = null;
 var mtl_pipe_capsule: MTLId = null;
 var mtl_pipe_grad: MTLId = null;
 var mtl_pipe_clip: MTLId = null;
+var majority_clip: MTLId = null;
+var majority_grad: MTLId = null;
+var majority_blend_grad: MTLId = null;
+var majority_root = false;
 var mtl_fnG: MTLId = null;
 var mtl_fnClip: MTLId = null;
 var mtl_ds_write: MTLId = null;
@@ -275,6 +279,12 @@ fn mtlEnsure() bool {
     mtl_pipe_nocolor = makePipe(0, mtl_fnF, true);
     mtl_pipe_grad = makePipe(0xf, mtl_fnG, true);
     mtl_pipe_clip = makePipe(0xf, mtl_fnClip, false);
+    const majority_clip_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityClip")) orelse return false;
+    majority_clip = makePipe(0xf, majority_clip_fn, false) orelse return false;
+    const majority_grad_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityGrad")) orelse return false;
+    majority_grad = makePipe(0xf, majority_grad_fn, true) orelse return false;
+    const majority_blend_grad_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityGradBlend")) orelse return false;
+    majority_blend_grad = makePipe(0xf, majority_blend_grad_fn, false) orelse return false;
     mtl_pipe_blend = makePipe(0xf, fnFB, false);
     mtl_pipe_blend_grad = makePipe(0xf, fnGB, false);
     if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null or mtl_pipe_clip == null or mtl_pipe_blend == null or mtl_pipe_blend_grad == null) return false;
@@ -599,6 +609,7 @@ fn ensureFrame() void {
     mtlSend4(void, Region, u64, [*]const u8, u64, clip_full_tex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, @as(u64, 0), @ptrCast(&wpx), @as(u64, 4));
     static_inset = .{};
     clip_depth = 0;
+    majority_root = false;
     root_band = null;
     root_rim = null;
     clip_pool_n = 0;
@@ -1276,6 +1287,7 @@ const StaticClip = struct {
     parent: MTLId,
     texture: MTLId,
     odd: bool,
+    majority: bool,
     verbs: []f64,
     pts: []f64,
 };
@@ -1305,14 +1317,14 @@ fn resetStaticClips() void {
         @min(static_clips.len, (32 * 1024 * 1024) / (4 * FB_W * FB_H));
 }
 
-fn rememberClip(parent: MTLId, tex: MTLId, odd: bool, verbs: []f64, pts: []f64) void {
+fn rememberClip(parent: MTLId, tex: MTLId, odd: bool, majority: bool, verbs: []f64, pts: []f64) void {
     const a = std.heap.page_allocator;
     const v = a.dupe(f64, verbs) catch return;
     const p = a.dupe(f64, pts) catch {
         a.free(v);
         return;
     };
-    static_clips[static_count] = .{ .parent = parent, .texture = tex, .odd = odd, .verbs = v, .pts = p };
+    static_clips[static_count] = .{ .parent = parent, .texture = tex, .odd = odd, .majority = majority, .verbs = v, .pts = p };
     static_count += 1;
 }
 
@@ -1322,7 +1334,7 @@ fn captureInset(verbs: []f64, pts: []f64) void {
         static_inset.captureCompound(verbs, pts);
 }
 
-fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
+fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
     const parent = clipBound();
@@ -1333,10 +1345,13 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
         return;
     }
     resetPath();
+    // Only an unclipped root has four independent samples to encode.
+    const majority = requestMajority and clip_depth == 0 and MSAA_SAMPLES == 4;
+    if (clip_depth == 0) majority_root = majority;
     const cacheable = !useCtm and static_limit != 0 and immutableClip(parent) and verbs.len + pts.len <= 8192;
     if (cacheable) {
         for (static_clips[0..static_count]) |*entry| {
-            if (entry.parent == parent and entry.odd == evenOdd and
+            if (entry.parent == parent and entry.odd == evenOdd and entry.majority == majority and
                 std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
             {
                 if (!evenOdd) captureInset(verbs, pts);
@@ -1398,14 +1413,14 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
         mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
-    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_clip);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), if (majority) majority_clip else mtl_pipe_clip);
     mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), if (evenOdd) mtl_ds_odd else mtl_ds_test);
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     submit(cb);
-    if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, verbs, pts);
+    if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, majority, verbs, pts);
     if (clip_depth == 0 and useCtm) {
         root_band = SideBand.capture(verbs, pts, currentCtm());
         if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
@@ -1416,13 +1431,13 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
 }
 
-fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool) void {
+fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool, majority: bool) void {
     if (std.posix.getenv("SPIKE3_TRACE_CLIP") != null) std.debug.print("CLIP_PUSH verbs={d} pts={d} first={d:.1},{d:.1}\n", .{ verbs.len, pts.len, if (pts.len > 0) pts[0] else 0, if (pts.len > 1) pts[1] else 0 });
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len), .c = if (evenOdd) 1 else 0 });
         return;
     }
-    clipPushImpl(verbs, pts, false, evenOdd);
+    clipPushImpl(verbs, pts, false, evenOdd, majority);
 }
 
 fn clipPushLocal(verbs: []f64, pts: []f64) void {
@@ -1432,10 +1447,11 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
         clip_depth += 1;
         return;
     }
-    clipPushImpl(verbs, pts, true, false);
+    clipPushImpl(verbs, pts, true, false, false);
 }
 
 fn clipPop() void {
+    if (clip_depth == 1) majority_root = false;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
     static_inset = .{};
@@ -2034,9 +2050,9 @@ fn drawGradientPath(gd: GradDraw) void {
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
     if (gd.blend == 3) {
-        setEncPipe(enc, mtl_pipe_grad);
+        setEncPipe(enc, if (majority_root and clip_depth == 1) majority_grad else mtl_pipe_grad);
     } else {
-        setEncPipe(enc, mtl_pipe_blend_grad);
+        setEncPipe(enc, if (majority_root and clip_depth == 1) majority_blend_grad else mtl_pipe_blend_grad);
     }
     setEncDs(enc, mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
@@ -3753,13 +3769,19 @@ fn blendU8(blend: i64) u8 {
 ~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
 ~proc clip.push|zig {
     _ = f;
-    clipPush(verbs, pts, false);
+    clipPush(verbs, pts, false, false);
+}
+
+~pub tor clip.pushMajority { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushMajority|zig {
+    _ = f;
+    clipPush(verbs, pts, false, true);
 }
 
 ~pub tor clip.pushEvenOdd { f: i64, verbs: []f64, pts: []f64 }
 ~proc clip.pushEvenOdd|zig {
     _ = f;
-    clipPush(verbs, pts, true);
+    clipPush(verbs, pts, true, false);
 }
 
 ~pub tor clip.pushLocalEvenOdd { f: i64, verbs: []f64, pts: []f64 }
@@ -3769,7 +3791,7 @@ fn blendU8(blend: i64) u8 {
         recordOp(.{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len), .c = 1 });
         return;
     }
-    clipPushImpl(verbs, pts, true, true);
+    clipPushImpl(verbs, pts, true, true, false);
 }
 
 ~pub tor clip.pushLocal { f: i64, verbs: []f64, pts: []f64 }
@@ -3866,6 +3888,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     clearFrame();
     static_inset = .{};
     clip_depth = 0;
+    majority_root = false;
     root_band = null;
     root_rim = null;
     // ensureFrame resets the mask pool on size changes. Reuse it otherwise.
