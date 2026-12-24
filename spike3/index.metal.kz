@@ -1135,6 +1135,13 @@ fn collectTrisImpl() []u32 {
     return tris.toOwnedSlice(std.heap.page_allocator) catch std.heap.page_allocator.alloc(u32, 0) catch unreachable;
 }
 
+// Project translucent clipped geometry at vertex precision before
+// quantizing. A double just below a half-cell can round to the tie.
+fn fillGrid(x: f64) f64 {
+    const projected: f64 = if (Coverage.refine) @as(f32, @floatCast(x)) else x;
+    return @round(projected * 16) / 16;
+}
+
 fn fillVerts(tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
     const nv = tris.len;
     const vbuf = vertexScratch(nv + 3);
@@ -1147,8 +1154,8 @@ fn fillVerts(tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
         const lx = flat_pts.items[@as(usize, @intCast(pi)) * 2];
         const ly = flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
         // Snap fill edges on the device grid only after the full transform.
-        const px = @round((m[0] * lx + m[2] * ly + m[4]) * 16) / 16;
-        const py = @round((m[1] * lx + m[3] * ly + m[5]) * 16) / 16;
+        const px = fillGrid(m[0] * lx + m[2] * ly + m[4]);
+        const py = fillGrid(m[1] * lx + m[3] * ly + m[5]);
         vbuf[vi] = .{
             .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
             .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
@@ -1309,6 +1316,12 @@ fn rememberClip(parent: MTLId, tex: MTLId, odd: bool, verbs: []f64, pts: []f64) 
     static_count += 1;
 }
 
+fn captureInset(verbs: []f64, pts: []f64) void {
+    static_inset.capture(verbs, pts);
+    if (Coverage.phase != null and clip_depth == 0 and static_inset.count == 0)
+        static_inset.captureCompound(verbs, pts);
+}
+
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
@@ -1326,7 +1339,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
             if (entry.parent == parent and entry.odd == evenOdd and
                 std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
             {
-                if (!evenOdd) static_inset.capture(verbs, pts);
+                if (!evenOdd) captureInset(verbs, pts);
                 clip_stack[clip_depth] = entry.texture;
                 clip_depth += 1;
                 return;
@@ -1397,7 +1410,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
         root_band = SideBand.capture(verbs, pts, currentCtm());
         if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
     }
-    if (!useCtm and !evenOdd) static_inset.capture(verbs, pts);
+    if (!useCtm and !evenOdd) captureInset(verbs, pts);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1574,16 +1587,20 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     if (src == null) return;
     // A hard inner edge still needs the exterior and the parent clip.
     const radius = if (std.posix.getenv("SPIKE3_NO_BLUR") != null or strength <= 0) 0 else featherRadius(strength);
-    const overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
+    var overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
     // The fill stencil already clips the hard exterior to this same rim.
     const inset = strength == 0 and shifted.items.len != 0 and
         (if (root_rim) |*rim| rim.matches(clip_depth, verbs, pts, currentCtm(), usePts, FB_W, FB_H) else false);
     // Save a second coverage channel only for matching hard boundaries.
     // The fill must still verify its own stencil before sampling it.
-    if (strength != 0 or shifted.items.len == 0 or static_inset.ready) {
+    if (strength != 0 or (shifted.items.len == 0 and static_inset.compound == 0) or static_inset.ready) {
         static_inset = .{};
     } else {
-        _ = static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H);
+        // Coincident hard silhouettes have no exterior inside the clip.
+        // For translations keep the alpha mask and let only a verified
+        // matching draw consume the independent coverage channel.
+        if (static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H) and shifted.items.len == 0)
+            overlap = .{ 0, @floatFromInt(FB_H) };
     }
     const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap, inset);
     if (blurred == src) static_inset = .{};
@@ -1620,6 +1637,7 @@ const SavedGeometry = struct {
     color: [4]f32,
     stroke: ?StrokeStyle,
     geometry: Geometry,
+    refine: bool,
 
     fn matches(self: *const SavedGeometry, color: [4]f32, stroke: ?StrokeStyle) bool {
         const path = cur_path.segs.items;
@@ -1661,6 +1679,7 @@ fn resetGeometryCache() void {
 const Coverage = struct {
     const Kind = enum { fixed, round_line, oblique_line, outline };
     const Grid = extern struct { w: u64, h: u64, d: u64 = 1 };
+    var refine = false;
     var round_line = false;
     var oblique_line = false;
     var phase: ?u32 = null;
@@ -1787,13 +1806,20 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     geometry_index += 1;
     // Shift only transient vertices. A cached outline belongs to the unshifted pass.
     const shift = Coverage.shift(Coverage.classify(color, stroke));
+    const refine = Coverage.phase != null and (if (stroke) |style|
+        style.join == 0 and !style.gradient and style.base == null and !style.scripted and !style.baked_trim and !style.outer_feather
+    else clip_depth != 0 and color[3] > 0 and color[3] < 1 and for (cur_path.segs.items) |seg| {
+        if (seg.verb == 3) break true;
+    } else false);
     const cache = !shift and TESS_CACHE and index < saved_geometry.len and (stroke == null or cache_strokes) and
         std.posix.getenv("SPIKE3_TRACE_MAT") == null;
     if (cache) {
         if (saved_geometry[index]) |*entry| {
-            if (entry.matches(color, stroke)) return entry.geometry;
+            if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
         }
     }
+    Coverage.refine = refine;
+    defer Coverage.refine = false;
     const verts = if (stroke) |style| blk: {
         var grid = false;
         if (style.scripted and style.base == null and style.thickness > 0) {
@@ -1841,7 +1867,7 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     }
     if (geometry.buffer == null) geometry.bytes = alloc.dupe(MVtx, verts) catch return transient;
     saved_geometry[index] = .{ .path = segments, .matrix = currentCtm(), .color = color,
-        .stroke = stroke, .geometry = geometry };
+        .stroke = stroke, .geometry = geometry, .refine = refine };
     return geometry;
 }
 
@@ -1969,11 +1995,11 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
         setEncDs(enc, mtl_ds_write);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
-    if (blend == 3) {
+    const shared = !even_odd and !cur_path.scripted and !cur_path.baked_trim and static_inset.matches(cur_path.segs.items, currentCtm());
+    if (blend == 3 and !(shared and static_inset.compound != 0)) {
         setEncPipe(enc, mtl_pipe);
     } else {
         setEncPipe(enc, mtl_pipe_blend);
-        const shared = !even_odd and !cur_path.scripted and !cur_path.baked_trim and static_inset.matches(cur_path.segs.items, currentCtm());
         setPathBlendParams(enc, blend, amt, 0, shared);
     }
     setEncDs(enc, if (even_odd) mtl_ds_odd_reset else mtl_ds_test_reset);
@@ -2225,7 +2251,12 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
     }
     const u = p + a;
     const v = p + b;
-    strokeTri(p[0], p[1], u[0], u[1], v[0], v[1]);
+    if (Coverage.refine and join == 0) {
+        // The independently rounded midpoint can leave a crack between
+        // the two expanded strips. Connect across their full end edges.
+        strokeTri(p[0]-a[0], p[1]-a[1], u[0], u[1], v[0], v[1]);
+        strokeTri(p[0]-b[0], p[1]-b[1], u[0], u[1], v[0], v[1]);
+    } else strokeTri(p[0], p[1], u[0], u[1], v[0], v[1]);
     const denom = 1.0 + @reduce(.Add, prev * next);
     // Rive bevels when cos(turnAngle/2) < 1/4. Its square is denom/2.
     if (join == 0 and denom >= 0.125) {
@@ -2304,8 +2335,10 @@ fn sampledCubicStroke(half: f64, join: i64, cap: i64, route: SampleRoute, local:
     }
     if (!has_curve) return false;
     if (!closed) {
-        strokeCap(start, -first.?, half, cap, null);
-        strokeCap(point, last, half, cap, null);
+        // Bound curved terminal sagitta like other projected sectors.
+        const cap_scale = if (Coverage.refine and chain and half * scale > 2) scale else null;
+        strokeCap(start, -first.?, half, cap, cap_scale);
+        strokeCap(point, last, half, cap, cap_scale);
         return true;
     }
     // An implicit closing line needs its own strip and two joins.

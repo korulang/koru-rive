@@ -126,7 +126,11 @@ test "hard inset requires the original root rim and both hulls inside the target
 // and a solid fill. Own the controls across events (including cache hits).
 pub const StaticInset = struct {
     const max_curves = 16;
-    points: [2 + max_curves * 6]f64 = undefined,
+    // Bounded storage for a compound nonzero clip. The original single
+    // contour route keeps its own curve limit and closure checks.
+    points: [1024]f64 = undefined,
+    verbs: [256]u8 = undefined,
+    compound: usize = 0,
     count: usize = 0,
     matrix: [6]f64 = undefined,
     ready: bool = false,
@@ -144,12 +148,42 @@ pub const StaticInset = struct {
         @memcpy(self.points[0..p.len], p);
     }
 
+    pub fn captureCompound(self: *StaticInset, v: []const f64, p: []const f64) void {
+        self.* = .{};
+        if (v.len > self.verbs.len or p.len > self.points.len) return;
+        var contours: usize = 0;
+        var n: usize = 0;
+        var open = false;
+        var curve = false;
+        for (v, 0..) |verb, i| {
+            if (verb == 0 and !open) {
+                open = true;
+                curve = false;
+                n += 2;
+            } else if (verb == 4 and open) {
+                curve = true;
+                n += 6;
+            } else if (verb == 5 and open and curve) {
+                open = false;
+                contours += 1;
+            } else return;
+            self.verbs[i] = @intFromFloat(verb);
+        }
+        if (open or contours < 2 or n != p.len) return;
+        self.compound = v.len;
+        self.count = n;
+        @memcpy(self.points[0..n], p);
+    }
+
     pub fn pair(self: *StaticInset, v: []const f64, p: []const f64, m: [6]f64, shifted: []const f64, w: u64, h: u64) bool {
         const n = self.count;
         self.count = 0;
         self.ready = false;
-        if (n == 0 or p.len != n or shifted.len != n or !closed(v, p) or
-            m[0] * m[3] == m[1] * m[2] or std.mem.eql(f64, p, shifted)) return false;
+        if (n == 0 or p.len != n or shifted.len != n or m[0] * m[3] == m[1] * m[2]) return false;
+        if (self.compound != 0) {
+            if (v.len != self.compound) return false;
+            for (v, 0..) |verb, i| if (verb != @as(f64, @floatFromInt(self.verbs[i]))) return false;
+        } else if (!closed(v, p) or std.mem.eql(f64, p, shifted)) return false;
         for ([_][]const f64{ p, shifted }, 0..) |pts, pass| {
             for (0..n) |i| {
                 const k = i % 2;
@@ -172,7 +206,20 @@ pub const StaticInset = struct {
     }
 
     pub fn matches(self: *const StaticInset, path: anytype, m: [6]f64) bool {
-        if (!self.ready or !std.mem.eql(f64, &self.matrix, &m) or path.len != 2 + (self.count - 2) / 6) return false;
+        if (!self.ready or !std.mem.eql(f64, &self.matrix, &m)) return false;
+        if (self.compound != 0) {
+            if (path.len != self.compound) return false;
+            var j: usize = 0;
+            for (path, 0..) |seg, i| {
+                const verb = self.verbs[i];
+                if (seg.verb != (if (verb == 0) 0 else verb - 1)) return false;
+                const n: usize = if (verb == 0) 2 else if (verb == 4) 6 else 0;
+                if (!std.mem.eql(f64, seg.pts[0..n], self.points[j..][0..n])) return false;
+                j += n;
+            }
+            return j == self.count;
+        }
+        if (path.len != 2 + (self.count - 2) / 6) return false;
         if (path[0].verb != 0 or path[path.len - 1].verb != 4 or
             !std.mem.eql(f64, path[0].pts[0..2], self.points[0..2])) return false;
         for (path[1 .. path.len - 1], 0..) |seg, i| {
@@ -223,4 +270,36 @@ test "static hard inset checks every control and the exact drawing stencil" {
     clip.capture(&v, &w);
     try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 24, 24));
     try std.testing.expect(!clip.matches(&path, m));
+}
+
+test "compound clip requires the same contours, controls and fill" {
+    const v = [_]f64{ 0, 4, 5, 0, 4, 5 };
+    var p = [_]f64{ 2, 2, 5, 2, 5, 6, 2, 2, 7, 7, 8, 7, 8, 9, 7, 7 };
+    const m = [_]f64{ 1, 0, 0, 1, 0, 0 };
+    const Seg = struct { verb: u8, pts: [6]f64 = @splat(0) };
+    var path = [_]Seg{
+        .{ .verb = 0, .pts = .{ 2, 2, 0, 0, 0, 0 } },
+        .{ .verb = 3, .pts = .{ 5, 2, 5, 6, 2, 2 } },
+        .{ .verb = 4 },
+        .{ .verb = 0, .pts = .{ 7, 7, 0, 0, 0, 0 } },
+        .{ .verb = 3, .pts = .{ 8, 7, 8, 9, 7, 7 } },
+        .{ .verb = 4 },
+    };
+    var clip = StaticInset{};
+    clip.captureCompound(&v, &p);
+    try std.testing.expect(clip.pair(&v, &p, m, &p, 10, 10));
+    try std.testing.expect(clip.matches(&path, m));
+    path[4].pts[0] += 0.01;
+    try std.testing.expect(!clip.matches(&path, m));
+    clip.captureCompound(&v, &p);
+    var shifted = p;
+    shifted[0] += 1;
+    try std.testing.expect(clip.pair(&v, &p, m, &shifted, 10, 10));
+    clip.captureCompound(&v, &p);
+    p[12] += 0.01;
+    try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 10, 10));
+    clip.captureCompound(v[0..3], p[0..8]);
+    try std.testing.expect(clip.count == 0);
+    clip.captureCompound(v[0..5], &p);
+    try std.testing.expect(clip.count == 0);
 }
