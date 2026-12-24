@@ -557,7 +557,7 @@ fn allocateColorTarget() void {
     stencil_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), sdesc);
     if (stencil_tex == null) @panic("spike3 metal: stencil texture allocation failed");
     const rdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
-    mtlSend1(void, u64, rdesc, mtlSel("setUsage:"), @as(u64, 5));
+    mtlSend1(void, u64, rdesc, mtlSel("setUsage:"), @as(u64, 7));
     mtlSend1(void, u64, rdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
@@ -999,11 +999,12 @@ fn readbackAndWrite() void {
 }
 
 fn maybeReadback() void {
-    if (!source_active and !READBACK_FRAME) readbackAndWrite();
+    if (!repeatRender() and !source_active and !READBACK_FRAME) readbackAndWrite();
 }
 
 fn submit(cb: MTLId) void {
-    if (!WAIT_FRAME) {
+    // Replays have no per-draw readback. Drain each phase at frame.flush.
+    if (!WAIT_FRAME and !repeatRender()) {
         mtlSend(void, cb, mtlSel("waitUntilCompleted"));
         return;
     }
@@ -1648,12 +1649,139 @@ fn resetGeometryCache() void {
     resident_vertices = !std.mem.eql(u8, std.posix.getenv("SPIKE3_RESIDENT") orelse "1", "0");
 }
 
+// The discovery pass uses ordinary cached geometry. Only replay mixed line
+// work: round terminals and oblique butt edges both expose 4x quantization.
+// Scripts can mutate on draw and must never be replayed.
+const Coverage = struct {
+    const Kind = enum { fixed, round_line, oblique_line, outline };
+    const Grid = extern struct { w: u64, h: u64, d: u64 = 1 };
+    var round_line = false;
+    var oblique_line = false;
+    var phase: ?u32 = null;
+    var add: MTLId = null;
+    var resolve: MTLId = null;
+    var sum: MTLId = null;
+
+    fn classify(color: [4]f32, stroke: ?StrokeStyle) Kind {
+        const path = cur_path.segs.items;
+        if (path.len < 2 or path[0].verb != 0) return .fixed;
+        const closed = path[path.len - 1].verb == 4 and clip_depth == 0;
+        if (stroke) |style| {
+            if (style.base != null or style.scripted or style.baked_trim or style.outer_feather) return .fixed;
+            const m = currentCtm();
+            const xx = m[0]*m[0] + m[1]*m[1];
+            const yy = m[2]*m[2] + m[3]*m[3];
+            const xy = m[0]*m[2] + m[1]*m[3];
+            const w2 = style.thickness * style.thickness;
+            const wide = w2 * (@min(xx, yy) - @abs(xy)) > 16;
+            // Restrict line sampling to visible solid paint. Test the actual
+            // device segment, since rotations can be tiny or cancel locally.
+            if (wide and !style.gradient and color[3] > 0 and path.len == 2 and path[1].verb == 1) {
+                if (style.cap == 1) return .round_line;
+                const x = path[1].pts[0] - path[0].pts[0];
+                const y = path[1].pts[1] - path[0].pts[1];
+                const dx = m[0]*x + m[2]*y;
+                const dy = m[1]*x + m[3]*y;
+                // Long oblique sides span more than a stroke width on both axes.
+                if (style.cap == 0 and @min(dx*dx, dy*dy) > w2*(@max(xx, yy) + @abs(xy)))
+                    return .oblique_line;
+            }
+            if (!closed) return .fixed;
+            var lines = true;
+            var arcs = true;
+            for (path) |seg| switch (seg.verb) {
+                0, 4 => {},
+                1 => arcs = false,
+                3 => lines = false,
+                else => return .fixed,
+            };
+            const diameter2 = w2 * @max(xx, yy);
+            if (style.join == 1 and lines and diameter2 < 1) return .outline;
+            if (style.gradient and ((style.join == 1 and arcs and diameter2 > 1) or
+                (style.join == 0 and wide and !arcs))) return .outline;
+        } else if (closed and color[3] > 0 and color[3] <= 1.0/3.0) {
+            for (path) |seg| if (seg.verb != 0 and seg.verb != 1 and seg.verb != 4) return .fixed;
+            return .outline;
+        }
+        return .fixed;
+    }
+
+    fn shift(kind: Kind) bool {
+        if (phase) |n| return switch (kind) {
+            .fixed => false,
+            .outline => n >= 16,
+            else => true,
+        };
+        if (kind == .round_line) round_line = true;
+        if (kind == .oblique_line) oblique_line = true;
+        return false;
+    }
+
+    fn offset(i: u32, size: u64) f32 {
+        // Four offsets per axis, in sixteenths of a device pixel.
+        const x: f32 = @floatFromInt(i & 3);
+        return (2*x - 3) / (8 * @as(f32, @floatFromInt(size)));
+    }
+
+    fn pipeline(lib: MTLId, comptime name: [:0]const u8) MTLId {
+        const function = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr(name)) orelse @panic("missing coverage kernel");
+        defer mtlSend(void, function, mtlSel("release"));
+        var err: MTLId = null;
+        return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newComputePipelineStateWithFunction:error:"), function, &err) orelse @panic("coverage pipeline failed");
+    }
+
+    fn dispatch(cb: MTLId, pipe: MTLId, n: ?u32) void {
+        const enc = mtlSend(MTLId, cb, mtlSel("computeCommandEncoder")) orelse @panic("coverage encoder failed");
+        mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), pipe);
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), fb_tex, 0);
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), sum, 0, 0);
+        if (n) |i| mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setBytes:length:atIndex:"), &i, 4, 1);
+        mtlSend2(void, Grid, Grid, enc, mtlSel("dispatchThreads:threadsPerThreadgroup:"), .{ .w = FB_W, .h = FB_H }, .{ .w = 16, .h = 16 });
+        mtlSend(void, enc, mtlSel("endEncoding"));
+    }
+
+    // Accumulate 16 offsets for the wide lines alone, then the same 16
+    // offsets including closed outlines. Resolve once into the host texture.
+    fn finish(replayable: bool) void {
+        const n = phase orelse {
+            if (replayable and MSAA_SAMPLES == 4 and round_line and oblique_line) phase = 0;
+            return;
+        };
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        if (add == null) {
+            const lib = loadMetalLibrary(@embedFile("rive-path.metallib")) orelse @panic("missing path library");
+            defer mtlSend(void, lib, mtlSel("release"));
+            add = pipeline(lib, "coverageAdd");
+            resolve = pipeline(lib, "coverageResolve");
+        }
+        if (n == 0) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
+        const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage command buffer failed");
+        dispatch(cb, add, n);
+        if (n == 31) dispatch(cb, resolve, null);
+        mtlSend(void, cb, mtlSel("commit"));
+        if (n == 31) {
+            mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+            if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage resolve failed");
+            mtlSend(void, sum, mtlSel("release"));
+            sum = null;
+            phase = null;
+        } else phase = n + 1;
+    }
+};
+
+fn repeatRender() bool {
+    return Coverage.phase != null;
+}
+
 fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     path_painted = true;
     ensureFrame();
     const index = geometry_index;
     geometry_index += 1;
-    const cache = TESS_CACHE and index < saved_geometry.len and (stroke == null or cache_strokes) and
+    // Shift only transient vertices. A cached outline belongs to the unshifted pass.
+    const shift = Coverage.shift(Coverage.classify(color, stroke));
+    const cache = !shift and TESS_CACHE and index < saved_geometry.len and (stroke == null or cache_strokes) and
         std.posix.getenv("SPIKE3_TRACE_MAT") == null;
     if (cache) {
         if (saved_geometry[index]) |*entry| {
@@ -1678,6 +1806,15 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         if (batch.indices.len == 0) return null;
         break :blk fillVerts(batch.indices, color[0], color[1], color[2], color[3]);
     };
+    if (shift) {
+        const n = Coverage.phase.?;
+        const dx = Coverage.offset(n >> 2, FB_W);
+        const dy = Coverage.offset(n, FB_H);
+        for (verts) |*v| {
+            v.x += dx;
+            v.y -= dy;
+        }
+    }
     const transient = Geometry{ .len = verts.len, .bytes = verts };
     // Keep only the first geometry in a slot. Animated misses use scratch
     // space without evicting buffers still in flight or growing the cache.
@@ -3678,6 +3815,8 @@ fn setOuterFeather(f: i64, strength: f64) void {
     }
     profile_frame = std.posix.getenv("SPIKE3_METAL_TIMING") != null;
     if (profile_frame) encode_start = std.time.Instant.now() catch unreachable;
+    Coverage.round_line = false;
+    Coverage.oblique_line = false;
     geometry_index = 0;
     frame_w_req = width;
     frame_h_req = height;
@@ -3719,7 +3858,8 @@ fn setOuterFeather(f: i64, strength: f64) void {
         cb_count = 0;
         last_cb = null;
     }
-    if (!texture_output and std.posix.getenv("SPIKE3_NO_READBACK") == null and std.posix.getenv("SPIKE3_BENCH") == null) {
+    Coverage.finish(__Scripts.len == 0);
+    if (!repeatRender() and !texture_output and std.posix.getenv("SPIKE3_NO_READBACK") == null and std.posix.getenv("SPIKE3_BENCH") == null) {
         readbackAndWrite();
     }
 }

@@ -168,3 +168,18 @@ fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], t
     float4 cs = float4(c.rgb, c.a * gp->misc.x * clip);
     return blendCompose(*bp, cs.rgb, cs.a, dst);
 }
+
+// Sum resolved premultiplied bytes exactly. 32 * 255 fits in ushort.
+// Keep the two encoders separate so no texture needs read-write access.
+kernel void coverageAdd(texture2d<float, access::read> src [[texture(0)]],
+                        device ushort4 *sum [[buffer(0)]],
+                        constant uint &phase [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+    uint i = p.y * src.get_width() + p.x;
+    ushort4 bytes = ushort4(rint(src.read(p) * 255.0f));
+    sum[i] = phase == 0 ? bytes : sum[i] + bytes;
+}
+kernel void coverageResolve(texture2d<float, access::write> dst [[texture(0)]],
+                            device const ushort4 *sum [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    uint i = p.y * dst.get_width() + p.x;
+    dst.write(rint(float4(sum[i]) / 32.0f) / 255.0f, p);
+}
