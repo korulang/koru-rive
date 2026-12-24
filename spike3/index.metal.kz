@@ -629,6 +629,7 @@ fn ensureFrame() void {
     if (fb_tex != null and sz.w == FB_W and sz.h == FB_H) return;
     for (clip_pool[0..clip_pool_n]) |tex| mtlSend(void, tex, mtlSel("release"));
     clip_pool_n = 0;
+    Coverage.releaseSum();
     FB_W = sz.w;
     FB_H = sz.h;
     resetStaticClips();
@@ -2026,7 +2027,17 @@ const Coverage = struct {
     }
     var add: MTLId = null;
     var resolve: MTLId = null;
+    // Owned by this framebuffer. A replay is synchronous through its final
+    // resolve, so a new discovery cannot race the previous sum consumer.
     var sum: MTLId = null;
+
+    fn releaseSum() void {
+        if (sum) |buf| {
+            if (phase != null) @panic("coverage target changed during replay");
+            mtlSend(void, buf, mtlSel("release"));
+            sum = null;
+        }
+    }
 
     // Clip the projected centerline to the viewport expanded by the
     // support of the transformed pen and a pixel for sample displacement.
@@ -2146,7 +2157,7 @@ const Coverage = struct {
             if (mixed and ReplayKey.restore()) return;
             ReplayKey.invalidate();
             outline = false;
-            if (mixed) phase = 0;
+            if (mixed) phase = 0 else releaseSum();
             return;
         };
         const pool = objc_autoreleasePoolPush();
@@ -2169,7 +2180,9 @@ const Coverage = struct {
             }
             ReplayMasks.finish();
         }
-        if (n == 0) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
+        // coverageAdd phase zero overwrites the entire buffer, including
+        // fixed tiles weighted by 16. Later phases accumulate in place.
+        if (n == 0 and sum == null) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
         const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage command buffer failed");
         if (n == 0 and !ReplayKey.active) ReplayKey.invalidate();
         if (n % 16 == 0 and ReplayKey.bytes.items.len != 0) ReplayRegion.publish();
@@ -2188,8 +2201,7 @@ const Coverage = struct {
         if (last) {
             mtlSend(void, cb, mtlSel("waitUntilCompleted"));
             if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage resolve failed");
-            mtlSend(void, sum, mtlSel("release"));
-            sum = null;
+            // Publish the buffer for reuse only after the GPU has finished.
             phase = null;
         } else phase = n + 1;
     }
