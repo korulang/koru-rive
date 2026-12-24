@@ -940,7 +940,7 @@ const BgRect = struct {
 // DrawTarget objIdx; run.anchor the anchor drawable's objIdx; run.after the
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
-const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, rankRow: usize = 0, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
+const DrawCmd = struct { sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, rankRow: usize = 0, rankDepth: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -4931,6 +4931,8 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // inner list owns the VM supplying the bound paint.
                     d.rankRow = rowIdx;
                     d.rankAnchor = i;
+                    // Mounts inside a row belong to the template sort below.
+                    d.rankDepth = spine.len;
                 }
             }
             // Viewport clip: rows straddling the clip bounds must be masked, not
@@ -10925,11 +10927,19 @@ const ChildIndex = struct {
         const RCtx = struct { r: *const std.AutoHashMap(usize, usize) };
         std.sort.insertion(DrawCmd, content.items, RCtx{ .r = &ranks }, struct {
             fn lt(c: RCtx, a: DrawCmd, b: DrawCmd) bool {
-                const ra = c.r.get(a.rankAnchor orelse a.idx) orelse std.math.maxInt(usize);
-                const rb = c.r.get(b.rankAnchor orelse b.idx) orelse std.math.maxInt(usize);
+                // DFS ranks are keyed by object, so a repeated artboard's
+                // descendants share the ranks of its last expansion. Compare
+                // the first distinct mounts in their common owner before
+                // using descendant ranks. Keep list rows at their anchor.
+                const aa = a.spine[0..a.rankDepth orelse a.spine.len];
+                const bb = b.spine[0..b.rankDepth orelse b.spine.len];
+                var k: usize = 0;
+                while (k < aa.len and k < bb.len and aa[k].instIdx == bb[k].instIdx) : (k += 1) {}
+                const ga = if (k < aa.len) aa[k].instIdx else a.rankAnchor orelse a.idx;
+                const gb = if (k < bb.len) bb[k].instIdx else b.rankAnchor orelse b.idx;
+                const ra = c.r.get(ga) orelse std.math.maxInt(usize);
+                const rb = c.r.get(gb) orelse std.math.maxInt(usize);
                 if (ra != rb) return ra < rb;
-                const ga = a.rankAnchor orelse a.idx;
-                const gb = b.rankAnchor orelse b.idx;
                 if (ga != gb) return ga < gb;
                 if (a.rankRow != b.rankRow) return a.rankRow < b.rankRow;
                 if (a.trank != b.trank) return a.trank < b.trank;
