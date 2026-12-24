@@ -14,6 +14,12 @@ static inline float clipCoverage(texture2d<float> t, float2 p) {
 fragment float4 mtlFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]]) {
     return float4(in.col.rgb, in.col.a * clipCoverage(clipTex, in.pos.xy));
 }
+// Device-space horizontal segment (left, right, center y, radius).
+fragment float4 mtlCapsuleFrag(VOut in [[stage_in]], constant float4& capsule [[buffer(0)]]) {
+    float2 nearest = float2(clamp(in.pos.x, capsule.x, capsule.y), capsule.z);
+    float coverage = saturate(capsule.w + 0.5 - distance(in.pos.xy, nearest));
+    return float4(in.col.rgb, in.col.a * coverage);
+}
 fragment float4 mtlClipFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]]) {
     float c = clipCoverage(clipTex, in.pos.xy);
     return float4(c, c, c, c);

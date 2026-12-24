@@ -106,6 +106,7 @@ var mtl_dev: MTLId = null;
 var mtl_queue: MTLId = null;
 var mtl_pipe: MTLId = null;
 var mtl_pipe_nocolor: MTLId = null;
+var mtl_pipe_capsule: MTLId = null;
 var mtl_pipe_grad: MTLId = null;
 var mtl_pipe_clip: MTLId = null;
 var mtl_fnG: MTLId = null;
@@ -263,6 +264,8 @@ fn mtlEnsure() bool {
     const fnFB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlFragBlend"));
     const fnGB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlGradFragBlend"));
     if (mtl_fnV == null or mtl_fnF == null or mtl_fnG == null or mtl_fnClip == null or fnFB == null or fnGB == null) return false;
+    const fnCapsule = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlCapsuleFrag")) orelse return false;
+    mtl_pipe_capsule = makePipe(0xf, fnCapsule, true) orelse return false;
     mtl_pipe = makePipe(0xf, mtl_fnF, true);
     mtl_pipe_nocolor = makePipe(0, mtl_fnF, true);
     mtl_pipe_grad = makePipe(0xf, mtl_fnG, true);
@@ -330,10 +333,12 @@ fn mtlEnsure() bool {
         mtl_pipe_blend_tex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), bpdesc, &bterr);
         if (mtl_pipe_blend_tex == null) return false;
         const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
-        mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), @as(u64, 2));
-        mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), @as(u64, 2));
-        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), @as(u64, 2));
-        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), @as(u64, 2));
+        // Ordinary images default to linear filtering and clamp-to-edge.
+        // Min/mag filters and address modes have different Metal enums.
+        mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), @as(u64, 1));
+        mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), @as(u64, 1));
+        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), @as(u64, 0));
+        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), @as(u64, 0));
         mtl_samp = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd);
         if (mtl_samp == null) return false;
     }
@@ -1574,7 +1579,7 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         var grid = false;
         if (style.scripted and style.base == null and style.thickness > 0) {
             stroke_xy.clearRetainingCapacity();
-            if (scriptedCubicStroke(style.thickness / 2, style.join)) break :blk strokeVertices(color, true);
+            if (sampledCubicStroke(style.thickness / 2, style.join, false)) break :blk strokeVertices(color, true);
             grid = scriptedLineStroke();
         }
         const outline = buildStrokeGeometry(style.thickness, style.join, style.cap, style.baked_trim) orelse return null;
@@ -1966,9 +1971,16 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
 // Preserve command boundaries. A subdivision sample belongs to the strip,
 // never to the authored join list. Reject the entire outline if any span
 // requires the legacy fallback (including cusps or mixed commands).
-fn scriptedCubicStroke(half: f64, join: i64) bool {
+fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
     const path = cur_path.segs.items;
-    if (path.len < 3 or path[0].verb != 0 or path[path.len-1].verb != 4) return false;
+    if (path.len < 2 or path[0].verb != 0) return false;
+    const closed = path[path.len - 1].verb == 4;
+    // An open single cubic has no internal joins. Its two edge normals
+    // already terminate the strip with butt caps.
+    if (closed) {
+        if (path.len < 3) return false;
+    } else if (!wide_butt or path.len != 2) return false;
+    const end = if (closed) path.len - 1 else path.len;
     const m = currentCtm();
     const xx = m[0]*m[0] + m[1]*m[1];
     const yy = m[2]*m[2] + m[3]*m[3];
@@ -1979,10 +1991,27 @@ fn scriptedCubicStroke(half: f64, join: i64) bool {
     var first: ?StrokeVec = null;
     var last: StrokeVec = undefined;
     var buffer = @import("rive/stroke_samples.zig").Samples{};
-    for (path[1..path.len-1]) |seg| {
+    var has_curve = false;
+    for (path[1..end]) |seg| {
         if (seg.verb != 3) return false;
         const r = seg.pts;
-        const samples = buffer.build(.{ point, .{r[0], r[1]}, .{r[2], r[3]}, .{r[4], r[5]} }, scale, half) orelse return false;
+        const tip = StrokeVec{ r[4], r[5] };
+        // A cubic with both handles on their adjacent endpoints traces
+        // a straight line. Its endpoint derivatives vanish, so use the
+        // chord direction for both authored joins.
+        if (wide_butt and point[0] == r[0] and point[1] == r[1] and tip[0] == r[2] and tip[1] == r[3]) {
+            const edge = tip - point;
+            const len = @sqrt(@reduce(.Add, edge * edge));
+            if (!(len > 1e-9)) return false;
+            const unit = edge / @as(StrokeVec, @splat(len));
+            if (first == null) first = unit else strokeJoin(point, last, unit, half, join);
+            strokeQuad(point[0], point[1], tip[0], tip[1], half);
+            point = tip;
+            last = unit;
+            continue;
+        }
+        const samples = buffer.build(.{ point, .{r[0], r[1]}, .{r[2], r[3]}, tip }, scale, half) orelse return false;
+        has_curve = true;
         const dir = samples[0].direction;
         if (first == null) first = dir else strokeJoin(point, last, dir, half, join);
         var top: StrokeVec = undefined;
@@ -1999,9 +2028,11 @@ fn scriptedCubicStroke(half: f64, join: i64) bool {
             top = a;
             bottom = b;
         }
-        point = .{r[4], r[5]};
+        point = tip;
         last = samples[samples.len-1].direction;
     }
+    if (!has_curve) return false;
+    if (!closed) return true;
     // An implicit closing line needs its own strip and two joins.
     if (!@reduce(.And, point == start)) return false;
     strokeJoin(start, last, first.?, half, join);
@@ -2145,6 +2176,12 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     // hairlines, non-scaling strokes and runtime effects on their paths.
     const projected_trim = baked_trim and join == 0 and cap == 0 and strokeBase == null and
         thickness*thickness*min_scale_sq > 1 + 1e-6 and thickness*thickness*max_scale_sq <= 16*16;
+    // Wide outlines need extra cuts where the tangent turns. Use the
+    // merged angular and parametric samples for regular local butt strokes.
+    if (!projected_trim and strokeBase == null and join == 0 and cap == 0 and thickness*thickness*min_scale_sq > 4*4) {
+        if (sampledCubicStroke(half, join, true)) return .local_curve;
+        stroke_xy.clearRetainingCapacity();
+    }
     const local_curve = strokeBase == null and thickness*thickness*min_scale_sq > 1 + 1e-6 and
         (thickness*thickness*max_scale_sq <= 4*4 or projected_trim);
     flattenPath(if (local_curve) .local_curve else .stroke);
@@ -2221,12 +2258,54 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     }
     return .chords;
 }
+// Evaluate the body and both round caps together. The integer bounds
+// cover every affected pixel once, even when the segment is very short.
+fn drawHorizontalCapsule(color: [4]f32, half: f64) bool {
+    const path = cur_path.segs.items;
+    if (path.len != 2 or path[0].verb != 0 or path[1].verb != 1) return false;
+    const a = path[0].pts;
+    const b = path[1].pts;
+    if (a[1] != b[1] or a[0] == b[0]) return false;
+    const m = currentCtm();
+    if (m[1] != 0 or m[2] != 0 or m[0] != m[3]) return false;
+    const radius = @abs(m[0]) * half;
+    if (!(radius >= 0.5)) return false;
+    const ax = m[0] * a[0] + m[4];
+    const bx = m[0] * b[0] + m[4];
+    const cy = m[3] * a[1] + m[5];
+    const left = @min(ax, bx);
+    const right = @max(ax, bx);
+    const w: f64 = @floatFromInt(FB_W);
+    const h: f64 = @floatFromInt(FB_H);
+    const xs = [_]f64{ @floor(left - radius), @ceil(right + radius) };
+    const ys = [_]f64{ @floor(cy - radius), @ceil(cy + radius) };
+    if (xs[0] < 0 or ys[0] < 0 or xs[1] > w or ys[1] > h) return false;
+    var vertices: [6]MVtx = undefined;
+    for (&vertices, [_]usize{ 0, 1, 2, 2, 1, 3 }) |*v, corner| {
+        v.* = .{
+            .x = @floatCast(xs[corner & 1] * 2 / w - 1),
+            .y = @floatCast(1 - ys[corner >> 1] * 2 / h),
+            .r = color[0], .g = color[1], .b = color[2], .a = color[3],
+        };
+    }
+    const capsule = [4]f32{ @floatCast(left), @floatCast(right), @floatCast(cy), @floatCast(radius) };
+    const enc = getFbEnc();
+    bindVertices(enc, @ptrCast(&vertices), @sizeOf(@TypeOf(vertices)));
+    setEncPipe(enc, mtl_pipe_capsule);
+    setEncDs(enc, mtl_ds_always);
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&capsule), @sizeOf(@TypeOf(capsule)), 0);
+    mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
+    return true;
+}
+
 fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
         .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
+    if (MSAA_SAMPLES == 4 and cap == 1 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active and
+        drawHorizontalCapsule(color, thickness / 2)) return;
     if (MSAA_SAMPLES == 4 and cap == 0 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active) {
         if (buttCorners(cur_path.segs.items, thickness / 2)) |corners| {
             if (drawFractionalBox(color, corners, blend, amt)) return;
@@ -2763,8 +2842,12 @@ fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64
     };
     const oxw = w * ox;
     const oyh = h * oy;
-    // Script canvases use a clamp sampler. Keep rotated images and ordinary
-    // image assets on their original geometry and sampling path.
+    // Script canvases use analytic coverage. At native image size Canvas
+    // also limits the fractional quad to the rounded destination bounds.
+    // Intersect in device space and keep UVs relative to the original quad.
+    const native_image = img.sampler == null and blend == 3 and
+        m[0] == 1 and m[3] == 1 and m[1] == 0 and m[2] == 0 and
+        w == @as(f64, @floatFromInt(img.w)) and h == @as(f64, @floatFromInt(img.h));
     const rect = [4]f32{
         @floatCast(m[4] - m[0] * oxw), @floatCast(m[5] - m[3] * oyh),
         @floatCast(m[4] + m[0] * (w - oxw)), @floatCast(m[5] + m[3] * (h - oyh)),
@@ -2797,8 +2880,16 @@ fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64
         }
         const lx = @as(f64, vx.x) - oxw;
         const ly = @as(f64, vx.y) - oyh;
-        const px = m[0] * lx + m[2] * ly + m[4];
-        const py = m[1] * lx + m[3] * ly + m[5];
+        var px = m[0] * lx + m[2] * ly + m[4];
+        var py = m[1] * lx + m[3] * ly + m[5];
+        if (native_image) {
+            const x = if (vx.u == 0) @max(px, @floor(px + 0.5)) else @min(px, @floor(px + 0.5));
+            const y = if (vx.v == 0) @max(py, @floor(py + 0.5)) else @min(py, @floor(py + 0.5));
+            vx.u += @floatCast((x - px) / w);
+            vx.v += @floatCast((y - py) / h);
+            px = x;
+            py = y;
+        }
         vx.x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0);
         vx.y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0);
     }
