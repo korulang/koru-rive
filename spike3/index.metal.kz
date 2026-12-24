@@ -761,6 +761,7 @@ fn localStrokeSteps(x: f64, y: f64, pts: []const f64, device: [6]f64) usize {
 const FlattenMode = enum { fill, stroke, local_curve };
 
 const StrokeProjection = struct {
+    allow_collapsed_handles: bool = false,
     basis: [6]f64,
     device: [6]f64,
     scale: f64,
@@ -781,8 +782,9 @@ const StrokeProjection = struct {
 
     fn emitCurve(self: StrokeProjection, x: f64, y: f64, r: [6]f64, count: *usize) bool {
         var sampler = @import("rive/stroke_samples.zig").Samples{};
-        const samples = sampler.projected(.{ .{x,y}, .{r[0],r[1]}, .{r[2],r[3]}, .{r[4],r[5]} },
-            self.scale, self.half, self.device) orelse return false;
+        const cubic = [4]StrokeVec{ .{x,y}, .{r[0],r[1]}, .{r[2],r[3]}, .{r[4],r[5]} };
+        const samples = sampler.projected(cubic, self.scale, self.half, self.device) orelse
+            (if (self.allow_collapsed_handles) sampler.buildCurve(cubic, self.scale, self.half, true) else null) orelse return false;
         // Irregular sample times need one pair of endpoint derivatives
         // per edge. Adjacent edges share the same tangent at each cut.
         for (samples[1..], samples[0..samples.len-1]) |b, a| {
@@ -2404,8 +2406,23 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
     const local = strokeBase == null and !style.scripted and !baked_trim and !style.outer_feather;
     const open = path.len >= 2 and path[0].verb == 0 and path[path.len-1].verb != 4;
     const wide_open = local and open and join == 0 and thickness*thickness*min_scale_sq > 4*4;
-    const projection = strokeProjection(basis, half, wide, join, cap);
-    if (projection == null and wide == .other) {
+    // Use the same (2, 8] device-width interval as sampleStrokeChain.
+    // Preserve existing trim, feather, gradient and non-scaling paths.
+    const solid_ring = local and !style.gradient and path.len >= 3 and
+        path[0].verb == 0 and path[path.len-1].verb == 4 and
+        thickness*thickness*min_scale_sq > 4 and thickness*thickness*max_scale_sq <= 64;
+    const closed_miter = solid_ring and join == 0 and cap == 0;
+    const pure_cubic = closed_miter and for (path[1..path.len-1]) |seg| {
+        if (seg.verb != 3) break false;
+    } else true;
+    // Measure each bend in device space, even for all-cubic miter rings.
+    var projection = if (pure_cubic) StrokeProjection{ .basis = basis, .device = ctm,
+        .scale = @sqrt(max_scale_sq), .half = half } else strokeProjection(basis, half, wide, join, cap);
+    // Keep regular spans projected. Retry only rejected spans with
+    // one-sided tangents so a collapsed handle retains its direction.
+    if (projection) |*proj| proj.allow_collapsed_handles = solid_ring and join == 1 and cap == 1;
+    if ((projection == null and wide == .other) or
+        (solid_ring and wide == .mixed)) {
         // Magnification exposes the chord normals on wide open curves.
         // Preserve the existing unit-scale route and cap the strip once.
         if (wide_open and cap == 1 and !style.gradient and min_scale_sq > 1 + 1e-6) {
@@ -2508,7 +2525,13 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
             if (seg.verb != 1) break;
         } else return .projected_lines;
     }
-    // Keep the two sides of a subpixel outline on the same device grid.
+    // Quantize the expanded joins of closed line rings, leaving the source points intact.
+    if (closed_miter) {
+        for (path[1..path.len-1]) |seg| {
+            if (seg.verb != 1) break;
+        } else return .projected_lines;
+    }
+    // Keep both sides of a subpixel outline on the same device grid.
     if (closed_hairline) return .projected_lines;
     // Snap the projected sides and round joins together.
     if (wide == .round_polygon) return .round_polygon;
