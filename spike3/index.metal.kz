@@ -2372,8 +2372,7 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
         if (join == 0 and cap == 0 and thinCubicPath(basis, outer, half)) return .tangent;
         stroke_xy.clearRetainingCapacity();
     }
-    // Bound both device widths using the Gram matrix. Keep hairlines,
-    // non-scaling strokes and widths straddling the wide cutoff unchanged.
+    // Bound both device widths using the Gram matrix.
     const ctm = currentCtm();
     const xx = ctm[0]*ctm[0] + ctm[1]*ctm[1];
     const yy = ctm[2]*ctm[2] + ctm[3]*ctm[3];
@@ -2401,19 +2400,41 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
     const stretched = @abs(xy) <= epsilon and @abs(xx - yy) > epsilon;
     const wide = if (!projected_trim and strokeBase == null and thickness*thickness*min_scale_sq > 4*4 and
         (join == 1 or (join == 0 and stretched))) wideContour(join) else WideContour.other;
+    const path = cur_path.segs.items;
+    const local = strokeBase == null and !style.scripted and !baked_trim and !style.outer_feather;
+    const open = path.len >= 2 and path[0].verb == 0 and path[path.len-1].verb != 4;
+    const wide_open = local and open and join == 0 and thickness*thickness*min_scale_sq > 4*4;
     const projection = strokeProjection(basis, half, wide, join, cap);
     if (projection == null and wide == .other) {
+        // Magnification exposes the chord normals on wide open curves.
+        // Preserve the existing unit-scale route and cap the strip once.
+        if (wide_open and cap == 1 and !style.gradient and min_scale_sq > 1 + 1e-6) {
+            for (path[1..]) |seg| {
+                if (seg.verb != 3) break;
+            } else {
+                if (sampledCubicStroke(half, join, cap, .chain, basis)) return .local_curve;
+                stroke_xy.clearRetainingCapacity();
+            }
+        }
         if (sampleStrokeChain(style)) return .local_curve;
         stroke_xy.clearRetainingCapacity();
     }
+    // Leave the one-pixel boundary on its existing route under rotation.
+    const closed_hairline = local and join == 1 and (cap == 0 or cap == 1) and
+        thickness*thickness*max_scale_sq < 1 - 1e-6 and path.len >= 3 and
+        path[0].verb == 0 and path[path.len-1].verb == 4;
     const sector_scale = if (projection) |proj| proj.scale else null;
     // Projected curves already carry points and derivatives in stroke space.
     const m: [6]f64 = if (projection != null) .{ 1, 0, 0, 1, 0, 0 } else basis;
-    // Wide arc contours retain the dyadic partition used by fills.
+    // Use tangent normals for curved hairlines. Mixed outlines retain
+    // their chord partition and only snap the expanded vertices.
+    const thin_arcs = closed_hairline and for (path) |seg| {
+        if (seg.verb != 0 and seg.verb != 3 and seg.verb != 4) break false;
+    } else true;
     const mode: FlattenMode = switch (wide) {
         .arcs => .fill,
         .mixed => .local_curve,
-        else => if (local_curve or projection != null) .local_curve else .stroke,
+        else => if (local_curve or thin_arcs or projection != null) .local_curve else .stroke,
     };
     flattenPath(mode, projection);
     if (flat_pts.items.len < 4) return null;
@@ -2481,6 +2502,14 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
         }
         base += nc;
     }
+    // Snap expanded polyline joins together, leaving the centerline intact.
+    if (wide_open and cap == 0 and path.len > 2) {
+        for (path[1..]) |seg| {
+            if (seg.verb != 1) break;
+        } else return .projected_lines;
+    }
+    // Keep the two sides of a subpixel outline on the same device grid.
+    if (closed_hairline) return .projected_lines;
     // Snap the projected sides and round joins together.
     if (wide == .round_polygon) return .round_polygon;
     // Keep joins and connecting edges on the same grid as the analytic spans.
