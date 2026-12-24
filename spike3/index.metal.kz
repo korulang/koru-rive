@@ -1699,6 +1699,44 @@ const Coverage = struct {
     var round_line = false;
     var oblique_line = false;
     var phase: ?u32 = null;
+
+    // Replay may refine an outline differently from the discovery draw.
+    // Keep its unshifted CPU vertices separate from resident Metal buffers.
+    // Only shifted draws consume slots. Restart at the second grid because
+    // including outlines changes the order of those draws.
+    var slots: [256]?SavedGeometry = @splat(null);
+    var cursor: usize = 0;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var remaining: usize = 0;
+
+    fn reset() void {
+        @memset(&slots, null);
+        _ = arena.reset(.retain_capacity);
+        remaining = 8 * 1024 * 1024;
+    }
+
+    fn shifted(verts: []MVtx) Geometry {
+        const n = phase.?;
+        const dx = offset(n >> 2, FB_W);
+        const dy = offset(n, FB_H);
+        for (verts) |*v| {
+            v.x += dx;
+            v.y -= dy;
+        }
+        return .{ .len = verts.len, .bytes = verts };
+    }
+
+    fn remember(slot: *?SavedGeometry, verts: []const MVtx, color: [4]f32, stroke: ?StrokeStyle) void {
+        const path = cur_path.segs.items;
+        const cost = path.len * @sizeOf(PathSeg) + verts.len * @sizeOf(MVtx);
+        if (slot.* != null or cost > remaining) return;
+        remaining -= cost;
+        const alloc = arena.allocator();
+        const segments = alloc.dupe(PathSeg, path) catch return;
+        const copy = alloc.dupe(MVtx, verts) catch return;
+        slot.* = .{ .path = segments, .matrix = currentCtm(), .color = color,
+            .stroke = stroke, .geometry = .{ .len = copy.len, .bytes = copy }, .refine = refine };
+    }
     var add: MTLId = null;
     var resolve: MTLId = null;
     var sum: MTLId = null;
@@ -1820,15 +1858,29 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     ensureFrame();
     const index = geometry_index;
     geometry_index += 1;
-    // Shift only transient vertices. A cached outline belongs to the unshifted pass.
     const shift = Coverage.shift(Coverage.classify(color, stroke));
     const refine = Coverage.phase != null and (if (stroke) |style|
         style.join == 0 and !style.gradient and style.base == null and !style.scripted and !style.baked_trim and !style.outer_feather
     else clip_depth != 0 and color[3] > 0 and color[3] < 1 and for (cur_path.segs.items) |seg| {
         if (seg.verb == 3) break true;
     } else false);
-    const cache = !shift and TESS_CACHE and index < saved_geometry.len and (stroke == null or cache_strokes) and
+    const eligible = TESS_CACHE and (stroke == null or cache_strokes) and
         std.posix.getenv("SPIKE3_TRACE_MAT") == null;
+    var replay: ?*?SavedGeometry = null;
+    if (shift and eligible and geometry_budget != 0 and Coverage.cursor < Coverage.slots.len) {
+        const slot = &Coverage.slots[Coverage.cursor];
+        Coverage.cursor += 1;
+        if (slot.*) |*entry| {
+            if (entry.refine == refine and entry.matches(color, stroke)) {
+                // bindVertices copies this scratch range before the next draw.
+                const copy = vertexScratch(entry.geometry.len);
+                @memcpy(copy, entry.geometry.bytes);
+                return Coverage.shifted(copy);
+            }
+        }
+        replay = slot;
+    }
+    const cache = !shift and eligible and index < saved_geometry.len;
     if (cache) {
         if (saved_geometry[index]) |*entry| {
             if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
@@ -1855,13 +1907,8 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         break :blk fillVerts(batch.indices, color[0], color[1], color[2], color[3]);
     };
     if (shift) {
-        const n = Coverage.phase.?;
-        const dx = Coverage.offset(n >> 2, FB_W);
-        const dy = Coverage.offset(n, FB_H);
-        for (verts) |*v| {
-            v.x += dx;
-            v.y -= dy;
-        }
+        if (replay) |slot| Coverage.remember(slot, verts, color, stroke);
+        return Coverage.shifted(verts);
     }
     const transient = Geometry{ .len = verts.len, .bytes = verts };
     // Keep only the first geometry in a slot. Animated misses use scratch
@@ -3880,6 +3927,10 @@ fn setOuterFeather(f: i64, strength: f64) void {
     }
     profile_frame = std.posix.getenv("SPIKE3_METAL_TIMING") != null;
     if (profile_frame) encode_start = std.time.Instant.now() catch unreachable;
+    if (Coverage.phase) |n| {
+        Coverage.cursor = 0;
+        if (n == 0 or n == 16) Coverage.reset();
+    }
     Coverage.round_line = false;
     Coverage.oblique_line = false;
     geometry_index = 0;
