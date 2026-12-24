@@ -41,6 +41,10 @@ fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[textur
     }
     float cov = wsum > 0.0 ? acc / wsum : 0.0;
     if (bp->applyParent > 1.5) cov = 1.0 - cov;
+    // Mode 4 has a matching root fill stencil. Where the translated
+    // silhouette is empty, the stencil supplies the entire rim coverage.
+    // Retain the mask product wherever the two antialiased edges overlap.
+    if (bp->applyParent == 4.0 && cov == 1.0) return float4(1.0);
     if (bp->applyParent > 0.5) cov *= bCov(parentTex, c);
     return float4(cov, cov, cov, cov);
 }

@@ -143,6 +143,8 @@ var clip_pool: [16]MTLId = @splat(null);
 var clip_depth: usize = 0;
 const SideBand = @import("rive/inner_mask.zig").SideBand;
 var root_band: ?SideBand = null;
+const InsetRim = @import("rive/inner_mask.zig").InsetRim;
+var root_rim: ?InsetRim = null;
 var clip_pool_n: usize = 0;
 
 const RecOp = struct {
@@ -590,6 +592,7 @@ fn ensureFrame() void {
     mtlSend4(void, Region, u64, [*]const u8, u64, clip_full_tex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, @as(u64, 0), @ptrCast(&wpx), @as(u64, 4));
     clip_depth = 0;
     root_band = null;
+    root_rim = null;
     clip_pool_n = 0;
     clearFrame();
 }
@@ -1325,7 +1328,10 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     mtlSend(void, cb, mtlSel("commit"));
     submit(cb);
     if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, verbs, pts);
-    if (clip_depth == 0 and useCtm) root_band = SideBand.capture(verbs, pts, currentCtm());
+    if (clip_depth == 0 and useCtm) {
+        root_band = SideBand.capture(verbs, pts, currentCtm());
+        if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
+    }
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1353,7 +1359,10 @@ fn clipPop() void {
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
     clip_depth -= 1;
-    if (clip_depth == 0) root_band = null;
+    if (clip_depth == 0) {
+        root_band = null;
+        root_rim = null;
+    }
     // Draws bind the current clip in setEncClip. Changing an immutable
     // binding does not require resolving the framebuffer or ending its pass.
     if (immutableClip(clip_stack[clip_depth])) return;
@@ -1406,7 +1415,7 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
 
 // Horizontal then vertical gaussian over a coverage texture; the vertical pass
 // folds in the parent clip so the result is blur(path) ∩ clipBound().
-fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: bool, overlap: ?[2]f32) MTLId {
+fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: bool, overlap: ?[2]f32, inset: bool) MTLId {
     const dst = clipNewMask() orelse return src;
     if (radius == 0) {
         // With no convolution the direction slots can carry the bounds
@@ -1414,7 +1423,7 @@ fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: boo
         if (overlap) |band| {
             blurOnePass(src, dst, band[0], band[1], sigma, 0, 3, parentTex);
         } else {
-            blurOnePass(src, dst, 0, 1, sigma, 0, if (inner) 2 else 1, parentTex);
+            blurOnePass(src, dst, 0, 1, sigma, 0, if (inset) 4 else if (inner) 2 else 1, parentTex);
         }
         return dst;
     }
@@ -1447,7 +1456,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     const scale = @sqrt(@max(m[0]*m[0] + m[1]*m[1], m[2]*m[2] + m[3]*m[3]));
     const strength: f32 = @floatCast(outer_strength * scale);
     const src = geometryMask(geometry, stroke, clip_full_tex) orelse @panic("feather coverage allocation failed");
-    const mask = blurTexture(src, featherSigma(strength), featherRadius(strength), clipBound(), false, null);
+    const mask = blurTexture(src, featherSigma(strength), featherRadius(strength), clipBound(), false, null, false);
     if (mask == src) @panic("feather blur allocation failed");
     const v = MVtx{ .x = -1, .y = -1, .r = color[0], .g = color[1], .b = color[2], .a = color[3] };
     var cover = [_]MVtx{ v, v, v };
@@ -1494,7 +1503,10 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     // A hard inner edge still needs the exterior and the parent clip.
     const radius = if (std.posix.getenv("SPIKE3_NO_BLUR") != null or strength <= 0) 0 else featherRadius(strength);
     const overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
-    const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap);
+    // The fill stencil already clips the hard exterior to this same rim.
+    const inset = strength == 0 and shifted.items.len != 0 and
+        (if (root_rim) |*rim| rim.matches(clip_depth, verbs, pts, currentCtm(), usePts, FB_W, FB_H) else false);
+    const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap, inset);
     if (blurred != src and clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = src;
         clip_pool_n += 1;
@@ -3441,6 +3453,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     clearFrame();
     clip_depth = 0;
     root_band = null;
+    root_rim = null;
     // ensureFrame resets the mask pool on size changes. Reuse it otherwise.
 }
 
