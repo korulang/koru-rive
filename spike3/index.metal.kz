@@ -114,6 +114,7 @@ var mtl_fnClip: MTLId = null;
 var mtl_ds_write: MTLId = null;
 var mtl_ds_test: MTLId = null;
 var mtl_ds_odd: MTLId = null;
+var mtl_ds_odd_reset: MTLId = null;
 var mtl_ds_test_reset: MTLId = null;
 var mtl_ds_union: MTLId = null;
 var mtl_ds_always: MTLId = null;
@@ -226,10 +227,10 @@ fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
     return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
 }
 
-fn stencilDesc(compare: u64, passOp: u64, readMask: u64, writeMask: u64) MTLId {
+fn stencilDesc(compare: u64, passOp: u64, failOp: u64, readMask: u64, writeMask: u64) MTLId {
     const sd = mtlSend(MTLId, mtlCls("MTLStencilDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, sd, mtlSel("setStencilCompareFunction:"), compare);
-    mtlSend1(void, u64, sd, mtlSel("setStencilFailureOperation:"), @as(u64, 0));
+    mtlSend1(void, u64, sd, mtlSel("setStencilFailureOperation:"), failOp);
     mtlSend1(void, u64, sd, mtlSel("setDepthFailureOperation:"), @as(u64, 0));
     mtlSend1(void, u64, sd, mtlSel("setDepthStencilPassOperation:"), passOp);
     mtlSend1(void, u64, sd, mtlSel("setReadMask:"), readMask);
@@ -237,12 +238,12 @@ fn stencilDesc(compare: u64, passOp: u64, readMask: u64, writeMask: u64) MTLId {
     return sd;
 }
 
-fn makeDS(frontPass: u64, backPass: u64, compare: u64, readMask: u64, writeMask: u64) MTLId {
+fn makeDS(frontPass: u64, backPass: u64, failOp: u64, compare: u64, readMask: u64, writeMask: u64) MTLId {
     const dd = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, dd, mtlSel("setDepthCompareFunction:"), @as(u64, 7));
     mtlSend1(void, bool, dd, mtlSel("setDepthWriteEnabled:"), false);
-    mtlSend1(void, MTLId, dd, mtlSel("setFrontFaceStencil:"), stencilDesc(compare, frontPass, readMask, writeMask));
-    mtlSend1(void, MTLId, dd, mtlSel("setBackFaceStencil:"), stencilDesc(compare, backPass, readMask, writeMask));
+    mtlSend1(void, MTLId, dd, mtlSel("setFrontFaceStencil:"), stencilDesc(compare, frontPass, failOp, readMask, writeMask));
+    mtlSend1(void, MTLId, dd, mtlSel("setBackFaceStencil:"), stencilDesc(compare, backPass, failOp, readMask, writeMask));
     return mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dd);
 }
 
@@ -278,17 +279,21 @@ fn mtlEnsure() bool {
     // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
     // fill quad then keeps only samples whose accumulated winding != 0, which
     // is exactly SVG's default fill-rule — glyph counters stay holes.
-    mtl_ds_write = makeDS(6, 7, 7, 0xFF, 0xFF);
+    mtl_ds_write = makeDS(6, 7, 0, 7, 0xFF, 0xFF);
     // Stencil test: pass where winding != reference (0); never write.
     // Signed winding and crossing count have the same low bit.
-    mtl_ds_odd = makeDS(0, 0, 5, 1, 0);
-    mtl_ds_test = makeDS(0, 0, 5, 0xFF, 0);
+    mtl_ds_odd = makeDS(0, 0, 0, 5, 1, 0);
+    mtl_ds_test = makeDS(0, 0, 0, 5, 0xFF, 0);
     // Stencil test + reset: pass where winding != reference (0); write 0 on pass.
-    mtl_ds_test_reset = makeDS(1, 1, 5, 0xFF, 0xFF);
+    mtl_ds_test_reset = makeDS(1, 1, 0, 5, 0xFF, 0xFF);
+    // Even nonzero winding fails the parity test. Clear the full winding
+    // on both outcomes so the next paint starts with clean stencil samples.
+    mtl_ds_odd_reset = makeDS(1, 1, 1, 5, 1, 0xFF);
+    if (mtl_ds_odd_reset == null) return false;
     // Mark the union of overlapping stroke quads and round joins (replace).
-    mtl_ds_union = makeDS(2, 2, 7, 0xFF, 0xFF);
+    mtl_ds_union = makeDS(2, 2, 0, 7, 0xFF, 0xFF);
     if (mtl_ds_union == null) return false;
-    mtl_ds_always = makeDS(0, 0, 7, 0xFF, 0);
+    mtl_ds_always = makeDS(0, 0, 0, 7, 0xFF, 0);
     if (mtl_ds_write == null or mtl_ds_odd == null or mtl_ds_test == null or mtl_ds_test_reset == null or mtl_ds_always == null) return false;
     // Textured pipeline for draw.image — same pixel format/blend/stencil
     // contract as makePipe, buffer-fetch verts, texture(0)+sampler(0).
@@ -1561,7 +1566,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
 // A stable draw position is only a lookup hint. Check the path and every
 // vertex input, including the non-scaling stroke transform, on each hit.
 // Gradient parameters, blend and clip bindings remain live at draw time.
-const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool, outer_feather: bool };
+const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool, outer_feather: bool, gradient: bool = false };
 const Geometry = struct {
     len: usize,
     bytes: []const MVtx = &.{},
@@ -1633,10 +1638,10 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         var grid = false;
         if (style.scripted and style.base == null and style.thickness > 0) {
             stroke_xy.clearRetainingCapacity();
-            if (sampledCubicStroke(style.thickness / 2, style.join, false)) break :blk strokeVertices(color, true);
+            if (sampledCubicStroke(style.thickness / 2, style.join, style.cap, .scripted, .{ 1, 0, 0, 1, 0, 0 })) break :blk strokeVertices(color, true);
             grid = scriptedLineStroke();
         }
-        const outline = buildStrokeGeometry(style.thickness, style.join, style.cap, style.baked_trim) orelse return null;
+        const outline = buildStrokeGeometry(style.thickness, style.join, style.cap, style.baked_trim, style) orelse return null;
         if (stroke_xy.items.len < 6) return null;
         break :blk strokeVertices(color, grid or outline != .chords);
     } else blk: {
@@ -1767,7 +1772,7 @@ fn drawFractionalBox(color: [4]f32, corners: [4][2]f64, blend: u8, amt: f64) boo
     return true;
 }
 
-fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
+fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, color, null, blend, amt);
@@ -1801,7 +1806,7 @@ fn drawSolidPath(r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
         setEncPipe(enc, mtl_pipe_blend);
         setBlendParams(enc, blend, amt, 0);
     }
-    setEncDs(enc, mtl_ds_test_reset);
+    setEncDs(enc, if (even_odd) mtl_ds_odd_reset else mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
 }
@@ -2057,38 +2062,43 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
 
 // Preserve command boundaries. A subdivision sample belongs to the strip,
 // never to the authored join list. Reject the entire outline if any span
-// requires the legacy fallback (including cusps or mixed commands).
-fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
+// requires the legacy fallback (including cusps or extra contours).
+const SampleRoute = enum { scripted, wide_butt, chain };
+fn sampledCubicStroke(half: f64, join: i64, cap: i64, route: SampleRoute, local: [6]f64) bool {
     const path = cur_path.segs.items;
     if (path.len < 2 or path[0].verb != 0) return false;
     const closed = path[path.len - 1].verb == 4;
-    // An open single cubic has no internal joins. Its two edge normals
-    // already terminate the strip with butt caps.
+    const chain = route == .chain;
     if (closed) {
         if (path.len < 3) return false;
-    } else if (!wide_butt or path.len != 2) return false;
+    } else if (!chain and (route != .wide_butt or path.len != 2)) return false;
     const end = if (closed) path.len - 1 else path.len;
-    const m = currentCtm();
+    const m = strokeBase orelse currentCtm();
     const xx = m[0]*m[0] + m[1]*m[1];
     const yy = m[2]*m[2] + m[3]*m[3];
     const xy = m[0]*m[2] + m[1]*m[3];
     const scale = @sqrt(@max(xx, yy) + @abs(xy));
-    const start = StrokeVec{ path[0].pts[0], path[0].pts[1] };
+    // Expand and sample in the same coordinate system, including for
+    // non-scaling strokes whose final transform is the outer artboard.
+    const start = strokePoint(local, path[0].pts[0], path[0].pts[1]);
     var point = start;
     var first: ?StrokeVec = null;
     var last: StrokeVec = undefined;
     var buffer = @import("rive/stroke_samples.zig").Samples{};
     var has_curve = false;
     for (path[1..end]) |seg| {
-        if (seg.verb != 3) return false;
+        if (seg.verb != 3 and !(chain and seg.verb == 1)) return false;
         const r = seg.pts;
-        const tip = StrokeVec{ r[4], r[5] };
+        const tip = if (seg.verb == 1) strokePoint(local, r[0], r[1]) else strokePoint(local, r[4], r[5]);
         // A cubic with both handles on their adjacent endpoints traces
         // a straight line. Its endpoint derivatives vanish, so use the
         // chord direction for both authored joins.
-        if (wide_butt and point[0] == r[0] and point[1] == r[1] and tip[0] == r[2] and tip[1] == r[3]) {
+        const c1 = strokePoint(local, r[0], r[1]);
+        const c2 = if (seg.verb == 3) strokePoint(local, r[2], r[3]) else tip;
+        if (seg.verb == 1 or (route != .scripted and @reduce(.And, point == c1) and @reduce(.And, tip == c2))) {
             const edge = tip - point;
             const len = @sqrt(@reduce(.Add, edge * edge));
+            if (chain and len == 0) continue;
             if (!(len > 1e-9)) return false;
             const unit = edge / @as(StrokeVec, @splat(len));
             if (first == null) first = unit else strokeJoin(point, last, unit, half, join, null);
@@ -2097,7 +2107,7 @@ fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
             last = unit;
             continue;
         }
-        const samples = buffer.build(.{ point, .{r[0], r[1]}, .{r[2], r[3]}, tip }, scale, half) orelse return false;
+        const samples = buffer.buildCurve(.{ point, c1, c2, tip }, scale, half, chain) orelse return false;
         has_curve = true;
         const dir = samples[0].direction;
         if (first == null) first = dir else strokeJoin(point, last, dir, half, join, null);
@@ -2119,7 +2129,11 @@ fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
         last = samples[samples.len-1].direction;
     }
     if (!has_curve) return false;
-    if (!closed) return true;
+    if (!closed) {
+        strokeCap(start, -first.?, half, cap, null);
+        strokeCap(point, last, half, cap, null);
+        return true;
+    }
     // An implicit closing line needs its own strip and two joins.
     if (!@reduce(.And, point == start)) return false;
     strokeJoin(start, last, first.?, half, join, null);
@@ -2300,7 +2314,27 @@ fn strokeProjection(basis: [6]f64, half: f64, wide: WideContour, join: i64, cap:
     return null;
 }
 
-fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?StrokeOutline {
+// Only extend ordinary solid strokes. Keep scripted, gradient and trim
+// paths on their existing routes. Bound both device diameters to (2, 8]
+// so thin tangent strips and wider contour-specific joins keep precedence.
+fn sampleStrokeChain(style: StrokeStyle) bool {
+    if (style.gradient or style.baked_trim or style.scripted or !(style.thickness > 0)) return false;
+    const path = cur_path.segs.items;
+    if (path.len < 3 or (path.len == 3 and path[2].verb == 4)) return false;
+    const base = style.base orelse currentCtm();
+    const xx = base[0]*base[0] + base[1]*base[1];
+    const yy = base[2]*base[2] + base[3]*base[3];
+    const xy = base[0]*base[2] + base[1]*base[3];
+    const size = style.thickness * style.thickness;
+    if (!(size*(@min(xx, yy) - @abs(xy)) > 4 and size*(@max(xx, yy) + @abs(xy)) <= 64)) return false;
+    const local: [6]f64 = if (style.base != null)
+        metalMatMul(metalMatInverse(base) orelse return false, currentCtm())
+    else .{ 1, 0, 0, 1, 0, 0 };
+    stroke_xy.clearRetainingCapacity();
+    return sampledCubicStroke(style.thickness / 2, style.join, style.cap, .chain, local);
+}
+
+fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, style: StrokeStyle) ?StrokeOutline {
     path_painted = true;
     if (thickness <= 0) return null;
     stroke_xy.clearRetainingCapacity();
@@ -2330,7 +2364,7 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     // Wide outlines need extra cuts where the tangent turns. Use the
     // merged angular and parametric samples for regular local butt strokes.
     if (!projected_trim and strokeBase == null and join == 0 and cap == 0 and thickness*thickness*min_scale_sq > 4*4) {
-        if (sampledCubicStroke(half, join, true)) return .local_curve;
+        if (sampledCubicStroke(half, join, cap, .wide_butt, basis)) return .local_curve;
         stroke_xy.clearRetainingCapacity();
     }
     const local_curve = strokeBase == null and thickness*thickness*min_scale_sq > 1 + 1e-6 and
@@ -2343,6 +2377,10 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     const wide = if (!projected_trim and strokeBase == null and thickness*thickness*min_scale_sq > 4*4 and
         (join == 1 or (join == 0 and stretched))) wideContour(join) else WideContour.other;
     const projection = strokeProjection(basis, half, wide, join, cap);
+    if (projection == null and wide == .other) {
+        if (sampleStrokeChain(style)) return .local_curve;
+        stroke_xy.clearRetainingCapacity();
+    }
     const sector_scale = if (projection) |proj| proj.scale else null;
     // Projected curves already carry points and derivatives in stroke space.
     const m: [6]f64 = if (projection != null) .{ 1, 0, 0, 1, 0, 0 } else basis;
@@ -2492,7 +2530,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
         return;
     }
     const geometry = prepareGeometry(.{ 0, 0, 0, 0 },
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .gradient = true, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, .{1,1,1,1}, gd, gd.blend, gd.amt);
     renderTriangles(geometry, gd, gd.blend, gd.amt, clipBound(), true);
 }
@@ -2641,7 +2679,7 @@ fn fillSolid(f: i64, r: f64, g: f64, b: f64, a: f64) void {
         recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a });
         return;
     }
-    drawSolidPath(r, g, b, a, 3, 0);
+    drawSolidPath(false, r, g, b, a, 3, 0);
 }
 ~pub tor draw.fill { f: i64, r: f64, g: f64, b: f64, a: f64 }
 ~proc draw.fill|zig { fillSolid(f, r, g, b, a); }
@@ -3360,7 +3398,17 @@ fn blendU8(blend: i64) u8 {
         recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a, .blend = blendU8(blend), .amt = amt });
         return;
     }
-    drawSolidPath(r, g, b, a, blendU8(blend), amt);
+    drawSolidPath(false, r, g, b, a, blendU8(blend), amt);
+}
+
+~pub tor draw.fillEvenOdd { f: i64, r: f64, g: f64, b: f64, a: f64, blend: i64, amt: f64 }
+~proc draw.fillEvenOdd|zig {
+    _ = f;
+    if (checkCpuRecord()) {
+        recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a, .blend = blendU8(blend), .amt = amt });
+        return;
+    }
+    drawSolidPath(true, r, g, b, a, blendU8(blend), amt);
 }
 
 ~pub tor draw.strokeBlend { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: i64, amt: f64 }

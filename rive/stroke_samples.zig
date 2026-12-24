@@ -1,4 +1,4 @@
-//! Centerline samples for scripted cubic strokes. Each interval between
+//! Centerline samples for cubic strokes. Each interval between
 //! cuts has monotone tangent rotation of at most half a revolution.
 const std = @import("std");
 const Vec = @Vector(2, f64);
@@ -24,6 +24,9 @@ fn unit(v: Vec) ?Vec {
 
 fn tangent(p: Cubic, t: f64) ?Vec {
     const u = 1 - t;
+    // The one-sided tangent at a collapsed handle follows the middle edge.
+    if ((t == 0 and @reduce(.And, p[0] == p[1])) or
+        (t == 1 and @reduce(.And, p[2] == p[3]))) return unit(p[2] - p[1]);
     return unit(mul(p[1] - p[0], u * u) + mul(p[2] - p[1], 2 * u * t) + mul(p[3] - p[2], t * t));
 }
 
@@ -73,13 +76,13 @@ pub const Samples = struct {
     len: usize = 0,
 
     pub fn build(self: *Samples, p: Cubic, scale: f64, half: f64) ?[]const Sample {
-        return self.buildImpl(p, scale, half, null);
+        return self.buildImpl(p, scale, half, null, false);
     }
 
     // Turn angles belong to the stroke's expansion space. For an anisotropic
     // transform, measure the two second differences separately in pixels.
     pub fn projected(self: *Samples, p: Cubic, scale: f64, half: f64, device: [6]f64) ?[]const Sample {
-        return self.buildImpl(p, scale, half, device);
+        return self.buildImpl(p, scale, half, device, false);
     }
 
     fn projectedLengthSquared(v: Vec, m: [6]f64) f64 {
@@ -87,12 +90,23 @@ pub const Samples = struct {
         return dot(w, w);
     }
 
-    fn buildImpl(self: *Samples, p: Cubic, scale: f64, half: f64, device: ?[6]f64) ?[]const Sample {
+    pub fn buildCurve(self: *Samples, p: Cubic, scale: f64, half: f64, allow_collapsed: bool) ?[]const Sample {
+        return self.buildImpl(p, scale, half, null, allow_collapsed);
+    }
+
+    fn buildImpl(self: *Samples, p: Cubic, scale: f64, half: f64, device: ?[6]f64, allow_collapsed: bool) ?[]const Sample {
         self.len = 0;
         const e = p[1] - p[0];
         const a = p[2] - p[1] - e;
         const b = p[3] - p[2] - (p[2] - p[1]) - a;
-        const breaks = cuts(e, a, b) orelse return null;
+        const breaks = if (allow_collapsed and (@reduce(.And, p[0] == p[1]) or @reduce(.And, p[2] == p[3]))) blk: {
+            // Factoring out t or (1-t) leaves a linear direction field.
+            // It turns monotonically unless the two vectors oppose.
+            const start = tangent(p, 0) orelse return null;
+            const end = tangent(p, 1) orelse return null;
+            if (dot(start, end) <= -1 + 1e-9) return null;
+            break :blk Cuts{};
+        } else cuts(e, a, b) orelse return null;
         const radius = scale * half;
         if (!(radius > 0) or !std.math.isFinite(radius)) return null;
         // Chord sagitta at most a quarter device pixel.
@@ -184,4 +198,13 @@ test "projected bend respects the compressed axis without changing endpoint dire
     try std.testing.expectEqual(full[full.len - 1], narrow[narrow.len - 1]);
     const rotated = b.projected(p, 1, 2, .{ 0, 1, -1, 0, 0, 0 }).?;
     try std.testing.expectEqualSlices(Sample, full, rotated);
+}
+
+test "chain samples use limiting tangents but reject collapsed reversals" {
+    var s = Samples{};
+    const a = s.buildCurve(.{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 2 }, .{ 1, 3 } }, 1, 1, true).?;
+    try std.testing.expectEqual(Vec{ 0, 1 }, a[0].direction);
+    const b = s.buildCurve(.{ .{ 1, 3 }, .{ 0, 2 }, .{ 0, 0 }, .{ 0, 0 } }, 1, 1, true).?;
+    try std.testing.expectEqual(Vec{ 0, -1 }, b[b.len - 1].direction);
+    try std.testing.expect(s.buildCurve(.{ .{ 0, 0 }, .{ 0, 0 }, .{ 2, 0 }, .{ 1, 0 } }, 1, 1, true) == null);
 }
