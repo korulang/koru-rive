@@ -1335,6 +1335,7 @@ fn captureInset(verbs: []f64, pts: []f64) void {
 }
 
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
+    ReplayKey.op(.clipPushImpl, .{verbs, pts, useCtm, evenOdd, requestMajority});
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
     const parent = clipBound();
@@ -1451,6 +1452,7 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
 }
 
 fn clipPop() void {
+    ReplayKey.op(.clipPop, .{});
     if (clip_depth == 1) majority_root = false;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
@@ -1577,6 +1579,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
 // Inner feather clips the blurred exterior to the original shape.
 // Complement the silhouette before intersecting it with the parent mask.
 fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f64, spaceWorld: bool) void {
+    ReplayKey.op(.featherPushInner, .{verbs, pts, strength, offX, offY, spaceWorld});
     if (clip_depth >= clip_stack.len) return;
     const parent = clipBound();
     // Feather offset (props 750/751) shifts the silhouette the blur sees —
@@ -1674,6 +1677,7 @@ var cache_strokes: bool = false;
 var resident_vertices: bool = false;
 
 fn resetGeometryCache() void {
+    ReplayKey.invalidate();
     for (&saved_geometry) |*slot| {
         if (slot.*) |*entry| {
             if (entry.geometry.buffer) |buf| mtlSend(void, buf, mtlSel("release"));
@@ -1689,6 +1693,89 @@ fn resetGeometryCache() void {
     resident_vertices = !std.mem.eql(u8, std.posix.getenv("SPIKE3_RESIDENT") orelse "1", "0");
 }
 
+// Only script-free paths and immutable image paints can reuse a resolved grid. Record the
+// first shifted paint, then compare the next ordinary paint before deciding
+// whether to replay. Equal discovery pixels alone do not imply equal samples.
+const ReplayKey = struct {
+    const Tag = enum(u8) { drawSolidPath, drawGradientPath, drawStrokePath, drawStrokeGradientPath, drawRootBorder, image, clipPushImpl, clipPop, featherPushInner };
+    var bytes: std.ArrayList(u8) = .empty;
+    var active = false;
+    var pos: usize = 0;
+    var texture: MTLId = null;
+
+    fn invalidate() void {
+        active = false;
+        if (texture) |tex| mtlSend(void, tex, mtlSel("release"));
+        texture = null;
+        bytes.clearRetainingCapacity();
+    }
+
+    fn begin() void {
+        pos = 0;
+        active = if (Coverage.phase) |n| n == 0 and TESS_CACHE else texture != null;
+        if (Coverage.phase == 0) bytes.clearRetainingCapacity();
+    }
+
+    // Serialize fields rather than padding, slice addresses or a digest.
+    fn field(v: anytype) void {
+        if (!active) return;
+        switch (@typeInfo(@TypeOf(v))) {
+            .@"struct" => |info| inline for (info.fields) |f| field(@field(v, f.name)),
+            .optional => {
+                field(v != null);
+                if (v) |x| field(x);
+            },
+            .pointer => {
+                field(v.len);
+                for (v) |x| field(x);
+            },
+            else => {
+                const data = std.mem.asBytes(&v);
+                if (Coverage.phase == null) {
+                    if (pos + data.len > bytes.items.len or !std.mem.eql(u8, bytes.items[pos..][0..data.len], data)) active = false;
+                    pos += data.len;
+                } else if (bytes.items.len + data.len <= 4 * 1024 * 1024) {
+                    bytes.appendSlice(std.heap.page_allocator, data) catch { active = false; };
+                } else active = false;
+            },
+        }
+    }
+
+    fn op(tag: Tag, args: anytype) void {
+        if (active) field(.{ @intFromEnum(tag), currentCtm(), args });
+    }
+
+    fn paint(tag: Tag, args: anytype) void {
+        if (active) op(tag, .{ cur_path.segs.items, cur_path.scripted, cur_path.baked_trim, strokeBase, outer_strength, args });
+    }
+
+    fn copy(cb: MTLId, from: MTLId, to: MTLId) void {
+        const blit = mtlSend(MTLId, cb, mtlSel("blitCommandEncoder")) orelse @panic("coverage copy failed");
+        mtlSend2(void, MTLId, MTLId, blit, mtlSel("copyFromTexture:toTexture:"), from, to);
+        mtlSend(void, blit, mtlSel("endEncoding"));
+    }
+
+    fn restore() bool {
+        if (!active or texture == null or pos != bytes.items.len) return false;
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage restore failed");
+        copy(cb, texture, fb_tex);
+        mtlSend(void, cb, mtlSel("commit"));
+        mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+        if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage restore failed");
+        return true;
+    }
+
+    fn save(cb: MTLId) void {
+        if (bytes.items.len == 0 or FB_W * FB_H > 8 * 1024 * 1024) return;
+        const desc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
+        mtlSend1(void, u64, desc, mtlSel("setStorageMode:"), @as(u64, 2));
+        texture = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), desc) orelse return;
+        copy(cb, fb_tex, texture);
+    }
+};
+
 // The discovery pass uses ordinary cached geometry. Only replay mixed line
 // work: round terminals and oblique butt edges both expose 4x quantization.
 // Scripts can mutate on draw and must never be replayed.
@@ -1696,6 +1783,7 @@ const Coverage = struct {
     const Kind = enum { fixed, round_line, oblique_line, outline };
     const Grid = extern struct { w: u64, h: u64, d: u64 = 1 };
     var refine = false;
+    var outline = false;
     var round_line = false;
     var oblique_line = false;
     var phase: ?u32 = null;
@@ -1741,6 +1829,28 @@ const Coverage = struct {
     var resolve: MTLId = null;
     var sum: MTLId = null;
 
+    // Clip the projected centerline to the viewport expanded by the
+    // support of the transformed pen and a pixel for sample displacement.
+    fn span(m: [6]f64, start: [6]f64, dx: f64, dy: f64, width: f64) f64 {
+        if (dx == 0 and dy == 0) return 0;
+        var lo: f64 = 0;
+        var hi: f64 = 1;
+        for ([_]f64{ dx, dy }, [_]u64{ FB_W, FB_H }, 0..) |delta, limit, i| {
+            const p = m[i]*start[0] + m[i+2]*start[1] + m[i+4];
+            const pad = 1 + width * 0.5 * @sqrt(m[i]*m[i] + m[i+2]*m[i+2]);
+            const end = @as(f64, @floatFromInt(limit)) + pad;
+            if (delta == 0) {
+                if (p < -pad or p > end) return 0;
+                continue;
+            }
+            const a = (-pad - p) / delta;
+            const b = (end - p) / delta;
+            lo = @max(lo, @min(a,b));
+            hi = @min(hi, @max(a,b));
+        }
+        return @max(0, hi - lo);
+    }
+
     fn classify(color: [4]f32, stroke: ?StrokeStyle) Kind {
         const path = cur_path.segs.items;
         if (path.len < 2 or path[0].verb != 0) return .fixed;
@@ -1756,13 +1866,15 @@ const Coverage = struct {
             // Restrict line sampling to visible solid paint. Test the actual
             // device segment, since rotations can be tiny or cancel locally.
             if (wide and !style.gradient and color[3] > 0 and path.len == 2 and path[1].verb == 1) {
-                if (style.cap == 1) return .round_line;
                 const x = path[1].pts[0] - path[0].pts[0];
                 const y = path[1].pts[1] - path[0].pts[1];
                 const dx = m[0]*x + m[2]*y;
                 const dy = m[1]*x + m[3]*y;
+                const visible = span(m, path[0].pts, dx, dy, style.thickness);
+                if (visible == 0) return .fixed;
+                if (style.cap == 1) return .round_line;
                 // Long oblique sides span more than a stroke width on both axes.
-                if (style.cap == 0 and @min(dx*dx, dy*dy) > w2*(@max(xx, yy) + @abs(xy)))
+                if (style.cap == 0 and visible*visible*@min(dx*dx, dy*dy) > w2*(@max(xx, yy) + @abs(xy)))
                     return .oblique_line;
             }
             if (!closed) return .fixed;
@@ -1786,6 +1898,7 @@ const Coverage = struct {
     }
 
     fn shift(kind: Kind) bool {
+        if (phase == 0 and kind == .outline) outline = true;
         if (phase) |n| return switch (kind) {
             .fixed => false,
             .outline => n >= 16,
@@ -1823,7 +1936,11 @@ const Coverage = struct {
     // offsets including closed outlines. Resolve once into the host texture.
     fn finish(replayable: bool) void {
         const n = phase orelse {
-            if (replayable and MSAA_SAMPLES == 4 and round_line and oblique_line) phase = 0;
+            const mixed = replayable and MSAA_SAMPLES == 4 and round_line and oblique_line;
+            if (mixed and ReplayKey.restore()) return;
+            ReplayKey.invalidate();
+            outline = false;
+            if (mixed) phase = 0;
             return;
         };
         const pool = objc_autoreleasePoolPush();
@@ -1836,10 +1953,18 @@ const Coverage = struct {
         }
         if (n == 0) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
         const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage command buffer failed");
+        if (n == 0 and !ReplayKey.active) ReplayKey.invalidate();
         dispatch(cb, add, n);
-        if (n == 31) dispatch(cb, resolve, null);
+        // Without a shifted outline both grids are identical. Double each
+        // integer contribution so the original 32-sample resolve is exact.
+        if (!outline) dispatch(cb, add, n + 16);
+        const last = n == (if (outline) @as(u32, 31) else 15);
+        if (last) {
+            dispatch(cb, resolve, null);
+            ReplayKey.save(cb);
+        }
         mtlSend(void, cb, mtlSel("commit"));
-        if (n == 31) {
+        if (last) {
             mtlSend(void, cb, mtlSel("waitUntilCompleted"));
             if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage resolve failed");
             mtlSend(void, sum, mtlSel("release"));
@@ -2031,6 +2156,7 @@ fn drawFractionalBox(color: [4]f32, corners: [4][2]f64, blend: u8, amt: f64) boo
 }
 
 fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
+    ReplayKey.paint(.drawSolidPath, .{ even_odd, r, g, b, a, blend, amt });
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, color, null, blend, amt);
@@ -2071,6 +2197,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
 }
 
 fn drawGradientPath(gd: GradDraw) void {
+    ReplayKey.paint(.drawGradientPath, .{ gd });
     if (gd.stops.len < 5) return;
     const vbuf = prepareGeometry(.{ 1, 1, 1, 1 }, null) orelse return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, .{1,1,1,1}, gd, gd.blend, gd.amt);
@@ -2827,6 +2954,7 @@ fn drawHorizontalCapsule(color: [4]f32, half: f64) bool {
 }
 
 fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
+    ReplayKey.paint(.drawStrokePath, .{ r, g, b, a, thickness, join, cap, blend, amt });
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
@@ -2842,6 +2970,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     renderTriangles(geometry, null, blend, amt, clipBound(), a < 1 or blend != 3);
 }
 fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) void {
+    ReplayKey.paint(.drawStrokeGradientPath, .{ gd, thickness, join, cap });
     defer strokeBase = null;
     if (gd.stops.len < 5) {
         flattenCurrentPath();
@@ -3030,6 +3159,7 @@ const BorderAxis = struct {
 };
 
 fn drawRootBorder(color: [4]f32, thickness: f64) bool {
+    ReplayKey.paint(.drawRootBorder, .{ color, thickness });
     if (source_active or clip_depth != 0 or outer_strength > 0 or strokeBase != null or cur_path.scripted) return false;
     const path = cur_path.segs.items;
     if (path.len != 5 or path[0].verb != 0 or path[4].verb != 4) return false;
@@ -3431,6 +3561,10 @@ fn newLinearClampSampler() MTLId {
 }
 
 fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64, op: f64, blend: u8, amt: f64) void {
+    // Decoded assets stay immutable in img_cache. Script surfaces have
+    // their own sampler and may be rewritten between draws.
+    if (img.sampler != null) ReplayKey.active = false else
+        ReplayKey.op(.image, .{ @intFromPtr(img.tex), img.w, img.h, fitted, w, h, ox, oy, op, blend, amt });
     ensureFrame();
     const m = currentCtm();
     var verts = [_]TVtx{
@@ -3519,6 +3653,7 @@ fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64
 // identity transform.
 ~pub tor draw.skinnedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64 }
 ~proc draw.skinnedMesh|zig {
+    ReplayKey.active = false;
     const nv = verts.len / 2;
     const ntri = tris.len / 3;
     var dv = std.ArrayList(f64).empty;
@@ -3584,6 +3719,7 @@ fn texturedMeshSampler() MTLId {
 // mtl_pipe_tex (mtlFragT) exactly like drawImageQuad but for arbitrary tris.
 // Shared by draw.texturedMesh (blend=srcOver) and draw.texturedMeshBlend.
 fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f64) void {
+    ReplayKey.active = false;
     const img = decodeTexture(bytes, true) orelse return;
     const nv = verts.len / 2;
     const ntri = tris.len / 3;
@@ -3931,6 +4067,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
         Coverage.cursor = 0;
         if (n == 0 or n == 16) Coverage.reset();
     }
+    ReplayKey.begin();
     Coverage.round_line = false;
     Coverage.oblique_line = false;
     geometry_index = 0;
