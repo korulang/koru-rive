@@ -127,6 +127,7 @@ var mtl_pipe_blur: MTLId = null;
 var mtl_fnBlurV: MTLId = null;
 var mtl_fnBlurF: MTLId = null;
 var mtl_samp: MTLId = null;
+var fitted_sampler: MTLId = null;
 var mtl_ready = false;
 var cur_cb: MTLId = null;
 var cur_enc: MTLId = null;
@@ -616,6 +617,7 @@ fn metalMatInverse(m: [6]f64) ?[6]f64 {
 
 const PathSeg = struct { verb: u8, pts: [6]f64 };
 const PathData = struct {
+    baked_trim: bool = false,
     scripted: bool = false,
     segs: std.ArrayList(PathSeg) = .empty,
     cur: [2]f64 = .{ 0, 0 },
@@ -635,6 +637,7 @@ fn finishScriptPath() void {
 }
 fn resetPath() void {
     cur_path.scripted = false;
+    cur_path.baked_trim = false;
     cur_path.segs.clearRetainingCapacity();
     cur_path.cur = .{ 0, 0 };
     cur_path.start = .{ 0, 0 };
@@ -1499,7 +1502,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
 // A stable draw position is only a lookup hint. Check the path and every
 // vertex input, including the non-scaling stroke transform, on each hit.
 // Gradient parameters, blend and clip bindings remain live at draw time.
-const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool };
+const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool };
 const Geometry = struct {
     len: usize,
     bytes: []const MVtx = &.{},
@@ -1574,9 +1577,9 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
             if (scriptedCubicStroke(style.thickness / 2, style.join)) break :blk strokeVertices(color, true);
             grid = scriptedLineStroke();
         }
-        const outline = buildStrokeGeometry(style.thickness, style.join, style.cap) orelse return null;
+        const outline = buildStrokeGeometry(style.thickness, style.join, style.cap, style.baked_trim) orelse return null;
         if (stroke_xy.items.len < 6) return null;
-        break :blk strokeVertices(color, grid or outline == .tangent or outline == .local_curve);
+        break :blk strokeVertices(color, grid or outline != .chords);
     } else blk: {
         flattenCurrentPath();
         if (flat_pts.items.len < 6) return null;
@@ -1820,6 +1823,12 @@ fn strokeGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey
 var strokeBase: ?[6]f64 = null;
 // Stroke::pickPath selects artboard coordinates for non-scaling strokes.
 // Preserve the outer transform (including viewport fit) for the outline.
+~pub tor path.bakedTrim { f: i64 }
+~proc path.bakedTrim|zig {
+    _ = f;
+    if (!checkCpuRecord()) cur_path.baked_trim = true;
+}
+
 ~pub tor path.worldStroke { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
 ~proc path.worldStroke|zig {
     _ = f;
@@ -2006,7 +2015,7 @@ fn scriptedLineStroke() bool {
     return true;
 }
 
-const StrokeOutline = enum { chords, tangent, local_curve };
+const StrokeOutline = enum { chords, tangent, local_curve, projected_lines };
 
 fn strokePoint(m: [6]f64, x: f64, y: f64) StrokeVec {
     return .{ m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5] };
@@ -2107,7 +2116,7 @@ fn thinCubicPath(m: [6]f64, outer: [6]f64, half: f64) bool {
     return stroke_xy.items.len != 0;
 }
 
-fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
+fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?StrokeOutline {
     path_painted = true;
     if (thickness <= 0) return null;
     stroke_xy.clearRetainingCapacity();
@@ -2130,8 +2139,14 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
     const xy = ctm[0]*ctm[2] + ctm[1]*ctm[3];
     const min_scale_sq = @min(xx, yy) - @abs(xy);
     const max_scale_sq = @max(xx, yy) + @abs(xy);
+    // A baked, local butt/miter trim may mix open line runs and
+    // cubics. Quantize both outlines after expansion, never the cuts.
+    // Limit the wider tangent path to moderate device widths. Keep
+    // hairlines, non-scaling strokes and runtime effects on their paths.
+    const projected_trim = baked_trim and join == 0 and cap == 0 and strokeBase == null and
+        thickness*thickness*min_scale_sq > 1 + 1e-6 and thickness*thickness*max_scale_sq <= 16*16;
     const local_curve = strokeBase == null and thickness*thickness*min_scale_sq > 1 + 1e-6 and
-        thickness*thickness*max_scale_sq <= 4*4;
+        (thickness*thickness*max_scale_sq <= 4*4 or projected_trim);
     flattenPath(if (local_curve) .local_curve else .stroke);
     if (flat_pts.items.len < 4) return null;
     var cubic: usize = 0;
@@ -2199,13 +2214,18 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64) ?StrokeOutline {
         base += nc;
     }
     // Keep joins and connecting edges on the same grid as the analytic spans.
-    return if (stroke_cubics.items.len != 0) .local_curve else .chords;
+    if (stroke_cubics.items.len != 0) return .local_curve;
+    if (projected_trim) {
+        for (cur_path.segs.items) |seg| if (seg.verb == 3) return .chords;
+        return .projected_lines;
+    }
+    return .chords;
 }
 fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 0 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active) {
         if (buttCorners(cur_path.segs.items, thickness / 2)) |corners| {
@@ -2223,7 +2243,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
         return;
     }
     const geometry = prepareGeometry(.{ 0, 0, 0, 0 },
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, .{1,1,1,1}, gd, gd.blend, gd.amt);
     renderTriangles(geometry, gd, gd.blend, gd.amt, clipBound(), true);
 }
@@ -2661,13 +2681,7 @@ fn renderScriptCanvas(d: ScriptGpu.Draw, index: usize, opacity: f64, tick: f64) 
         surface.pipeline = scriptPipeline(d.pipeline);
         surface.descriptor = d.pipeline;
     }
-    if (scriptSampler == null) {
-        const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
-        defer mtlSend(void, sd, mtlSel("release"));
-        mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), 1);
-        mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), 1);
-        scriptSampler = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd) orelse @panic("script sampler failed");
-    }
+    if (scriptSampler == null) scriptSampler = newLinearClampSampler();
     if (surface.image.w != d.width or surface.image.h != d.height) {
         if (surface.image.tex != null) mtlSend(void, surface.image.tex, mtlSel("release"));
         const td = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 70, d.width, d.height, false);
@@ -2729,10 +2743,18 @@ fn renderScriptCanvas(d: ScriptGpu.Draw, index: usize, opacity: f64, tick: f64) 
             }
         }
     }
-    drawImageQuad(.{ .w = d.width, .h = d.height, .tex = surface.image.tex, .sampler = scriptSampler }, @as(f64, @floatFromInt(d.width)) * d.scale[0], @as(f64, @floatFromInt(d.height)) * d.scale[1], 0, 0, opacity * d.opacity, 3, 1);
+    drawImageQuad(.{ .w = d.width, .h = d.height, .tex = surface.image.tex, .sampler = scriptSampler }, false, @as(f64, @floatFromInt(d.width)) * d.scale[0], @as(f64, @floatFromInt(d.height)) * d.scale[1], 0, 0, opacity * d.opacity, 3, 1);
 }
 
-fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64, blend: u8, amt: f64) void {
+fn newLinearClampSampler() MTLId {
+    const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
+    defer mtlSend(void, sd, mtlSel("release"));
+    mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), 1);
+    mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), 1);
+    return mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd) orelse @panic("linear sampler failed");
+}
+
+fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64, op: f64, blend: u8, amt: f64) void {
     ensureFrame();
     const m = currentCtm();
     var verts = [_]TVtx{
@@ -2752,7 +2774,20 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64, ble
     } else false;
     const analytic = img.sampler != null and blend == 3 and fractional and
         m[1] == 0 and m[2] == 0 and rect[0] != rect[2] and rect[1] != rect[3];
+    // Fitted images select whole destination pixels. Retain the
+    // unsnapped affine map for sampling, including at half-pixel origins.
+    const fit = fitted and m[1] == 0 and m[2] == 0 and rect[2] > rect[0] and rect[3] > rect[1];
+    if (fit and fitted_sampler == null) fitted_sampler = newLinearClampSampler();
     for (&verts) |*vx| {
+        if (fit and fractional) {
+            const x = @floor((if (vx.u == 0) rect[0] else rect[2]) + 0.5);
+            const y = @floor((if (vx.v == 0) rect[1] else rect[3]) + 0.5);
+            vx.x = x / @as(f32, @floatFromInt(FB_W)) * 2 - 1;
+            vx.y = 1 - y / @as(f32, @floatFromInt(FB_H)) * 2;
+            vx.u = (x - rect[0]) / (rect[2] - rect[0]);
+            vx.v = (y - rect[1]) / (rect[3] - rect[1]);
+            continue;
+        }
         if (analytic) {
             const x = if (vx.u == 0) @floor(@min(rect[0], rect[2])) else @ceil(@max(rect[0], rect[2]));
             const y = if (vx.v == 0) @floor(@min(rect[1], rect[3])) else @ceil(@max(rect[1], rect[3]));
@@ -2781,7 +2816,7 @@ fn drawImageQuad(img: DecodedImg, w: f64, h: f64, ox: f64, oy: f64, op: f64, ble
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
     cur_enc_clip = null; // index 0 now holds img.tex, not clipBound()
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
-    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), img.sampler orelse mtl_samp, @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), if (fit) fitted_sampler else img.sampler orelse mtl_samp, @as(u64, 0));
     var opf: f32 = @floatCast(op);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
@@ -2962,7 +2997,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     drawTexturedMeshImpl(bytes, boneMats, verts, widx, wval, tris, uvs, o, 3, 0);
 }
 
-~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64 }
+~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64, fitted: bool = false }
 ~proc draw.image|zig {
     _ = f;
     if (checkCpuRecord()) {
@@ -2974,7 +3009,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
     const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
-    drawImageQuad(img, dw, dh, ox, oy, o, 3, 0);
+    drawImageQuad(img, fitted, dw, dh, ox, oy, o, 3, 0);
 }
 
 // ---- blend variants -------------------------------------------------------
@@ -3071,7 +3106,7 @@ fn blendU8(blend: i64) u8 {
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
     const dh = if (h > 0) h else @as(f64, @floatFromInt(img.h));
-    drawImageQuad(img, dw, dh, ox, oy, o, blendU8(blend), amt);
+    drawImageQuad(img, false, dw, dh, ox, oy, o, blendU8(blend), amt);
 }
 
 ~pub tor draw.texturedMeshBlend { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, bytes: string, o: f64, blend: i64, amt: f64 }
