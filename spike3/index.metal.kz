@@ -146,6 +146,8 @@ const SideBand = @import("rive/inner_mask.zig").SideBand;
 var root_band: ?SideBand = null;
 const InsetRim = @import("rive/inner_mask.zig").InsetRim;
 var root_rim: ?InsetRim = null;
+// Only adjacent clip / inset / fill scopes can share an edge.
+var static_inset: @import("rive/inner_mask.zig").StaticInset = .{};
 var clip_pool_n: usize = 0;
 
 const RecOp = struct {
@@ -595,6 +597,7 @@ fn ensureFrame() void {
     const wpx: [4]u8 = .{ 0xFF, 0xFF, 0xFF, 0xFF };
     const region = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = 1, .height = 1, .depth = 1 } };
     mtlSend4(void, Region, u64, [*]const u8, u64, clip_full_tex, mtlSel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, @as(u64, 0), @ptrCast(&wpx), @as(u64, 4));
+    static_inset = .{};
     clip_depth = 0;
     root_band = null;
     root_rim = null;
@@ -1018,13 +1021,17 @@ fn submit(cb: MTLId) void {
 
 const GradDraw = struct { kind: i64, opacity: f64, sx: f64 = 0, sy: f64 = 0, ex: f64 = 0, ey: f64 = 0, stops: []const f64, tx: f64 = 0, ty: f64 = 0, rot: f64 = 0, scx: f64 = 0, scy: f64 = 0, blend: u8 = 3, amt: f64 = 0 };
 
-// Mirrors MSL `struct BlendParams { uint mode; float amt; }` — bound via
+// Mirrors MSL `struct BlendParams { uint mode; float amt; uint inset; }` — bound via
 // setFragmentBytes; buffer index depends on the draw kind (solid 0, grad 2,
 // textured 1).
-const BlendParams = extern struct { mode: u32, amt: f32 };
+const BlendParams = extern struct { mode: u32, amt: f32, inset: u32 = 0 };
 
 fn setBlendParams(enc: MTLId, blend: u8, amt: f64, idx: u64) void {
-    const bp = BlendParams{ .mode = blend, .amt = @floatCast(amt) };
+    setPathBlendParams(enc, blend, amt, idx, false);
+}
+
+fn setPathBlendParams(enc: MTLId, blend: u8, amt: f64, idx: u64, inset: bool) void {
+    const bp = BlendParams{ .mode = blend, .amt = @floatCast(amt), .inset = @intFromBool(inset) };
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&bp), @sizeOf(BlendParams), idx);
 }
 
@@ -1297,6 +1304,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     if (clip_depth >= clip_stack.len) return;
     ensureFrame();
     const parent = clipBound();
+    static_inset = .{};
     if (std.posix.getenv("SPIKE3_NO_CLIP") != null) {
         clip_stack[clip_depth] = parent;
         clip_depth += 1;
@@ -1309,6 +1317,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
             if (entry.parent == parent and entry.odd == evenOdd and
                 std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
             {
+                if (!evenOdd) static_inset.capture(verbs, pts);
                 clip_stack[clip_depth] = entry.texture;
                 clip_depth += 1;
                 return;
@@ -1379,6 +1388,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
         root_band = SideBand.capture(verbs, pts, currentCtm());
         if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
     }
+    if (!useCtm and !evenOdd) static_inset.capture(verbs, pts);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1395,6 +1405,7 @@ fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool) void {
 
 fn clipPushLocal(verbs: []f64, pts: []f64) void {
     if (std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") != null) {
+        static_inset = .{};
         clip_stack[clip_depth] = clipBound();
         clip_depth += 1;
         return;
@@ -1405,6 +1416,7 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
 fn clipPop() void {
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
+    static_inset = .{};
     clip_depth -= 1;
     if (clip_depth == 0) {
         root_band = null;
@@ -1455,6 +1467,10 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_blur);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), src, @as(u64, 0));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 1));
+    // The parent includes the repeated boundary. Preserve everything
+    // below it even where the fill supplies that boundary on its own.
+    const ancestor = if (params[4] == 5 and clip_depth >= 2) clip_stack[clip_depth - 2] else clip_full_tex;
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), ancestor, @as(u64, 2));
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&params), @sizeOf(@TypeOf(params)), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
@@ -1470,7 +1486,7 @@ fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: boo
         if (overlap) |band| {
             blurOnePass(src, dst, band[0], band[1], sigma, 0, 3, parentTex);
         } else {
-            blurOnePass(src, dst, 0, 1, sigma, 0, if (inset) 4 else if (inner) 2 else 1, parentTex);
+            blurOnePass(src, dst, 0, 1, sigma, 0, if (inset) 4 else if (inner and static_inset.ready) 5 else if (inner) 2 else 1, parentTex);
         }
         return dst;
     }
@@ -1553,7 +1569,15 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     // The fill stencil already clips the hard exterior to this same rim.
     const inset = strength == 0 and shifted.items.len != 0 and
         (if (root_rim) |*rim| rim.matches(clip_depth, verbs, pts, currentCtm(), usePts, FB_W, FB_H) else false);
+    // Save a second coverage channel only for matching hard boundaries.
+    // The fill must still verify its own stencil before sampling it.
+    if (strength != 0 or shifted.items.len == 0 or static_inset.ready) {
+        static_inset = .{};
+    } else {
+        _ = static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H);
+    }
     const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap, inset);
+    if (blurred == src) static_inset = .{};
     if (blurred != src and clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = src;
         clip_pool_n += 1;
@@ -1804,7 +1828,8 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
         setEncPipe(enc, mtl_pipe);
     } else {
         setEncPipe(enc, mtl_pipe_blend);
-        setBlendParams(enc, blend, amt, 0);
+        const shared = !even_odd and !cur_path.scripted and !cur_path.baked_trim and static_inset.matches(cur_path.segs.items, currentCtm());
+        setPathBlendParams(enc, blend, amt, 0, shared);
     }
     setEncDs(enc, if (even_odd) mtl_ds_odd_reset else mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
@@ -3564,6 +3589,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     }
     if (pts.len < 4) return;
     if (std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null) {
+        static_inset = .{};
         clip_stack[clip_depth] = clipBound();
         clip_depth += 1;
         return;
@@ -3604,6 +3630,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     frame_w_req = width;
     frame_h_req = height;
     clearFrame();
+    static_inset = .{};
     clip_depth = 0;
     root_band = null;
     root_rim = null;

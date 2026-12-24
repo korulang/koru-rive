@@ -17,7 +17,7 @@ static inline float bCov(texture2d<float> t, float2 p) {
     int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
     return t.read(uint2(uv)).a;
 }
-fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float> parentTex [[texture(1)]], constant BlurParams* bp [[buffer(0)]]) {
+fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float> parentTex [[texture(1)]], texture2d<float> ancestor [[texture(2)]], constant BlurParams* bp [[buffer(0)]]) {
     int2 sz = int2(src.get_width(0), src.get_height(0));
     float2 c = in.pos.xy - bp->origin;
     float sigma = max(bp->sigma, 0.35);
@@ -45,6 +45,10 @@ fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[textur
     // silhouette is empty, the stencil supplies the entire rim coverage.
     // Retain the mask product wherever the two antialiased edges overlap.
     if (bp->applyParent == 4.0 && cov == 1.0) return float4(1.0);
+    // Alpha remains the ordinary clip for every consumer. Only a verified
+    // matching stencil may use red instead, with independent clips intact.
+    if (bp->applyParent == 5.0 && cov == 1.0)
+        return float4(bCov(ancestor, c), 0.0, 0.0, bCov(parentTex, c));
     if (bp->applyParent > 0.5) cov *= bCov(parentTex, c);
     return float4(cov, cov, cov, cov);
 }

@@ -63,7 +63,7 @@ fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[tex
 // mode = rive BlendMode (blend_mode.hpp): 12 additive (PLS semantics:
 // srcOver whose dst attenuation uses aS*(1-amt) while src adds at full
 // premul), 14..28 the W3C separable + HSL modes, anything else -> srcOver.
-struct BlendParams { uint mode; float amt; };
+struct BlendParams { uint mode; float amt; uint inset; };
 static float blendLumC(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
 static float3 blendClipC(float3 c) {
     float l = blendLumC(c);
@@ -129,7 +129,8 @@ static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
     return float4(co, aS + aB * (1.0 - aS));
 }
 fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant BlendParams* bp [[buffer(0)]], float4 dst [[color(0)]]) {
-    float aS = in.col.a * clipCoverage(clipTex, in.pos.xy);
+    float coverage = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
+    float aS = in.col.a * coverage;
     return blendCompose(*bp, in.col.rgb, aS, dst);
 }
 fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {

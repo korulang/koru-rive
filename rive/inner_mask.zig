@@ -121,3 +121,106 @@ test "hard inset requires the original root rim and both hulls inside the target
     p[24] = 1;
     try std.testing.expect(InsetRim.capture(&v, &p, m) == null);
 }
+
+// Static nonzero clip in device space, followed by its local hard inset
+// and a solid fill. Own the controls across events (including cache hits).
+pub const StaticInset = struct {
+    const max_curves = 16;
+    points: [2 + max_curves * 6]f64 = undefined,
+    count: usize = 0,
+    matrix: [6]f64 = undefined,
+    ready: bool = false,
+
+    fn closed(v: []const f64, p: []const f64) bool {
+        if (v.len < 3 or v.len > max_curves + 2 or v[0] != 0 or v[v.len - 1] != 5) return false;
+        for (v[1 .. v.len - 1]) |verb| if (verb != 4) return false;
+        return p.len == 2 + (v.len - 2) * 6 and p[0] == p[p.len - 2] and p[1] == p[p.len - 1];
+    }
+
+    pub fn capture(self: *StaticInset, v: []const f64, p: []const f64) void {
+        self.* = .{};
+        if (!closed(v, p)) return;
+        self.count = p.len;
+        @memcpy(self.points[0..p.len], p);
+    }
+
+    pub fn pair(self: *StaticInset, v: []const f64, p: []const f64, m: [6]f64, shifted: []const f64, w: u64, h: u64) bool {
+        const n = self.count;
+        self.count = 0;
+        self.ready = false;
+        if (n == 0 or p.len != n or shifted.len != n or !closed(v, p) or
+            m[0] * m[3] == m[1] * m[2] or std.mem.eql(f64, p, shifted)) return false;
+        for ([_][]const f64{ p, shifted }, 0..) |pts, pass| {
+            for (0..n) |i| {
+                const k = i % 2;
+                const x = m[k] * pts[i - k] + m[k + 2] * pts[i - k + 1] + m[k + 4];
+                const limit: f64 = @floatFromInt(if (k == 0) w else h);
+                if (!(x >= 0.0625 and x <= limit - 0.0625)) return false;
+                if (pass == 0) {
+                    // The baked transform uses f32. Require both roundoff-scale
+                    // agreement and identical projected control cells.
+                    const y = self.points[i];
+                    if (!(@abs(x - y) <= 0.0009765625 and @round(x * 16) == @round(y * 16))) return false;
+                }
+            }
+        }
+        self.count = n;
+        self.matrix = m;
+        @memcpy(self.points[0..n], p);
+        self.ready = true;
+        return true;
+    }
+
+    pub fn matches(self: *const StaticInset, path: anytype, m: [6]f64) bool {
+        if (!self.ready or !std.mem.eql(f64, &self.matrix, &m) or path.len != 2 + (self.count - 2) / 6) return false;
+        if (path[0].verb != 0 or path[path.len - 1].verb != 4 or
+            !std.mem.eql(f64, path[0].pts[0..2], self.points[0..2])) return false;
+        for (path[1 .. path.len - 1], 0..) |seg, i| {
+            if (seg.verb != 3 or !std.mem.eql(f64, &seg.pts, self.points[2 + 6 * i ..][0..6])) return false;
+        }
+        return true;
+    }
+};
+
+test "static hard inset checks every control and the exact drawing stencil" {
+    const v = [_]f64{ 0, 4, 5 };
+    var p = [_]f64{ 0, 0, 5, 0, 0, 5, 0, 0 };
+    var w = [_]f64{ 10, 10, 20, 10, 10, 20, 10, 10 };
+    const shifted = [_]f64{ 1, 0, 6, 0, 1, 5, 1, 0 };
+    var m = [_]f64{ 2, 0, 0, 2, 10, 10 };
+    const Seg = struct { verb: u8, pts: [6]f64 = @splat(0) };
+    var path = [_]Seg{ .{ .verb = 0 }, .{ .verb = 3, .pts = .{ 5, 0, 0, 5, 0, 0 } }, .{ .verb = 4 } };
+    var clip = StaticInset{};
+    clip.capture(&v, &w);
+    w[2] = 0;
+    try std.testing.expect(clip.pair(&v, &p, m, &shifted, 24, 24));
+    p[2] = 0;
+    try std.testing.expect(clip.matches(&path, m));
+    path[1].pts[0] += 0.00001;
+    try std.testing.expect(!clip.matches(&path, m));
+    path[1].pts[0] = 5;
+    path[1].verb = 1;
+    try std.testing.expect(!clip.matches(&path, m));
+    path[1].verb = 3;
+    try std.testing.expect(!clip.matches(path[0..2], m));
+    m[4] += 1;
+    try std.testing.expect(!clip.matches(&path, m));
+    m[4] -= 1;
+    p[2] = 5;
+    clip.capture(&v, &w);
+    try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 24, 24));
+    w[2] = 20;
+    clip.capture(&v, &w);
+    try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 21, 24));
+    clip.capture(&v, &w);
+    try std.testing.expect(!clip.pair(&v, &p, m, &p, 24, 24));
+    clip.capture(&v, &w);
+    p[6] = 0.001;
+    try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 24, 24));
+    p[6] = 0;
+    w[2] = 20.03124;
+    p[2] = 5.01563;
+    clip.capture(&v, &w);
+    try std.testing.expect(!clip.pair(&v, &p, m, &shifted, 24, 24));
+    try std.testing.expect(!clip.matches(&path, m));
+}
