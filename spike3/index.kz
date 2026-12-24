@@ -1507,7 +1507,7 @@ const ListRow = struct { vmId: i64, instOrd: ?i64 = null };
 // File-backed rows can reference the same instance repeatedly. Only ord
 // determines draw order and symbolListIndex. Property 550 selects the VM instance.
 const RowBind = struct { vmId: i64, ord: i64, instOrd: ?i64 };
-fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Allocator) []ListRow {
+fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Allocator, parentRow: ?ListRow) []ListRow {
     // find DataBindContext(447) whose nearest-preceding bindable is the 559
     var lastBindable: i64 = -1;
     var pathBytes: ?[]const u8 = null;
@@ -1540,13 +1540,12 @@ fn listRowsSpike(dec: *const core.Decoded, listIdx: usize, alloc: std.mem.Alloca
     var pos: usize = 0;
     const vmId = readVarU64Spike(bytes, &pos) orelse return &.{};
     const propId = readVarU64Spike(bytes, &pos) orelse return &.{};
-    // ViewModelInstance(437) with viewModelId(566)==vmId
-    var instIdx: usize = 0;
-    var haveInst = false;
-    for (dec.objects, 0..) |cand, ci| {
-        if (cand.type_key == 437 and propU(cand.props, 566, ~@as(u64, 0)) == vmId) { instIdx = ci; haveInst = true; break; }
-    }
-    if (!haveInst) return &.{};
+    // Nested lists read the enclosing item's instance (550), even if the
+    // same instance occurs at several positions. Root, unrelated VM and
+    // synthesized rows retain the default instance.
+    const sourceVm = std.math.cast(i64, vmId) orelse return &.{};
+    const ordinal = if (parentRow) |row| (if (row.vmId == sourceVm) row.instOrd else null) else null;
+    const instIdx = findVmInstanceSpike(dec, sourceVm, ordinal orelse 0) orelse return &.{};
     // its ViewModelInstanceList(441) with propertyId(554)==propId
     var j = instIdx + 1;
     var listValIdx: usize = 0;
@@ -2577,7 +2576,7 @@ const TextFlow = struct {
 // mixed, wrapped, or dynamically sized providers.
 fn fixedListMain(dec: *const core.Decoded, cidx: *const ChildIndex, list: usize, horizontal: bool, gap: f32) ?f32 {
     const alloc = std.heap.page_allocator;
-    const rows = listRowsSpike(dec, list, alloc);
+    const rows = listRowsSpike(dec, list, alloc, null);
     defer if (rows.len > 0) alloc.free(rows);
     var total: f32 = 0;
     for (rows) |row| {
@@ -3649,7 +3648,7 @@ fn artboardOriginOffsetSpike(dec: *const core.Decoded, cidx: *const ChildIndex, 
 fn itemTemplateArtboardSpike(dec: *const core.Decoded, abObj: usize, alloc: std.mem.Allocator) bool {
     for (dec.objects, 0..) |*lo, loi| {
         if (lo.type_key != 559) continue;
-        const lrows = listRowsSpike(dec, loi, alloc);
+        const lrows = listRowsSpike(dec, loi, alloc, null);
         defer if (lrows.len > 0) alloc.free(lrows);
         for (lrows) |lr| {
             if (itemArtboardForRowSpike(dec, loi, lr.vmId)) |ia| {
@@ -4699,7 +4698,7 @@ fn bgWorldExpr(alloc: std.mem.Allocator, parent: ?[]const u8, local: Mat2, solve
     return bgCompose(alloc, prefix, box);
 }
 
-fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, bgBase: ?[]const u8, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState) void {
+fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usize, rootAb: usize, baseMat: Mat2, bgBase: ?[]const u8, alloc: std.mem.Allocator, draws: *std.ArrayList(DrawCmd), clipSrcs: []const usize, evals: *std.AutoHashMap(u64, []const u8), clock: []const u8, anim: ?[]const u8, opPrefix: ?[]const u8, ownerSm: ?usize, childAnims: []const ChildAnimRef, spine: []const SpineEntry, bindMap: ?*const std.AutoHashMap(u64, f64), lrt: *LrtState, parentRow: ?ListRow) void {
     if (std.posix.getenv("SPIKE3_DEBUG_COLLECT") != null) std.debug.print("COLLECTAB objIdx={d}\n", .{abIdx});
     if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
         for (dec.objects, 0..) |mo, mi| {
@@ -4848,7 +4847,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             // for a bound fixture whose oracle actually populates the list.
             if (std.posix.getenv("SPIKE3_LIST_ROWS") == null) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP listrows ab={d} idx={d}\n", .{ abIdx, i }); continue; }
             if ((propU(o.props, 129, 0) & 1) != 0) { if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP hidden559 ab={d} idx={d}\n", .{ abIdx, i }); continue; }
-            const rows = listRowsSpike(dec, i, alloc);
+            const rows = listRowsSpike(dec, i, alloc, parentRow);
             if (std.posix.getenv("SPIKE3_DEBUG_ROWS") != null) std.debug.print("ROWS559 ab={d} idx={d} n={d}\n", .{ abIdx, i, rows.len });
             defer if (rows.len > 0) alloc.free(rows);
             const vp = listViewportSpike(dec, cidx, i);
@@ -4918,7 +4917,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     rowRect.listItem = true;
                     draws.append(alloc, .{ .idx = itemAb, .wm = rowBase, .base = baseMat, .bg = rowRect, .opq = opEff, .anim = rowAnim, .spine = spine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, rowMap, lrt);
+                collectArtboard(dec, cidx, itemAb, rootAb, rowBase, rowBg, alloc, draws, clipSrcs, evals, clock, rowAnim, opEff, rowSm, childAnims, spine, rowMap, lrt, row);
                 // Tag every draw this row emitted with its VM/list-position so
                 // bound resolution can synthesize per-row values (listIndex).
                 // rankAnchor pins the whole row at the list's DFS z-slot:
@@ -5212,7 +5211,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // parent LC's difference gradient painted over it.
                     draws.append(alloc, .{ .idx = child, .wm = bgMat, .base = baseMat, .bg = bg, .rankAnchor = i, .lwm = bgLwm, .lwmAnim = anim, .opq = childPrefix, .anim = childAnim, .spine = childSpine }) catch unreachable;
                 }
-                collectArtboard(dec, cidx, child, rootAb, childBase, childBg, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childSm, childAnims, childSpine, bindMap, lrt);
+                collectArtboard(dec, cidx, child, rootAb, childBase, childBg, alloc, draws, clipSrcs, evals, clock, childAnim, childPrefix, childSm, childAnims, childSpine, bindMap, lrt, parentRow);
             } else if (std.posix.getenv("SPIKE3_DEBUG_SKIPS") != null) std.debug.print("SKIP nested ab={d} idx={d} type={d}\n", .{ abIdx, i, o.type_key });
         }
     }
@@ -7534,7 +7533,7 @@ const ChildIndex = struct {
             for (dec.objects, 0..) |*o, i| {
                 if (o.type_key != 559) continue;
                 const owner = owningArtboard(&dec, i) orelse continue;
-                const rows = listRowsSpike(&dec, i, allocator);
+                const rows = listRowsSpike(&dec, i, allocator, null);
                 defer if (rows.len > 0) allocator.free(rows);
                 for (rows, 0..) |row, ordinal| {
                     if (itemArtboardForRowSpike(&dec, i, row.vmId)) |itemAb| {
@@ -10606,7 +10605,7 @@ const ChildIndex = struct {
     defer draws.deinit(allocator);
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
-    collectArtboard(&dec, &cidx, ab, ab, cfRoot, null, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
+    collectArtboard(&dec, &cidx, ab, ab, cfRoot, null, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState, null);
     // Use the live constraint solver's position and tangent together.
     // Its matrices are artboard-relative, so apply the viewport fit once.
     if (initialPose.staticFollow) {
@@ -11102,7 +11101,7 @@ const ChildIndex = struct {
                 const props = dec.objects[child].props;
                 const origin: Mat2 = .{ 1, 0, 0, 1, propF(props, 7, 0) * propF(props, 11, 0), propF(props, 8, 0) * propF(props, 12, 0) };
                 const first = expanded.items.len;
-                collectArtboard(&dec, &cidx, child, child, origin, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, null, childAnims.items, &.{}, &bindMap, &lrtState);
+                collectArtboard(&dec, &cidx, child, child, origin, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, null, null, null, childAnims.items, &.{}, &bindMap, &lrtState, null);
                 if (expanded.items.len == first) @panic("Empty script source");
                 for (expanded.items[first..]) |*sub| {
                     if (sub.clip != null or sub.spine.len != 0 or cidx.scripts.contains(sub.idx)) @panic("Unsupported nested script source");
@@ -11118,7 +11117,7 @@ const ChildIndex = struct {
         expanded.append(allocator,.{ .idx=child, .base=matIdent(), .wm=matIdent(), .bg=.{.w=1,.h=1,.color=0xffffffff}, .opq="s.script_opacity" }) catch unreachable;
     } else if (childTemplate) |child| {
         if (!useGpuScripts) expanded.appendSlice(allocator, finalDraws.items) catch unreachable;
-        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", null, childAnims.items, &.{}, &bindMap, &lrtState);
+        collectArtboard(&dec, &cidx, child, child, .{1,0,0,1,0,0}, null, allocator, &expanded, clipSrcs.items, &trackEvals, clock, smAnimArg, "s.script_opacity", null, childAnims.items, &.{}, &bindMap, &lrtState, null);
         if (expanded.items.len == mainDraws) @panic("Empty script child");
     }
     // Lower one reusable child body through the ordinary shape emitter. Split
