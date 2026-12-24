@@ -783,6 +783,12 @@ const StrokeProjection = struct {
     fn emitCurve(self: StrokeProjection, x: f64, y: f64, r: [6]f64, count: *usize) bool {
         var sampler = @import("rive/stroke_samples.zig").Samples{};
         const cubic = [4]StrokeVec{ .{x,y}, .{r[0],r[1]}, .{r[2],r[3]}, .{r[4],r[5]} };
+        // Both controls at their endpoints give a straight segment.
+        // Emit it once so the projected grid cannot introduce false bends.
+        if (@reduce(.And, cubic[0] == cubic[1]) and @reduce(.And, cubic[2] == cubic[3])) {
+            emitPt(r[4], r[5], count);
+            return true;
+        }
         const samples = sampler.projected(cubic, self.scale, self.half, self.device) orelse
             (if (self.allow_collapsed_handles) sampler.buildCurve(cubic, self.scale, self.half, true) else null) orelse return false;
         // Irregular sample times need one pair of endpoint derivatives
@@ -2211,6 +2217,10 @@ fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i
     const b = StrokeVec{ next[1] * side, -next[0] * side };
     if (join == 1) {
         const radius: StrokeVec = @splat(half);
+        // A snapped fan center can miss the snapped diameter of either
+        // adjoining strip. Close both seams before emitting the arc.
+        strokeTri(p[0], p[1], p[0]+a[0], p[1]+a[1], p[0]-a[0], p[1]-a[1]);
+        strokeTri(p[0], p[1], p[0]+b[0], p[1]+b[1], p[0]-b[0], p[1]-b[1]);
         return strokeSector(p, a / radius, b / radius, half, scale.?);
     }
     const u = p + a;

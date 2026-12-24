@@ -82,7 +82,7 @@ pub const Samples = struct {
     // Turn angles belong to the stroke's expansion space. For an anisotropic
     // transform, measure the two second differences separately in pixels.
     pub fn projected(self: *Samples, p: Cubic, scale: f64, half: f64, device: [6]f64) ?[]const Sample {
-        return self.buildImpl(p, scale, half, device, false);
+        return self.buildImpl(p, scale, half, device, true);
     }
 
     fn projectedLengthSquared(v: Vec, m: [6]f64) f64 {
