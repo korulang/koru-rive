@@ -323,16 +323,11 @@ fn gradOpacityArg(alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const
     const popX = kfExpr(evals, alloc, gradIdx, 46, clock, anim);
     const chain = chainOpacityExpr(evals, alloc, dec, idx, clock, anim);
     if (chain != null or pre != null or popX != null) {
-        var parts = std.ArrayList([]const u8).empty;
-        parts.append(alloc, popX orelse ff(alloc, @as(f64, base))) catch {};
-        if (pre) |p| parts.append(alloc, p) catch {};
-        if (chain) |c| parts.append(alloc, c) catch {} else parts.append(alloc, ff(alloc, @as(f64, worldOpacity(dec, idx)))) catch {};
-        var out = std.ArrayList(u8).empty;
-        for (parts.items, 0..) |f, fi| {
-            if (fi > 0) out.appendSlice(alloc, " * ") catch {};
-            out.appendSlice(alloc, f) catch {};
-        }
-        return out.toOwnedSlice(alloc) catch ff(alloc, @as(f64, base) * @as(f64, worldOpacity(dec, idx)));
+        // A draw-target prefix may be an if expression. Group each
+        // operand so both branches still multiply by the local opacity.
+        const opacity = popX orelse ff(alloc, @as(f64, base));
+        const local = chain orelse ff(alloc, @as(f64, worldOpacity(dec, idx)));
+        return paintAlpha(alloc, opacity, local, pre);
     }
     return ff(alloc, @as(f64, base) * @as(f64, worldOpacity(dec, idx)));
 }
@@ -6620,6 +6615,17 @@ fn vertHasAnim(evals: *const std.AutoHashMap(u64, []const u8), vobj: i64, ty: u6
 // -> a clamped-radius arc (two cubics), with the coincident-vertex and
 // wrap-degenerate dedup. radius==0 degrades to the v1 subset exactly.
 fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator) void {
+    buildPathWithSlots(verts, closed, verbs, pts, alloc, null);
+}
+
+fn hasRoundedPair(verts: []const PV) bool {
+    for (verts, 0..) |v, i| {
+        if (i > 0 and v.radius != 0 and verts[i - 1].radius != 0) return true;
+    }
+    return false;
+}
+
+fn buildPathWithSlots(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), alloc: std.mem.Allocator, lineSlots: ?[]?usize) void {
     const n = verts.len;
     if (n < 2) return;
     const first = verts[0];
@@ -6699,6 +6705,9 @@ fn buildPath(verts: []const PV, closed: bool, verbs: *std.ArrayList(u8), pts: *s
                     pts.append(alloc, translation) catch {};
                     pts.append(alloc, translation) catch {};
                 } else if (pts.items.len == 0 or !v2eq(pts.items[pts.items.len - 1], translation)) {
+                    if (lineSlots) |slots| {
+                        if (prev.radius != 0) slots[vi] = pts.items.len;
+                    }
                     verbs.append(alloc, 1) catch {};
                     pts.append(alloc, translation) catch {};
                 }
@@ -8618,7 +8627,12 @@ const ChildIndex = struct {
                             .a = std.fmt.allocPrint(allocator, "s.sm_anim[{d}]", .{from.smL}) catch unreachable,
                             .w = std.fmt.allocPrint(allocator, "s.sm_mixw[{d}]", .{from.smL}) catch unreachable,
                         } else childWExprs(allocator, from.smK, from.smL, from.gateId, miByK.get(from.smK), animLayerMaps.child);
-                        body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ from.gateId, wex.f, from.gateId, wex.fw, from.trackIdx, wex.ft, from.trackIdx, wex.ft, wex.fw }) catch unreachable) catch unreachable;
+                        // KeyFrameId applies even at zero mix. Select outgoing before incoming.
+                        if ((key & 0xffff) == 121) {
+                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = __core.evalKf(&__kf_{d}, {s});\n", .{ from.gateId, wex.f, from.gateId, from.trackIdx, wex.ft }) catch unreachable) catch unreachable;
+                        } else {
+                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ from.gateId, wex.f, from.gateId, wex.fw, from.trackIdx, wex.ft, from.trackIdx, wex.ft, wex.fw }) catch unreachable) catch unreachable;
+                        }
                     }
                 }
                 if (te.gateId >= 0) {
@@ -8706,7 +8720,12 @@ const ChildIndex = struct {
                             body.appendSlice(allocator, bx.toOwnedSlice(allocator) catch unreachable) catch unreachable;
                             }
                         } else {
-                            body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                            // The incoming draw target replaces the outgoing ID without interpolation.
+                            if ((key & 0xffff) == 121) {
+                                body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, wex.a, te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
+                            } else {
+                                body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0 and {s} == {d}) __v = if ({s} >= 1.0) __core.evalKf(&__kf_{d}, {s}) else __v + (__core.evalKf(&__kf_{d}, {s}) - __v) * {s};\n", .{ te.gateId, wex.a, te.gateId, wex.w, te.trackIdx, te.timeExpr, te.trackIdx, te.timeExpr, wex.w }) catch unreachable) catch unreachable;
+                            }
                         }
                     } else {
                         body.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if ((anim & (@as(u64, 1) << @intCast({d}))) != 0) return __core.evalKf(&__kf_{d}, {s});\n", .{ te.gateId, te.trackIdx, te.timeExpr }) catch unreachable) catch unreachable;
@@ -14010,11 +14029,14 @@ const ChildIndex = struct {
     // __vbuild (faithful buildPath port, pts-only). If the runtime pt count
     // diverges from the baked verb stream the fn returns the bind-pose pts —
     // topology changes need dynamic verbs (residue), never corrupt indexing.
+    // Between rounded corners the radii can clamp to half the same
+    // edge after skinning. Keep a zero-length line only where the bind
+    // contour already has a line at this vertex and output index.
     const clipSize = std.fmt.allocPrint(allocator, "const __clip_capacity = {d};\n", .{clipCapacity}) catch unreachable;
     appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{ .code = clipSize, .location = flow.location, .module = allocator.dupe(u8, home) catch unreachable } }) catch unreachable;
     if (vpathSpecs.items.len > 0) {
         var vcode = std.ArrayList(u8).empty;
-        vcode.appendSlice(allocator, "const __VV = struct { cubic: bool, pos: [2]f64, ip: [2]f64, op: [2]f64, rad: f64 };\n") catch unreachable;
+        vcode.appendSlice(allocator, "const __VV = struct { cubic: bool, pos: [2]f64, ip: [2]f64, op: [2]f64, rad: f64, line_slot: ?usize = null };\n") catch unreachable;
         vcode.appendSlice(allocator, "fn __vsub(a: [2]f64, b: [2]f64) [2]f64 { return .{ a[0] - b[0], a[1] - b[1] }; }\n") catch unreachable;
         vcode.appendSlice(allocator, "fn __vnorm(v: *[2]f64) f64 { const l = @sqrt(v[0] * v[0] + v[1] * v[1]); if (l > 0) { v[0] /= l; v[1] /= l; } return l; }\n") catch unreachable;
         vcode.appendSlice(allocator, "fn __vcross(a: [2]f64, b: [2]f64) f64 { return a[0] * b[1] - a[1] * b[0]; }\n") catch unreachable;
@@ -14025,7 +14047,7 @@ const ChildIndex = struct {
         vcode.appendSlice(allocator, "fn __vrot(np: [2]f64, pp: [2]f64, p: [2]f64, outP: *[2]f64, inP: *[2]f64) void {\n    const v1 = __vsub(pp, np);\n    const v2 = __vsub(p, np);\n    const angle = std.math.atan2(__vcross(v1, v2), __vdot(v1, v2));\n    {\n        const s = @sin(angle * 2);\n        const c = @cos(angle * 2);\n        const dx = outP[0] - pp[0];\n        const dy = outP[1] - pp[1];\n        outP[0] = dx * c - dy * s + pp[0];\n        outP[1] = dx * s + dy * c + pp[1];\n    }\n    {\n        const s = @sin(-angle * 2);\n        const c = @cos(-angle * 2);\n        const dx = inP[0] - np[0];\n        const dy = inP[1] - np[1];\n        inP[0] = dx * c - dy * s + np[0];\n        inP[1] = dx * s + dy * c + np[1];\n    }\n}\n") catch unreachable;
         vcode.appendSlice(allocator, "fn __vbuild(verts: []const __VV, closed: bool, pts: [] [2]f64) usize {\n    const n = verts.len;\n    if (n < 2) return 0;\n    var np: usize = 0;\n    const first = verts[0];\n    var startIsCubic = false;\n    var prevIsCubic = false;\n    var startIn: [2]f64 = .{ 0, 0 };\n    var start: [2]f64 = .{ 0, 0 };\n    var out: [2]f64 = .{ 0, 0 };\n") catch unreachable;
         vcode.appendSlice(allocator, "    if (first.cubic) {\n        startIsCubic = true;\n        prevIsCubic = true;\n        startIn = first.ip;\n        out = first.op;\n        start = first.pos;\n        if (np >= pts.len) return np;\n        pts[np] = start;\n        np += 1;\n    } else {\n        const pos = first.pos;\n        const radius = first.rad;\n        if (radius != 0) {\n            const prev = verts[n - 1];\n            var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n            const toPrevLen = __vnorm(&toPrev);\n            const next = verts[1];\n            var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n            const toNextLen = __vnorm(&toNext);\n            const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n            const ideal = __videal(toPrev, toNext, rr);\n            startIn = __vscaleAdd(pos, toPrev, rr);\n            start = startIn;\n            if (np >= pts.len) return np;\n            pts[np] = startIn;\n            np += 1;\n            var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n            var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n            out = __vscaleAdd(pos, toNext, rr);\n            if (radius < 0) __vrot(out, startIn, pos, &outPoint, &inPoint);\n            if (np + 3 > pts.len) return np;\n            pts[np] = outPoint;\n            pts[np + 1] = inPoint;\n            pts[np + 2] = out;\n            np += 3;\n            prevIsCubic = false;\n        } else {\n            startIn = pos;\n            start = pos;\n            out = pos;\n            if (np >= pts.len) return np;\n            pts[np] = out;\n            np += 1;\n        }\n    }\n") catch unreachable;
-        vcode.appendSlice(allocator, "    for (verts[1..], 1..) |vertex, vi| {\n        if (vertex.cubic) {\n            const inP = vertex.ip;\n            const trans = vertex.pos;\n            if (np + 3 > pts.len) return np;\n            pts[np] = out;\n            pts[np + 1] = inP;\n            pts[np + 2] = trans;\n            np += 3;\n            prevIsCubic = true;\n            out = vertex.op;\n        } else {\n            const pos = vertex.pos;\n            const radius = vertex.rad;\n            if (radius != 0) {\n                const prev = verts[vi - 1];\n                var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n                const toPrevLen = __vnorm(&toPrev);\n                const next = verts[(vi + 1) % n];\n                var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n                const toNextLen = __vnorm(&toNext);\n                const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n                const ideal = __videal(toPrev, toNext, rr);\n                const translation = __vscaleAdd(pos, toPrev, rr);\n                if (prevIsCubic) {\n                    if (np + 3 > pts.len) return np;\n                    pts[np] = out;\n                    pts[np + 1] = translation;\n                    pts[np + 2] = translation;\n                    np += 3;\n                } else if (np == 0 or !__veq(pts[np - 1], translation)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = translation;\n                    np += 1;\n                }\n                var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n                var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n                out = __vscaleAdd(pos, toNext, rr);\n                if (radius < 0) __vrot(out, translation, pos, &outPoint, &inPoint);\n                if (np + 3 > pts.len) return np;\n                pts[np] = outPoint;\n                pts[np + 1] = inPoint;\n                pts[np + 2] = out;\n                np += 3;\n                prevIsCubic = false;\n            } else if (prevIsCubic) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = pos;\n                pts[np + 2] = pos;\n                np += 3;\n                prevIsCubic = false;\n                out = pos;\n            } else {\n                if (!__veq(pos, out)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = pos;\n                    np += 1;\n                }\n                out = pos;\n            }\n        }\n    }\n") catch unreachable;
+        vcode.appendSlice(allocator, "    for (verts[1..], 1..) |vertex, vi| {\n        if (vertex.cubic) {\n            const inP = vertex.ip;\n            const trans = vertex.pos;\n            if (np + 3 > pts.len) return np;\n            pts[np] = out;\n            pts[np + 1] = inP;\n            pts[np + 2] = trans;\n            np += 3;\n            prevIsCubic = true;\n            out = vertex.op;\n        } else {\n            const pos = vertex.pos;\n            const radius = vertex.rad;\n            if (radius != 0) {\n                const prev = verts[vi - 1];\n                var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n                const toPrevLen = __vnorm(&toPrev);\n                const next = verts[(vi + 1) % n];\n                var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n                const toNextLen = __vnorm(&toNext);\n                const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n                const ideal = __videal(toPrev, toNext, rr);\n                const translation = __vscaleAdd(pos, toPrev, rr);\n                if (prevIsCubic) {\n                    if (np + 3 > pts.len) return np;\n                    pts[np] = out;\n                    pts[np + 1] = translation;\n                    pts[np + 2] = translation;\n                    np += 3;\n                } else if (np == 0 or !__veq(pts[np - 1], translation) or (prev.rad != 0 and vertex.line_slot == np)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = translation;\n                    np += 1;\n                }\n                var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n                var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n                out = __vscaleAdd(pos, toNext, rr);\n                if (radius < 0) __vrot(out, translation, pos, &outPoint, &inPoint);\n                if (np + 3 > pts.len) return np;\n                pts[np] = outPoint;\n                pts[np + 1] = inPoint;\n                pts[np + 2] = out;\n                np += 3;\n                prevIsCubic = false;\n            } else if (prevIsCubic) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = pos;\n                pts[np + 2] = pos;\n                np += 3;\n                prevIsCubic = false;\n                out = pos;\n            } else {\n                if (!__veq(pos, out)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = pos;\n                    np += 1;\n                }\n                out = pos;\n            }\n        }\n    }\n") catch unreachable;
         vcode.appendSlice(allocator, "    if (closed) {\n        if (prevIsCubic or startIsCubic) {\n            const wrapDegenerate = __veq(verts[n - 1].pos, first.pos) and __veq(out, startIn) and __veq(startIn, start);\n            if (!wrapDegenerate) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = startIn;\n                pts[np + 2] = start;\n                np += 3;\n            }\n        } else if (!__veq(start, out)) {\n            if (np >= pts.len) return np;\n            pts[np] = start;\n            np += 1;\n        }\n    }\n    return np;\n}\n") catch unreachable;
         vcode.appendSlice(allocator,
             \\fn __skinPoint(p: [2]f64, bind: [6]f64, bones: []const [6]f64, indices: u32, weights: u32) [2]f64 {
@@ -14120,6 +14142,23 @@ const ChildIndex = struct {
             if (sp.skin) |skin| {
                 defer allocator.free(skin.bones);
                 const writer = vcode.writer(allocator);
+                // Replay the local bake for skinned paths, including those
+                // first registered through a clip.
+                if (hasRoundedPair(sp.verts)) {
+                    const slots = allocator.alloc(?usize, sp.verts.len) catch unreachable;
+                    defer allocator.free(slots);
+                    @memset(slots, null);
+                    var verbs = std.ArrayList(u8).empty;
+                    defer verbs.deinit(allocator);
+                    var pts = std.ArrayList(V2).empty;
+                    defer pts.deinit(allocator);
+                    buildPathWithSlots(sp.verts, sp.closed, &verbs, &pts, allocator, slots);
+                    if (pts.items.len == sp.ptCount) {
+                        for (slots, 0..) |entry, vi| {
+                            if (entry) |slot| writer.print("    vs[{d}].line_slot = {d};\n", .{ vi, slot }) catch unreachable;
+                        }
+                    }
+                }
                 writer.print("    const bind = {s};\n    const bones = [_][6]f64{{ .{{1,0,0,1,0,0}},\n", .{worldLitExpr(allocator, skin.bind)}) catch unreachable;
                 for (skin.bones) |bone| {
                     writer.print("        __mm6(__cw_{d}(s, anim), {s}),\n", .{ bone.idx, worldLitExpr(allocator, bone.inverse) }) catch unreachable;
