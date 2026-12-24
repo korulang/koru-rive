@@ -6,16 +6,24 @@ vertex VOut mtlVert(uint vid [[vertex_id]], constant Vtx* verts [[buffer(0)]]) {
     Vtx v = verts[vid];
     VOut o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o;
 }
+// Zero stride means ordinary paint. Regional passes retain the device
+// viewport and sample positions, including gradients and image filtering.
+static inline bool activeTile(device const uint* tiles, float2 position) {
+    uint2 tile = uint2(position) >> 5;
+    return !tiles[0] || tiles[1 + tile.y * tiles[0] + tile.x] != 0;
+}
 static inline float clipCoverage(texture2d<float> t, float2 p) {
     int2 sz = int2(t.get_width(0), t.get_height(0));
     int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
     return t.read(uint2(uv)).a;
 }
-fragment float4 mtlFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]]) {
+fragment float4 mtlFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     return float4(in.col.rgb, in.col.a * clipCoverage(clipTex, in.pos.xy));
 }
 // Device-space horizontal segment (left, right, center y, radius).
-fragment float4 mtlCapsuleFrag(VOut in [[stage_in]], constant float4& capsule [[buffer(0)]]) {
+fragment float4 mtlCapsuleFrag(VOut in [[stage_in]], constant float4& capsule [[buffer(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     float2 nearest = float2(clamp(in.pos.x, capsule.x, capsule.y), capsule.z);
     float coverage = saturate(capsule.w + 0.5 - distance(in.pos.xy, nearest));
     return float4(in.col.rgb, in.col.a * coverage);
@@ -66,10 +74,12 @@ static inline float4 gradient(VOut in, constant GradParams* gp, constant float* 
     float4 c = mix(c0, c1, u);
     return float4(c.rgb, c.a * gp->misc.x * clip);
 }
-fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+fragment float4 mtlGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     return gradient(in, gp, stops, clipCoverage(clipTex, in.pos.xy));
 }
-fragment float4 mtlMajorityGrad(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]]) {
+fragment float4 mtlMajorityGrad(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     return gradient(in, gp, stops, majorityCoverage(clipTex, in.pos.xy, sid));
 }
 
@@ -144,7 +154,8 @@ static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
     float3 co = aS * (1.0 - aB) * cs + aS * aB * b + (1.0 - aS) * aB * cb;
     return float4(co, aS + aB * (1.0 - aS));
 }
-fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant BlendParams* bp [[buffer(0)]], float4 dst [[color(0)]]) {
+fragment float4 mtlFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant BlendParams* bp [[buffer(0)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     float coverage = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
     float aS = in.col.a * coverage;
     return blendCompose(*bp, in.col.rgb, aS, dst);
@@ -183,10 +194,12 @@ static inline float4 gradientBlend(VOut in, constant GradParams* gp, constant fl
     float4 cs = float4(c.rgb, c.a * gp->misc.x * clip);
     return blendCompose(*bp, cs.rgb, cs.a, dst);
 }
-fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+fragment float4 mtlGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     return gradientBlend(in, gp, stops, clipCoverage(clipTex, in.pos.xy), bp, dst);
 }
-fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]]) {
+fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
     return gradientBlend(in, gp, stops, majorityCoverage(clipTex, in.pos.xy, sid), bp, dst);
 }
 
@@ -194,9 +207,14 @@ fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]
 // Keep the two encoders separate so no texture needs read-write access.
 kernel void coverageAdd(texture2d<float, access::read> src [[texture(0)]],
                         device ushort4 *sum [[buffer(0)]],
-                        constant uint &phase [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {
+                        constant uint &phase [[buffer(1)]], device const uint* tiles [[buffer(2)]],
+                        uint2 p [[thread_position_in_grid]]) {
+    // Charge invariant pixels once per 16-phase grid, using its full anchor.
+    bool fixed = !activeTile(tiles, float2(p));
+    if (fixed && (phase & 15u)) return;
     uint i = p.y * src.get_width() + p.x;
     ushort4 bytes = ushort4(rint(src.read(p) * 255.0f));
+    if (fixed) bytes *= 16;
     sum[i] = phase == 0 ? bytes : sum[i] + bytes;
 }
 kernel void coverageResolve(texture2d<float, access::write> dst [[texture(0)]],

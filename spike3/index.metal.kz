@@ -451,6 +451,7 @@ fn getFbEnc() MTLId {
         const rpd = renderPass(msaa_tex, fb_tex, load_act);
         cur_enc = mtlSend1(MTLId, MTLId, cur_cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
         mtlSend(void, cur_enc, mtlSel("retain"));
+        ReplayRegion.bind(cur_enc, ReplayRegion.active());
         cur_enc_pipe = null;
         cur_enc_ds = null;
         cur_enc_clip = null;
@@ -1262,6 +1263,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    ReplayRegion.bind(enc, false);
     geometry.bind(enc);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 0));
     if (!stroke and nv > 0) {
@@ -1406,6 +1408,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    ReplayRegion.bind(enc, false);
     bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parent, @as(u64, 0));
     if (nv > 0) {
@@ -1555,6 +1558,8 @@ var outer_strength: f64 = 0;
 // Paint the blurred coverage outside as well as inside the original path.
 // Re-drawing the shape here would cut off the halo at its hard boundary.
 fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?GradDraw, blend: u8, amt: f64) void {
+    // A shifted silhouette can influence pixels beyond its triangle edges.
+    ReplayRegion.plan.valid = false;
     const m = if (stroke) strokeBase orelse currentCtm() else currentCtm();
     const scale = @sqrt(@max(m[0]*m[0] + m[1]*m[1], m[2]*m[2] + m[3]*m[3]));
     const strength: f32 = @floatCast(outer_strength * scale);
@@ -1776,6 +1781,41 @@ const ReplayKey = struct {
     }
 };
 
+// The two grids have different shifted draws. Build each directory from
+// its own anchor and never carry masks or device bounds into a new pose.
+const ReplayRegion = struct {
+    var plan: @import("rive/replay_tiles.zig") = .{};
+    var table: MTLId = null;
+    const zero: u32 = 0;
+
+    fn begin() void {
+        plan.begin(FB_W, FB_H);
+        if (!TESS_CACHE or std.posix.getenv("SPIKE3_FULL_REPLAY") != null) plan.valid = false;
+    }
+
+    fn publish() void {
+        const words = plan.directory() orelse return;
+        table = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(words.ptr), words.len * 4, 0);
+    }
+
+    fn release() void {
+        if (table) |buf| mtlSend(void, buf, mtlSel("release"));
+        table = null;
+    }
+
+    fn active() bool {
+        return table != null;
+    }
+
+    fn bind(enc: MTLId, regional: bool) void {
+        if (regional) {
+            mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), table, 0, 4);
+        } else {
+            mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), &zero, 4, 4);
+        }
+    }
+};
+
 // The discovery pass uses ordinary cached geometry. Only replay mixed line
 // work: round terminals and oblique butt edges both expose 4x quantization.
 // Scripts can mutate on draw and must never be replayed.
@@ -1805,6 +1845,7 @@ const Coverage = struct {
 
     fn shifted(verts: []MVtx) Geometry {
         const n = phase.?;
+        if (n % 16 == 0) ReplayRegion.plan.include(verts);
         const dx = offset(n >> 2, FB_W);
         const dy = offset(n, FB_H);
         for (verts) |*v| {
@@ -1927,7 +1968,14 @@ const Coverage = struct {
         mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), pipe);
         mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), fb_tex, 0);
         mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), sum, 0, 0);
-        if (n) |i| mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setBytes:length:atIndex:"), &i, 4, 1);
+        if (n) |i| {
+            mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setBytes:length:atIndex:"), &i, 4, 1);
+            if (ReplayRegion.table) |buf| {
+                mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), buf, 0, 2);
+            } else {
+                mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setBytes:length:atIndex:"), &ReplayRegion.zero, 4, 2);
+            }
+        }
         mtlSend2(void, Grid, Grid, enc, mtlSel("dispatchThreads:threadsPerThreadgroup:"), .{ .w = FB_W, .h = FB_H }, .{ .w = 16, .h = 16 });
         mtlSend(void, enc, mtlSel("endEncoding"));
     }
@@ -1954,6 +2002,7 @@ const Coverage = struct {
         if (n == 0) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
         const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage command buffer failed");
         if (n == 0 and !ReplayKey.active) ReplayKey.invalidate();
+        if (n % 16 == 0 and ReplayKey.bytes.items.len != 0) ReplayRegion.publish();
         dispatch(cb, add, n);
         // Without a shifted outline both grids are identical. Double each
         // integer contribution so the original 32-sample resolve is exact.
@@ -1964,6 +2013,8 @@ const Coverage = struct {
             ReplayKey.save(cb);
         }
         mtlSend(void, cb, mtlSel("commit"));
+        // Committed command buffers retain their input buffers.
+        if (n % 16 == 15) ReplayRegion.release();
         if (last) {
             mtlSend(void, cb, mtlSel("waitUntilCompleted"));
             if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage resolve failed");
@@ -4065,7 +4116,10 @@ fn setOuterFeather(f: i64, strength: f64) void {
     if (profile_frame) encode_start = std.time.Instant.now() catch unreachable;
     if (Coverage.phase) |n| {
         Coverage.cursor = 0;
-        if (n == 0 or n == 16) Coverage.reset();
+        if (n == 0 or n == 16) {
+            Coverage.reset();
+            ReplayRegion.begin();
+        }
     }
     ReplayKey.begin();
     Coverage.round_line = false;
