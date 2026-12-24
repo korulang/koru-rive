@@ -446,8 +446,11 @@ pub fn advance(font: *const Font, gid: u16) f32 {
 // Use the same grid for the entire run. Keep raw design units for
 // callers that have no shaping context, including legacy pair users.
 pub fn useRunGrid(font: *Font) void {
-    if (font.weight == null or font.units_per_em < 16) return;
+    if (font.units_per_em < 16) return;
     font.grid = .{ .upem = font.units_per_em };
+    // Default and static faces use the same metrics grid. Keep contextual
+    // glyph substitution limited to the existing varied-face path.
+    if (font.weight == null) return;
     if (tableBytes(font.data, "GSUB")) |d| font.calt = @import("kerning.zig").LayoutFeature.init(d, "calt".*);
 }
 
@@ -494,7 +497,7 @@ pub fn runAdvance(font: *const Font, gid: u16, bytes: []const u8, index: usize) 
     const raw = advance(font, gid);
     // Rive shapes on a 2048-unit grid. Snap each step before accumulating
     // sibling run origins, including spaces and the last glyph of each run.
-    // Preserve the existing design-unit layout for standalone runs.
+    // Without either run context, leave advances in design units.
     const snap = font.multi_run and font.units_per_em != 0;
     const scale = if (snap) 2048.0 / @as(f32, @floatFromInt(font.units_per_em)) else 1;
     const base: f32 = if (font.grid) |grid|
@@ -784,6 +787,16 @@ test "Manrope variable GPOS advances follow weight and reset to default" {
             font.multi_run = false;
             try std.testing.expectEqual(@as(f32, 400), runAdvance(&font, space, " ", 0));
             font.kerning = savedKerning;
+
+            setWeight(&font, 200);
+            // Default Manrope still needs the 2048 grid. The same face
+            // has an alternate for "(4" when shaping a varied instance.
+            useRunGrid(&font);
+            try std.testing.expect(font.weight == null and font.calt == null);
+            try std.testing.expectEqual(2048, runUnits(&font));
+            try std.testing.expectEqual(410, runAdvance(&font, space, " ", 0));
+            const paren = glyphIndex(&font, '(').?;
+            try std.testing.expectEqual(paren, runGlyph(&font, paren, "(4", 0).id);
 
             setWeight(&font, 400);
             useRunGrid(&font);
