@@ -2529,6 +2529,71 @@ fn fillSolid(f: i64, r: f64, g: f64, b: f64, a: f64) void {
 ~pub tor draw.fill { f: i64, r: f64, g: f64, b: f64, a: f64 }
 ~proc draw.fill|zig { fillSolid(f, r, g, b, a); }
 
+// An opaque stroke drawn again over the same MSAA samples cannot
+// accumulate edge opacity. Resolve the clipped artboard ring once per
+// paint, with disjoint cells so each corner composites only once.
+const BorderAxis = struct {
+    edge: [4]f64,
+    clip: [3]f64,
+    inner: [3]f64,
+
+    fn project(lo: f64, hi: f64, half: f64, size: f64) ?BorderAxis {
+        // Only the outermost pixel on each side may contain ink.
+        // The outside of the stroke must span the entire viewport.
+        const first = lo + half;
+        const last = hi - half;
+        if (!(size > 2 and half > 0 and lo - half <= 0 and hi + half >= size and
+            first > 0 and first <= 1 and last >= size - 1 and last < size)) return null;
+        // Match the projected fill grid. Both intervals cover the
+        // middle band completely, irrespective of the viewport size.
+        return .{
+            .edge = .{ 0, 1, size - 1, size },
+            .clip = .{ 1 - @round(@max(0, lo) * 16) / 16, 1, 1 - @round(@max(0, size - hi) * 16) / 16 },
+            .inner = .{ 1 - @round(first * 16) / 16, 1, 1 - @round((size - last) * 16) / 16 },
+        };
+    }
+};
+
+fn drawRootBorder(color: [4]f32, thickness: f64) bool {
+    if (source_active or clip_depth != 0 or outer_strength > 0 or strokeBase != null or cur_path.scripted) return false;
+    const path = cur_path.segs.items;
+    if (path.len != 5 or path[0].verb != 0 or path[4].verb != 4) return false;
+    for (path[1..4]) |seg| if (seg.verb != 1) return false;
+    const lo = path[0].pts;
+    const hi = path[2].pts;
+    if (path[1].pts[0] != hi[0] or path[1].pts[1] != lo[1] or
+        path[3].pts[0] != lo[0] or path[3].pts[1] != hi[1]) return false;
+    const m = currentCtm();
+    if (m[1] != 0 or m[2] != 0 or m[0] <= 0 or m[3] <= 0) return false;
+    ensureFrame();
+    if (MSAA_SAMPLES != 4) return false;
+    const w: f64 = @floatFromInt(FB_W);
+    const h: f64 = @floatFromInt(FB_H);
+    const xs = BorderAxis.project(m[0]*lo[0]+m[4], m[0]*hi[0]+m[4], m[0]*thickness/2, w) orelse return false;
+    const ys = BorderAxis.project(m[3]*lo[1]+m[5], m[3]*hi[1]+m[5], m[3]*thickness/2, h) orelse return false;
+    var vertices: [8 * 6]MVtx = undefined;
+    var n: usize = 0;
+    for (0..3) |j| {
+        for (0..3) |i| {
+            // As in drawFractionalBox, the limiting edge sets corner coverage.
+            const coverage = @min(xs.clip[i], ys.clip[j]) * (1 - @min(xs.inner[i], ys.inner[j]));
+            if (coverage <= 0) continue;
+            for ([_]usize{ 0, 1, 2, 2, 1, 3 }) |corner| {
+                vertices[n] = .{
+                    .x = @floatCast(xs.edge[i + (corner & 1)] * 2 / w - 1),
+                    .y = @floatCast(1 - ys.edge[j + (corner >> 1)] * 2 / h),
+                    .r = color[0], .g = color[1], .b = color[2], .a = color[3] * @as(f32, @floatCast(coverage)),
+                };
+                n += 1;
+            }
+        }
+    }
+    if (n == 0) return false;
+    path_painted = true;
+    renderTriangles(.{ .len = n, .bytes = vertices[0..n] }, null, 3, 0, clipBound(), false);
+    return true;
+}
+
 fn strokeSolid(f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64) void {
     _ = f;
     if (checkCpuRecord()) {
@@ -2537,8 +2602,12 @@ fn strokeSolid(f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64
     }
     drawStrokePath(r, g, b, a, thickness, join, cap, 3, 0);
 }
-~pub tor draw.stroke { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64 }
-~proc draw.stroke|zig { strokeSolid(f, r, g, b, a, thickness, join, cap); }
+~pub tor draw.stroke { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, rootBorder: bool = false }
+~proc draw.stroke|zig {
+    if (rootBorder and join == 0 and !checkCpuRecord() and
+        drawRootBorder(.{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) }, thickness)) return;
+    strokeSolid(f, r, g, b, a, thickness, join, cap);
+}
 
 fn fillGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []const f64) void {
     _ = f;
