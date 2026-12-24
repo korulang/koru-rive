@@ -287,6 +287,13 @@ fn mtlEnsure() bool {
     majority_blend_grad = makePipe(0xf, majority_blend_grad_fn, false) orelse return false;
     mtl_pipe_blend = makePipe(0xf, fnFB, false);
     mtl_pipe_blend_grad = makePipe(0xf, fnGB, false);
+    RegionalPipes.Frag = RegionalPipes.create(lib, "regionalFrag", true, null) orelse return false;
+    RegionalPipes.CapsuleFrag = RegionalPipes.create(lib, "regionalCapsuleFrag", true, null) orelse return false;
+    RegionalPipes.GradFrag = RegionalPipes.create(lib, "regionalGradFrag", true, null) orelse return false;
+    RegionalPipes.MajorityGrad = RegionalPipes.create(lib, "regionalMajorityGrad", true, null) orelse return false;
+    RegionalPipes.FragBlend = RegionalPipes.create(lib, "regionalFragBlend", false, null) orelse return false;
+    RegionalPipes.GradFragBlend = RegionalPipes.create(lib, "regionalGradFragBlend", false, null) orelse return false;
+    RegionalPipes.MajorityGradBlend = RegionalPipes.create(lib, "regionalMajorityGradBlend", false, null) orelse return false;
     if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null or mtl_pipe_clip == null or mtl_pipe_blend == null or mtl_pipe_blend_grad == null) return false;
     // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
     // fill quad then keeps only samples whose accumulated winding != 0, which
@@ -351,6 +358,9 @@ fn mtlEnsure() bool {
         var bterr: MTLId = null;
         mtl_pipe_blend_tex = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), bpdesc, &bterr);
         if (mtl_pipe_blend_tex == null) return false;
+        RegionalPipes.FragT = RegionalPipes.create(lib2, "regionalFragT", true, pdesc) orelse return false;
+        RegionalPipes.FragCanvas = RegionalPipes.create(lib2, "regionalFragCanvas", true, pdesc) orelse return false;
+        RegionalPipes.FragTBlend = RegionalPipes.create(lib2, "regionalFragTBlend", false, bpdesc) orelse return false;
         const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
         // Ordinary images default to linear filtering and clamp-to-edge.
         // Min/mag filters and address modes have different Metal enums.
@@ -451,7 +461,7 @@ fn getFbEnc() MTLId {
         const rpd = renderPass(msaa_tex, fb_tex, load_act);
         cur_enc = mtlSend1(MTLId, MTLId, cur_cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
         mtlSend(void, cur_enc, mtlSel("retain"));
-        ReplayRegion.bind(cur_enc, ReplayRegion.active());
+        if (ReplayRegion.active()) ReplayRegion.bind(cur_enc);
         cur_enc_pipe = null;
         cur_enc_ds = null;
         cur_enc_clip = null;
@@ -461,7 +471,46 @@ fn getFbEnc() MTLId {
     return cur_enc;
 }
 
-fn setEncPipe(enc: MTLId, pipe: MTLId) void {
+// Stencil and mask passes always use their original pipelines. Only color
+// draws with a populated edge directory use the regional fragment ABI.
+const RegionalPipes = struct {
+    var Frag: MTLId = null;
+    var CapsuleFrag: MTLId = null;
+    var GradFrag: MTLId = null;
+    var MajorityGrad: MTLId = null;
+    var FragBlend: MTLId = null;
+    var GradFragBlend: MTLId = null;
+    var MajorityGradBlend: MTLId = null;
+    var FragT: MTLId = null;
+    var FragCanvas: MTLId = null;
+    var FragTBlend: MTLId = null;
+
+    fn create(lib: MTLId, comptime name: [:0]const u8, blend: bool, desc: MTLId) MTLId {
+        const frag = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr(name)) orelse return null;
+        defer mtlSend(void, frag, mtlSel("release"));
+        if (desc == null) return makePipe(0xf, frag, blend);
+        mtlSend1(void, MTLId, desc, mtlSel("setFragmentFunction:"), frag);
+        var err: MTLId = null;
+        return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
+    }
+
+    fn select(ordinary: MTLId) MTLId {
+        if (ordinary == mtl_pipe) return Frag;
+        if (ordinary == mtl_pipe_capsule) return CapsuleFrag;
+        if (ordinary == mtl_pipe_grad) return GradFrag;
+        if (ordinary == majority_grad) return MajorityGrad;
+        if (ordinary == mtl_pipe_blend) return FragBlend;
+        if (ordinary == mtl_pipe_blend_grad) return GradFragBlend;
+        if (ordinary == majority_blend_grad) return MajorityGradBlend;
+        if (ordinary == mtl_pipe_tex) return FragT;
+        if (ordinary == mtl_pipe_canvas) return FragCanvas;
+        if (ordinary == mtl_pipe_blend_tex) return FragTBlend;
+        return ordinary;
+    }
+};
+
+fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
+    const pipe = if (ReplayRegion.active()) RegionalPipes.select(ordinary) else ordinary;
     if (cur_enc_pipe != pipe) {
         mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), pipe);
         cur_enc_pipe = pipe;
@@ -1263,7 +1312,6 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
-    ReplayRegion.bind(enc, false);
     geometry.bind(enc);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 0));
     if (!stroke and nv > 0) {
@@ -1351,6 +1399,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     // Only an unclipped root has four independent samples to encode.
     const majority = requestMajority and clip_depth == 0 and MSAA_SAMPLES == 4;
     if (clip_depth == 0) majority_root = majority;
+    if (ReplayMasks.push()) return;
     const cacheable = !useCtm and static_limit != 0 and immutableClip(parent) and verbs.len + pts.len <= 8192;
     if (cacheable) {
         for (static_clips[0..static_count]) |*entry| {
@@ -1358,6 +1407,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
                 std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
             {
                 if (!evenOdd) captureInset(verbs, pts);
+                ReplayMasks.save(entry.texture);
                 clip_stack[clip_depth] = entry.texture;
                 clip_depth += 1;
                 return;
@@ -1408,7 +1458,6 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
-    ReplayRegion.bind(enc, false);
     bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parent, @as(u64, 0));
     if (nv > 0) {
@@ -1430,6 +1479,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
         if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
     }
     if (!useCtm and !evenOdd) captureInset(verbs, pts);
+    ReplayMasks.save(ctex);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1467,7 +1517,7 @@ fn clipPop() void {
     }
     // Draws bind the current clip in setEncClip. Changing an immutable
     // binding does not require resolving the framebuffer or ending its pass.
-    if (immutableClip(clip_stack[clip_depth])) return;
+    if (ReplayMasks.reading or immutableClip(clip_stack[clip_depth])) return;
     endCurEnc();
     if (clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = clip_stack[clip_depth];
@@ -1586,6 +1636,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
 fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f64, spaceWorld: bool) void {
     ReplayKey.op(.featherPushInner, .{verbs, pts, strength, offX, offY, spaceWorld});
     if (clip_depth >= clip_stack.len) return;
+    if (ReplayMasks.push()) return;
     const parent = clipBound();
     // Feather offset (props 750/751) shifts the silhouette the blur sees —
     // world-space offsets convert to path-local via the inverse CTM
@@ -1627,11 +1678,15 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
             overlap = .{ 0, @floatFromInt(FB_H) };
     }
     const blurred = blurTexture(src, featherSigma(strength), radius, parent, true, overlap, inset);
-    if (blurred == src) static_inset = .{};
+    if (blurred == src) {
+        static_inset = .{};
+        if (ReplayMasks.collecting) ReplayMasks.failed = true;
+    }
     if (blurred != src and clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = src;
         clip_pool_n += 1;
     }
+    ReplayMasks.save(blurred);
     clip_stack[clip_depth] = blurred;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
@@ -1717,7 +1772,9 @@ const ReplayKey = struct {
 
     fn begin() void {
         pos = 0;
-        active = if (Coverage.phase) |n| n == 0 and TESS_CACHE else texture != null;
+        active = if (Coverage.phase) |n|
+            (n == 0 and TESS_CACHE) or ReplayMasks.reading or ReplayMasks.collecting
+        else texture != null;
         if (Coverage.phase == 0) bytes.clearRetainingCapacity();
     }
 
@@ -1736,7 +1793,7 @@ const ReplayKey = struct {
             },
             else => {
                 const data = std.mem.asBytes(&v);
-                if (Coverage.phase == null) {
+                if (Coverage.phase != 0) {
                     if (pos + data.len > bytes.items.len or !std.mem.eql(u8, bytes.items[pos..][0..data.len], data)) active = false;
                     pos += data.len;
                 } else if (bytes.items.len + data.len <= 4 * 1024 * 1024) {
@@ -1781,6 +1838,110 @@ const ReplayKey = struct {
     }
 };
 
+// The first regional paint in each grid produces full masks, including
+// convolution, ancestor coverage and clip-rule decisions. Keep only red
+// and alpha for the tiles this grid will sample. Subsequent paints consume
+// the whole stack in order or fall back to a fresh, uncached paint.
+const ReplayMasks = struct {
+    const Entry = struct {
+        tex: MTLId,
+        inset: @TypeOf(static_inset),
+        rim: ?InsetRim,
+        band: ?SideBand,
+        majority: bool,
+    };
+    var entries: [128]Entry = undefined;
+    var count: usize = 0;
+    var cursor: usize = 0;
+    var collecting = false;
+    var reading = false;
+    var failed = false;
+    var packed_table: MTLId = null;
+    var pipeline: MTLId = null;
+
+    fn release() void {
+        for (entries[0..count]) |e| mtlSend(void, e.tex, mtlSel("release"));
+        if (packed_table) |buf| mtlSend(void, buf, mtlSel("release"));
+        packed_table = null;
+        count = 0;
+        reading = false;
+        collecting = false;
+        failed = false;
+    }
+
+    fn begin(n: u32) void {
+        cursor = 0;
+        reading = packed_table != null;
+        collecting = n % 16 == 1 and ReplayRegion.active() and !failed and
+            std.posix.getenv("SPIKE3_MASK_BYPASS") == null and
+            std.posix.getenv("SPIKE3_NO_CLIP") == null and
+            std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") == null and
+            std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") == null;
+    }
+
+    fn finish() void {
+        if (!collecting) return;
+        collecting = false;
+        if (count == 0 or failed) return;
+        const words = ReplayRegion.plan.directory().?;
+        // Bit 31 selects packed RG sampling. The compute and ordinary
+        // passes keep the original directory, including its untagged stride.
+        ReplayRegion.plan.words[0] |= 0x80000000;
+        defer ReplayRegion.plan.words[0] &= 0x7fffffff;
+        packed_table = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(words.ptr), words.len * 4, 0);
+    }
+
+    fn push() bool {
+        if (!reading) return false;
+        resetPath();
+        if (cursor == count) {
+            failed = true;
+            clip_stack[clip_depth] = clip_full_tex;
+        } else {
+            const e = &entries[cursor];
+            clip_stack[clip_depth] = e.tex;
+            static_inset = e.inset;
+            root_rim = e.rim;
+            root_band = e.band;
+            majority_root = e.majority;
+            cursor += 1;
+        }
+        clip_depth += 1;
+        return true;
+    }
+
+    fn save(src: MTLId) void {
+        if (!collecting or failed) return;
+        const height = (ReplayRegion.plan.count + 31) / 32 * 32;
+        // 32 tiles per row, RG8Unorm. Bound the texture payload per grid.
+        if (count == entries.len or height > 8192 or (count + 1) * height * 2048 > 128 * 1024 * 1024) {
+            failed = true;
+            return;
+        }
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const desc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 30, 1024, height, false);
+        mtlSend1(void, u64, desc, mtlSel("setStorageMode:"), @as(u64, 2));
+        mtlSend1(void, u64, desc, mtlSel("setUsage:"), @as(u64, 3));
+        const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), desc) orelse {
+            failed = true;
+            return;
+        };
+        entries[count] = .{ .tex = tex, .inset = static_inset, .rim = root_rim, .band = root_band, .majority = majority_root };
+        count += 1;
+        const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("mask capture failed");
+        const enc = mtlSend(MTLId, cb, mtlSel("computeCommandEncoder")) orelse @panic("mask encoder failed");
+        mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), pipeline);
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), src, 0);
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), tex, 1);
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), ReplayRegion.table, 0, 0);
+        mtlSend2(void, Coverage.Grid, Coverage.Grid, enc, mtlSel("dispatchThreads:threadsPerThreadgroup:"), .{ .w = FB_W, .h = FB_H }, .{ .w = 16, .h = 16 });
+        mtlSend(void, enc, mtlSel("endEncoding"));
+        mtlSend(void, cb, mtlSel("commit"));
+        submit(cb);
+    }
+};
+
 // The two grids have different shifted draws. Build each directory from
 // its own anchor and never carry masks or device bounds into a new pose.
 const ReplayRegion = struct {
@@ -1799,6 +1960,7 @@ const ReplayRegion = struct {
     }
 
     fn release() void {
+        ReplayMasks.release();
         if (table) |buf| mtlSend(void, buf, mtlSel("release"));
         table = null;
     }
@@ -1807,12 +1969,8 @@ const ReplayRegion = struct {
         return table != null;
     }
 
-    fn bind(enc: MTLId, regional: bool) void {
-        if (regional) {
-            mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), table, 0, 4);
-        } else {
-            mtlSend3(void, *const u32, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), &zero, 4, 4);
-        }
+    fn bind(enc: MTLId) void {
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setFragmentBuffer:offset:atIndex:"), if (ReplayMasks.reading) ReplayMasks.packed_table else table, 0, 4);
     }
 };
 
@@ -1998,6 +2156,18 @@ const Coverage = struct {
             defer mtlSend(void, lib, mtlSel("release"));
             add = pipeline(lib, "coverageAdd");
             resolve = pipeline(lib, "coverageResolve");
+            ReplayMasks.pipeline = pipeline(lib, "packReplayMask");
+        }
+        // Frame flush has drained the capture commands. Verify the full
+        // paint sequence before accepting any replay by push ordinal. A
+        // mismatch retries this phase without masks before adding pixels.
+        if (ReplayMasks.reading or ReplayMasks.collecting) {
+            if (!ReplayKey.active or ReplayKey.pos != ReplayKey.bytes.items.len) ReplayMasks.failed = true;
+            if (ReplayMasks.reading and (ReplayMasks.failed or ReplayMasks.cursor != ReplayMasks.count)) {
+                ReplayMasks.release();
+                return;
+            }
+            ReplayMasks.finish();
         }
         if (n == 0) sum = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), FB_W * FB_H * 8, 32) orelse @panic("coverage buffer failed");
         const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer")) orelse @panic("coverage command buffer failed");
@@ -4115,6 +4285,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     profile_frame = std.posix.getenv("SPIKE3_METAL_TIMING") != null;
     if (profile_frame) encode_start = std.time.Instant.now() catch unreachable;
     if (Coverage.phase) |n| {
+        ReplayMasks.begin(n);
         Coverage.cursor = 0;
         if (n == 0 or n == 16) {
             Coverage.reset();

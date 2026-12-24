@@ -6,12 +6,6 @@ vertex VOut mtlVertT(uint vid [[vertex_id]], constant VTx* v [[buffer(0)]]) {
     VTx t = v[vid];
     VOut o; o.pos = float4(t.pos, 0.0, 1.0); o.uv = t.uv; return o;
 }
-// Zero stride means ordinary paint. Regional passes retain the device
-// viewport and sample positions, including gradients and image filtering.
-static inline bool activeTile(device const uint* tiles, float2 position) {
-    uint2 tile = uint2(position) >> 5;
-    return !tiles[0] || tiles[1 + tile.y * tiles[0] + tile.x] != 0;
-}
 static inline float clipCoverage(texture2d<float> t, float2 p) {
     int2 sz = int2(t.get_width(0), t.get_height(0));
     int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
@@ -23,8 +17,7 @@ static inline float4 imageColor(float4 t, float opacity) {
     return float4(rgb, a);
 }
 
-fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], device const uint* tiles [[buffer(4)]]) {
-    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]]) {
     return imageColor(tx.sample(smp, in.uv), *imgOp * clipCoverage(clipTex, in.pos.xy));
 }
 
@@ -32,8 +25,7 @@ fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]
 // overlap separately so coincident edges composite as two independent layers.
 fragment float4 mtlFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
                               texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
-                              constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]], device const uint* tiles [[buffer(4)]]) {
-    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+                              constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]]) {
     float2 p = in.pos.xy;
     float2 lo = max(p - 0.5, min(rect.xy, rect.zw));
     float2 hi = min(p + 0.5, max(rect.xy, rect.zw));
@@ -112,10 +104,51 @@ static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
     float3 co = aS * (1.0 - aB) * cs + aS * aB * b + (1.0 - aS) * aB * cb;
     return float4(co, aS + aB * (1.0 - aS));
 }
-fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
-    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]]) {
     float4 t = tx.sample(smp, in.uv);
     float a = t.a * (*imgOp) * clipCoverage(clipTex, in.pos.xy);
+    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
+    return blendCompose(*bp, rgb, a, dst);
+}
+
+// Keep the original entry points above unchanged. Even an untaken tile
+// guard changes ordinary gradient blend output on Metal (Echo ticks 3 and 8).
+static inline bool activeTile(device const uint* tiles, float2 position) {
+    uint2 tile = uint2(position) >> 5;
+    return !tiles[0] || tiles[1 + tile.y * (tiles[0] & 0x7fffffffu) + tile.x] != 0;
+}
+// A tagged directory binds immutable 32x32 RG tiles of the resolved
+// mask. Preserve both the inset/majority channel and ordinary alpha.
+static inline float4 replayClip(texture2d<float> t, float2 p, device const uint* tiles) {
+    if (t.get_width() == 1 && t.get_height() == 1) return t.read(uint2(0));
+    uint2 xy = uint2(p);
+    if (!(tiles[0] & 0x80000000u)) return t.read(xy);
+    uint slot = tiles[1 + (xy.y >> 5) * (tiles[0] & 0x7fffffffu) + (xy.x >> 5)] - 1;
+    uint2 uv = (uint2(slot & 31, slot >> 5) << 5) + (xy & 31);
+    return t.read(uv).rggg;
+}
+fragment float4 regionalFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+    return imageColor(tx.sample(smp, in.uv), *imgOp * replayClip(clipTex, in.pos.xy, tiles).a);
+}
+fragment float4 regionalFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
+                              texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
+                              constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+    float2 p = in.pos.xy;
+    float2 lo = max(p - 0.5, min(rect.xy, rect.zw));
+    float2 hi = min(p + 0.5, max(rect.xy, rect.zw));
+    float2 overlap = saturate(hi - lo);
+    float2 uv = (p - rect.xy) / (rect.zw - rect.xy);
+    // Rive's rectangular coverage uses the limiting edge at a corner.
+    // Multiplying the two ramps attenuates the same corner twice.
+    float coverage = min(overlap.x, overlap.y);
+    return imageColor(tx.sample(smp, uv), opacity * coverage * replayClip(clipTex, p, tiles).a);
+}
+fragment float4 regionalFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
+    if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
+    float4 t = tx.sample(smp, in.uv);
+    float a = t.a * (*imgOp) * replayClip(clipTex, in.pos.xy, tiles).a;
     float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     return blendCompose(*bp, rgb, a, dst);
 }
