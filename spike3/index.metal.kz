@@ -661,14 +661,13 @@ fn emitPt(x: f64, y: f64, count: *usize) void {
 }
 
 fn flattenCurrentPath() void {
-    flattenPath(.fill);
+    flattenPath(.fill, null);
 }
 
 // Bound the chord error by max |B''(t)| / (8 * steps^2). Short,
 // nearly linear stroke cubics need far fewer round joins than long arcs.
 // Keep the existing 24-step stroke ceiling.
-fn strokeSteps(x: f64, y: f64, pts: []const f64) usize {
-    const m = currentCtm();
+fn strokeSteps(x: f64, y: f64, pts: []const f64, m: [6]f64) usize {
     var curvature: f64 = 0;
     var px = x;
     var py = y;
@@ -686,8 +685,7 @@ fn strokeSteps(x: f64, y: f64, pts: []const f64) usize {
 // For a cubic, chord error is bounded by 3D / (4n²), where D is the
 // largest device-space second difference. Use a quarter-pixel bound.
 // Fills round up to a dyadic subdivision. Translation cancels in both differences.
-fn cubicStepBound(x: f64, y: f64, pts: []const f64) f64 {
-    const m = currentCtm();
+fn cubicStepBound(x: f64, y: f64, pts: []const f64, m: [6]f64) f64 {
     var d2: f64 = 0;
     for (0..2) |i| {
         const dx = (if (i == 0) x else pts[0]) - 2 * pts[i*2] + pts[i*2+2];
@@ -700,7 +698,7 @@ fn cubicStepBound(x: f64, y: f64, pts: []const f64) f64 {
 }
 
 fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
-    const required = cubicStepBound(x, y, pts);
+    const required = cubicStepBound(x, y, pts, currentCtm());
     var steps: usize = 1;
     while (@as(f64, @floatFromInt(steps)) < required) {
         if (steps > std.math.maxInt(u32) / 2) @panic("spike3 metal: fill exceeds triangle index range");
@@ -730,7 +728,7 @@ const StrokeCubic = struct {
 };
 var stroke_cubics: std.ArrayList(StrokeCubic) = .empty;
 
-fn localStrokeSteps(x: f64, y: f64, pts: []const f64) usize {
+fn localStrokeSteps(x: f64, y: f64, pts: []const f64, device: [6]f64) usize {
     const p = StrokeVec{ x, y };
     const a = StrokeVec{ pts[0], pts[1] };
     const b = StrokeVec{ pts[2], pts[3] };
@@ -739,12 +737,12 @@ fn localStrokeSteps(x: f64, y: f64, pts: []const f64) usize {
     const chord = c-p;
     // Nonnegative projections guarantee forward motion in the interior.
     // Keep the chord stroker for loops, reversals and possible cusps.
-    if (@reduce(.Add, chord*chord) <= 1e-16) return strokeSteps(x, y, pts);
+    if (@reduce(.Add, chord*chord) <= 1e-16) return strokeSteps(x, y, pts, device);
     for (edges) |edge| {
-        if (@reduce(.Add, edge*chord) < 0) return strokeSteps(x, y, pts);
+        if (@reduce(.Add, edge*chord) < 0) return strokeSteps(x, y, pts, device);
     }
-    const count = @max(1, @ceil(cubicStepBound(x, y, pts)));
-    if (!(count <= 256) or flat_pts.items.len == 0) return strokeSteps(x, y, pts);
+    const count = @max(1, @ceil(cubicStepBound(x, y, pts, device)));
+    if (!(count <= 256) or flat_pts.items.len == 0) return strokeSteps(x, y, pts, device);
     const steps: usize = @intFromFloat(count);
     stroke_cubics.append(std.heap.page_allocator, .{
         .first = flat_pts.items.len / 2 - 1, .steps = steps, .edges = edges,
@@ -754,7 +752,43 @@ fn localStrokeSteps(x: f64, y: f64, pts: []const f64) usize {
 
 const FlattenMode = enum { fill, stroke, local_curve };
 
-fn flattenPath(mode: FlattenMode) void {
+const StrokeProjection = struct {
+    basis: [6]f64,
+    device: [6]f64,
+    scale: f64,
+    half: f64,
+
+    // Transform controls before differentiating so that normals, joins and
+    // caps all use the same expansion space, including reflected paths.
+    fn transform(self: StrokeProjection, seg: PathSeg) PathSeg {
+        var out = seg;
+        const n: usize = switch (seg.verb) { 0, 1 => 1, 3 => 3, else => 0 };
+        for (0..n) |i| {
+            const p = strokePoint(self.basis, seg.pts[2*i], seg.pts[2*i+1]);
+            out.pts[2*i] = p[0];
+            out.pts[2*i+1] = p[1];
+        }
+        return out;
+    }
+
+    fn emitCurve(self: StrokeProjection, x: f64, y: f64, r: [6]f64, count: *usize) bool {
+        var sampler = @import("rive/stroke_samples.zig").Samples{};
+        const samples = sampler.projected(.{ .{x,y}, .{r[0],r[1]}, .{r[2],r[3]}, .{r[4],r[5]} },
+            self.scale, self.half, self.device) orelse return false;
+        // Irregular sample times need one pair of endpoint derivatives
+        // per edge. Adjacent edges share the same tangent at each cut.
+        for (samples[1..], samples[0..samples.len-1]) |b, a| {
+            stroke_cubics.append(std.heap.page_allocator, .{
+                .first = flat_pts.items.len / 2 - 1, .steps = 1,
+                .edges = .{ a.direction, .{0,0}, b.direction },
+            }) catch @panic("spike3 metal: cubic stroke allocation failed");
+            emitPt(b.point[0], b.point[1], count);
+        }
+        return true;
+    }
+};
+
+fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
     stroke_cubics.clearRetainingCapacity();
     flat_pts.clearRetainingCapacity();
     flat_counts.clearRetainingCapacity();
@@ -765,7 +799,9 @@ fn flattenPath(mode: FlattenMode) void {
     var sy: f64 = 0;
     var open = false;
     var count: usize = 0;
-    for (cur_path.segs.items) |s| {
+    const device = if (projection) |proj| proj.device else currentCtm();
+    for (cur_path.segs.items) |seg| {
+        const s = if (projection) |proj| proj.transform(seg) else seg;
         switch (s.verb) {
             0 => {
                 if (open and count > 0) { flat_counts.append(std.heap.page_allocator, count) catch {}; flat_closed.append(std.heap.page_allocator, 0) catch {}; }
@@ -783,10 +819,16 @@ fn flattenPath(mode: FlattenMode) void {
                 if (!open) { open = true; emitPt(cx, cy, &count); }
                 const px = cx; const py = cy;
                 var i: usize = 1;
+                if (projection) |proj| {
+                    if (proj.emitCurve(px, py, s.pts, &count)) {
+                        cx = s.pts[4]; cy = s.pts[5];
+                        continue;
+                    }
+                }
                 const steps = switch (mode) {
                     .fill => fillSteps(px, py, &s.pts),
-                    .stroke => strokeSteps(px, py, &s.pts),
-                    .local_curve => localStrokeSteps(px, py, &s.pts),
+                    .stroke => strokeSteps(px, py, &s.pts, device),
+                    .local_curve => localStrokeSteps(px, py, &s.pts, device),
                 };
                 while (i <= steps) : (i += 1) {
                     const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
@@ -1519,7 +1561,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
 // A stable draw position is only a lookup hint. Check the path and every
 // vertex input, including the non-scaling stroke transform, on each hit.
 // Gradient parameters, blend and clip bindings remain live at draw time.
-const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool };
+const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool, outer_feather: bool };
 const Geometry = struct {
     len: usize,
     bytes: []const MVtx = &.{},
@@ -1950,7 +1992,33 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
 }
 const StrokeVec = @Vector(2, f64);
 
-fn strokeCap(p: StrokeVec, outward: StrokeVec, half: f64, cap: i64) void {
+// A round join sweeps only the outside sector. A cap uses both halves
+// of a disk, split at the vertical diameter. Bound the projected sagitta
+// of each chord by a quarter pixel. Only used for bounded curved strokes.
+fn strokeSector(p: StrokeVec, a: StrokeVec, b: StrokeVec, half: f64, scale: f64) void {
+    const angle = std.math.acos(std.math.clamp(@reduce(.Add, a*b), -1, 1));
+    const limit = 2 * std.math.acos(@max(0, 1 - 0.25 / (half * scale)));
+    const count = @max(1, @ceil(angle / limit));
+    const n: usize = @intFromFloat(count);
+    const step = angle / count * (if (a[0]*b[1] < a[1]*b[0]) @as(f64, -1) else 1);
+    const c = @cos(step);
+    const sn = @sin(step);
+    var v = a;
+    for (0..n) |i| {
+        const w = if (i+1 == n) b else StrokeVec{ v[0]*c - v[1]*sn, v[1]*c + v[0]*sn };
+        strokeTri(p[0], p[1], p[0]+half*v[0], p[1]+half*v[1], p[0]+half*w[0], p[1]+half*w[1]);
+        v = w;
+    }
+}
+
+fn strokeCap(p: StrokeVec, outward: StrokeVec, half: f64, cap: i64, scale: ?f64) void {
+    if (cap == 1) {
+        if (scale) |s| {
+            strokeSector(p, .{0,1}, .{0,-1}, half, s);
+            strokeSector(p, .{0,-1}, .{0,1}, half, s);
+            return;
+        }
+    }
     switch (cap) {
         1 => strokeDisc(p[0], p[1], half),
         2 => {
@@ -1961,14 +2029,21 @@ fn strokeCap(p: StrokeVec, outward: StrokeVec, half: f64, cap: i64) void {
     }
 }
 
-fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i64) void {
-    if (join == 1) return strokeDisc(p[0], p[1], half);
+fn strokeJoin(p: StrokeVec, prev: StrokeVec, next: StrokeVec, half: f64, join: i64, scale: ?f64) void {
+    if (join == 1 and scale == null) return strokeDisc(p[0], p[1], half);
     const turn = prev[0] * next[1] - prev[1] * next[0];
-    if (@abs(turn) < 1e-9) return;
+    if (@abs(turn) < 1e-9) {
+        if (join == 1 and @reduce(.Add, prev * next) < 0) strokeDisc(p[0], p[1], half);
+        return;
+    }
     // Connect the outside edge normals. The inside quads already overlap.
     const side: f64 = if (turn > 0) half else -half;
     const a = StrokeVec{ prev[1] * side, -prev[0] * side };
     const b = StrokeVec{ next[1] * side, -next[0] * side };
+    if (join == 1) {
+        const radius: StrokeVec = @splat(half);
+        return strokeSector(p, a / radius, b / radius, half, scale.?);
+    }
     const u = p + a;
     const v = p + b;
     strokeTri(p[0], p[1], u[0], u[1], v[0], v[1]);
@@ -2016,7 +2091,7 @@ fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
             const len = @sqrt(@reduce(.Add, edge * edge));
             if (!(len > 1e-9)) return false;
             const unit = edge / @as(StrokeVec, @splat(len));
-            if (first == null) first = unit else strokeJoin(point, last, unit, half, join);
+            if (first == null) first = unit else strokeJoin(point, last, unit, half, join, null);
             strokeQuad(point[0], point[1], tip[0], tip[1], half);
             point = tip;
             last = unit;
@@ -2025,7 +2100,7 @@ fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
         const samples = buffer.build(.{ point, .{r[0], r[1]}, .{r[2], r[3]}, tip }, scale, half) orelse return false;
         has_curve = true;
         const dir = samples[0].direction;
-        if (first == null) first = dir else strokeJoin(point, last, dir, half, join);
+        if (first == null) first = dir else strokeJoin(point, last, dir, half, join, null);
         var top: StrokeVec = undefined;
         var bottom: StrokeVec = undefined;
         for (samples, 0..) |sample, i| {
@@ -2047,7 +2122,7 @@ fn sampledCubicStroke(half: f64, join: i64, wide_butt: bool) bool {
     if (!closed) return true;
     // An implicit closing line needs its own strip and two joins.
     if (!@reduce(.And, point == start)) return false;
-    strokeJoin(start, last, first.?, half, join);
+    strokeJoin(start, last, first.?, half, join, null);
     return true;
 }
 
@@ -2088,7 +2163,7 @@ fn wideContour(join: i64) WideContour {
                 for ([_]StrokeVec{ a-point, b-a, end-b }) |edge| {
                     if (@reduce(.Add, edge*chord) < 0) return .other;
                 }
-                if (!(cubicStepBound(point[0], point[1], &r) <= 256)) return .other;
+                if (!(cubicStepBound(point[0], point[1], &r, currentCtm()) <= 256)) return .other;
                 point = end;
                 curves = true;
             },
@@ -2198,17 +2273,44 @@ fn thinCubicPath(m: [6]f64, outer: [6]f64, half: f64) bool {
     return stroke_xy.items.len != 0;
 }
 
+// Extend the regular stroker only to moderate curved paths. Preserve
+// scripted, wide contour, feathered and line-only routes. Round-capped
+// trim runs have already been cut in stroke space and keep their endpoints.
+fn strokeProjection(basis: [6]f64, half: f64, wide: WideContour, join: i64, cap: i64) ?StrokeProjection {
+    if (cur_path.scripted or (cur_path.baked_trim and cap != 1) or
+        wide != .other or outer_strength > 0 or metalMatInverse(basis) == null) return null;
+    // Preserve open butt/miter chains and the existing whole-cubic routes.
+    // Closed mixed paths need tangent continuity at their straight edges.
+    const path = cur_path.segs.items;
+    if (join != 1 and cap != 1) {
+        if (path.len < 3 or path[path.len-1].verb != 4) return null;
+        for (path) |seg| {
+            if (seg.verb == 1) break;
+        } else return null;
+    }
+    const d = strokeBase orelse currentCtm();
+    const xx = d[0]*d[0] + d[1]*d[1];
+    const yy = d[2]*d[2] + d[3]*d[3];
+    const xy = @abs(d[0]*d[2] + d[1]*d[3]);
+    const scale = @sqrt(@max(xx, yy) + xy);
+    if (!(4*half*half*(@min(xx, yy)-xy) > 1 + 1e-6 and half*scale <= 4)) return null;
+    for (cur_path.segs.items) |seg| {
+        if (seg.verb == 3) return .{ .basis = basis, .device = d, .scale = scale, .half = half };
+    }
+    return null;
+}
+
 fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?StrokeOutline {
     path_painted = true;
     if (thickness <= 0) return null;
     stroke_xy.clearRetainingCapacity();
     const half = thickness / 2.0;
     // Expand in shape space unless transformAffectsStroke is disabled.
-    const m: [6]f64 = if (strokeBase) |outer|
+    const basis: [6]f64 = if (strokeBase) |outer|
         metalMatMul(metalMatInverse(outer) orelse return null, currentCtm())
     else .{ 1, 0, 0, 1, 0, 0 };
     if (strokeBase) |outer| {
-        if (join == 0 and cap == 0 and thinCubicPath(m, outer, half)) return .tangent;
+        if (join == 0 and cap == 0 and thinCubicPath(basis, outer, half)) return .tangent;
         stroke_xy.clearRetainingCapacity();
     }
     // Bound both device widths using the Gram matrix. Keep hairlines,
@@ -2240,14 +2342,17 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
     const stretched = @abs(xy) <= epsilon and @abs(xx - yy) > epsilon;
     const wide = if (!projected_trim and strokeBase == null and thickness*thickness*min_scale_sq > 4*4 and
         (join == 1 or (join == 0 and stretched))) wideContour(join) else WideContour.other;
-    // A closed chain of arcs shares the fill's dyadic chord partition.
-    // On mixed contours use endpoint normals to meet the straight edges.
+    const projection = strokeProjection(basis, half, wide, join, cap);
+    const sector_scale = if (projection) |proj| proj.scale else null;
+    // Projected curves already carry points and derivatives in stroke space.
+    const m: [6]f64 = if (projection != null) .{ 1, 0, 0, 1, 0, 0 } else basis;
+    // Wide arc contours retain the dyadic partition used by fills.
     const mode: FlattenMode = switch (wide) {
         .arcs => .fill,
         .mixed => .local_curve,
-        else => if (local_curve) .local_curve else .stroke,
+        else => if (local_curve or projection != null) .local_curve else .stroke,
     };
-    flattenPath(mode);
+    flattenPath(mode, projection);
     if (flat_pts.items.len < 4) return null;
     var cubic: usize = 0;
     var base: usize = 0;
@@ -2289,7 +2394,7 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
                     first = incoming;
                     startPt = .{ ax, ay };
                 } else {
-                    strokeJoin(.{ ax, ay }, last, incoming, half, join);
+                    strokeJoin(.{ ax, ay }, last, incoming, half, join, sector_scale);
                 }
                 if (curved) {
                     const n = StrokeVec{ -incoming[1]*half, incoming[0]*half };
@@ -2304,10 +2409,10 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool) ?S
             }
             if (first) |dir| {
                 if (closed) {
-                    strokeJoin(startPt, last, dir, half, join);
+                    strokeJoin(startPt, last, dir, half, join, sector_scale);
                 } else {
-                    strokeCap(startPt, -dir, half, cap);
-                    strokeCap(endPt, last, half, cap);
+                    strokeCap(startPt, -dir, half, cap, sector_scale);
+                    strokeCap(endPt, last, half, cap, sector_scale);
                 }
             }
         }
@@ -2367,7 +2472,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 1 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active and
         drawHorizontalCapsule(color, thickness / 2)) return;
@@ -2387,7 +2492,7 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
         return;
     }
     const geometry = prepareGeometry(.{ 0, 0, 0, 0 },
-        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim }) orelse return;
+        .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, .{1,1,1,1}, gd, gd.blend, gd.amt);
     renderTriangles(geometry, gd, gd.blend, gd.amt, clipBound(), true);
 }

@@ -73,6 +73,21 @@ pub const Samples = struct {
     len: usize = 0,
 
     pub fn build(self: *Samples, p: Cubic, scale: f64, half: f64) ?[]const Sample {
+        return self.buildImpl(p, scale, half, null);
+    }
+
+    // Turn angles belong to the stroke's expansion space. For an anisotropic
+    // transform, measure the two second differences separately in pixels.
+    pub fn projected(self: *Samples, p: Cubic, scale: f64, half: f64, device: [6]f64) ?[]const Sample {
+        return self.buildImpl(p, scale, half, device);
+    }
+
+    fn projectedLengthSquared(v: Vec, m: [6]f64) f64 {
+        const w = Vec{ m[0] * v[0] + m[2] * v[1], m[1] * v[0] + m[3] * v[1] };
+        return dot(w, w);
+    }
+
+    fn buildImpl(self: *Samples, p: Cubic, scale: f64, half: f64, device: ?[6]f64) ?[]const Sample {
         self.len = 0;
         const e = p[1] - p[0];
         const a = p[2] - p[1] - e;
@@ -88,7 +103,10 @@ pub const Samples = struct {
             const hi = breaks.values[k + 1];
             const d0 = a + mul(b, lo);
             const d1 = a + mul(b, hi);
-            const bend = scale * (hi - lo) * (hi - lo) * @sqrt(@max(dot(d0, d0), dot(d1, d1)));
+            const bend = if (device) |m|
+                (hi - lo) * (hi - lo) * @sqrt(@max(projectedLengthSquared(d0, m), projectedLengthSquared(d1, m)))
+            else
+                scale * (hi - lo) * (hi - lo) * @sqrt(@max(dot(d0, d0), dot(d1, d1)));
             const start = tangent(p, lo) orelse return null;
             const end = tangent(p, hi) orelse return null;
             const angle = std.math.acos(std.math.clamp(dot(start, end), -1, 1));
@@ -153,4 +171,17 @@ test "long convex turn splits at the opposite tangent" {
     const t = parts.values[1];
     const v = e + mul(a, 2 * t) + mul(b, t * t);
     try std.testing.expect(cross(e, v) == 0 and dot(e, v) < 0);
+}
+
+test "projected bend respects the compressed axis without changing endpoint directions" {
+    const p = Cubic{ .{ 0, 0 }, .{ 4, 8 }, .{ 8, 7 }, .{ 12, 0 } };
+    var a = Samples{};
+    var b = Samples{};
+    const full = a.build(p, 1, 2).?;
+    const narrow = b.projected(p, 1, 2, .{ 1, 0, 0, 0.25, 45, -7 }).?;
+    try std.testing.expect(narrow.len < full.len);
+    try std.testing.expectEqual(full[0], narrow[0]);
+    try std.testing.expectEqual(full[full.len - 1], narrow[narrow.len - 1]);
+    const rotated = b.projected(p, 1, 2, .{ 0, 1, -1, 0, 0, 0 }).?;
+    try std.testing.expectEqualSlices(Sample, full, rotated);
 }
