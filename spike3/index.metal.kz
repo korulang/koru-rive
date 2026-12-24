@@ -454,6 +454,10 @@ fn endCurEnc() void {
 fn getFbEnc() MTLId {
     if (cur_enc == null) {
         ensureFrame();
+        // The descriptor owns its attachments. Drain it here even when the
+        // host has no outer pool. The command and encoder are retained below.
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         cur_cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
         mtlSend(void, cur_cb, mtlSel("retain"));
         const load_act: u64 = if (!frame_cleared) 2 else 1;
@@ -634,6 +638,12 @@ fn ensureFrame() void {
     FB_H = sz.h;
     resetStaticClips();
     resetGeometryCache();
+    // Only the main framebuffer owns these slots here. Script surfaces
+    // swap in their own color targets and retire them in releaseScriptCanvas.
+    for ([_]*MTLId{ &msaa_tex, &stencil_tex, &fb_tex, &clip_msaa_tex, &clip_full_tex }) |slot| {
+        if (slot.*) |tex| mtlSend(void, tex, mtlSel("release"));
+        slot.* = null;
+    }
     if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
     READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
     WAIT_FRAME = texture_output or std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
@@ -1308,9 +1318,9 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
     const nv = if (stroke) geometry.len else geometry.len - 3;
     const ctex = clipNewMask();
     if (ctex == null) return null;
-    const rpd = renderPass(clip_msaa_tex, ctex, 2);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
+    const rpd = renderPass(clip_msaa_tex, ctex, 2);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     geometry.bind(enc);
@@ -1454,9 +1464,9 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     if (!useCtm) ctm_depth = savedDepth;
     const ctex = clipNewMask();
     if (ctex == null) return;
-    const rpd = renderPass(clip_msaa_tex, ctex, 2);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
+    const rpd = renderPass(clip_msaa_tex, ctex, 2);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
