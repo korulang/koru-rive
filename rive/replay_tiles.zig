@@ -4,8 +4,10 @@
 const std = @import("std");
 const Plan = @This();
 const side = 32;
+pub const cell = 8;
 const limit = 256;
 const Point = @Vector(2, f64);
+fine: [1024]u64 = undefined,
 words: [1 + limit * limit]u32 = undefined,
 count: usize = 0,
 cols: usize = 0,
@@ -50,12 +52,24 @@ fn edge(self: *Plan, a: Point, b: Point) bool {
         if (@reduce(.Or, min >= high) or @reduce(.Or, max < @as(Point, @splat(0)))) continue;
         const lo: @Vector(2, usize) = @intFromFloat(@max(min, @as(Point, @splat(0))) / @as(Point, @splat(side)));
         const hi: @Vector(2, usize) = @intFromFloat(@min(max, high) / @as(Point, @splat(side)));
+        const loCell: @Vector(2, usize) = @intFromFloat(@max(min, @as(Point, @splat(0))) / @as(Point, @splat(cell)));
+        const hiCell: @Vector(2, usize) = @intFromFloat(@min(max, high) / @as(Point, @splat(cell)));
         for (lo[1]..@min(hi[1] + 1, self.rows)) |y| {
             for (lo[0]..@min(hi[0] + 1, self.cols)) |x| {
                 const slot = &self.words[1 + self.cols * y + x];
                 if (slot.* == 0) {
                     self.count += 1;
                     slot.* = @intCast(self.count);
+                    if (self.count <= self.fine.len) self.fine[self.count - 1] = 0;
+                }
+                if (slot.* <= self.fine.len) {
+                    const dim = side / cell;
+                    const x0 = (@max(loCell[0], x * dim) - x * dim);
+                    const x1 = (@min(hiCell[0] + 1, (x + 1) * dim) - x * dim);
+                    const run = ((@as(u64, 1) << @intCast(x1 - x0)) - 1) << @intCast(x0);
+                    for (@max(loCell[1], y * dim)..@min(hiCell[1] + 1, (y + 1) * dim)) |cy| {
+                        self.fine[slot.* - 1] |= run << @intCast((cy % dim) * dim);
+                    }
                 }
             }
         }

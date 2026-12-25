@@ -17,8 +17,9 @@ static inline float4 imageColor(float4 t, float opacity) {
     return float4(rgb, a);
 }
 
+// Match rive::gpu::MIP_MAP_LOD_BIAS. Single-level sources stay at level zero.
 fragment float4 mtlFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]]) {
-    return imageColor(tx.sample(smp, in.uv), *imgOp * clipCoverage(clipTex, in.pos.xy));
+    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * clipCoverage(clipTex, in.pos.xy));
 }
 
 // The rasterized quad covers whole pixels. Evaluate the original rectangle's
@@ -105,7 +106,7 @@ static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
     return float4(co, aS + aB * (1.0 - aS));
 }
 fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]]) {
-    float4 t = tx.sample(smp, in.uv);
+    float4 t = tx.sample(smp, in.uv, bias(-0.5f));
     float a = t.a * (*imgOp) * clipCoverage(clipTex, in.pos.xy);
     float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     return blendCompose(*bp, rgb, a, dst);
@@ -129,7 +130,7 @@ static inline float4 replayClip(texture2d<float> t, float2 p, device const uint*
 }
 fragment float4 regionalFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], device const uint* tiles [[buffer(4)]]) {
     if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
-    return imageColor(tx.sample(smp, in.uv), *imgOp * replayClip(clipTex, in.pos.xy, tiles).a);
+    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * replayClip(clipTex, in.pos.xy, tiles).a);
 }
 fragment float4 regionalFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
                               texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
@@ -147,7 +148,7 @@ fragment float4 regionalFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[t
 }
 fragment float4 regionalFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 dst [[color(0)]], device const uint* tiles [[buffer(4)]]) {
     if (!activeTile(tiles, in.pos.xy)) return float4(0.0);
-    float4 t = tx.sample(smp, in.uv);
+    float4 t = tx.sample(smp, in.uv, bias(-0.5f));
     float a = t.a * (*imgOp) * replayClip(clipTex, in.pos.xy, tiles).a;
     float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     return blendCompose(*bp, rgb, a, dst);

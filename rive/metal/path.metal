@@ -267,10 +267,41 @@ kernel void coverageResolve(texture2d<float, access::write> dst [[texture(0)]],
 
 kernel void packReplayMask(texture2d<float, access::read> src [[texture(0)]],
                            texture2d<float, access::write> dst [[texture(1)]],
-                           device const uint* tiles [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
-    uint entry = tiles[1 + (p.y >> 5) * tiles[0] + (p.x >> 5)];
+                           device const uint* origins [[buffer(0)]], uint3 t [[thread_position_in_grid]]) {
+    uint entry = origins[t.z];
     if (!entry) return;
-    uint slot = entry - 1;
-    uint2 uv = (uint2(slot & 31, slot >> 5) << 5) + (p & 31);
+    uint tile = entry - 1;
+    uint2 p = (uint2(tile & 65535u, tile >> 16) << 5) + t.xy;
+    if (p.x >= src.get_width() || p.y >= src.get_height()) return;
+    uint2 uv = (uint2(t.z & 31, t.z >> 5) << 5) + t.xy;
     dst.write(src.read(p).raaa, uv);
+}
+
+// The coarse 32px support still determines accumulation and mask addressing.
+// Interior cells outside the finer edge support reuse this grid's anchor.
+kernel void coverageAddCells(texture2d<float, access::read> src [[texture(0)]],
+                             device ushort4 *sum [[buffer(0)]], constant uint &phase [[buffer(1)]],
+                             device const uint *tiles [[buffer(2)]], device uint *cache [[buffer(3)]],
+                             uint2 p [[thread_position_in_grid]]) {
+    uint entry = tiles[1 + (p.y >> 5) * tiles[0] + (p.x >> 5)];
+    bool first = !(phase & 15u);
+    if (!entry && !first) return;
+    uint i = p.y * src.get_width() + p.x;
+    ushort4 bytes;
+    if (!entry) {
+        bytes = ushort4(rint(src.read(p) * 255.0f)) * 16;
+    } else {
+        uint2 xy = p & 31u;
+        uint bit = (xy.y >> 3) * (32 >> 3) + (xy.x >> 3);
+        uint base = (entry - 1) * 1026u;
+        bool moving = cache[base + (bit >> 5)] & (1u << (bit & 31u));
+        uint k = base + 2 + xy.y * 32 + xy.x;
+        if (first || moving) {
+            bytes = ushort4(rint(src.read(p) * 255.0f));
+            if (!moving) cache[k] = as_type<uint>(uchar4(bytes));
+        } else {
+            bytes = ushort4(as_type<uchar4>(cache[k]));
+        }
+    }
+    sum[i] = phase == 0 ? bytes : sum[i] + bytes;
 }

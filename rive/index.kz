@@ -133,7 +133,7 @@ fn envOn(comptime name: []const u8) bool {
 
 
 const TypeKeyEntry = struct { key: u64, name: [:0]const u8 };
-const PropEntry = struct { key: u16, field: i8, name: [:0]const u8 };
+const PropEntry = struct { key: u16, field: i8, signed: bool = false, name: [:0]const u8 };
 
 fn zsearch(comptime T: type, key: u64, items: []const T, keyOf: fn(T) u64) ?T {
     var lo: usize = 0;
@@ -1046,10 +1046,13 @@ const prop_entries = [_]PropEntry{
     .{ .key = 848, .field = 0, .name = "ScriptedDrawable.scriptAssetId" },
     .{ .key = 850, .field = 4, .name = "ScrollConstraint.virtualize" },
     .{ .key = 851, .field = 4, .name = "ScrollConstraint.infinite" },
+    .{ .key = 856, .field = 0, .name = "ArtboardComponentListOverride.instanceWidthUnitsValue" },
     .{ .key = 858, .field = 0, .name = "ArtboardComponentListOverride.artboardId" },
     .{ .key = 859, .field = 2, .name = "ArtboardComponentListOverride.instanceWidth" },
     .{ .key = 860, .field = 2, .name = "ArtboardComponentListOverride.instanceHeight" },
+    .{ .key = 861, .field = 0, .name = "ArtboardComponentListOverride.instanceHeightUnitsValue" },
     .{ .key = 862, .field = 0, .name = "ArtboardComponentListOverride.instanceWidthScaleType" },
+    .{ .key = 863, .field = 0, .name = "ArtboardComponentListOverride.instanceHeightScaleType" },
     .{ .key = 864, .field = 2, .name = "Node.computedRootX" },
     .{ .key = 865, .field = 2, .name = "Node.computedRootY" },
     .{ .key = 866, .field = 1, .name = "ScriptInputViewModelProperty.dataBindPathIds" },
@@ -1152,8 +1155,8 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1041, .field = 2, .name = "ComponentOrigin.originY" },
     .{ .key = 1045, .field = 0, .name = "LayoutComponentStyle.justifyItemsValue" },
     .{ .key = 1046, .field = 0, .name = "LayoutSizingStyle.justifySelfValue" },
-    .{ .key = 1047, .field = 0, .name = "GridItemPlacement.gridColumn" },
-    .{ .key = 1048, .field = 0, .name = "GridItemPlacement.gridRow" },
+    .{ .key = 1047, .field = 0, .signed = true, .name = "GridItemPlacement.gridColumn" },
+    .{ .key = 1048, .field = 0, .signed = true, .name = "GridItemPlacement.gridRow" },
     .{ .key = 1049, .field = 0, .name = "GridItemPlacement.gridColumnSpan" },
     .{ .key = 1050, .field = 0, .name = "GridItemPlacement.gridRowSpan" },
     .{ .key = 1057, .field = 2, .name = "LayoutNodeStyle.fractionalWidth" },
@@ -1166,7 +1169,7 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1065, .field = 2, .name = "GridTrack.trackMaxValue" },
     .{ .key = 1066, .field = 2, .name = "LayoutNodeStyle.width" },
     .{ .key = 1067, .field = 2, .name = "LayoutNodeStyle.height" },
-    .{ .key = 1068, .field = 0, .name = "KeyFrameInt.value" },
+    .{ .key = 1068, .field = 0, .signed = true, .name = "KeyFrameInt.value" },
     .{ .key = 1069, .field = 2, .name = "ScrollConstraint.computedContentWidth" },
     .{ .key = 1070, .field = 2, .name = "ScrollConstraint.computedContentHeight" },
     .{ .key = 1071, .field = 2, .name = "TextStyleBackground.cornerRadius" },
@@ -1223,10 +1226,10 @@ fn readVarU64(b: []const u8, pos: *usize) ?u64 {
     while (pos.* < b.len) {
         const byte = b[pos.*];
         pos.* += 1;
+        if (s == 63 and byte > 1) return null;
         v |= @as(u64, byte & 0x7f) << s;
         if (byte & 0x80 == 0) return v;
         s += 7;
-        if (s >= 64) return null;
     }
     return null;
 }
@@ -1261,6 +1264,7 @@ fn skipValue(b: []const u8, pos: *usize, field: i8) bool {
 
 const PropValue = union(enum) {
     uint: u64,
+    sint: i32,
     dbl: f32,
     color: u32,
     boolean: bool,
@@ -1336,9 +1340,21 @@ const Riv = struct {
     sm_plans: []?*SmPlan = &.{},
 };
 
-fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
+fn integerValue(raw: u64, signed: bool) ?PropValue {
+    // CoreIntType shares wire ID 0 with uint. Only known signed
+    // properties use zigzag. Unknown ToC entries stay unsigned.
+    if (!signed) return .{ .uint = raw };
+    const bits = std.math.cast(u32, raw) orelse return null;
+    const magnitude: i32 = @intCast(bits >> 1);
+    return .{ .sint = if (bits & 1 == 0) magnitude else ~magnitude };
+}
+
+fn readValue(b: []const u8, pos: *usize, field: i8, signed: bool) ?PropValue {
     switch (field) {
-        0 => return .{ .uint = readVarU64(b, pos) orelse return null },
+        0 => {
+            const raw = readVarU64(b, pos) orelse return null;
+            return integerValue(raw, signed);
+        },
         1 => {
             const n = readVarU64(b, pos) orelse return null;
             if (pos.* + n > b.len) return null;
@@ -1366,6 +1382,7 @@ fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
 fn fmtValue(alloc: std.mem.Allocator, v: PropValue) []const u8 {
     return switch (v) {
         .uint => |x| std.fmt.allocPrint(alloc, "{d}", .{x}) catch "?",
+        .sint => |x| std.fmt.allocPrint(alloc, "{d}", .{x}) catch "?",
         .dbl => |x| std.fmt.allocPrint(alloc, "{d:.3}", .{x}) catch "?",
         .color => |x| std.fmt.allocPrint(alloc, "0x{x:0>8}", .{x}) catch "?",
         .boolean => |x| if (x) "true" else "false",
@@ -1388,7 +1405,8 @@ fn decodeOwned(bytes: []u8) ?*Riv {
         return null;
     }
     pos = 4;
-    _ = readVarU64(bytes, &pos) orelse { hotHeap.free(bytes); return null; };
+    const major = readVarU64(bytes, &pos) orelse { hotHeap.free(bytes); return null; };
+    if (major != 7) { hotHeap.free(bytes); return null; } // rive::File::majorVersion
     _ = readVarU64(bytes, &pos) orelse { hotHeap.free(bytes); return null; };
     _ = readVarU64(bytes, &pos) orelse { hotHeap.free(bytes); return null; };
 
@@ -1427,15 +1445,13 @@ fn decodeOwned(bytes: []u8) ?*Riv {
             const pk = readVarU64(bytes, &pos) orelse { ok = false; break :decode; };
             if (pk == 0) break;
             const pkey: u16 = @intCast(pk);
-            var field: i8 = -1;
-            if (propEntry(pkey)) |pe| {
-                field = pe.field;
-            } else if (toc_field.get(pkey)) |tf| {
-                field = tf;
-            }
+            const entry = propEntry(pkey) orelse PropEntry{
+                .key = pkey, .field = toc_field.get(pkey) orelse -1, .name = "?",
+            };
+            const field = entry.field;
             if (field == -1) { std.debug.print("decode fail: obj {d} type {d} unknown propKey {d} at pos {d}\n", .{ obj_i, typeKey, pk, pos }); ok = false; break :decode; }
-            const value = readValue(bytes, &pos, field) orelse { std.debug.print("decode fail: obj {d} type {d} prop {d} f{d} value overrun at pos {d}\n", .{ obj_i, typeKey, pk, field, pos }); ok = false; break :decode; };
-            const nm = if (propEntry(pkey)) |pe| pe.name else "?";
+            const value = readValue(bytes, &pos, field, entry.signed) orelse { std.debug.print("decode fail: obj {d} type {d} prop {d} f{d} value overrun at pos {d}\n", .{ obj_i, typeKey, pk, field, pos }); ok = false; break :decode; };
+            const nm = entry.name;
             if (pk == 5) { // Component.parentId — component slot
                 if (value == .uint) parent = @intCast(value.uint);
             } else if (pk == 272) { // TextValueRun.styleId — component slot
@@ -2773,6 +2789,7 @@ fn smCondComponentValue(r: *const Riv, compIdx: usize, abIdx: usize, frame: i64)
         return switch (pv) {
             .dbl => |x| .{ .num = @floatCast(x) },
             .uint => |u| .{ .num = @floatFromInt(u) },
+            .sint => |u| .{ .num = @floatFromInt(u) },
             .boolean => |b| .{ .boolean = b },
             .color => |c| .{ .color = c },
             .bytes => |b| .{ .str = b },
@@ -3342,7 +3359,7 @@ fn dumpPathOps(r: *Riv) void {
 // the final dependency-order slab world via slabWorldRead/effectiveWorld.
 
 fn propU(props: []const Prop, key: u16, default: i64) i64 {
-    if (propByKey(props, key)) |v| return switch (v) { .uint => |u| if (u > @as(u64, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(u), else => default };
+    if (propByKey(props, key)) |v| return switch (v) { .sint => |i| i, .uint => |u| if (u > @as(u64, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(u), else => default };
     return default;
 }
 
@@ -5448,7 +5465,7 @@ fn kfTracksFor(r: *const Riv) *std.AutoHashMap(KfKey, std.ArrayList(KfTr)) {
         // Discrete IDs and booleans at frame zero can omit frame and interpolation.
         if (propByKey(o.props, 67) == null and propByKey(o.props, 68) == null and
             propByKey(o.props, 70) == null and propByKey(o.props, 122) == null and
-            o.type_key != 142 and o.type_key != 84) continue;
+            o.type_key != 142 and o.type_key != 84 and o.type_key != 1067) continue;
         const gop = g_kfTracks.getOrPut(.{ .slot = curSlot, .key = @intCast(curKey) }) catch continue;
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         gop.value_ptr.append(alloc, .{ .kf = @intCast(oi), .hdr = curHeader }) catch {};
@@ -5515,7 +5532,7 @@ fn hasKeyframed(r: *const Riv, objSlot: i64, propKey: u16) bool {
         // holding false at frame zero. (hunter_x Tittle text
         // opacity: first keyframe carries only interpolationType=1, so it is
         // frame0/value0; dropping it made opacity pin at 1.0 instead of 1/120.)
-        if (ko.type_key != 84 and !kfHasAnyValue(ko.props) and boundKfValue(r, @intCast(tr.kf)) == null and propByKey(ko.props, 67) == null and propByKey(ko.props, 68) == null) continue;
+        if (ko.type_key != 84 and ko.type_key != 1067 and !kfHasAnyValue(ko.props) and boundKfValue(r, @intCast(tr.kf)) == null and propByKey(ko.props, 67) == null and propByKey(ko.props, 68) == null) continue;
         return true;
     }
     return false;
@@ -5739,8 +5756,9 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             // bind evaluates to 0.0 — dropping it shifts the pre-first-keyframe
             // base (FUI_nested obj4760's frame19 opacity=0 keyframe).
             // An empty KeyFrameBool holds false from frame zero.
-            if (o.type_key != 84 and !kfHasAnyValue(o.props) and bval == null and propByKey(o.props, 67) == null and propByKey(o.props, 68) == null) continue;
+            if (o.type_key != 84 and o.type_key != 1067 and !kfHasAnyValue(o.props) and bval == null and propByKey(o.props, 67) == null and propByKey(o.props, 68) == null) continue;
             var val = if (propByKey(o.props, 70)) |v| switch (v) { .dbl => |x| x, else => 0 } else 0;
+            if (propByKey(o.props, 1068)) |v| val = @floatFromInt(v.sint);
             // KeyFrameBool carries its constant in prop 181 (boolean/uint)
             // — mounted SM 'state' flips keyframe through it.
             if (bv181) |bv2| val = switch (bv2) {
@@ -5753,7 +5771,7 @@ fn keyframedValueT(r: *const Riv, objSlot: i64, propKey: u16, tIn: f32, ignoreOw
             const kfOwner = if (curObjIdx >= 0) animOwnerOf(r, @as(usize, @intCast(curObjIdx))) else -1;
             const kfFps = animFps(r, kfOwner);
             const fTicks = @as(f32, @floatFromInt(propU(o.props, 67, 0))) * 30.0 / kfFps;
-            kf.append(hotHeap, .{ .f = fTicks, .v = val, .own = kfOwner, .itp = propU(o.props, 68, 0), .iid = propU(o.props, 69, -1) }) catch {};
+            kf.append(hotHeap, .{ .f = fTicks, .v = val, .own = kfOwner, .itp = if (o.type_key == 1067) 0 else propU(o.props, 68, 0), .iid = propU(o.props, 69, -1) }) catch {};
         }
     }
     // Multi-layer SMs: several active animations may track the same
@@ -11619,6 +11637,11 @@ fn dumpGraph(r: *Riv) void {
         for (o.props) |p| {
             switch (p.value) {
                 .uint => |v| std.debug.print("P {d} {d} u {d}\n", .{ p.key, p.field, v }),
+                .sint => |v| {
+                    // Keep the graph interchange format in raw wire units.
+                    const raw = (@as(u32, @bitCast(v)) << 1) ^ @as(u32, @bitCast(v >> 31));
+                    std.debug.print("P {d} {d} u {d}\n", .{ p.key, p.field, raw });
+                },
                 .dbl => |v| std.debug.print("P {d} {d} d {x}\n", .{ p.key, p.field, @as(u32, @bitCast(v)) }),
                 .color => |v| std.debug.print("P {d} {d} c {x}\n", .{ p.key, p.field, v }),
                 .boolean => |v| std.debug.print("P {d} {d} b {d}\n", .{ p.key, p.field, @intFromBool(v) }),
@@ -12070,6 +12093,7 @@ pub const InitialPose = struct { bytes: []const u8, ab: usize, worlds: []?[6]f32
         for (o.props) |p| {
             switch (p.value) {
                 .uint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
+                .sint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
                 .dbl => |x| std.debug.print(" k{d}={d:.2}", .{ p.key, x }),
                 .boolean => |b| std.debug.print(" k{d}={s}", .{ p.key, if (b) "true" else "false" }),
                 .color => |c| std.debug.print(" k{d}={x}", .{ p.key, c }),
@@ -12097,6 +12121,7 @@ pub const InitialPose = struct { bytes: []const u8, ab: usize, worlds: []?[6]f32
             std.debug.print("obj{d} type{d} parent{d} props:", .{ i, o.type_key, o.parent_obj });
             for (o.props) |p| switch (p.value) {
                 .uint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
+                .sint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
                 .dbl => |x| std.debug.print(" k{d}={d:.2}", .{ p.key, x }),
                 .boolean => |b| std.debug.print(" k{d}={s}", .{ p.key, if (b) "true" else "false" }),
                 .color => |c| std.debug.print(" k{d}={x}", .{ p.key, c }),
@@ -12108,6 +12133,7 @@ pub const InitialPose = struct { bytes: []const u8, ab: usize, worlds: []?[6]f32
             std.debug.print("SM obj{d} type{d} parent{d} props:", .{ i, o.type_key, o.parent_obj });
             for (o.props) |p| switch (p.value) {
                 .uint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
+                .sint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
                 .dbl => |x| std.debug.print(" k{d}={d:.2}", .{ p.key, x }),
                 .boolean => |b| std.debug.print(" k{d}={s}", .{ p.key, if (b) "true" else "false" }),
                 .color => |c| std.debug.print(" k{d}={x}", .{ p.key, c }),
@@ -12133,6 +12159,8 @@ fn specTok(spec: []const u8, pos: *usize) []const u8 {
 fn specInt(spec: []const u8, pos: *usize) i64 { return std.fmt.parseInt(i64, specTok(spec, pos), 10) catch -1; }
 fn specU32(spec: []const u8, pos: *usize) u32 { return std.fmt.parseInt(u32, specTok(spec, pos), 16) catch 0; }
 fn specHex(spec: []const u8, pos: *usize, n: usize) ?[]u8 {
+    // An empty byte field emits no hex token. Leave the next record intact.
+    if (n == 0) return hotHeap.alloc(u8, 0) catch null;
     const t = specTok(spec, pos);
     if (t.len != n * 2) return null;
     const out = hotHeap.alloc(u8, n) catch return null;
@@ -12179,7 +12207,8 @@ fn materializeGraph(spec: []const u8) ?*Riv {
             p.field = @intCast(specInt(spec, &pos));
             const kind = specTok(spec, &pos);
             if (std.mem.eql(u8, kind, "u")) {
-                p.value = .{ .uint = std.fmt.parseInt(u64, specTok(spec, &pos), 10) catch return null };
+                const raw = std.fmt.parseInt(u64, specTok(spec, &pos), 10) catch return null;
+                p.value = integerValue(raw, if (propEntry(p.key)) |pe| pe.signed else false) orelse return null;
             } else if (std.mem.eql(u8, kind, "d")) {
                 p.value = .{ .dbl = @bitCast(specU32(spec, &pos)) };
             } else if (std.mem.eql(u8, kind, "c")) {
@@ -12345,6 +12374,7 @@ fn materializeGraph(spec: []const u8) ?*Riv {
         std.debug.print("vert obj={d} type{d} parent={d} props:", .{ i, o.type_key, o.parent_obj });
         for (o.props) |p| switch (p.value) {
             .uint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
+            .sint => |u| std.debug.print(" k{d}={d}", .{ p.key, u }),
             .dbl => |x| std.debug.print(" k{d}={d:.4}", .{ p.key, x }),
             .boolean => |b| std.debug.print(" k{d}={s}", .{ p.key, if (b) "t" else "f" }),
             else => {},
@@ -12381,6 +12411,7 @@ fn materializeGraph(spec: []const u8) ?*Riv {
         for (o.props) |p| {
             switch (p.value) {
                 .uint => |u| std.debug.print("  k{d} {s} = {d}\n", .{ p.key, p.name, u }),
+                .sint => |u| std.debug.print("  k{d} {s} = {d}\n", .{ p.key, p.name, u }),
                 .dbl => |x| std.debug.print("  k{d} {s} = {d:.4}\n", .{ p.key, p.name, x }),
                 .boolean => |b| std.debug.print("  k{d} {s} = {s}\n", .{ p.key, p.name, if (b) "true" else "false" }),
                 .color => |c| std.debug.print("  k{d} {s} = 0x{x:0>8}\n", .{ p.key, p.name, c }),

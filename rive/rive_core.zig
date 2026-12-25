@@ -9,7 +9,7 @@
 const std = @import("std");
 
 const TypeKeyEntry = struct { key: u64, name: [:0]const u8 };
-const PropEntry = struct { key: u16, field: i8, name: [:0]const u8 };
+const PropEntry = struct { key: u16, field: i8, signed: bool = false, name: [:0]const u8 };
 
 fn zsearch(comptime T: type, key: u64, items: []const T, keyOf: fn(T) u64) ?T {
     var lo: usize = 0;
@@ -922,10 +922,13 @@ const prop_entries = [_]PropEntry{
     .{ .key = 848, .field = 0, .name = "ScriptedDrawable.scriptAssetId" },
     .{ .key = 850, .field = 4, .name = "ScrollConstraint.virtualize" },
     .{ .key = 851, .field = 4, .name = "ScrollConstraint.infinite" },
+    .{ .key = 856, .field = 0, .name = "ArtboardComponentListOverride.instanceWidthUnitsValue" },
     .{ .key = 858, .field = 0, .name = "ArtboardComponentListOverride.artboardId" },
     .{ .key = 859, .field = 2, .name = "ArtboardComponentListOverride.instanceWidth" },
     .{ .key = 860, .field = 2, .name = "ArtboardComponentListOverride.instanceHeight" },
+    .{ .key = 861, .field = 0, .name = "ArtboardComponentListOverride.instanceHeightUnitsValue" },
     .{ .key = 862, .field = 0, .name = "ArtboardComponentListOverride.instanceWidthScaleType" },
+    .{ .key = 863, .field = 0, .name = "ArtboardComponentListOverride.instanceHeightScaleType" },
     .{ .key = 864, .field = 2, .name = "Node.computedRootX" },
     .{ .key = 865, .field = 2, .name = "Node.computedRootY" },
     .{ .key = 866, .field = 1, .name = "ScriptInputViewModelProperty.dataBindPathIds" },
@@ -1028,8 +1031,8 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1041, .field = 2, .name = "ComponentOrigin.originY" },
     .{ .key = 1045, .field = 0, .name = "LayoutComponentStyle.justifyItemsValue" },
     .{ .key = 1046, .field = 0, .name = "LayoutSizingStyle.justifySelfValue" },
-    .{ .key = 1047, .field = 0, .name = "GridItemPlacement.gridColumn" },
-    .{ .key = 1048, .field = 0, .name = "GridItemPlacement.gridRow" },
+    .{ .key = 1047, .field = 0, .signed = true, .name = "GridItemPlacement.gridColumn" },
+    .{ .key = 1048, .field = 0, .signed = true, .name = "GridItemPlacement.gridRow" },
     .{ .key = 1049, .field = 0, .name = "GridItemPlacement.gridColumnSpan" },
     .{ .key = 1050, .field = 0, .name = "GridItemPlacement.gridRowSpan" },
     .{ .key = 1057, .field = 2, .name = "LayoutNodeStyle.fractionalWidth" },
@@ -1042,7 +1045,7 @@ const prop_entries = [_]PropEntry{
     .{ .key = 1065, .field = 2, .name = "GridTrack.trackMaxValue" },
     .{ .key = 1066, .field = 2, .name = "LayoutNodeStyle.width" },
     .{ .key = 1067, .field = 2, .name = "LayoutNodeStyle.height" },
-    .{ .key = 1068, .field = 0, .name = "KeyFrameInt.value" },
+    .{ .key = 1068, .field = 0, .signed = true, .name = "KeyFrameInt.value" },
     .{ .key = 1069, .field = 2, .name = "ScrollConstraint.computedContentWidth" },
     .{ .key = 1070, .field = 2, .name = "ScrollConstraint.computedContentHeight" },
     .{ .key = 1071, .field = 2, .name = "TextStyleBackground.cornerRadius" },
@@ -1118,10 +1121,10 @@ fn readVarU64(b: []const u8, pos: *usize) ?u64 {
     while (pos.* < b.len) {
         const byte = b[pos.*];
         pos.* += 1;
+        if (s == 63 and byte > 1) return null;
         v |= @as(u64, byte & 0x7f) << s;
         if (byte & 0x80 == 0) return v;
         s += 7;
-        if (s >= 64) return null;
     }
     return null;
 }
@@ -1160,6 +1163,7 @@ fn skipValue(b: []const u8, pos: *usize, field: i8) bool {
 
 pub const PropValue = union(enum) {
     uint: u64,
+    sint: i32,
     dbl: f32,
     color: u32,
     boolean: bool,
@@ -1170,9 +1174,21 @@ pub const Prop = struct { key: u16, name: [:0]const u8, field: i8, value: PropVa
 
 pub const RivObj = struct { type_key: u64, type_name: ?[:0]const u8, parent: i64, parent_obj: i64, style_obj: i64, slot: i64, props: []Prop };
 
-fn readValue(b: []const u8, pos: *usize, field: i8) ?PropValue {
+fn integerValue(raw: u64, signed: bool) ?PropValue {
+    // CoreIntType shares wire ID 0 with uint. Only known signed
+    // properties use zigzag. Unknown ToC entries stay unsigned.
+    if (!signed) return .{ .uint = raw };
+    const bits = std.math.cast(u32, raw) orelse return null;
+    const magnitude: i32 = @intCast(bits >> 1);
+    return .{ .sint = if (bits & 1 == 0) magnitude else ~magnitude };
+}
+
+fn readValue(b: []const u8, pos: *usize, field: i8, signed: bool) ?PropValue {
     switch (field) {
-        0 => return .{ .uint = readVarU64(b, pos) orelse return null },
+        0 => {
+            const raw = readVarU64(b, pos) orelse return null;
+            return integerValue(raw, signed);
+        },
         1 => {
             const n = readVarU64(b, pos) orelse return null;
             if (pos.* + n > b.len) return null;
@@ -1220,6 +1236,55 @@ pub fn validateDrawableBlends(dec: *const Decoded) error{InvalidDrawableBlendMod
     }
 }
 
+test "list override axes decode without a ToC and only Rive major 7 is admitted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record = "\xde\x04\xd8\x06\x01\xdd\x06\x02\xde\x06\x03\xdf\x06\x04\x00";
+    const d = decode(a, "RIVE\x07\x63\x00\x00" ++ record) orelse return error.Decode;
+    try std.testing.expectEqual(99, d.ver_minor);
+    // An oversized major must not wrap back to 7.
+    try std.testing.expect(decode(a, "RIVE\x87\x80\x80\x80\x80\x80\x80\x80\x80\x02\x00\x00\x00" ++ record) == null);
+    for ([_]u16{ 856, 861, 862, 863 }, 1..) |k, x| try std.testing.expectEqual(x, propUK(d.objects[0].props, k, 0));
+    try std.testing.expect(decode(a, "RIVE\x06\x00\x00\x00" ++ record) == null);
+    try std.testing.expect(decode(a, "RIVE\x08\x00\x00\x00" ++ record) == null);
+}
+
+test "signed grid lines retain wire class zero and unsigned spans and ToC keys stay unsigned" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Unknown key 2000 in ToC, column -1, row -65, span 3, extension 3.
+    const d = decode(a, "RIVE\x07\x00\x00\xd0\x0f\x00\x00\x00\x00\x00" ++
+        "\xac\x08\x97\x08\x01\x98\x08\x81\x01\x99\x08\x03\xd0\x0f\x03\x00") orelse return error.Decode;
+    const props = d.objects[0].props;
+    for (props) |p| try std.testing.expectEqual(0, p.field);
+    try std.testing.expectEqual(-1, propByKeyK(props, 1047).?.sint);
+    try std.testing.expectEqual(-65, propByKeyK(props, 1048).?.sint);
+    try std.testing.expectEqual(3, propUK(props, 1049, 0));
+    try std.testing.expectEqual(3, propUK(props, 2000, 0));
+    const prefix = "RIVE\x07\x00\x00\x00\xac\x08\x97\x08";
+    const bounds = decode(a, prefix ++ "\xff\xff\xff\xff\x0f\x98\x08\xfe\xff\xff\xff\x0f\x00") orelse return error.Decode;
+    try std.testing.expectEqual(std.math.minInt(i32), bounds.objects[0].props[0].value.sint);
+    try std.testing.expectEqual(std.math.maxInt(i32), bounds.objects[0].props[1].value.sint);
+    try std.testing.expect(decode(a, prefix ++ "\x80\x80\x80\x80\x10\x00") == null);
+    try std.testing.expect(decode(a, prefix ++ "\x80") == null);
+}
+
+test "KeyFrameInt holds negative values until the next key and defaults to zero" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = decode(a, "RIVE\x07\x00\x00\x00\x01\x00\x1f\x00\x19\x33\x01\x00\x1a\x35\x97\x08\x00" ++
+        "\xab\x08\x44\x01\xac\x08\x03\x00\xab\x08\x43\x3c\x00") orelse return error.Decode;
+    const tracks = extractTracks(a, &d);
+    try std.testing.expectEqual(1, tracks.len);
+    try std.testing.expectEqual(1047, tracks[0].prop_key);
+    try std.testing.expectEqual(-2, evalKf(&tracks[0], 0));
+    try std.testing.expectEqual(-2, evalKf(&tracks[0], 29));
+    try std.testing.expectEqual(0, evalKf(&tracks[0], 30));
+}
+
 test "drawable import rejects solar-system's malformed blend without excluding additive" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1245,6 +1310,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "RIVE")) return null;
     pos = 4;
     const ver_major = readVarU64(bytes, &pos) orelse return null;
+    if (ver_major != 7) return null; // rive::File::majorVersion
     const ver_minor = readVarU64(bytes, &pos) orelse return null;
     _ = readVarU64(bytes, &pos) orelse return null;
 
@@ -1283,12 +1349,13 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ?Decoded {
             const pk = readVarU64(bytes, &pos) orelse { ok = false; break :decode; };
             if (pk == 0) break;
             const pkey: u16 = @intCast(pk);
-            var field: i8 = -1;
-            if (propEntry(pkey)) |pe| { field = pe.field; }
-            else if (toc_field.get(pkey)) |tf| { field = tf; }
+            const entry = propEntry(pkey) orelse PropEntry{
+                .key = pkey, .field = toc_field.get(pkey) orelse -1, .name = "?",
+            };
+            const field = entry.field;
             if (field == -1) { ok = false; break :decode; }
-            const value = readValue(bytes, &pos, field) orelse { ok = false; break :decode; };
-            const nm = if (propEntry(pkey)) |pe| pe.name else "?";
+            const value = readValue(bytes, &pos, field, entry.signed) orelse { ok = false; break :decode; };
+            const nm = entry.name;
             if (pk == 5) { if (value == .uint) parent = @intCast(value.uint); }
             else if (pk == 272) { if (value == .uint) style_id = @intCast(value.uint); }
             props.append(allocator, .{ .key = pkey, .name = nm, .field = field, .value = value }) catch { ok = false; break :decode; };
@@ -1648,7 +1715,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         const is_value_kf = switch (o.type_key) { 29, 30, 37, 50, 84, 142, 450, 1067 => true, else => false };
         if (!is_value_kf) continue;
         const frame = propUK(o.props, 67, 0);
-        const interp: u8 = if (o.type_key == 450 and !interpolatesUint(curKey))
+        const interp: u8 = if (o.type_key == 1067 or (o.type_key == 450 and !interpolatesUint(curKey)))
             0
         else
             @intCast(propUK(o.props, 68, 0));
@@ -1657,6 +1724,8 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         // KeyFrameBool stores true in 181 and omits the default false.
         const value: f64 = if (o.type_key == 450)
             @floatFromInt(propUK(o.props, 631, 0))
+        else if (o.type_key == 1067)
+            if (propByKeyK(o.props, 1068)) |v| @floatFromInt(v.sint) else 0
         else if (propByKeyK(o.props, 70)) |v| switch (v) {
             .dbl => |x| x, else => 0,
         } else if (propByKeyK(o.props, 122)) |v| switch (v) {
@@ -1912,32 +1981,252 @@ pub fn extractSmInputs(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx
 }
 
 // ---- state-machine graph (the input-driven scene evaluator) --------------
-// Minimal single-layer SM graph: states (anim_id per slot, -1 = non-animation),
-// the entry slot, and transitions each carrying a single condition. The Scene's
-// advanceSm evaluates: from the current state, the first transition whose
-// source is the current state or the AnyState and whose condition passes fires,
-// and the active animation advances the clock.
-pub const SmListener = struct { event: i64, key: u64, val: f64 };
+// Classic predicates are grouped by transition, in import order. The VM and
+// artboard conditions remain separate and must also pass before consumption.
+pub const ClassicCondition = struct {
+    input: usize,
+    kind: enum { boolean, number, trigger },
+    op: u8,
+    value: f64,
 
-// Listener-dispatched input write: pointer enter/exit/down/up over the
-// target shape writes inputId — hit_test_solos 'hovered' exactly. targetId
-// is the component id (k224) resolved to an object slot by the bake.
-pub const SmInputListener = struct {
-    target: i64, // targetId k224 (-1 unresolved)
-    kind: i64, // listenerTypeValue k225: 0 enter, 1 exit, 2 down, 3 up, 4 move
-    input: i64, // inputId k227 — index into the SM's input list
-    val: f64, // bool write value k228 (1/0); number k229 for type115
+    pub fn matches(self: ClassicCondition, v: f64) bool {
+        return switch (self.kind) {
+            .trigger => v != 0,
+            .boolean => (self.op == 0 and v != 0) or (self.op == 1 and v == 0),
+            .number => switch (self.op) {
+                0 => v == self.value,
+                1 => v != self.value,
+                2 => v <= self.value,
+                3 => v >= self.value,
+                4 => v < self.value,
+                5 => v > self.value,
+                else => false,
+            },
+        };
+    }
 };
 
+pub fn classicAllowed(conditions: []const ClassicCondition, used: []const bool, scene: anytype, get: *const fn (@TypeOf(scene), i64) f64) bool {
+    for (conditions) |c| {
+        // The reference accepts missing inputs for forward compatibility.
+        if (c.input >= used.len) continue;
+        if (c.kind == .trigger and used[c.input]) return false;
+        if (!c.matches(get(scene, @intCast(c.input)))) return false;
+    }
+    return true;
+}
+
+pub fn consumeClassic(conditions: []const ClassicCondition, used: []bool) void {
+    for (conditions) |c| {
+        if (c.kind == .trigger and c.input < used.len) used[c.input] = true;
+    }
+}
+
+pub const SmListener = struct { event: i64, key: u64, val: f64 };
+
+// One listener can match several pointer types. Its ordered actions run once
+// per event even if two types match or multiple descendant shapes are hit.
+pub const ListenerAction = struct {
+    kind: enum { fire, boolean, number, event, binding },
+    input: u64,
+    nested: u64,
+    value: f64,
+};
+pub const SmInputListener = struct {
+    target: u64,
+    event: ?u64 = null,
+    capture: bool,
+    stop: bool,
+    masks: [3]u16 = @splat(0),
+    actions: []const ListenerAction = &.{},
+
+    fn add(self: *SmInputListener, kind: u64, button: u64) void {
+        switch (kind) {
+            0, 1, 4 => for (&self.masks) |*mask| {
+                mask.* |= @as(u16, 1) << @intCast(kind);
+            },
+            2, 3, 6, 9, 10, 12 => if (button < self.masks.len) {
+                self.masks[@intCast(button)] |= @as(u16, 1) << @intCast(kind);
+            },
+            else => {},
+        }
+    }
+};
+const absentId = std.math.maxInt(u64);
+
+fn pointerListeners(a: std.mem.Allocator, dec: *const Decoded, sm: usize) ![]SmInputListener {
+    var result: std.ArrayList(SmInputListener) = .empty;
+    var i = sm + 1;
+    while (i < dec.objects.len) {
+        const o = dec.objects[i];
+        if (o.type_key == 1 or o.type_key == 53) break;
+        i += 1;
+        if (o.type_key != 114 and o.type_key != 654) continue;
+        var l = SmInputListener{ .target = propUK(o.props, 224, absentId), .capture = propUK(o.props, 535, 0) == 1, .stop = propUK(o.props, 1137, 0) & 1 != 0 };
+        if (o.type_key == 114) {
+            const kind = propUK(o.props, 225, 0);
+            l.add(kind, 0);
+            if (kind == 5) l.event = propUK(o.props, 399, absentId);
+        }
+        var actions: std.ArrayList(ListenerAction) = .empty;
+        while (i < dec.objects.len) : (i += 1) {
+            const item = dec.objects[i];
+            const p = item.props;
+            switch (item.type_key) {
+                1, 53, 114, 654 => break,
+                659 => l.event = propUK(p, 962, absentId),
+                658, 155 => l.add(propUK(p, 965, 0), propUK(p, 468, 0)),
+                487 => if (propUK(p,453,0)==0) {
+                    var j=i;
+                    while(j>sm+1 and dec.objects[j-1].type_key==447) j-=1;
+                    if(j<i and j>sm+1) try actions.append(a,.{.kind=.binding,.input=j-1,.nested=absentId,.value=0});
+                },
+                115, 117, 118, 168 => try actions.append(a, .{
+                    .kind = switch (item.type_key) {
+                        115 => .fire,
+                        117 => .boolean,
+                        118 => .number,
+                        else => .event,
+                    },
+                    .input = propUK(p, if (item.type_key == 168) 389 else 227, absentId),
+                    .nested = propUK(p, 400, absentId),
+                    .value = switch (item.type_key) {
+                        117 => @floatFromInt(propUK(p, 228, 1)),
+                        118 => propFK(p, 229, 0),
+                        else => 0,
+                    },
+                }),
+                else => {},
+            }
+        }
+        if (l.target == absentId or (l.event == null and (l.masks[0] | l.masks[1] | l.masks[2]) == 0)) {
+            actions.deinit(a);
+            continue;
+        }
+        l.actions = try actions.toOwnedSlice(a);
+        try result.append(a, l);
+    }
+    return result.toOwnedSlice(a);
+}
+
+pub const PointerKind = enum(u4) { exit = 1, down = 2, up = 3, move = 4 };
+pub const PointerGroup = struct {
+    masks: [3]u16,
+    capture: bool,
+    stop: bool,
+    // Indices of capture listeners whose target encloses this group.
+    scopes: []const usize,
+    // Opaque targets higher in the stack, excluding a capture's contents.
+    blockers: []const usize,
+    paths: []const struct { transform: ?usize = null, points: []const [2]f32 },
+
+    fn contains(g: PointerGroup, scene: anytype, world: anytype, px: f64, py: f64) bool {
+        for (g.paths) |path| {
+            const poly = path.points;
+            var x = px;
+            var y = py;
+            if (path.transform) |idx| {
+                const m = world(scene, idx);
+                const det = m[0] * m[3] - m[1] * m[2];
+                if (@abs(det) < 1e-12) continue;
+                x = ((px - m[4]) * m[3] - (py - m[5]) * m[2]) / det;
+                y = ((py - m[5]) * m[0] - (px - m[4]) * m[1]) / det;
+            }
+            if (poly.len < 3) continue;
+            var j = poly.len - 1;
+            var inside = false;
+            for (poly, 0..) |p, i| {
+                const q = poly[j];
+                if ((p[1] > y) != (q[1] > y) and x < (@as(f64, q[0]) - p[0]) * (y - p[1]) / (@as(f64, q[1]) - p[1]) + p[0]) inside = !inside;
+                j = i;
+            }
+            if (inside) return true;
+        }
+        return false;
+    }
+};
+pub const PointerEvent = struct { machine: usize, id: u64 };
+const Gesture = struct { hover: bool = false, pressed: ?u8 = null, claims: u8 = 0 };
+
+// The compiled scene has no allocator. Keep per-pointer state local to the
+// scene, sized by emitted listener count. Exit releases the pointer slot.
+pub fn PointerState(comptime n: usize) type {
+    return struct {
+        const Lane = struct { id: ?i64 = null, gesture: [n]Gesture = @splat(.{}) };
+        lanes: [if (n == 0) 0 else 16]Lane = @splat(.{}),
+
+        pub fn send(self: *@This(), groups: []const PointerGroup, scene: anytype, visible: *const fn (@TypeOf(scene), usize) bool, world: *const fn (@TypeOf(scene), usize) [6]f64, perform: *const fn (@TypeOf(scene), usize) void, kind: PointerKind, x: f64, y: f64, id: i64, button: u8) bool {
+            if (n == 0 or button >= 3) return false;
+            var free: ?*Lane = null;
+            const lane = for (&self.lanes) |*l| {
+                if (l.id == id) break l;
+                if (l.id == null and free == null) free = l;
+            } else free orelse return false;
+            lane.id = id;
+            const bit = @as(u8, 1) << @intCast(button);
+            if (kind == .down) for (&lane.gesture) |*g| {
+                g.claims &= ~bit;
+            };
+            var hits: [n]bool = undefined;
+            for (groups, 0..) |g, i| hits[i] = kind != .exit and visible(scene, i) and g.contains(scene, world, x, y);
+            var any = false;
+            var event = kind;
+            while (true) {
+                groupsLoop: for (groups, 0..) |g, i| {
+                    for (g.scopes) |j| if (lane.gesture[j].claims != 0) continue :groupsLoop;
+                    const state = &lane.gesture[i];
+                    var inside = hits[i];
+                    for (g.blockers) |j| if (hits[j]) {
+                        inside = false;
+                        break;
+                    };
+                    const mask = g.masks[button];
+                    var fire = state.hover != inside and (mask & @as(u16, if (inside) 1 else 2)) != 0;
+                    state.hover = inside;
+                    if (inside) {
+                        any = true;
+                        if (event == .down) {
+                            if (state.pressed == null) state.pressed = @intCast(button);
+                            // Press listeners include down/up/click and drag variants.
+                            if (g.capture and g.stop and mask & 0x164c != 0) state.claims |= bit;
+                        }
+                        if (event == .up and state.pressed == button and mask & 64 != 0) fire = true;
+                        if (mask & (@as(u16, 1) << @intFromEnum(event)) != 0) fire = true;
+                    }
+                    if (event == .up or (event == .down and !inside)) {
+                        if (state.pressed == button) state.pressed = null;
+                    }
+                    if (fire) perform(scene, i);
+                }
+                // A claimed release is invisible to the subtree. Reconcile
+                // hover afterwards by sending the same move as the runtime.
+                if (event != .up) break;
+                var released = false;
+                for (&lane.gesture) |*g| if (g.claims & bit != 0) {
+                    g.claims &= ~bit;
+                    released = true;
+                };
+                if (!released) break;
+                event = .move;
+            }
+            if (kind == .exit) lane.* = .{};
+            return any;
+        }
+    };
+}
+
 pub const SmGraph = struct {
+    pub fn conditions(self: *const SmGraph, i: usize) []const ClassicCondition {
+        return self.classic[self.classic_offsets[i]..self.classic_offsets[i + 1]];
+    }
+
     anims: []i64, // anim_id per state slot (-1 = entry/exit/any)
     state_direct: []u8, // 1 when the state slot is BlendStateDirect
     t_from: []i64, // transition source slot (-1 = any-state)
     t_to: []i64, // transition target slot
-    t_input: []i64, // condition input index (-1 = unconditional)
-    t_op: []u8, // condition op (bool/trigger: 0 = equal/true, 1 = notEqual/false; number: TransitionConditionOp)
-    t_ckind: []u8, // condition kind: 0 = bool/trigger binary model, 1 = number (op vs t_cval)
-    t_cval: []f64, // TransitionNumberCondition.value (prop 157) when t_ckind == 1
+    classic: []const ClassicCondition,
+    classic_offsets: []const usize, // one per transition plus the end sentinel
+
     t_flags: []u8, // StateTransition.flags (bit1 DurationIsPercentage, bit2 EnableExitTime, bit5 EnableEarlyExit)
     t_exit: []f64, // StateTransition.exitTime (prop 160; % of anim dur or ms)
     t_dur: []f64, // StateTransition.duration/mixTime (prop 158; ms or % of anim dur)
@@ -1945,7 +2234,7 @@ pub const SmGraph = struct {
     // condition evaluates true against the file's static VM defaults, 0 =
     // false OR unevaluable (fail-closed — an unevaluated condition must
     // never fire, matching rive-cpp's missing-comparator->false), -1 = the
-    // transition carries no VM condition. AND-ed with t_input in the tick.
+    // transition carries no VM condition. AND-ed with classic predicates in the tick.
     t_vmc: []i64,
     // Runtime ViewModel-write machinery (echo's weather cycle): transitions
     // can fire named events (type-169 StateMachineFireEvent, prop392) which
@@ -2144,10 +2433,8 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
     var state_direct = std.ArrayList(u8).empty;
     var t_from = std.ArrayList(i64).empty;
     var t_to = std.ArrayList(i64).empty;
-    var t_input = std.ArrayList(i64).empty;
-    var t_op = std.ArrayList(u8).empty;
-    var t_ckind = std.ArrayList(u8).empty;
-    var t_cval = std.ArrayList(f64).empty;
+    var classic = std.ArrayList(ClassicCondition).empty;
+    var offsets = std.ArrayList(usize).empty;
     var t_flags = std.ArrayList(u8).empty;
     var t_exit = std.ArrayList(f64).empty;
     var t_dur = std.ArrayList(f64).empty;
@@ -2356,10 +2643,7 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 t_from.append(allocator, if (curIsAny) -1 else curStateSlot) catch {};
                 t_to.append(allocator, lastTo) catch {};
                 t_layer.append(allocator, curLayer) catch {};
-                t_input.append(allocator, -1) catch {};
-                t_op.append(allocator, 0) catch {};
-                t_ckind.append(allocator, 0) catch {};
-                t_cval.append(allocator, 0.0) catch {};
+                offsets.append(allocator, classic.items.len) catch return null;
                 t_flags.append(allocator, @intCast(propUK(o.props, 152, 0))) catch {};
                 t_exit.append(allocator, @floatFromInt(propUK(o.props, 160, 100))) catch {};
                 t_dur.append(allocator, @floatFromInt(propUK(o.props, 158, 0))) catch {};
@@ -2530,20 +2814,19 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
                 continue;
             },
             71, 70, 68 => { // conditions (bool/number/trigger)
-                if (curLayer < 0 or t_input.items.len == 0) continue;
-                const ci = t_input.items.len - 1;
-                t_input.items[ci] = @intCast(propUK(o.props, 155, 0));
-                // op 156: bool 0 = equal/true, 1 = notEqual/false; number (70)
-                // uses the full TransitionConditionOp enum (equal=0, notEqual=1,
-                // <=2, >=3, <4, >5) against the prop157 comparison value.
-                t_op.items[ci] = @intCast(propUK(o.props, 156, 0));
-                t_ckind.items[ci] = if (tk == 70) 1 else 0;
-                t_cval.items[ci] = if (tk == 70) propFK(o.props, 157, 0.0) else 0.0;
+                if (curLayer < 0 or offsets.items.len == 0) continue;
+                classic.append(allocator, .{
+                    .input = @intCast(propUK(o.props, 155, 0)),
+                    .kind = switch (tk) { 68 => .trigger, 70 => .number, else => .boolean },
+                    .op = @intCast(propUK(o.props, 156, 0)),
+                    .value = propFK(o.props, 157, 0),
+                }) catch return null;
             },
             else => {},
         }
     }
 
+    offsets.append(allocator, classic.items.len) catch return null;
     // finalize a trailing VM cluster
     if (vmcActive and t_vmc.items.len > 0) {
         const ti = @as(i64, @intCast(t_to.items.len)) - 1;
@@ -2626,41 +2909,15 @@ pub fn extractSm(allocator: std.mem.Allocator, dec: *const Decoded, sm_idx: usiz
         .entry_slots = entry_slots.toOwnedSlice(allocator) catch return null,
         .t_from = t_from.toOwnedSlice(allocator) catch return null,
         .t_to = t_to.toOwnedSlice(allocator) catch return null,
-        .t_input = t_input.toOwnedSlice(allocator) catch return null,
-        .t_op = t_op.toOwnedSlice(allocator) catch return null,
-        .t_ckind = t_ckind.toOwnedSlice(allocator) catch return null,
-        .t_cval = t_cval.toOwnedSlice(allocator) catch return null,
+        .classic = classic.toOwnedSlice(allocator) catch return null,
+        .classic_offsets = offsets.toOwnedSlice(allocator) catch return null,
         .t_flags = t_flags.toOwnedSlice(allocator) catch return null,
         .t_exit = t_exit.toOwnedSlice(allocator) catch return null,
         .t_dur = t_dur.toOwnedSlice(allocator) catch return null,
         .t_ease = t_ease.toOwnedSlice(allocator) catch return null,
         .t_vmc = t_vmc.toOwnedSlice(allocator) catch return null,
         .t_fire = t_fire.toOwnedSlice(allocator) catch return null,
-        .input_listeners = blk: {
-            var ils = std.ArrayList(SmInputListener).empty;
-            var curT: i64 = -1;
-            var curK: i64 = 0;
-            for (dec.objects) |*lo| {
-                if (lo.type_key == 114) {
-                    curT = @bitCast(propUK(lo.props, 224, @bitCast(@as(i64, -1))));
-                    curK = @intCast(propUK(lo.props, 225, 0));
-                    continue;
-                }
-                if (lo.type_key == 117 and curT != -1) {
-                    const iv = propByKeyK(lo.props, 228);
-                    const bv: f64 = if (iv) |v| switch (v) { .uint => |u| if (u != 0) @as(f64, 1) else 0, .boolean => |b| if (b) @as(f64, 1) else 0, else => 1 } else 1;
-                    ils.append(allocator, .{ .target = curT, .kind = curK, .input = @intCast(propUK(lo.props, 227, 0)), .val = bv }) catch {};
-                    continue;
-                }
-                if (lo.type_key == 115 and curT != -1) {
-                    const nv = propByKeyK(lo.props, 229);
-                    ils.append(allocator, .{ .target = curT, .kind = curK, .input = @intCast(propUK(lo.props, 227, 0)), .val = if (nv) |v| switch (v) { .dbl => |d| d, .uint => |u| @floatFromInt(u), else => 0 } else 0 }) catch {};
-                    continue;
-                }
-                if (lo.type_key == 114 or (lo.type_key != 117 and lo.type_key != 115 and lo.type_key != 116 and lo.type_key != 118)) curT = -1;
-            }
-            break :blk ils.toOwnedSlice(allocator) catch &.{};
-        },
+        .input_listeners = pointerListeners(allocator, dec, sm_idx) catch return null,
         .listeners = listeners.toOwnedSlice(allocator) catch return null,
         .vmc_ti = vmcTi,
         .vmc_key = vmcKey,
@@ -2829,4 +3086,163 @@ test "nested opacity commits the newest value on incoming component dirt" {
     a.advance(0.4, .{0.6});
     try std.testing.expectEqual(@as(f64, 0.4), a.committed);
     try std.testing.expectEqual(@as(f64, 0.75), b.committed);
+}
+
+test "classic conditions keep transition boundaries and require every operand" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const get = struct {
+        fn read(values: *[3]f64, i: i64) f64 {
+            return values[@intCast(i)];
+        }
+    }.read;
+    var values = [_]f64{ 0, 0, 0 };
+    var used = [_]bool{false} ** 3;
+
+    const bg = decode(a, try std.fs.cwd().readFileAlloc(a, "rive-cpp/tests/unit_tests/assets/background_measure.riv", 1 << 24)) orelse return error.Decode;
+    const graph = extractSm(a, &bg, 59) orelse return error.NoMachine;
+    // AnyState 65. With both inputs false, only 69 may fire. Checking
+    // the final state misses a 66/69 cycle that reaches the iteration cap.
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 4, 5, 5 }, graph.classic_offsets);
+    try std.testing.expect(!classicAllowed(graph.conditions(0), &used, &values, get));
+    try std.testing.expect(classicAllowed(graph.conditions(1), &used, &values, get));
+    values[0] = 1;
+    try std.testing.expect(classicAllowed(graph.conditions(0), &used, &values, get));
+    try std.testing.expect(!classicAllowed(graph.conditions(1), &used, &values, get));
+    values[1] = 1;
+    try std.testing.expect(!classicAllowed(graph.conditions(0), &used, &values, get));
+    try std.testing.expect(classicAllowed(graph.conditions(2), &used, &values, get));
+    try std.testing.expect(classicAllowed(graph.conditions(3), &used, &values, get));
+
+    const joel = decode(a, try std.fs.cwd().readFileAlloc(a, "rive-cpp/tests/unit_tests/assets/joel_v3.riv", 1 << 24)) orelse return error.Decode;
+    const machine = extractSm(a, &joel, 2618) orelse return error.NoMachine;
+    const predicates = machine.conditions(24); // object 2698, walk == 0 and fire
+    try std.testing.expectEqual(2, predicates.len);
+    values[2] = 2;
+    try std.testing.expect(!classicAllowed(predicates, &used, &values, get));
+    values[2] = 0;
+    try std.testing.expect(classicAllowed(predicates, &used, &values, get));
+    consumeClassic(predicates, &used);
+    try std.testing.expect(!classicAllowed(predicates, &used, &values, get));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &used);
+}
+
+test "a conjunction consumes all its triggers only on the selected layer" {
+    const get = struct {
+        fn read(values: *[3]f64, i: i64) f64 {
+            return values[@intCast(i)];
+        }
+    }.read;
+    const conditions = [_]ClassicCondition{
+        .{ .kind = .trigger, .input = 0, .op = 0, .value = 0 },
+        .{ .kind = .trigger, .input = 1, .op = 0, .value = 0 },
+        .{ .kind = .number, .input = 2, .op = 5, .value = 80 },
+    };
+    var values = [_]f64{ 1, 1, 80 };
+    var layer = [_]bool{false} ** 3;
+    const other = layer;
+    try std.testing.expect(!classicAllowed(&conditions, &layer, &values, get));
+    values[2] = 81;
+    try std.testing.expect(classicAllowed(&conditions, &layer, &values, get));
+    consumeClassic(&conditions, &layer);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, &layer);
+    try std.testing.expect(classicAllowed(&conditions, &other, &values, get));
+}
+
+test "pointer changes retain action types, defaults, toggle and machine boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const assets = "rive-cpp/tests/unit_tests/assets/";
+    const clicks = decode(a, try std.fs.cwd().readFileAlloc(a, assets ++ "click_event.riv", 1 << 24)).?;
+    const art1 = try pointerListeners(a, &clicks, 33);
+    const art2 = try pointerListeners(a, &clicks, 73);
+    try std.testing.expectEqual(1, art1.len);
+    try std.testing.expectEqual(2, art2.len);
+    try std.testing.expect(art1[0].actions[0].kind == .event);
+    for (art2) |l| {
+        try std.testing.expect(l.actions[0].kind == .boolean);
+        try std.testing.expectEqual(2.0, l.actions[0].value);
+    }
+    const bullet = decode(a, try std.fs.cwd().readFileAlloc(a, assets ++ "bullet_man.riv", 1 << 24)).?;
+    const hands = try pointerListeners(a, &bullet, 2552);
+    try std.testing.expectEqual(3, hands.len);
+    for (hands, 0..) |l, i| {
+        try std.testing.expect(l.actions[0].kind == .fire);
+        try std.testing.expectEqual(i, l.actions[0].input);
+    }
+    const sound = decode(a, try std.fs.cwd().readFileAlloc(a, assets ++ "sound.riv", 1 << 24)).?;
+    const nums = try pointerListeners(a, &sound, 25);
+    try std.testing.expectEqual(2, nums.len);
+    for (nums, 0..) |l, i| {
+        try std.testing.expect(l.actions[0].kind == .number);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i)), l.actions[0].value);
+    }
+}
+
+test "group click pairs by pointer and button, including overlap and cancellation" {
+    const Probe = struct {
+        count: usize = 0,
+        fn action(s: *@This(), _: usize) void {
+            s.count += 1;
+        }
+        fn world(_: *@This(), _: usize) [6]f64 {
+            unreachable;
+        }
+        fn visible(_: *@This(), _: usize) bool {
+            return true;
+        }
+    };
+    var scene = Probe{};
+    const square = [_][2]f32{ .{ 0, 0 }, .{ 10, 0 }, .{ 10, 10 }, .{ 0, 10 } };
+    const other = [_][2]f32{ .{ 5, 0 }, .{ 15, 0 }, .{ 15, 10 }, .{ 5, 10 } };
+    const g = PointerGroup{ .masks = .{ 64, 0, 0 }, .capture = false, .stop = false, .scopes = &.{}, .blockers = &.{}, .paths = &.{ .{ .points = &square }, .{ .points = &other } } };
+    var p: PointerState(1) = .{};
+    const Case = struct { kind: PointerKind, x: f64, id: i64 = 8, button: u8 = 0, count: usize };
+    for ([_]Case{
+        .{ .kind = .down, .x = 2, .count = 0 },
+        .{ .kind = .up, .x = 12, .id = 9, .count = 0 },
+        .{ .kind = .up, .x = 12, .button = 1, .count = 0 },
+        .{ .kind = .up, .x = 12, .count = 1 },
+        .{ .kind = .down, .x = 7, .count = 1 },
+        .{ .kind = .up, .x = 7, .count = 2 },
+        .{ .kind = .down, .x = 7, .count = 2 },
+        .{ .kind = .exit, .x = 7, .count = 2 },
+        .{ .kind = .up, .x = 7, .count = 2 },
+    }) |e| {
+        _ = p.send(&.{g}, &scene, Probe.visible, Probe.world, Probe.action, e.kind, e.x, 5, e.id, e.button);
+        try std.testing.expectEqual(e.count, scene.count);
+    }
+}
+
+test "capture observers pass the release, claims suppress only their subtree and reconcile hover" {
+    const Probe = struct {
+        fired: [3]usize = @splat(0),
+        fn action(s: *@This(), i: usize) void {
+            s.fired[i] += 1;
+        }
+        fn world(_: *@This(), _: usize) [6]f64 {
+            unreachable;
+        }
+        fn visible(_: *@This(), _: usize) bool {
+            return true;
+        }
+    };
+    const shape = PointerGroup{ .masks = .{ 4, 0, 0 }, .capture = true, .stop = false, .scopes = &.{}, .blockers = &.{}, .paths = &.{.{ .points = &.{ .{ 0, 0 }, .{ 10, 0 }, .{ 10, 10 }, .{ 0, 10 } } }} };
+    for ([_]bool{ false, true }) |claim| {
+        var groups = [_]PointerGroup{shape} ** 3;
+        groups[0].stop = claim;
+        for (groups[1..]) |*g| {
+            g.capture = false;
+            g.masks[0] = 8;
+        }
+        groups[1].scopes = &.{0};
+        var p: PointerState(3) = .{};
+        var scene = Probe{};
+        for ([_]PointerKind{ .down, .up }) |kind| _ = p.send(&groups, &scene, Probe.visible, Probe.world, Probe.action, kind, 5, 5, 0, 0);
+        try std.testing.expectEqualSlices(usize, &.{ 1, if (claim) 0 else 1, 1 }, &scene.fired);
+        _ = p.send(&groups, &scene, Probe.visible, Probe.world, Probe.action, .up, 5, 5, 0, 0);
+        try std.testing.expectEqual(if (claim) @as(usize, 1) else 2, scene.fired[1]);
+    }
 }

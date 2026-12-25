@@ -30,7 +30,15 @@ extern fn objc_autoreleasePoolPop(*anyopaque) callconv(.c) void;
 extern fn CFStringCreateWithCString(alloc: ?*anyopaque, cstr: [*:0]const u8, encoding: u32) callconv(.c) MTLId;
 
 fn mtlSel(comptime name: [:0]const u8) MTLSel {
-    return mtlinst.sel_registerName(name.ptr);
+    const Slot = struct {
+        const selector_name = name;
+        var value: usize = 0;
+    };
+    const cached = @atomicLoad(usize, &Slot.value, .monotonic);
+    if (cached != 0) return @ptrFromInt(cached);
+    const sel = mtlinst.sel_registerName(Slot.selector_name.ptr);
+    @atomicStore(usize, &Slot.value, @intFromPtr(sel), .monotonic);
+    return sel;
 }
 fn mtlCls(comptime name: [:0]const u8) MTLId {
     return mtlinst.objc_getClass(name.ptr);
@@ -100,7 +108,7 @@ var cb_count: usize = 0;
 // Diagnostic lever for the run-to-run pixel noise floor.
 var MSAA_SAMPLES: u64 = 4;
 const PIX_FMT_BGRA: u64 = 80;
-const PIX_FMT_STENCIL: u64 = 261;
+const PIX_FMT_STENCIL: u64 = 253; // Stencil8. X32_Stencil8 is a view format.
 
 var mtl_dev: MTLId = null;
 var mtl_queue: MTLId = null;
@@ -144,6 +152,35 @@ var stencil_tex: MTLId = null;
 var clip_msaa_tex: MTLId = null;
 var clip_full_tex: MTLId = null;
 var clip_stack: [16]MTLId = @splat(null);
+
+// A freshly cleared clip is zero outside its stencil triangles. Track only
+// live stack entries. A cached, aliased or packed push has no known bounds.
+const HardClip = struct {
+    const Rect = extern struct { x: u64, y: u64, width: u64, height: u64 };
+    var bounds: [clip_stack.len]?Rect = @splat(null);
+
+    fn record(verts: []const MVtx) void {
+        if (Coverage.phase == null or verts.len == 0) return;
+        var lo = [2]f64{ 1, 1 };
+        var hi = [2]f64{ -1, -1 };
+        for (verts) |v| {
+            if (!std.math.isFinite(v.x) or !std.math.isFinite(v.y)) return;
+            lo[0] = @min(lo[0], v.x);
+            hi[0] = @max(hi[0], v.x);
+            lo[1] = @min(lo[1], -v.y);
+            hi[1] = @max(hi[1], -v.y);
+        }
+        var left: [2]u64 = undefined;
+        var right: [2]u64 = undefined;
+        for ([_]u64{ FB_W, FB_H }, 0..) |size, i| {
+            const scale = @as(f64, @floatFromInt(size)) / 2;
+            left[i] = @intFromFloat(@max(0, @floor((lo[i] + 1) * scale) - 1));
+            right[i] = @intFromFloat(@min(2 * scale, @ceil((hi[i] + 1) * scale) + 1));
+            if (right[i] <= left[i]) return;
+        }
+        bounds[clip_depth] = .{ .x = left[0], .y = left[1], .width = right[0] - left[0], .height = right[1] - left[1] };
+    }
+};
 var clip_pool: [16]MTLId = @splat(null);
 var clip_depth: usize = 0;
 const SideBand = @import("rive/inner_mask.zig").SideBand;
@@ -197,6 +234,9 @@ fn envU64(comptime name: [:0]const u8, default: u64) u64 {
 
 
 fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
+    return makePipeMode(writeMask, frag, blending, false);
+}
+fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, pdesc, mtlSel("setRasterSampleCount:"), MSAA_SAMPLES);
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnV);
@@ -229,6 +269,7 @@ fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
     mtlSend1(void, u64, l0, mtlSel("setStepRate:"), @as(u64, 1));
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexDescriptor:"), vdesc);
     mtlSend1(void, u64, pdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
+    if (regional) TileDepth.formats(pdesc);
     var err: MTLId = null;
     return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &err);
 }
@@ -245,9 +286,12 @@ fn stencilDesc(compare: u64, passOp: u64, failOp: u64, readMask: u64, writeMask:
 }
 
 fn makeDS(frontPass: u64, backPass: u64, failOp: u64, compare: u64, readMask: u64, writeMask: u64) MTLId {
+    return makeDepthDS(frontPass, backPass, failOp, compare, readMask, writeMask, 7, false);
+}
+fn makeDepthDS(frontPass: u64, backPass: u64, failOp: u64, compare: u64, readMask: u64, writeMask: u64, depthCompare: u64, write: bool) MTLId {
     const dd = mtlSend(MTLId, mtlCls("MTLDepthStencilDescriptor"), mtlSel("new"));
-    mtlSend1(void, u64, dd, mtlSel("setDepthCompareFunction:"), @as(u64, 7));
-    mtlSend1(void, bool, dd, mtlSel("setDepthWriteEnabled:"), false);
+    mtlSend1(void, u64, dd, mtlSel("setDepthCompareFunction:"), depthCompare);
+    mtlSend1(void, bool, dd, mtlSel("setDepthWriteEnabled:"), write);
     mtlSend1(void, MTLId, dd, mtlSel("setFrontFaceStencil:"), stencilDesc(compare, frontPass, failOp, readMask, writeMask));
     mtlSend1(void, MTLId, dd, mtlSel("setBackFaceStencil:"), stencilDesc(compare, backPass, failOp, readMask, writeMask));
     return mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newDepthStencilStateWithDescriptor:"), dd);
@@ -277,6 +321,7 @@ fn mtlEnsure() bool {
     mtl_pipe_capsule = makePipe(0xf, fnCapsule, true) orelse return false;
     mtl_pipe = makePipe(0xf, mtl_fnF, true);
     mtl_pipe_nocolor = makePipe(0, mtl_fnF, true);
+    TileDepth.init();
     mtl_pipe_grad = makePipe(0xf, mtl_fnG, true);
     mtl_pipe_clip = makePipe(0xf, mtl_fnClip, false);
     const majority_clip_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityClip")) orelse return false;
@@ -401,6 +446,57 @@ const Region = extern struct {
 };
 const ClearColor = extern struct { red: f64, green: f64, blue: f64, alpha: f64 };
 
+// Use the previous discovery's intermediate pixel resolves as a cost hint.
+// The threshold counts pixels, independent of the vertex upload budget.
+// Neither this hint nor a forecast authorizes reuse of the output image.
+const AttachmentPolicy = struct {
+    const threshold = 8 * 1024 * 1024;
+    var enabled = false;
+    var previous: u64 = 0;
+    var opened: u64 = 0;
+    var pending = false;
+    var resolving = false;
+
+    fn begin() void {
+        const size = desiredSize();
+        if (size.w != FB_W or size.h != FB_H) previous = 0;
+        enabled = previous >= threshold and MSAA_SAMPLES > 1 and READBACK_FRAME and !profile_frame;
+        opened = 0;
+    }
+
+    fn finish() void {
+        previous = (opened -| 1) * FB_W * FB_H;
+    }
+};
+
+// A speculative discovery still encodes and classifies every draw. Only
+// disposable commands can be dropped. Coverage.finish owns the decision
+// to restore, replay or repaint once with ordinary submission.
+const Discovery = struct {
+    var discard = false;
+    var dropped = false;
+    var retry = false;
+    var repainting = false;
+
+    fn begin(script_free: bool) void {
+        repainting = retry;
+        retry = false;
+        dropped = false;
+        discard = !repainting and Coverage.phase == null and script_free and !source_active and
+            ReplayKey.texture != null and fb_tex != null and MSAA_SAMPLES == 4 and READBACK_FRAME and !profile_frame;
+        if (Coverage.phase == null and !repainting) AttachmentPolicy.begin();
+    }
+
+    fn submitMask(cb: MTLId, retained: bool) void {
+        if (discard and !retained) {
+            dropped = true;
+            return;
+        }
+        mtlSend(void, cb, mtlSel("commit"));
+        submit(cb);
+    }
+};
+
 fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
@@ -409,12 +505,24 @@ fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     // there is no resolve step, so render directly into that texture.
     const multi = MSAA_SAMPLES > 1;
     mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), if (multi) color_tex else resolve_tex);
-    if (multi) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
+    const store_only = multi and AttachmentPolicy.enabled and color_tex == msaa_tex and !AttachmentPolicy.resolving;
+    // Cleared scratch masks never reload samples, even on the ordinary color path.
+    const mask_only = multi and color_tex == clip_msaa_tex and load_action == 2;
+    const late = store_only and ReplayUploads.active;
+    if (multi and (!store_only or late)) mtlSend1(void, MTLId, att0, mtlSel("setResolveTexture:"), resolve_tex);
     mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), load_action);
-    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), if (multi) @as(u64, 3) else @as(u64, 1));
+    mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), if (late) @as(u64, 4) else if (!multi or store_only) @as(u64, 1) else if (mask_only) @as(u64, 2) else @as(u64, 3));
     const satt = mtlSend(MTLId, rpd, mtlSel("stencilAttachment"));
     mtlSend1(void, MTLId, satt, mtlSel("setTexture:"), stencil_tex);
+    if (color_tex == msaa_tex and ReplayRegion.active()) {
+        const depth = mtlSend(MTLId, rpd, mtlSel("depthAttachment"));
+        mtlSend1(void, MTLId, satt, mtlSel("setTexture:"), TileDepth.tex);
+        mtlSend1(void, MTLId, depth, mtlSel("setTexture:"), TileDepth.tex);
+        mtlSend1(void, u64, depth, mtlSel("setLoadAction:"), @as(u64, 2));
+        mtlSend1(void, u64, depth, mtlSel("setStoreAction:"), @as(u64, 0));
+        mtlSend1(void, f64, depth, mtlSel("setClearDepth:"), @as(f64, 1));
+    }
     mtlSend1(void, u64, satt, mtlSel("setLoadAction:"), @as(u64, 2));
     mtlSend1(void, u64, satt, mtlSel("setStoreAction:"), @as(u64, 0));
     mtlSend1(void, u64, satt, mtlSel("setClearStencil:"), @as(u64, 0));
@@ -433,13 +541,38 @@ var encode_start: std.time.Instant = undefined;
 var commit_start: std.time.Instant = undefined;
 var commit_end: std.time.Instant = undefined;
 
+// End a target before a consumer or swap, including after a trailing
+// mask break left no open encoder. Never change store actions after encoding.
 fn endCurEnc() void {
+    closeColor();
+    if (!AttachmentPolicy.pending) return;
+    AttachmentPolicy.pending = false;
+    AttachmentPolicy.resolving = true;
+    defer AttachmentPolicy.resolving = false;
+    _ = getFbEnc();
+    closeColor();
+}
+
+fn closeColor() void {
+    closePass(false);
+}
+
+// Only a terminal replay encoder can discard its samples. Intermediate
+// closes must resolve too, and store samples for reload.
+fn closePass(terminal: bool) void {
     if (cur_enc != null) {
+        const late = ReplayUploads.active and AttachmentPolicy.enabled and !AttachmentPolicy.resolving;
+        if (late) mtlSend2(void, u64, u64, cur_enc, mtlSel("setColorStoreAction:atIndex:"), if (terminal) 2 else 3, 0);
         mtlSend(void, cur_enc, mtlSel("endEncoding"));
-        if (profile_frame) commit_start = std.time.Instant.now() catch unreachable;
-        mtlSend(void, cur_cb, mtlSel("commit"));
-        if (profile_frame) commit_end = std.time.Instant.now() catch unreachable;
-        submit(cur_cb);
+        if (AttachmentPolicy.enabled and !AttachmentPolicy.resolving) AttachmentPolicy.pending = !late;
+        if (Discovery.discard) {
+            Discovery.dropped = true;
+        } else {
+            if (profile_frame) commit_start = std.time.Instant.now() catch unreachable;
+            mtlSend(void, cur_cb, mtlSel("commit"));
+            if (profile_frame) commit_end = std.time.Instant.now() catch unreachable;
+            submit(cur_cb);
+        }
         mtlSend(void, cur_enc, mtlSel("release"));
         mtlSend(void, cur_cb, mtlSel("release"));
         cur_enc = null;
@@ -462,10 +595,17 @@ fn getFbEnc() MTLId {
         mtlSend(void, cur_cb, mtlSel("retain"));
         const load_act: u64 = if (!frame_cleared) 2 else 1;
         frame_cleared = true;
+        if (!AttachmentPolicy.resolving and !Discovery.repainting and Coverage.phase == null and !source_active)
+            AttachmentPolicy.opened += 1;
         const rpd = renderPass(msaa_tex, fb_tex, load_act);
         cur_enc = mtlSend1(MTLId, MTLId, cur_cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
         mtlSend(void, cur_enc, mtlSel("retain"));
-        if (ReplayRegion.active()) ReplayRegion.bind(cur_enc);
+        if (ReplayRegion.active()) {
+            ReplayRegion.bind(cur_enc);
+            TileDepth.seed(cur_enc);
+            if (ReplayUploads.active and !AttachmentPolicy.resolving)
+                mtlSend1(void, ReplayRegion.Rect, cur_enc, mtlSel("setScissorRect:"), ReplayRegion.rect);
+        }
         cur_enc_pipe = null;
         cur_enc_ds = null;
         cur_enc_clip = null;
@@ -492,13 +632,15 @@ const RegionalPipes = struct {
     fn create(lib: MTLId, comptime name: [:0]const u8, blend: bool, desc: MTLId) MTLId {
         const frag = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr(name)) orelse return null;
         defer mtlSend(void, frag, mtlSel("release"));
-        if (desc == null) return makePipe(0xf, frag, blend);
+        if (desc == null) return makePipeMode(0xf, frag, blend, true);
+        TileDepth.formats(desc);
         mtlSend1(void, MTLId, desc, mtlSel("setFragmentFunction:"), frag);
         var err: MTLId = null;
         return mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), desc, &err);
     }
 
     fn select(ordinary: MTLId) MTLId {
+        if (ordinary == mtl_pipe_nocolor) return TileDepth.no_color;
         if (ordinary == mtl_pipe) return Frag;
         if (ordinary == mtl_pipe_capsule) return CapsuleFrag;
         if (ordinary == mtl_pipe_grad) return GradFrag;
@@ -523,7 +665,7 @@ fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
 
 fn setEncDs(enc: MTLId, ds: MTLId) void {
     if (cur_enc_ds != ds) {
-        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), ds);
+        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), if (ReplayRegion.active()) TileDepth.select(ds) else ds);
         cur_enc_ds = ds;
     }
 }
@@ -542,21 +684,60 @@ fn setEncStencilRef(enc: MTLId, ref: u64) void {
     }
 }
 
+const upload_limit = 4 * 1024 * 1024;
 var vring_buf: MTLId = null;
 var vring_ptr: [*]u8 = undefined;
 var vring_cap: usize = 0;
 var vring_offset: usize = 0;
 
+// Each verified replay may prepare one half while the queue reads the other.
+// Only wait on the last reader of the half we are about to overwrite.
+const ReplayUploads = struct {
+    const size = upload_limit / 2;
+    var readers: [2]MTLId = .{ null, null };
+    var index: usize = 0;
+    var active = false;
+    var written = false;
+
+    fn begin() void {
+        active = AttachmentPolicy.enabled and Coverage.phase != null and ReplayMasks.reading and !source_active;
+        written = false;
+        if (!active) return;
+        index = (Coverage.phase orelse unreachable) % 2;
+        vring_offset = index * size;
+    }
+
+    fn beforeWrite() void {
+        if (!active or written) return;
+        if (readers[index]) |prior| {
+            mtlSend(void, prior, mtlSel("waitUntilCompleted"));
+            mtlSend(void, prior, mtlSel("release"));
+            readers[index] = null;
+        }
+        written = true;
+    }
+
+    fn retainReader() void {
+        if (active and written and last_cb != null)
+            readers[index] = mtlSend(MTLId, last_cb, mtlSel("retain"));
+    }
+
+    fn drained() void {
+        for (&readers) |*reader| {
+            if (reader.* != null) mtlSend(void, reader.*, mtlSel("release"));
+            reader.* = null;
+        }
+    }
+};
+
 fn ensureVring(needed: usize) void {
-    const min_cap: usize = 4 * 1024 * 1024;
-    const cap = @max(min_cap, (needed + 255) & ~@as(usize, 255));
-    if (vring_buf == null or vring_cap < cap) {
+    if (vring_buf == null or vring_cap < needed) {
         if (vring_buf != null) {
             mtlSend(void, vring_buf, mtlSel("release"));
         }
         // Encoded commands retain the old buffer. Start a new allocation
         // instead of overwriting earlier draws in the same command buffer.
-        vring_cap = @max(cap, vring_cap * 2);
+        vring_cap = upload_limit;
         vring_buf = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), @as(u64, vring_cap), @as(u64, 0));
         if (vring_buf == null) @panic("Metal vertex buffer allocation failed");
         vring_ptr = mtlSend([*]u8, vring_buf, mtlSel("contents"));
@@ -570,7 +751,17 @@ fn bindVertices(enc: MTLId, bytes: [*]const u8, len: usize) void {
         return;
     }
     vring_offset = (vring_offset + 255) & ~@as(usize, 255);
+    if (len > upload_limit or (ReplayUploads.active and vring_offset + len > (ReplayUploads.index + 1) * ReplayUploads.size)) {
+        const one = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev,
+            mtlSel("newBufferWithBytes:length:options:"), bytes, len, 0) orelse @panic("vertex upload failed");
+        defer mtlSend(void, one, mtlSel("release"));
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), one, 0, 0);
+        return;
+    }
+    ReplayUploads.beforeWrite();
+    const page_offset = vring_offset;
     ensureVring(vring_offset + len);
+    if (ReplayUploads.active) vring_offset = page_offset;
     const dest = vring_ptr + vring_offset;
     @memcpy(dest[0..len], bytes[0..len]);
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vring_buf, @as(u64, vring_offset), @as(u64, 0));
@@ -580,7 +771,8 @@ fn bindVertices(enc: MTLId, bytes: [*]const u8, len: usize) void {
 fn clearFrame() void {
     endCurEnc();
     frame_cleared = false;
-    vring_offset = 0;
+    if (cb_count == 0) vring_offset = 0;
+    ReplayUploads.begin();
 }
 
 fn roundClampDim(v: f64) u64 {
@@ -640,7 +832,7 @@ fn ensureFrame() void {
     resetGeometryCache();
     // Only the main framebuffer owns these slots here. Script surfaces
     // swap in their own color targets and retire them in releaseScriptCanvas.
-    for ([_]*MTLId{ &msaa_tex, &stencil_tex, &fb_tex, &clip_msaa_tex, &clip_full_tex }) |slot| {
+    for ([_]*MTLId{ &msaa_tex, &stencil_tex, &TileDepth.tex, &fb_tex, &clip_msaa_tex, &clip_full_tex }) |slot| {
         if (slot.*) |tex| mtlSend(void, tex, mtlSel("release"));
         slot.* = null;
     }
@@ -1081,7 +1273,7 @@ fn maybeReadback() void {
 }
 
 fn submit(cb: MTLId) void {
-    // Replays have no per-draw readback. Drain each phase at frame.flush.
+    // Replays have no per-draw readback. frame.flush bounds outstanding phases.
     if (!WAIT_FRAME and !repeatRender()) {
         mtlSend(void, cb, mtlSel("waitUntilCompleted"));
         return;
@@ -1296,7 +1488,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
             else => {},
         }
     }
-    endCurEnc();
+    closeColor();
     flattenCurrentPath();
     const batch = collectTris();
     defer batch.deinit();
@@ -1314,7 +1506,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
 // Fill triangles use winding and a cover triangle. Stroke triangles already
 // describe the expanded outline. Write opaque coverage once even at joins.
 fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
-    endCurEnc();
+    closeColor();
     const nv = if (stroke) geometry.len else geometry.len - 3;
     const ctex = clipNewMask();
     if (ctex == null) return null;
@@ -1336,8 +1528,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), if (stroke) 0 else nv, if (stroke) nv else 3);
     mtlSend(void, enc, mtlSel("endEncoding"));
-    mtlSend(void, cb, mtlSel("commit"));
-    submit(cb);
+    Discovery.submitMask(cb, false);
     return ctex;
 }
 
@@ -1395,6 +1586,66 @@ fn captureInset(verbs: []f64, pts: []f64) void {
         static_inset.captureCompound(verbs, pts);
 }
 
+// A local clip is stable only within one paint. Its mask is produced on
+// the same queue before the open color buffer is committed. Keep the mask
+// out of the writable pool until every draw referencing it is submitted.
+// Never let a persistent world-space clip cache depend on a local entry.
+const LocalClips = struct {
+    const Entry = struct {
+        parent: MTLId,
+        texture: MTLId,
+        matrix: [6]f64,
+        odd: bool,
+        verbs: []const f64,
+        pts: []const f64,
+    };
+    var entries: [16]Entry = undefined;
+    var count: usize = 0;
+    // Coordinates may alias scene scratch that the next clip overwrites.
+    var data: [8192]f64 = undefined;
+    var used: usize = 0;
+
+    fn owns(tex: MTLId) bool {
+        for (entries[0..count]) |entry| if (entry.texture == tex) return true;
+        return false;
+    }
+
+    fn find(parent: MTLId, odd: bool, verbs: []const f64, pts: []const f64) MTLId {
+        const matrix = currentCtm();
+        for (entries[0..count]) |*entry| {
+            if (entry.parent == parent and entry.odd == odd and
+                std.mem.eql(f64, &entry.matrix, &matrix) and
+                std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
+                return entry.texture;
+        }
+        return null;
+    }
+
+    fn copy(values: []const f64) []const f64 {
+        const dst = data[used..][0..values.len];
+        @memcpy(dst, values);
+        used += values.len;
+        return dst;
+    }
+
+    fn remember(parent: MTLId, tex: MTLId, odd: bool, verbs: []const f64, pts: []const f64) void {
+        entries[count] = .{ .parent = parent, .texture = tex, .matrix = currentCtm(),
+            .odd = odd, .verbs = copy(verbs), .pts = copy(pts) };
+        count += 1;
+    }
+
+    fn retire() void {
+        for (entries[0..count]) |entry| {
+            if (clip_pool_n < clip_pool.len) {
+                clip_pool[clip_pool_n] = entry.texture;
+                clip_pool_n += 1;
+            } else mtlSend(void, entry.texture, mtlSel("release"));
+        }
+        count = 0;
+        used = 0;
+    }
+};
+
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
     ReplayKey.op(.clipPushImpl, .{verbs, pts, useCtm, evenOdd, requestMajority});
     if (clip_depth >= clip_stack.len) return;
@@ -1411,6 +1662,24 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     const majority = requestMajority and clip_depth == 0 and MSAA_SAMPLES == 4;
     if (clip_depth == 0) majority_root = majority;
     if (ReplayMasks.push()) return;
+    // Only immutable or pinned parents can be identified by texture.
+    // Use the same per-target texture limit as the static cache. When the
+    // budget runs out, earlier hits remain usable and misses use the pool.
+    const local = useCtm and !majority and WAIT_FRAME and !source_active and
+        Coverage.phase == null and static_limit != 0 and
+        (immutableClip(parent) or LocalClips.owns(parent));
+    if (local) {
+        if (LocalClips.find(parent, evenOdd, verbs, pts)) |tex| {
+            if (clip_depth == 0) {
+                root_band = SideBand.capture(verbs, pts, currentCtm());
+                if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
+            }
+            clip_stack[clip_depth] = tex;
+            clip_depth += 1;
+            return;
+        }
+    }
+    const pin = local and LocalClips.count < static_limit and verbs.len + pts.len <= LocalClips.data.len - LocalClips.used;
     const cacheable = !useCtm and static_limit != 0 and immutableClip(parent) and verbs.len + pts.len <= 8192;
     if (cacheable) {
         for (static_clips[0..static_count]) |*entry| {
@@ -1445,7 +1714,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
             else => {},
         }
     }
-    endCurEnc();
+    if (!pin) closeColor();
     var savedDepth: usize = 0;
     if (!useCtm) {
         savedDepth = ctm_depth;
@@ -1482,8 +1751,8 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
-    mtlSend(void, cb, mtlSel("commit"));
-    submit(cb);
+    Discovery.submitMask(cb, cacheable and static_count < static_limit);
+    if (pin) LocalClips.remember(parent, ctex, evenOdd, verbs, pts);
     if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, majority, verbs, pts);
     if (clip_depth == 0 and useCtm) {
         root_band = SideBand.capture(verbs, pts, currentCtm());
@@ -1491,6 +1760,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     }
     if (!useCtm and !evenOdd) captureInset(verbs, pts);
     ReplayMasks.save(ctex);
+    HardClip.record(vbuf[0..nv]);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
     if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
@@ -1522,14 +1792,15 @@ fn clipPop() void {
     if (clip_depth == 0) return;
     static_inset = .{};
     clip_depth -= 1;
+    HardClip.bounds[clip_depth] = null;
     if (clip_depth == 0) {
         root_band = null;
         root_rim = null;
     }
     // Draws bind the current clip in setEncClip. Changing an immutable
     // binding does not require resolving the framebuffer or ending its pass.
-    if (ReplayMasks.reading or immutableClip(clip_stack[clip_depth])) return;
-    endCurEnc();
+    if (ReplayMasks.reading or immutableClip(clip_stack[clip_depth]) or LocalClips.owns(clip_stack[clip_depth])) return;
+    closeColor();
     if (clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = clip_stack[clip_depth];
         clip_pool_n += 1;
@@ -1554,13 +1825,12 @@ fn blurPass(dst: MTLId) MTLId {
 // feathered mask still respects the accumulated clip).
 fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32, applyParent: f32, parentTex: MTLId) void {
     ensureFrame();
-    endCurEnc();
+    closeColor();
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     encodeCoverageBlur(cb, src, dst, parentTex, .{ dx, dy, sigma, radius, applyParent, 0, 0, 0 });
-    mtlSend(void, cb, mtlSel("commit"));
-    submit(cb);
+    Discovery.submitMask(cb, false);
 }
 
 // BlurParams in MSL. Clip masks clamp at the boundary. A drop shadow
@@ -1568,6 +1838,15 @@ fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32
 fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, params: [8]f32) void {
     const rpd = blurPass(dst);
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+    // Hard inner modes 2 and 3 multiply all channels by parent alpha.
+    // The zero clear already supplies their result outside the parent.
+    // Keep inset modes, nonzero kernels and canvas passes unchanged.
+    if (Coverage.phase != null and params[3] == 0 and (params[4] == 2 or params[4] == 3) and
+        clip_depth > 0 and parentTex == clip_stack[clip_depth - 1])
+    {
+        if (HardClip.bounds[clip_depth - 1]) |rect|
+            mtlSend1(void, HardClip.Rect, enc, mtlSel("setScissorRect:"), rect);
+    }
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_blur);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), src, @as(u64, 0));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 1));
@@ -1633,7 +1912,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     cover[2].y = 3;
     renderTriangles(.{ .len = 3, .bytes = &cover }, grad, blend, amt, mask, false);
     if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("feature outerFeather\n", .{});
-    endCurEnc();
+    closeColor();
     for ([_]MTLId{src, mask}) |tex| {
         if (clip_pool_n < clip_pool.len) {
             clip_pool[clip_pool_n] = tex;
@@ -1853,6 +2132,82 @@ const ReplayKey = struct {
 // convolution, ancestor coverage and clip-rule decisions. Keep only red
 // and alpha for the tiles this grid will sample. Subsequent paints consume
 // the whole stack in order or fall back to a fresh, uncached paint.
+// An anchor can pack masks before the current tile plan is complete.
+// Verify coverage against the fresh directory before publishing anything.
+// On a miss phase 1 of the grid performs the ordinary collection.
+const MaskForecast = struct {
+    const capacity = 1 + 256 * 256; // replay_tiles.zig, 32 px tiles at 8192²
+    const Directory = struct {
+        width: u64 = 0,
+        height: u64 = 0,
+        len: usize = 0,
+        tiles: usize = 0,
+        words: [capacity]u32 = undefined,
+    };
+    var grids: [2]Directory = .{ .{}, .{} };
+    var remap: [capacity]u32 = undefined;
+    var table: MTLId = null;
+    var tiles: usize = 0;
+
+    fn upload(words: []const u32) MTLId {
+        return mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev,
+            mtlSel("newBufferWithBytes:length:options:"), @ptrCast(words.ptr), words.len * 4, 0);
+    }
+
+    fn start(n: u32) bool {
+        const prior = &grids[n / 16];
+        if (prior.len == 0 or prior.width != FB_W or prior.height != FB_H or
+            ReplayMasks.pipeline == null or !TESS_CACHE or std.posix.getenv("SPIKE3_FULL_REPLAY") != null) return false;
+        tiles = prior.tiles;
+        table = ReplayMasks.inverse(prior.words[0..prior.len], tiles);
+        return table != null;
+    }
+
+    fn complete(n: u32) void {
+        const prior = &grids[n / 16];
+        const fresh = ReplayRegion.plan.directory();
+        const attempted = table != null;
+        if (table) |buf| mtlSend(void, buf, mtlSel("release"));
+        table = null;
+        var fits = attempted and fresh != null and prior.len == fresh.?.len and !ReplayMasks.failed and
+            ReplayMasks.count != 0 and ReplayKey.active and (n == 0 or ReplayKey.pos == ReplayKey.bytes.items.len);
+        if (fresh) |words| {
+            if (fits) {
+                remap[0] = words[0] | 0x80000000;
+                for (words[1..], 1..) |word, i| {
+                    remap[i] = if (word != 0) prior.words[i] else 0;
+                    if (word != 0 and remap[i] == 0) fits = false;
+                }
+                if (fits) {
+                    ReplayMasks.packed_table = upload(remap[0..words.len]);
+                    fits = ReplayMasks.packed_table != null;
+                }
+            }
+            if (!fits) {
+                // Grow to include newly occupied tiles, bounded to 23 packed
+                // rows of 32 tiles. A larger union restarts from this pose.
+                if (attempted and prior.len == words.len) {
+                    for (words[1..], 1..) |word, i| {
+                        if (word != 0 and prior.words[i] == 0) {
+                            prior.tiles += 1;
+                            prior.words[i] = @intCast(prior.tiles);
+                        }
+                    }
+                } else prior.len = 0;
+                if (prior.len == 0 or prior.tiles > 23 * 32) {
+                    prior.len = words.len;
+                    prior.width = FB_W;
+                    prior.height = FB_H;
+                    prior.tiles = ReplayRegion.plan.count;
+                    @memcpy(prior.words[0..prior.len], words);
+                }
+            }
+        } else prior.len = 0;
+        if (!fits) ReplayMasks.release();
+        ReplayMasks.collecting = false;
+    }
+};
+
 const ReplayMasks = struct {
     const Entry = struct {
         tex: MTLId,
@@ -1868,10 +2223,27 @@ const ReplayMasks = struct {
     var reading = false;
     var failed = false;
     var packed_table: MTLId = null;
+    var gather: MTLId = null;
+
+    // Invert the exact encoder directory, preserving existing slot numbers
+    // even for a forecast union. Zero means an unoccupied or invalid slot.
+    fn inverse(words: []const u32, tiles: usize) MTLId {
+        if (tiles == 0 or tiles > 8192) return null;
+        var xy: [8192]u32 = undefined;
+        @memset(xy[0..tiles], 0);
+        for (words[1..], 0..) |entry, i| {
+            if (entry == 0) continue;
+            if (entry > tiles) return null;
+            xy[entry - 1] = @intCast(1 + (i % words[0]) + (i / words[0]) * 65536);
+        }
+        return MaskForecast.upload(xy[0..tiles]);
+    }
     var pipeline: MTLId = null;
 
     fn release() void {
         for (entries[0..count]) |e| mtlSend(void, e.tex, mtlSel("release"));
+        if (gather) |buf| mtlSend(void, buf, mtlSel("release"));
+        gather = null;
         if (packed_table) |buf| mtlSend(void, buf, mtlSel("release"));
         packed_table = null;
         count = 0;
@@ -1883,11 +2255,13 @@ const ReplayMasks = struct {
     fn begin(n: u32) void {
         cursor = 0;
         reading = packed_table != null;
-        collecting = n % 16 == 1 and ReplayRegion.active() and !failed and
+        collecting = !reading and !failed and
             std.posix.getenv("SPIKE3_MASK_BYPASS") == null and
             std.posix.getenv("SPIKE3_NO_CLIP") == null and
             std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") == null and
-            std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") == null;
+            std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") == null and
+            ((AttachmentPolicy.enabled and n % 16 == 0 and MaskForecast.start(n)) or
+                (n % 16 == 1 and ReplayRegion.active()));
     }
 
     fn finish() void {
@@ -1923,7 +2297,8 @@ const ReplayMasks = struct {
 
     fn save(src: MTLId) void {
         if (!collecting or failed) return;
-        const height = (ReplayRegion.plan.count + 31) / 32 * 32;
+        const tiles = if (MaskForecast.table != null) MaskForecast.tiles else ReplayRegion.plan.count;
+        const height = (tiles + 31) / 32 * 32;
         // 32 tiles per row, RG8Unorm. Bound the texture payload per grid.
         if (count == entries.len or height > 8192 or (count + 1) * height * 2048 > 128 * 1024 * 1024) {
             failed = true;
@@ -1934,6 +2309,12 @@ const ReplayMasks = struct {
         const desc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 30, 1024, height, false);
         mtlSend1(void, u64, desc, mtlSel("setStorageMode:"), @as(u64, 2));
         mtlSend1(void, u64, desc, mtlSel("setUsage:"), @as(u64, 3));
+        if (MaskForecast.table == null and gather == null) {
+            gather = inverse(ReplayRegion.plan.directory().?, tiles) orelse {
+                failed = true;
+                return;
+            };
+        }
         const tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), desc) orelse {
             failed = true;
             return;
@@ -1945,8 +2326,8 @@ const ReplayMasks = struct {
         mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), pipeline);
         mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), src, 0);
         mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), tex, 1);
-        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), ReplayRegion.table, 0, 0);
-        mtlSend2(void, Coverage.Grid, Coverage.Grid, enc, mtlSel("dispatchThreads:threadsPerThreadgroup:"), .{ .w = FB_W, .h = FB_H }, .{ .w = 16, .h = 16 });
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), if (MaskForecast.table != null) MaskForecast.table else gather, 0, 0);
+        mtlSend2(void, Coverage.Grid, Coverage.Grid, enc, mtlSel("dispatchThreads:threadsPerThreadgroup:"), .{ .w = 32, .h = 32, .d = tiles }, .{ .w = 16, .h = 16 });
         mtlSend(void, enc, mtlSel("endEncoding"));
         mtlSend(void, cb, mtlSel("commit"));
         submit(cb);
@@ -1955,6 +2336,114 @@ const ReplayMasks = struct {
 
 // The two grids have different shifted draws. Build each directory from
 // its own anchor and never carry masks or device bounds into a new pose.
+// All ordinary regional vertices have z=0. Seed live tiles with depth 0,
+// leaving holes at 1. Preserve all eight winding bits and the original
+// fragment guard. Recreate depth for every new encoder after an upload.
+const TileDepth = struct {
+    var tex: MTLId = null;
+    var mesh: MTLId = null;
+    var cache: MTLId = null;
+    var n: usize = 0;
+    var no_color: MTLId = null;
+    var seed_state: MTLId = null;
+    var states: [5]MTLId = @splat(null);
+    fn formats(desc: MTLId) void {
+        mtlSend1(void, u64, desc, mtlSel("setStencilAttachmentPixelFormat:"), @as(u64, 260));
+        mtlSend1(void, u64, desc, mtlSel("setDepthAttachmentPixelFormat:"), @as(u64, 260));
+    }
+    fn init() void {
+        no_color = makePipeMode(0, null, false, true);
+        seed_state = makeDepthDS(0, 0, 0, 7, 0, 0, 7, true);
+        states = .{
+            makeDepthDS(6, 7, 0, 7, 255, 255, 2, false),
+            makeDepthDS(1, 1, 0, 5, 255, 255, 2, false),
+            makeDepthDS(1, 1, 1, 5, 1, 255, 2, false),
+            makeDepthDS(2, 2, 0, 7, 255, 255, 2, false),
+            makeDepthDS(0, 0, 0, 7, 255, 0, 2, false),
+        };
+    }
+    fn select(ds: MTLId) MTLId {
+        if (ds == mtl_ds_write) return states[0];
+        if (ds == mtl_ds_test_reset) return states[1];
+        if (ds == mtl_ds_odd_reset) return states[2];
+        if (ds == mtl_ds_union) return states[3];
+        if (ds == mtl_ds_always) return states[4];
+        return ds;
+    }
+    fn prepare(words: []const u32) bool {
+        if (no_color == null or seed_state == null) return false;
+        for (states) |ds| if (ds == null) return false;
+        if (tex == null) {
+            const desc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), 260, FB_W, FB_H, false);
+            mtlSend1(void, u64, desc, mtlSel("setTextureType:"), @as(u64, 4));
+            mtlSend1(void, u64, desc, mtlSel("setUsage:"), @as(u64, 4));
+            mtlSend1(void, u64, desc, mtlSel("setStorageMode:"), @as(u64, 3));
+            mtlSend1(void, u64, desc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
+            tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), desc) orelse return false;
+        }
+        const plan = &ReplayRegion.plan;
+        const side = @import("rive/replay_tiles.zig").cell;
+        const dim = 32 / side;
+        var cap = plan.count * 6;
+        if (plan.count <= plan.fine.len) {
+            var runs: usize = 0;
+            for (plan.fine[0..plan.count]) |bits| {
+                for (0..dim) |y| {
+                    const row = (bits >> @intCast(y * dim)) & ((1 << dim) - 1);
+                    runs += @popCount(row & ~(row << 1));
+                }
+            }
+            if (runs > 0 and runs <= 16384) {
+                cache = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), plan.count * 4104, 0);
+                if (cache != null) cap = runs * 6;
+            }
+        }
+        mesh = mtlSend2(MTLId, u64, u64, mtl_dev, mtlSel("newBufferWithLength:options:"), cap * @sizeOf(MVtx), 0) orelse return false;
+        const vertices: [*]MVtx = @ptrCast(@alignCast(mtlSend([*]u8, mesh, mtlSel("contents"))));
+        const mask: ?[*]u64 = if (cache) |c| @ptrCast(@alignCast(mtlSend([*]u8, c, mtlSel("contents")))) else null;
+        n = 0;
+        for (words[1..], 0..) |entry, i| {
+            if (entry == 0) continue;
+            const tx = i % plan.cols * 32;
+            const ty = i / plan.cols * 32;
+            if (mask) |p| {
+                const bits = plan.fine[entry - 1];
+                p[(entry - 1) * 513] = bits;
+                for (0..dim) |y| {
+                    var row = (bits >> @intCast(y * dim)) & ((1 << dim) - 1);
+                    while (row != 0) {
+                        const x: usize = @ctz(row);
+                        const len: usize = @ctz(~(row >> @intCast(x)));
+                        quad(vertices, tx + x * side, ty + y * side, len * side, side);
+                        row &= row + (@as(u64, 1) << @intCast(x));
+                    }
+                }
+            } else quad(vertices, tx, ty, 32, 32);
+        }
+        return true;
+    }
+    fn quad(vertices: [*]MVtx, left: usize, top: usize, width: usize, height: usize) void {
+        for ([_]usize{ 0, 1, 2, 2, 1, 3 }) |corner| {
+            const x: f32 = @floatFromInt(left + (corner & 1) * width);
+            const y: f32 = @floatFromInt(top + (corner >> 1) * height);
+            vertices[n] = .{ .x = x * 2 / @as(f32, @floatFromInt(FB_W)) - 1, .y = 1 - y * 2 / @as(f32, @floatFromInt(FB_H)), .r = 0, .g = 0, .b = 0, .a = 0 };
+            n += 1;
+        }
+    }
+    fn seed(enc: MTLId) void {
+        mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), no_color);
+        mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), seed_state);
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mesh, 0, 0);
+        mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, n));
+    }
+    fn release() void {
+        if (cache) |c| mtlSend(void, c, mtlSel("release"));
+        cache = null;
+        if (mesh) |buf| mtlSend(void, buf, mtlSel("release"));
+        mesh = null;
+    }
+};
+
 const ReplayRegion = struct {
     var plan: @import("rive/replay_tiles.zig") = .{};
     var table: MTLId = null;
@@ -1965,13 +2454,37 @@ const ReplayRegion = struct {
         if (!TESS_CACHE or std.posix.getenv("SPIKE3_FULL_REPLAY") != null) plan.valid = false;
     }
 
+    // Limit rasterization to the bounding rectangle of all live tiles.
+    // Keep the sparse directory for fragment rejection and accumulation.
+    const Rect = extern struct { x: u64, y: u64, width: u64, height: u64 };
+    var rect: Rect = undefined;
+
     fn publish() void {
         const words = plan.directory() orelse return;
+        if (!TileDepth.prepare(words)) {
+            ReplayMasks.release();
+            return;
+        }
+        var left = FB_W;
+        var top = FB_H;
+        var right: u64 = 0;
+        var bottom: u64 = 0;
+        for (words[1..], 0..) |entry, i| {
+            if (entry == 0) continue;
+            const x = (i % plan.cols) * 32;
+            const y = (i / plan.cols) * 32;
+            left = @min(left, x);
+            top = @min(top, y);
+            right = @max(right, x + 32);
+            bottom = @max(bottom, y + 32);
+        }
+        rect = .{ .x = left, .y = top, .width = @min(right, FB_W) - left, .height = @min(bottom, FB_H) - top };
         table = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev, mtlSel("newBufferWithBytes:length:options:"), @ptrCast(words.ptr), words.len * 4, 0);
     }
 
     fn release() void {
         ReplayMasks.release();
+        TileDepth.release();
         if (table) |buf| mtlSend(void, buf, mtlSel("release"));
         table = null;
     }
@@ -2002,12 +2515,16 @@ const Coverage = struct {
     // Only shifted draws consume slots. Restart at the second grid because
     // including outlines changes the order of those draws.
     var slots: [256]?SavedGeometry = @splat(null);
+    // Non-shifting draws that miss the persistent cache may reuse CPU
+    // vertices within this grid. Share the existing replay byte budget.
+    var fixed_grid: [1024]?SavedGeometry = @splat(null);
     var cursor: usize = 0;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     var remaining: usize = 0;
 
     fn reset() void {
         @memset(&slots, null);
+        @memset(&fixed_grid, null);
         _ = arena.reset(.retain_capacity);
         remaining = 8 * 1024 * 1024;
     }
@@ -2036,6 +2553,7 @@ const Coverage = struct {
             .stroke = stroke, .geometry = .{ .len = copy.len, .bytes = copy }, .refine = refine };
     }
     var add: MTLId = null;
+    var add_cells: MTLId = null;
     var resolve: MTLId = null;
     // Owned by this framebuffer. A replay is synchronous through its final
     // resolve, so a new discovery cannot race the previous sum consumer.
@@ -2144,7 +2662,9 @@ const Coverage = struct {
 
     fn dispatch(cb: MTLId, pipe: MTLId, n: ?u32) void {
         const enc = mtlSend(MTLId, cb, mtlSel("computeCommandEncoder")) orelse @panic("coverage encoder failed");
-        mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), pipe);
+        const fine = n != null and ReplayRegion.active() and TileDepth.cache != null;
+        if (fine) mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), TileDepth.cache, 0, 3);
+        mtlSend1(void, MTLId, enc, mtlSel("setComputePipelineState:"), if (fine) add_cells else pipe);
         mtlSend2(void, MTLId, u64, enc, mtlSel("setTexture:atIndex:"), fb_tex, 0);
         mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setBuffer:offset:atIndex:"), sum, 0, 0);
         if (n) |i| {
@@ -2164,6 +2684,13 @@ const Coverage = struct {
     fn finish(replayable: bool) void {
         const n = phase orelse {
             const mixed = replayable and MSAA_SAMPLES == 4 and round_line and oblique_line;
+            if (Discovery.discard) {
+                Discovery.discard = false;
+                if (!mixed) {
+                    Discovery.retry = true;
+                    return;
+                }
+            }
             if (mixed and ReplayKey.restore()) return;
             ReplayKey.invalidate();
             outline = false;
@@ -2176,12 +2703,14 @@ const Coverage = struct {
             const lib = loadMetalLibrary(@embedFile("rive-path.metallib")) orelse @panic("missing path library");
             defer mtlSend(void, lib, mtlSel("release"));
             add = pipeline(lib, "coverageAdd");
+            add_cells = pipeline(lib, "coverageAddCells");
             resolve = pipeline(lib, "coverageResolve");
             ReplayMasks.pipeline = pipeline(lib, "packReplayMask");
         }
         // Frame flush has drained the capture commands. Verify the full
         // paint sequence before accepting any replay by push ordinal. A
         // mismatch retries this phase without masks before adding pixels.
+        if (AttachmentPolicy.enabled and n % 16 == 0) MaskForecast.complete(n);
         if (ReplayMasks.reading or ReplayMasks.collecting) {
             if (!ReplayKey.active or ReplayKey.pos != ReplayKey.bytes.items.len) ReplayMasks.failed = true;
             if (ReplayMasks.reading and (ReplayMasks.failed or ReplayMasks.cursor != ReplayMasks.count)) {
@@ -2218,7 +2747,7 @@ const Coverage = struct {
 };
 
 fn repeatRender() bool {
-    return Coverage.phase != null;
+    return Coverage.phase != null or Discovery.retry;
 }
 
 fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
@@ -2254,6 +2783,13 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
             if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
         }
     }
+    const grid_cache = !shift and eligible and Coverage.phase != null and
+        geometry_budget != 0 and index < Coverage.fixed_grid.len;
+    if (grid_cache) {
+        if (Coverage.fixed_grid[index]) |*entry| {
+            if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
+        }
+    }
     Coverage.refine = refine;
     defer Coverage.refine = false;
     const verts = if (stroke) |style| blk: {
@@ -2281,7 +2817,10 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     const transient = Geometry{ .len = verts.len, .bytes = verts };
     // Keep only the first geometry in a slot. Animated misses use scratch
     // space without evicting buffers still in flight or growing the cache.
-    if (!cache or saved_geometry[index] != null) return transient;
+    if (!cache or saved_geometry[index] != null) {
+        if (grid_cache) Coverage.remember(&Coverage.fixed_grid[index], verts, color, stroke);
+        return transient;
+    }
     const path = cur_path.segs.items;
     const size = verts.len * @sizeOf(MVtx);
     const cost = path.len * @sizeOf(PathSeg) + size;
@@ -3282,6 +3821,28 @@ fn pathClose(f: i64) void {
 ~pub tor path.close { f: i64 }
 ~proc path.close|zig { pathClose(f); }
 
+pub const BoundNumberRun = @import("rive/binding.zig").Run;
+~pub tor path.numberRun { f: i64, run: BoundNumberRun }
+~proc path.numberRun|zig {
+    var x = run.x;
+    for (run.bytes,0..) |_,i| {
+        const glyph = run.glyph(i) orelse continue;
+        var k: usize = 0;
+        const p = glyph.coords;
+        for (glyph.verbs) |verb| {
+            switch (verb) {
+                0 => pathMove(f,x+p[k],p[k+1]),
+                1 => pathLine(f,x+p[k],p[k+1]),
+                4 => pathCubic(f,x+p[k],p[k+1],x+p[k+2],p[k+3],x+p[k+4],p[k+5]),
+                5 => { pathClose(f); continue; },
+                else => unreachable,
+            }
+            k += if (verb == 4) @as(usize,6) else 2;
+        }
+        x += run.step(glyph,i);
+    }
+}
+
 // Metal paths use 3/4 for cubic/close. Convert at the boundary so the
 // retained runtime handler and scene compiler measure the same curves.
 fn applyPathEffect(start: f64, end: f64, offset: f64, mode: f64, fill: bool, dash: ?[]const f64, offsetPercent: bool) void {
@@ -3516,14 +4077,77 @@ fn imgHash(bytes: []const u8) u64 {
     return h;
 }
 
+// Only generated literals have immutable, program-lifetime storage. Never
+// retain a caller's address: dynamic data can change or reuse an allocation.
+var activeImageLiterals: []const []const u8 = &.{};
+var imageLiteralHashes: []?u64 = &.{};
+fn imageContentHash(bytes: []const u8) u64 {
+    for (activeImageLiterals, 0..) |literal, i| {
+        if (literal.ptr != bytes.ptr or literal.len != bytes.len) continue;
+        if (imageLiteralHashes[i]) |hash| return hash;
+        const hash = imgHash(bytes);
+        imageLiteralHashes[i] = hash;
+        return hash;
+    }
+    return imgHash(bytes);
+}
+
 fn decodeImage(bytes: []const u8) ?DecodedImg {
     return decodeTexture(bytes, false);
+}
+
+// ImageIO treats this PNG combination as sRGB, but the Web upload
+// decodes the pure power curve before encoding into sRGB. Restrict the
+// correction to gAMA 1/2.2 with explicit sRGB primaries and no profile.
+fn powerPng(data: []const u8) bool {
+    if (!std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return false;
+    var bytes = data[8..];
+    var gamma = false;
+    var primaries = false;
+    while (bytes.len >= 12) {
+        const n: usize = std.mem.readInt(u32, bytes[0..4], .big);
+        if (n > bytes.len - 12) return false;
+        const tag = bytes[4..8];
+        if (std.mem.eql(u8, tag, "IDAT")) return gamma and primaries;
+        for ([_][]const u8{ "sRGB", "iCCP", "cICP" }) |profile| {
+            if (std.mem.eql(u8, tag, profile)) return false;
+        }
+        if (std.mem.eql(u8, tag, "gAMA")) gamma = n == 4 and std.mem.readInt(u32, bytes[8..12], .big) == 45455;
+        if (std.mem.eql(u8, tag, "cHRM")) {
+            if (n != 32) return false;
+            for ([_]u32{ 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000 }, 0..) |v, i| {
+                if (std.mem.readInt(u32, bytes[8 + 4*i ..][0..4], .big) != v) return false;
+            }
+            primaries = true;
+        }
+        bytes = bytes[n + 12 ..];
+    }
+    return false;
+}
+
+fn powerToSrgb(pixels: []u8) void {
+    var lut: [256]u8 = undefined;
+    for (&lut, 0..) |*out, i| {
+        const v = @as(f64, @floatFromInt(i)) / 255.0;
+        const l = std.math.pow(f64, v, 100000.0 / 45455.0);
+        const srgb = if (l <= 0.0031308) 12.92 * l else 1.055 * std.math.pow(f64, l, 1.0 / 2.4) - 0.055;
+        out.* = @intFromFloat(@round(255 * srgb));
+    }
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        const a: u32 = pixels[i + 3];
+        if (a == 0) continue;
+        for (pixels[i..][0..3]) |*ch| {
+            const v = @min(255, (@as(u32, ch.*) * 255 + a / 2) / a);
+            ch.* = @intCast((@as(u32, lut[v]) * a + 127) / 255);
+        }
+    }
 }
 
 fn decodeTexture(bytes: []const u8, mipmapped: bool) ?DecodedImg {
     var s = bytes;
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') s = s[1 .. s.len - 1];
-    const key = ImageKey{ .hash = imgHash(s), .mipmapped = mipmapped };
+    const key = ImageKey{ .hash = imageContentHash(s), .mipmapped = mipmapped };
     if (img_cache.get(key)) |e| return e;
     const marker = std.mem.indexOf(u8, s, ";base64,") orelse return null;
     const payload = std.mem.trimRight(u8, s[marker + 8 ..], "\" \t\r\n");
@@ -3559,6 +4183,7 @@ fn decodeTexture(bytes: []const u8, mipmapped: bool) ?DecodedImg {
     if (dataPtr == null) { std.heap.page_allocator.free(buf); return null; }
     CGContextDrawImage(ctx, ImgRect{ .x = 0, .y = 0, .w = @floatFromInt(iw), .h = @floatFromInt(ih) }, cgimg);
     @memcpy(buf[0..n], @as([*]const u8, @ptrCast(dataPtr))[0..n]);
+    if (mipmapped and powerPng(raw)) powerToSrgb(buf);
     ensureFrame();
     const tdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, @as(u64, iw), @as(u64, ih), mipmapped);
     mtlSend1(void, u64, tdesc, mtlSel("setUsage:"), @as(u64, 5));
@@ -3605,6 +4230,10 @@ const SourceTarget = struct {
     }
 };
 fn beginScriptSource(id: usize, w: u32, h: u32) void {
+    if (Discovery.discard) {
+        if (Discovery.dropped or cur_enc != null) @panic("unexpected source after speculative paint");
+        Discovery.discard = false;
+    }
     if (source_active or clip_depth != 0 or ctm_depth != 0 or checkCpuRecord()) @panic("Unsupported script source scope");
     ensureFrame();
     endCurEnc();
@@ -3947,9 +4576,9 @@ fn texturedMeshSampler() MTLId {
         defer mtlSend(void, sd, mtlSel("release"));
         mtlSend1(void, u64, sd, mtlSel("setMinFilter:"), 1);
         mtlSend1(void, u64, sd, mtlSel("setMagFilter:"), 1);
-        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), 2);
-        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), 2);
-        mtlSend1(void, u64, sd, mtlSel("setMipFilter:"), 2); // MTLSamplerMipFilterLinear
+        mtlSend1(void, u64, sd, mtlSel("setSAddressMode:"), 0);
+        mtlSend1(void, u64, sd, mtlSel("setTAddressMode:"), 0);
+        mtlSend1(void, u64, sd, mtlSel("setMipFilter:"), 1); // Nearest level, bilinear within it.
         meshSampler = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newSamplerStateWithDescriptor:"), sd) orelse @panic("mesh sampler failed");
     }
     return meshSampler;
@@ -3964,6 +4593,10 @@ fn texturedMeshSampler() MTLId {
 fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f64) void {
     ReplayKey.active = false;
     const img = decodeTexture(bytes, true) orelse return;
+    drawMeshTexture(img, false, boneMats, verts, widx, wval, tris, uvs, o, blend, amt);
+}
+
+fn drawMeshTexture(img: DecodedImg, source: bool, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, o: f64, blend: u8, amt: f64) void {
     const nv = verts.len / 2;
     const ntri = tris.len / 3;
     if (ntri == 0 or uvs.len < nv * 2) return;
@@ -3997,11 +4630,12 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     const tv = std.heap.page_allocator.alloc(TVtx, ntri * 3) catch @panic("spike3 metal: OOM texmesh verts");
     defer std.heap.page_allocator.free(tv);
     const m = currentCtm();
-    // Only an isolated rigid triangle needs its exterior sampled at
-    // pixel centers. Keep shared edges and deformed meshes on the usual
-    // hardware path, without touching the render pass or its sample count.
+    // Match the 4-bit subpixel grid observed in the headless Web reference.
+    // Keep the original skin output, transform and nested source untouched.
     const coverage = @import("rive/mesh_coverage.zig");
-    const isolated = MSAA_SAMPLES > 1 and ntri == 1 and std.mem.eql(f64, boneMats, &.{ 1, 0, 0, 1, 0, 0 });
+    const rasterRuns = MSAA_SAMPLES > 1;
+    var spans = std.ArrayList(TVtx).empty;
+    defer spans.deinit(std.heap.page_allocator);
     var triangle: [3]coverage.Vertex = undefined;
     var k: usize = 0;
     for (0..ntri) |t| {
@@ -4013,9 +4647,11 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
         for (corners) |v| {
             const lx = dv[v * 2];
             const ly = dv[v * 2 + 1];
-            const px = m[0] * lx + m[2] * ly + m[4];
-            const py = m[1] * lx + m[3] * ly + m[5];
-            if (isolated) triangle[k] = .{ .x = px, .y = py, .u = uvs[v * 2], .v = uvs[v * 2 + 1] };
+            const x = m[0] * lx + m[2] * ly + m[4];
+            const y = m[1] * lx + m[3] * ly + m[5];
+            const px = if (source) x else @round(x * 16.0) / 16.0;
+            const py = if (source) y else @round(y * 16.0) / 16.0;
+            if (rasterRuns) triangle[k % 3] = .{ .x = px, .y = py, .u = uvs[v * 2], .v = uvs[v * 2 + 1] };
             tv[k] = .{
                 .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
                 .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
@@ -4023,6 +4659,11 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
                 .v = @floatCast(uvs[v * 2 + 1]),
             };
             k += 1;
+        }
+        if (rasterRuns) {
+            const row = coverage.runs(TVtx, std.heap.page_allocator, triangle, FB_W, FB_H) catch @panic("mesh coverage allocation failed");
+            defer std.heap.page_allocator.free(row);
+            spans.appendSlice(std.heap.page_allocator, row) catch @panic("mesh span allocation failed");
         }
     }
     if (k == 0) return;
@@ -4035,10 +4676,7 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
         }
         std.debug.print("TEXMESH nv={d} ntri={d} k={d} ndc_bbox=({d:.3},{d:.3})-({d:.3},{d:.3}) img={d}x{d} o={d:.3}\n", .{ nv, ntri, k, x0, y0, x1, y1, img.w, img.h, o });
     }
-    const vertices = if (isolated)
-        coverage.runs(TVtx, std.heap.page_allocator, triangle, FB_W, FB_H) catch @panic("spike3 metal: OOM mesh spans")
-    else tv[0..k];
-    defer if (isolated) std.heap.page_allocator.free(vertices);
+    const vertices = if (rasterRuns) spans.items else tv[0..k];
     if (vertices.len == 0) return;
     const enc = getFbEnc();
     if (blend == 3) {
@@ -4051,11 +4689,20 @@ fn drawTexturedMeshImpl(bytes: []const u8, boneMats: []f64, verts: []f64, widx: 
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), img.tex, @as(u64, 0));
     cur_enc_clip = null;
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), clipBound(), @as(u64, 1));
-    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), texturedMeshSampler(), @as(u64, 0));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentSamplerState:atIndex:"), if (source) mtl_samp else texturedMeshSampler(), @as(u64, 0));
     var opf: f32 = @floatCast(o);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, vertices.len));
+}
+
+~pub tor draw.sourceMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, id: usize }
+~proc draw.sourceMesh|zig {
+    _ = f;
+    ReplayKey.active = false;
+    const target = scriptSurfaces.get(id).?.source;
+    defer releaseScriptCanvas(id);
+    drawMeshTexture(.{ .tex = target.color.?, .w = @intCast(target.w), .h = @intCast(target.h) }, true, boneMats, verts, widx, wval, tris, uvs, 1, 3, 0);
 }
 
 ~pub tor draw.texturedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, bytes: string, o: f64 }
@@ -4304,6 +4951,10 @@ fn setOuterFeather(f: i64, strength: f64) void {
         rec_ops.clearRetainingCapacity();
         return;
     }
+    // The generated frame handler owns the key slots for this asset generation.
+    const LiteralKeys = struct { var values: [__imageLiterals.len]?u64 = @splat(null); };
+    activeImageLiterals = &__imageLiterals;
+    imageLiteralHashes = &LiteralKeys.values;
     profile_frame = std.posix.getenv("SPIKE3_METAL_TIMING") != null;
     if (profile_frame) encode_start = std.time.Instant.now() catch unreachable;
     if (Coverage.phase) |n| {
@@ -4320,7 +4971,9 @@ fn setOuterFeather(f: i64, strength: f64) void {
     geometry_index = 0;
     frame_w_req = width;
     frame_h_req = height;
+    Discovery.begin(__Scripts.len == 0);
     clearFrame();
+    @memset(&HardClip.bounds, null);
     static_inset = .{};
     clip_depth = 0;
     majority_root = false;
@@ -4341,10 +4994,18 @@ fn setOuterFeather(f: i64, strength: f64) void {
     // uninitialized texels to /tmp/spike3-metal.bmp.
     if (fb_tex == null) _ = getFbEnc();
     const cur_profile_cb = cur_cb;
+    if (ReplayUploads.active) closePass(true);
     endCurEnc();
+    LocalClips.retire();
     // Drain the queue: command buffers on one queue complete in order, so
     // waiting on the last commit waits for every earlier draw/clip op.
-    if (cb_count > 0) {
+    // Drain collectors, incomplete reads and the end of each 16-phase grid.
+    const phase_number = Coverage.phase orelse 32;
+    const defer_wait = AttachmentPolicy.enabled and ReplayMasks.reading and !ReplayMasks.failed and
+        ReplayKey.active and ReplayKey.pos == ReplayKey.bytes.items.len and ReplayMasks.cursor == ReplayMasks.count and
+        ReplayUploads.active and phase_number < 32 and phase_number % 16 != 15 and vring_offset < upload_limit;
+    if (defer_wait) ReplayUploads.retainReader();
+    if (cb_count > 0 and !defer_wait) {
         const newest = cb_ring[(cb_head + cb_count - 1) % CB_RING];
         mtlSend(void, newest, mtlSel("waitUntilCompleted"));
         if (profile_frame and cb_count == 1 and newest == cur_profile_cb) {
@@ -4358,7 +5019,9 @@ fn setOuterFeather(f: i64, strength: f64) void {
         cb_head = 0;
         cb_count = 0;
         last_cb = null;
+        ReplayUploads.drained();
     }
+    if (Coverage.phase == null and !Discovery.repainting) AttachmentPolicy.finish();
     Coverage.finish(__Scripts.len == 0);
     if (!repeatRender() and !texture_output and std.posix.getenv("SPIKE3_NO_READBACK") == null and std.posix.getenv("SPIKE3_BENCH") == null) {
         readbackAndWrite();
