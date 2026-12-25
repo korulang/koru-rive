@@ -1,12 +1,15 @@
 // The compiler owns the immutable plan. Mutable values, pending writes and
 // interpolation histories are ordinary scene fields, never shared pointers.
 const std = @import("std");
-pub const Kind = enum { number, boolean, color, trigger, string, index };
+pub const Kind = enum { number, boolean, color, trigger, string, index, list, asset, artboard };
 pub const Value = struct {
     kind: Kind = .number,
     n: f64 = 0,
     buf: [80]u8 = undefined,
     len: u8 = 0,
+    pub fn reference(kind: Kind, id: u32) Value {
+        return .{ .kind = kind, .n = @floatFromInt(id) };
+    }
     pub fn number(n: f64) Value {
         return .{ .n = @as(f32, @floatCast(n)) };
     }
@@ -43,6 +46,9 @@ pub const Edge = struct {
     scope: usize = 0,
     flags: u8 = 0,
     action: bool = false,
+    parent_list: ?usize = null,
+    row: usize = 0,
+    options: []const u32 = &.{},
     first: usize = 0,
     count: usize = 0,
     initial: Value = .{},
@@ -53,7 +59,15 @@ pub const Edge = struct {
         return e.flags & 3 != 0;
     }
 };
-pub const Op = struct { id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
+pub const Token = struct {
+    id: u16,
+    code: u32 = 0,
+    n: f32 = 0,
+    argc: u8 = 1,
+    source: ?usize = null,
+    name: []const u8 = "",
+};
+pub const Op = struct { tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
 pub const Plan = struct { sources: []const Source = &.{}, edges: []const Edge = &.{}, ops: []const Op = &.{}, animations: usize = 0 };
 const Segment = struct {
     from: f64 = 0,
@@ -84,6 +98,7 @@ pub const Motion = struct {
     smooth: bool = false,
     current: f64 = 0,
     seeded: bool = false,
+    version: u64 = 0,
     fn currentSegment(m: *Motion) *Segment {
         return if (m.smooth) &m.b else &m.a;
     }
@@ -176,7 +191,7 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
         490 => {
             if (input.kind == .string) return input;
             if (input.kind == .boolean) return Value.string(if (x == 0) "0" else "1");
-            if (input.kind == .trigger) return decimal(x, 0, 1);
+            if (input.kind == .trigger or input.kind == .index) return decimal(x, 0, 1);
             if (input.kind != .number) return null;
             return decimal(x, @intFromFloat(y), op.flag);
         },
@@ -186,6 +201,20 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
             v.trim();
             return v;
         },
+        532 => {
+            if (input.kind != .string) return null;
+            const space = " \t\r\n\x0b\x0c";
+            var str = input.text();
+            if (op.flag == 1 or op.flag == 3) str = std.mem.trimStart(u8, str, space);
+            if (op.flag == 2 or op.flag == 3) str = std.mem.trimEnd(u8, str, space);
+            return Value.string(str);
+        },
+        568 => {
+            if (input.kind == .list) return input;
+            if (input.kind != .number) return null;
+            return .{ .kind = .list, .n = if (op.flag == std.math.maxInt(u32)) 0 else @max(0, @floor(x)) };
+        },
+        591 => return Value.number(if (input.kind == .list) input.n else 0),
         535 => return Value.boolean(input.kind == .boolean and x == 0),
         504 => return .{ .kind = .trigger, .n = if (input.kind == .trigger or input.kind == .index) input.n + 1 else 0 },
         617 => return Value.number(if (input.kind == .string) std.fmt.parseFloat(f32, input.text()) catch 0 else x),
@@ -212,6 +241,81 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
         },
         else => return null,
     }
+}
+// A formula's postfix program is compiled once. Evaluation has no heap
+// allocations and never shares random values between scene instances.
+fn formula(op: Op, x: f32, random: f32) ?Value {
+    var stack: [64]f32 = undefined;
+    var size: usize = 0;
+    for (op.tokens) |token| {
+        const n: usize = switch (token.id) {
+            541 => 2,
+            542 => token.argc,
+            else => 0,
+        };
+        if (size < n) return null;
+        const a = stack[size - n .. size];
+        size -= n;
+        if (size >= stack.len) return null;
+        const v: f32 = switch (token.id) {
+            545 => x,
+            543 => token.n,
+            541 => arithmetic(a[0], a[1], token.code, false) orelse return null,
+            542 => switch (token.code) {
+                16 => if (n == 0) random else if (n == 1) a[0] * random else a[0] + (a[1] - a[0]) * random,
+                0, 1 => blk: {
+                    if (n == 0) return null;
+                    var best = a[0];
+                    for (a[1..]) |arg| best = if (token.code == 0) @min(best, arg) else @max(best, arg);
+                    break :blk best;
+                },
+                6, 15 => if (n < 2) return null else if (token.code == 6) std.math.pow(f32, a[0], a[1]) else std.math.atan2(a[0], a[1]),
+                else => if (n == 0) return null else arithmetic(a[0], 0, switch (token.code) {
+                    2 => 16,
+                    3 => 18,
+                    4 => 17,
+                    else => token.code,
+                }, false) orelse return null,
+            },
+            else => return null,
+        };
+        stack[size] = v;
+        size += 1;
+    }
+    if (size != 1) return null;
+    return Value.number(stack[0]);
+}
+fn template(op: Op, input: *const Value, sources: []const Cell) ?Value {
+    var rest = input.text();
+    var buf: [80]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    const out = stream.writer();
+    const open = if (op.flag == 1) "{" else "$" ++ "{";
+    var next: usize = 0;
+    while (std.mem.indexOf(u8, rest, open)) |start| {
+        const body = rest[start + open.len ..];
+        const stop = std.mem.indexOfScalar(u8, body, '}') orelse break;
+        out.writeAll(rest[0..start]) catch return null;
+        rest = body[stop + 1 ..];
+        var fields = std.mem.splitScalar(u8, body[0..stop], ':');
+        const key = fields.first();
+        const spec = fields.next() orelse "";
+        const index = if (key.len == 0) blk: {
+            next += 1;
+            break :blk next - 1;
+        } else std.fmt.parseInt(usize, key, 10) catch std.math.maxInt(usize);
+        for (op.tokens, 0..) |arg, i| {
+            if (i != index and !std.mem.eql(u8, arg.name, key)) continue;
+            const v = sources[arg.source.?].value;
+            if (v.kind == .string) out.writeAll(v.text()) catch return null else {
+                const number = if (std.mem.eql(u8, spec, "%d")) decimal(@trunc(@as(f32, @floatCast(v.n))), 0, 1) else decimal(@floatCast(v.n), 0, 2);
+                out.writeAll((number orelse return null).text()) catch return null;
+            }
+            break;
+        }
+    }
+    out.writeAll(rest) catch return null;
+    return Value.string(stream.getWritten());
 }
 pub const Cell = struct { value: Value, version: u64 = 0, sent: u64 = 0, incoming: ?f64 = null };
 pub const Target = struct { value: Value, seen: u64 = 0, dirty: bool = false, done: bool = false };
@@ -259,8 +363,20 @@ pub const Graph = struct {
         }
         return true;
     }
+    // Row entries are emitted after their parent. Hidden entries keep
+    // their source state but do not contribute reverse writes or triggers.
+    pub fn active(g: Graph, i: usize) bool {
+        var e = g.plan.edges[i];
+        while (e.parent_list) |parent| {
+            if (!g.targets[parent].done or g.targets[parent].value.n <= @as(f64, @floatFromInt(e.row))) return false;
+            e = g.plan.edges[parent];
+        }
+        return true;
+    }
     pub fn set(g: Graph, path: []const u8, v: Value) bool {
-        return g.write(g.find(path) orelse return false, v);
+        const i = g.find(path) orelse return false;
+        if (v.kind == .list and (v.n < 0 or v.n > g.plan.sources[i].initial.n or @floor(v.n) != v.n)) return false;
+        return g.write(i, v);
     }
     pub fn fire(g: Graph, path: []const u8) bool {
         const i = g.find(path) orelse return false;
@@ -281,7 +397,17 @@ pub const Graph = struct {
         var v = value;
         for (0..e.count) |k| {
             const op = g.plan.ops[e.first + if (rev) e.count - 1 - k else k];
-            v = convert(op, v, rev, g.motions, dt, g.clock.frames < 2) orelse return null;
+            if (op.id == 536) {
+                const m = &g.motions[op.anim];
+                if (!m.seeded or op.flag == 1 or (op.flag == 2 and m.version != g.sources[e.source].version)) {
+                    m.current = std.crypto.random.float(f32);
+                    m.seeded = true;
+                    m.version = g.sources[e.source].version;
+                }
+                v = formula(op, @floatCast(v.n), @floatCast(m.current)) orelse return null;
+            } else if (op.id == 177) {
+                v = template(op, &v, g.sources) orelse return null;
+            } else v = convert(op, v, rev, g.motions, dt, g.clock.frames < 2) orelse return null;
             if (!std.math.isFinite(v.n)) return null;
         }
         return v;
@@ -319,23 +445,31 @@ pub const Graph = struct {
         }
         // Capture dirty work before applying either direction. A target written
         // by a forward pass is never marked as an independent edit.
-        for (g.plan.edges, g.targets) |e, *t| {
+        for (g.plan.edges, g.targets, 0..) |e, *t, i| {
+            if (e.parent_list != null and !g.active(i)) continue;
             if (t.done and e.flags & 4 != 0) continue;
             const changed = !t.done or t.seen != g.sources[e.source].version;
             if (t.dirty and !(e.forward() and changed and e.flags & 8 != 0)) g.push(e, t);
         }
-        for (g.plan.edges, g.targets) |e, *t| {
+        for (g.plan.edges, g.targets, 0..) |e, *t, i| {
+            if (e.parent_list != null and !g.active(i)) continue;
             if (t.done and e.flags & 4 != 0) continue;
             const s = &g.sources[e.source];
             var animated = false;
-            for (g.plan.ops[e.first..][0..e.count]) |op| if (op.id == 534) {
+            for (g.plan.ops[e.first..][0..e.count]) |op| if (op.id == 534 or op.id == 177) {
                 animated = true;
             };
             if (e.forward() and (!t.done or t.seen != s.version or animated)) {
                 if (e.initial.kind == .trigger) {
                     if (t.done and t.seen != s.version) t.value.n += 1;
                 } else if (g.chain(e, s.value, false, dt)) |v| {
-                    if (v.kind == e.initial.kind) t.value = v;
+                    if (e.key == 296 and e.options.len > 0 and (v.kind == .number or v.kind == .index)) {
+                        const k = @round(v.n);
+                        if (k >= 0 and k < @as(f64, @floatFromInt(e.options.len))) {
+                            const slot = e.options[@intFromFloat(k)];
+                            if (slot != std.math.maxInt(u32)) t.value = Value.reference(.index, slot);
+                        }
+                    } else if (v.kind == e.initial.kind) t.value = v else if (v.kind == .index and e.initial.kind == .number) t.value = Value.number(v.n) else if (v.kind == .number and e.initial.kind == .index and v.n >= 0) t.value = .{ .kind = .index, .n = @round(v.n) };
                 }
                 t.seen = s.version;
             }
@@ -366,10 +500,10 @@ pub const Graph = struct {
             .number => Value.number(std.fmt.parseFloat(f64, raw) catch return false),
             .color => Value.color(std.fmt.parseInt(u32, raw, 0) catch return false),
             .string => Value.string(raw) orelse return false,
-            .index => .{ .kind = .index, .n = @floatFromInt(std.fmt.parseInt(u32, raw, 10) catch return false) },
+            .index, .list, .asset, .artboard => Value.reference(g.sources[i].value.kind, std.fmt.parseInt(u32, raw, 10) catch return false),
             .trigger => return false,
         };
-        return g.write(i, v);
+        return g.set(path, v);
     }
     pub fn sync(g: Graph, vm: []f64, pending: []u8) void {
         for (g.plan.sources, g.sources) |desc, *s| {

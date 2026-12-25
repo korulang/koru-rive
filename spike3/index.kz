@@ -9371,7 +9371,7 @@ const ChildIndex = struct {
     }
     for (bindingBuilder.sources.items) |*src| {
         const slotKey = (@as(u64,src.vm) << 32) | src.property;
-        if (slotCount.get(slotKey).? == 1 and src.initial.kind != .color and src.initial.kind != .string)
+        if (slotCount.get(slotKey).? == 1 and (src.initial.kind==.number or src.initial.kind==.index or src.initial.kind==.boolean or src.initial.kind==.trigger))
             if (vmKeyToVi.get(slotKey)) |vi| { src.slot = @intCast(vi); };
     }
     bindingCompiler.emit(liveWriter, plan) catch unreachable;
@@ -9380,17 +9380,17 @@ const ChildIndex = struct {
     var liveEdges = std.AutoHashMap(u64, ?usize).init(allocator);
     defer liveEdges.deinit();
     for (plan.edges,0..) |edge,ei| {
-        if (!edge.forward()) continue;
+        if (!edge.forward() or edge.parent_list!=null) continue;
         const key = (@as(u64,edge.object) << 16) | edge.key;
         const entry = liveEdges.getOrPut(key) catch unreachable;
         entry.value_ptr.* = if (entry.found_existing) null else ei;
     }
     for (plan.edges,0..) |edge,ei| {
-        if (edge.key < 13 or edge.key > 18 or edge.initial.kind != .number) continue;
+        if (edge.key != 296 and (edge.key < 13 or edge.key > 18 or edge.initial.kind != .number)) continue;
         const key = (@as(u64,edge.object) << 16) | edge.key;
         if ((liveEdges.get(key) orelse null) != ei or trackEvals.contains(key)) continue;
         const name = std.fmt.allocPrint(allocator,"__binding_{d}",.{ei}) catch unreachable;
-        const fallback = ff(allocator,boundPropF(&dec,edge.object,edge.key,@floatCast(edge.initial.n)));
+        const fallback = if(edge.key==296) ff(allocator,edge.initial.n) else ff(allocator,boundPropF(&dec,edge.object,edge.key,@floatCast(edge.initial.n)));
         liveWriter.print("fn {s}(s:*Scene{s}) f64 {{ {s}return if(s.data.clock.active and s.data.targets[{d}].done) s.data.targets[{d}].value.n else {s}; }}\n",.{
             name,if(anySm)", anim:u64" else "",if(anySm)"_ = anim; " else "",ei,ei,fallback,
         }) catch unreachable;
@@ -11751,6 +11751,14 @@ const ChildIndex = struct {
     // (duplicate idx across row instances) keep collection order —
     // row-major, bg-under-content.
     for (draws.items, 0..) |*d, di| {
+        // The collector already packed these rows, including each row
+        // background. Retain their positions when a live list loses a tail.
+        if (d.rankAnchor) |list| {
+            if (liveEdges.get((@as(u64,list)<<16)|800) orelse null) |ei| {
+                const gate=std.fmt.allocPrint(allocator,"(if ({s}.data.clock.active and {s}.data.targets[{d}].done and {s}.data.targets[{d}].value.n <= {d}.0) @as(f64,0) else @as(f64,1))",.{scene,scene,ei,scene,ei,d.rankRow}) catch unreachable;
+                d.opq=if(d.opq)|old| std.fmt.allocPrint(allocator,"({s})*({s})",.{old,gate}) catch unreachable else gate;
+            }
+        }
         d.seq = @intCast(di);
         d.trank = tranks.get(d.idx) orelse std.math.maxInt(usize);
     }
