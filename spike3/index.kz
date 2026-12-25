@@ -2735,7 +2735,6 @@ fn flowFields(a:std.mem.Allocator,dec:*const core.Decoded,ci:*const ChildIndex,a
         if(dec.objects[content].parent_obj<0)continue;
         const vp:usize=@intCast(dec.objects[content].parent_obj);
         const style=layoutStyleProps(dec,ci,content);
-        if(propU(style,598,2)!=0)continue;
         const vs=layoutStyleProps(dec,ci,vp);
         const r=layoutWorldRect(dec,ci,vp) orelse flexWorldRect(dec,ci,vp);
         var heights=std.ArrayList(u8).empty;
@@ -2754,24 +2753,31 @@ fn flowFields(a:std.mem.Allocator,dec:*const core.Decoded,ci:*const ChildIndex,a
                 }
             }
         }
-        if(!elasticColumn(dec,ci,i,ab))continue;
         var track=[4]f32{0,0,0,0};
+        var barAuto=true;
+        var thumbSize:f32=0;
         for(dec.objects,0..) |bar,j|{
             if(bar.type_key!=522 or bar.parent_obj<0 or owningArtboard(dec,j)!=ab or propU(bar.props,725,0)!=o.slot)continue;
             const t=dec.objects[@intCast(bar.parent_obj)].parent_obj;
             if(t<0)continue;
             const org=layoutOriginSpike(dec,ci,@intCast(t));
             track=.{org[0],org[1],propF(dec.objects[@intCast(t)].props,7,0),propF(dec.objects[@intCast(t)].props,8,0)};
+            barAuto=propB(bar.props,734,true);
+            thumbSize=propF(dec.objects[@intCast(bar.parent_obj)].props,8,0);
         }
         var physics:[]const core.Prop=&.{};
+        var clamped=false;
         var ordinal:u64=0;
         for(dec.objects)|ph|{
             if(ph.type_key!=524 and ph.type_key!=525)continue;
-            if(ordinal==propU(o.props,726,0) and ph.type_key==525)physics=ph.props;
+            if(ordinal==propU(o.props,726,0)) {
+                clamped=ph.type_key==524;
+                if(ph.type_key==525)physics=ph.props;
+            }
             ordinal+=1;
         }
         w.print("scroll_{d}:__layout.Scroll({d})=.{{.viewport=.{{{s},{s},{s},{s}}},.pad=.{{{s},{s},{s},{s}}},.gap={s},.heights=.{{{s}}},",.{o.slot,n,ff(a,r[0]),ff(a,r[1]),ff(a,r[2]),ff(a,r[3]),ff(a,propF(vs,512,0)),ff(a,propF(vs,513,0)),ff(a,propF(vs,514,0)),ff(a,propF(vs,515,0)),ff(a,propF(style,499,0)),heights.items}) catch unreachable;
-        w.print(".multiplier={s},.snap={},.virtual={},.buffer={d},.threshold={s},.elastic={s},.friction={s},.speed_scale={s},.track=.{{{s},{s},{s},{s}}}}},\n",.{ff(a,propF(o.props,1029,1)),propB(o.props,724,false),propB(o.props,850,false),propU(o.props,221,0),ff(a,propF(o.props,894,0)),ff(a,propF(physics,730,0.66)),ff(a,propF(physics,728,8)),ff(a,propF(physics,729,1)),ff(a,track[0]),ff(a,track[1]),ff(a,track[2]),ff(a,track[3])}) catch unreachable;
+        w.print(".multiplier={s},.snap={},.virtual={},.buffer={d},.threshold={s},.clamped={},.bar_auto={},.thumb_size={s},.elastic={s},.friction={s},.speed_scale={s},.track=.{{{s},{s},{s},{s}}}}},\n",.{ff(a,propF(o.props,1029,1)),propB(o.props,724,false),propB(o.props,850,false),propU(o.props,221,0),ff(a,propF(o.props,894,0)),clamped,barAuto,ff(a,thumbSize),ff(a,propF(physics,730,0.66)),ff(a,propF(physics,728,8)),ff(a,propF(physics,729,1)),ff(a,track[0]),ff(a,track[1]),ff(a,track[2]),ff(a,track[3])}) catch unreachable;
     }
     w.writeAll("};\n") catch unreachable;
 }
@@ -4368,6 +4374,21 @@ fn layoutVisible(dec: *const core.Decoded, cidx: *const ChildIndex, evals: *std.
     return condition;
 }
 
+fn drawableVisible(dec: *const core.Decoded, evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, clock: []const u8, anim: ?[]const u8) ?[]const u8 {
+    var node: i64 = @intCast(idx);
+    var condition: ?[]const u8 = null;
+    var depth: usize = 0;
+    while (node >= 0 and depth < 64) : (depth += 1) {
+        const obj = &dec.objects[@intCast(node)];
+        if (obj.type_key == 1) break;
+        if (kfExpr(evals, alloc, @intCast(node), 129, clock, anim)) |value| {
+            condition = std.fmt.allocPrint(alloc, "({s} and (@as(u64, @intFromFloat({s})) & 1) == 0)", .{ condition orelse "true", value }) catch unreachable;
+        } else if ((propU(obj.props, 129, 0) & 1) != 0) return "false";
+        node = obj.parent_obj;
+    }
+    return condition;
+}
+
 // Layout-family props (artboard/Lc w/h 7/8, x 9, clip 196, display 596,
 // direction 599, intrinsicallySized 606, scaleType 655, trackValue 1063)
 // feed the compile-time layout solver — kfExpr can't reach them. bakeSmInfo
@@ -4413,20 +4434,44 @@ fn pointerPath(a: std.mem.Allocator, dec: *const core.Decoded, children: anytype
         }
         if (cur == 0) break;
         const child = children[cur - 1];
-        if (child.mount < 0) break;
-        obj = @intCast(child.mount);
+        if (child.row) |row| {
+            obj = row.list;
+        } else {
+            if (child.mount < 0) break;
+            obj = @intCast(child.mount);
+        }
         cur = if (child.parentSm) |p| p + 1 else 0;
     }
     std.mem.reverse(usize, chain.items);
     return chain.items;
 }
 
-fn pointerMount(dec: *const core.Decoded, cidx: *const ChildIndex, children: anytype, machine: usize) Mat2 {
+fn pointerMount(dec: *const core.Decoded, cidx: *const ChildIndex, children: anytype, machine: usize, a: std.mem.Allocator) Mat2 {
     var mat = matIdent();
     var cur = machine;
     for (0..children.len) |_| {
         if (cur == 0) break;
         const child = children[cur - 1];
+        if (child.row) |row| {
+            const rows = listRowsSpike(dec, row.list, a, null);
+            var visAbs: std.ArrayList(usize) = .empty;
+            var visIdx: usize = 0;
+            var found = false;
+            for (rows, 0..) |vrow, ordinal| {
+                if (itemArtboardForRowSpike(dec, row.list, vrow.vmId)) |vab| {
+                    if (ordinal == row.ordinal and vab == child.abObj) {
+                        visIdx = visAbs.items.len;
+                        found = true;
+                    }
+                    visAbs.append(a, vab) catch unreachable;
+                }
+            }
+            if (!found) break;
+            const slot = listRowSlotSpike(dec, cidx, a, row.list, child.abObj, visAbs.items, visIdx, .{ false, false });
+            mat = matMul(slot, mat);
+            cur = if (child.parentSm) |p| p + 1 else 0;
+            continue;
+        }
         if (child.mount < 0) break;
         const m: usize = @intCast(child.mount);
         var local = worldMat(dec, m);
@@ -8225,6 +8270,7 @@ const ChildIndex = struct {
                         if (usesRow) break;
                     }
                 }
+                if (cs.graph.input_listeners.len != 0 and count != 0) usesRow = true;
                 if (!usesRow or count > items.len) continue;
                 var ks = std.ArrayList(i64).empty;
                 for (items[0..count], 0..) |row, j| {
@@ -9798,7 +9844,7 @@ const ChildIndex = struct {
             if (xid0 != std.math.maxInt(u64)) joyInitX = jx;
             if (yid0 != std.math.maxInt(u64)) joyInitY = jy;
         }
-        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", ptr_x: f64 = -1.0, ptr_y: f64 = -1.0, ptr_tick: i64 = -1, pointers: __core.PointerState(__pointerGroups.len) = .{{}}, listener_events:u64=0, listener_pending:[__pointerGroups.len]u32=@splat(0), last_listener_event:?__core.PointerEvent=null, on_listener_event:?*const fn(__core.PointerEvent)void=null, joy_x: f64 = {s}, joy_y: f64 = {s}", .{ ff(allocator, joyInitX), ff(allocator, joyInitY) }) catch unreachable) catch unreachable;
+        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", ptr_x: f64 = -1.0, ptr_y: f64 = -1.0, ptr_tick: i64 = -1, pointers: __core.PointerState(__pointerGroups.len) = .{{}}, pointer_order: [__pointerGroups.len]usize = __pointerOrderInitial, pointer_scope_storage: [__pointerGroups.len * __pointerGroups.len]usize = undefined, pointer_blocker_storage: [__pointerGroups.len * __pointerGroups.len]usize = undefined, listener_events:u64=0, listener_pending:[__pointerGroups.len]u32=@splat(0), last_listener_event:?__core.PointerEvent=null, on_listener_event:?*const fn(__core.PointerEvent)void=null, joy_x: f64 = {s}, joy_y: f64 = {s}", .{ ff(allocator, joyInitX), ff(allocator, joyInitY) }) catch unreachable) catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
             const ty = if (inp.kind == 1) "f64" else "bool";
@@ -9898,9 +9944,18 @@ const ChildIndex = struct {
         sc.appendSlice(allocator,
             \\pub fn pointer(s:*@This(),kind:__core.PointerKind,x:f64,y:f64,id:i64,button:u8) bool {
             \\    s.paint.epoch +%= 1; s.ptr_x=x; s.ptr_y=y; s.ptr_tick=@intFromFloat(@round(s.clock));
-            \\    return s.pointers.send(&__pointerGroups,s,__pointerVisible,__pointerWorld,__listenerAction,kind,x,y,id,button);
+            \\    const scroll_action: ?__layout.Action = switch (kind) { .down => .down, .move => .move, .up => .up, .exit => .exit };
+            \\    if (scroll_action) |action| { const scroll_drag=__layout.pointer(&s.layout,action,@floatCast(x),@floatCast(y),@floatCast(s.layout_time),id); if(scroll_drag)s.pointers.cancelPresses(id); }
+            \\    return s.pointers.send(&__pointerGroups,s.pointer_order[0..],s,__pointerVisible,__pointerWorld,__listenerAction,kind,x,y,id,button);
             \\}
-            \\pub fn layoutPointer(s:*@This(), action:__layout.Action,x:f32,y:f32,t:f32)void{__layout.pointer(&s.layout,action,x,y,t);}
+            \\pub fn configurePointerListener(s:*@This(),index:usize,capture:bool,stop:bool) bool {
+            \\    if (index >= __pointerGroups.len) return false;
+            \\    __pointerGroups[index].capture=capture;
+            \\    __pointerGroups[index].stop=stop;
+            \\    __core.recomputePointerGroups(__pointerGroups[0..],s.pointer_order[0..],s.pointer_scope_storage[0..],s.pointer_blocker_storage[0..]);
+            \\    return true;
+            \\}
+            \\pub fn layoutPointer(s:*@This(), action:__layout.Action,x:f32,y:f32,t:f32,id:i64)void{_ = __layout.pointer(&s.layout,action,x,y,t,id);}
             \\pub fn advanceElapsed(s: *@This(), dt: f64) void {
             \\    s.step(dt,dt);
             \\}
@@ -10392,12 +10447,12 @@ const ChildIndex = struct {
         for (0..childSms.items.len + 1) |machine| {
             const child = if (machine == 0) null else childSms.items[machine - 1];
             if (child) |c| {
-                if (c.mount < 0) continue;
+                if (c.mount < 0 and c.row == null) continue;
             }
             const board = if (child) |c| c.abObj else ab;
             const graph = if (child) |c| c.graph else smGraph orelse continue;
             if (graph.input_listeners.len == 0) continue;
-            const baseMat = pointerMount(&dec, &cidx, childSms.items, machine);
+            const baseMat = pointerMount(&dec, &cidx, childSms.items, machine, allocator);
             for (graph.input_listeners) |listener| {
                 const target = listenerSlot(&dec, board, listener.target) orelse continue;
                 const polys = pointerGeometry(allocator, &dec, &cidx, target, baseMat, machine, &worlds, &cwExtra);
@@ -10430,10 +10485,15 @@ const ChildIndex = struct {
                     .expr => |e| guard = std.fmt.allocPrint(allocator, "({s} and ({s}) != 0)", .{ guard, e }) catch unreachable,
                 }
                 if (layoutVisible(&dec, &cidx, &trackEvals, allocator, cur, "s", mask)) |v| guard = std.fmt.allocPrint(allocator, "({s} and {s})", .{ guard, v }) catch unreachable;
+                if (drawableVisible(&dec, &trackEvals, allocator, cur, "s", mask)) |v| guard = std.fmt.allocPrint(allocator, "({s} and {s})", .{ guard, v }) catch unreachable;
                 if (owner == 0) break;
                 const host = childSms.items[owner - 1];
-                if (host.mount < 0) break;
-                cur = @intCast(host.mount);
+                if (host.row) |row| {
+                    cur = row.list;
+                } else {
+                    if (host.mount < 0) break;
+                    cur = @intCast(host.mount);
+                }
                 if (liveEdges.get((@as(u64,cur)<<16)|895) orelse null) |ei|
                     guard=std.fmt.allocPrint(allocator,"({s} and !(s.data.clock.active and s.data.targets[{d}].value.n!=0))",.{guard,ei}) catch unreachable;
                 owner = if (host.parentSm) |parent| parent + 1 else 0;
@@ -10441,10 +10501,12 @@ const ChildIndex = struct {
             if (!std.mem.eql(u8, guard, "true")) output.print("{d}=>return {s},\n", .{ i, guard }) catch unreachable;
         }
         output.writeAll("else=>return true,} }\n") catch unreachable;
-        output.writeAll("const __pointerGroups = [_]__core.PointerGroup{\n") catch unreachable;
+        output.writeAll("var __pointerGroups = [_]__core.PointerGroup{\n") catch unreachable;
         for (groups.items) |group| {
             const l = group.listener;
-            output.print(".{{ .capture={}, .stop={}, .masks=.{{{d},{d},{d}}}, .paths=&.{{{s}}}, .scopes=&.{{", .{ l.capture, l.stop, l.masks[0], l.masks[1], l.masks[2], group.polygons }) catch unreachable;
+            output.print(".{{ .capture={}, .stop={}, .path=&.{{", .{ l.capture, l.stop }) catch unreachable;
+            for (group.path) |part| output.print("{d},", .{part}) catch unreachable;
+            output.print("}}, .blocks={}, .masks=.{{{d},{d},{d}}}, .paths=&.{{{s}}}, .scopes=&.{{", .{ group.blocks, l.masks[0], l.masks[1], l.masks[2], group.polygons }) catch unreachable;
             for (groups.items, 0..) |other, j| {
                 if (other.listener.capture and other.listener.stop and (!l.capture or group.path.len > other.path.len) and std.mem.startsWith(usize, group.path, other.path))
                     output.print("{d},", .{j}) catch unreachable;
@@ -10456,6 +10518,8 @@ const ChildIndex = struct {
             }
             output.writeAll("}},\n") catch unreachable;
         }
+        output.writeAll("};\nconst __pointerOrderInitial = [_]usize{") catch unreachable;
+        for (0..groups.items.len) |i| output.print("{d},", .{i}) catch unreachable;
         output.writeAll("};\nfn __listenerAction(s:*Scene, index:usize) void { _ = &s; switch(index){\n") catch unreachable;
         for (groups.items, 0..) |group, i| {
             const board = if (group.machine == 0) ab else childSms.items[group.machine - 1].abObj;

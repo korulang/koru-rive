@@ -2114,6 +2114,8 @@ pub const PointerGroup = struct {
     masks: [3]u16,
     capture: bool,
     stop: bool,
+    path: []const usize = &.{},
+    blocks: bool = false,
     // Indices of capture listeners whose target encloses this group.
     scopes: []const usize,
     // Opaque targets higher in the stack, excluding a capture's contents.
@@ -2137,6 +2139,11 @@ pub const PointerGroup = struct {
             var inside = false;
             for (poly, 0..) |p, i| {
                 const q = poly[j];
+                const dx = @as(f64, q[0]) - p[0];
+                const dy = @as(f64, q[1]) - p[1];
+                const cross = (x - p[0]) * dy - (y - p[1]) * dx;
+                const scale = @max(1.0, @sqrt(dx * dx + dy * dy));
+                if (@abs(cross) <= 1e-7 * scale and x >= @min(@as(f64, p[0]), @as(f64, q[0])) - 1e-7 and x <= @max(@as(f64, p[0]), @as(f64, q[0])) + 1e-7 and y >= @min(@as(f64, p[1]), @as(f64, q[1])) - 1e-7 and y <= @max(@as(f64, p[1]), @as(f64, q[1])) + 1e-7) return true;
                 if ((p[1] > y) != (q[1] > y) and x < (@as(f64, q[0]) - p[0]) * (y - p[1]) / (@as(f64, q[1]) - p[1]) + p[0]) inside = !inside;
                 j = i;
             }
@@ -2146,6 +2153,60 @@ pub const PointerGroup = struct {
     }
 };
 pub const PointerEvent = struct { machine: usize, id: u64 };
+
+fn pointerPathAbove(a: []const usize, b: []const usize) bool {
+    for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| {
+        if (x != y) return x < y;
+    }
+    return a.len > b.len;
+}
+
+fn pointerPathStartsWith(path: []const usize, prefix: []const usize) bool {
+    return path.len >= prefix.len and std.mem.eql(usize, path[0..prefix.len], prefix);
+}
+
+fn pointerGroupLess(groups: []const PointerGroup, ai: usize, bi: usize) bool {
+    const a = groups[ai];
+    const b = groups[bi];
+    if (a.capture != b.capture) return a.capture;
+    if (a.capture) return a.path.len < b.path.len;
+    return pointerPathAbove(a.path, b.path);
+}
+
+pub fn recomputePointerGroups(groups: []PointerGroup, order: []usize, scope_storage: []usize, blocker_storage: []usize) void {
+    std.debug.assert(order.len == groups.len);
+    std.debug.assert(scope_storage.len >= groups.len * groups.len);
+    std.debug.assert(blocker_storage.len >= groups.len * groups.len);
+    for (order, 0..) |*slot, i| slot.* = i;
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and pointerGroupLess(groups, order[j], order[j - 1])) : (j -= 1) {
+            const tmp = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = tmp;
+        }
+    }
+    for (groups, 0..) |*group, gi| {
+        var scope_count: usize = 0;
+        var blocker_count: usize = 0;
+        const scope_base = gi * groups.len;
+        const blocker_base = gi * groups.len;
+        for (groups, 0..) |other, oi| {
+            if (other.capture and other.stop and (!group.capture or group.path.len > other.path.len) and pointerPathStartsWith(group.path, other.path)) {
+                scope_storage[scope_base + scope_count] = oi;
+                scope_count += 1;
+            }
+            if (other.blocks and pointerPathAbove(other.path, group.path) and !(group.capture and pointerPathStartsWith(other.path, group.path))) {
+                blocker_storage[blocker_base + blocker_count] = oi;
+                blocker_count += 1;
+            }
+        }
+        group.scopes = scope_storage[scope_base .. scope_base + scope_count];
+        group.blockers = blocker_storage[blocker_base .. blocker_base + blocker_count];
+    }
+}
+
 const Gesture = struct { hover: bool = false, pressed: ?u8 = null, claims: u8 = 0 };
 
 // The compiled scene has no allocator. Keep per-pointer state local to the
@@ -2155,7 +2216,19 @@ pub fn PointerState(comptime n: usize) type {
         const Lane = struct { id: ?i64 = null, gesture: [n]Gesture = @splat(.{}) };
         lanes: [if (n == 0) 0 else 16]Lane = @splat(.{}),
 
-        pub fn send(self: *@This(), groups: []const PointerGroup, scene: anytype, visible: *const fn (@TypeOf(scene), usize) bool, world: *const fn (@TypeOf(scene), usize) [6]f64, perform: *const fn (@TypeOf(scene), usize) void, kind: PointerKind, x: f64, y: f64, id: i64, button: u8) bool {
+        pub fn cancelPresses(self: *@This(), id: i64) void {
+            if (n == 0) return;
+            for (&self.lanes) |*lane| {
+                if (lane.id != id) continue;
+                for (&lane.gesture) |*gesture| {
+                    gesture.pressed = null;
+                    gesture.claims = 0;
+                }
+                return;
+            }
+        }
+
+        pub fn send(self: *@This(), groups: []const PointerGroup, order: []const usize, scene: anytype, visible: *const fn (@TypeOf(scene), usize) bool, world: *const fn (@TypeOf(scene), usize) [6]f64, perform: *const fn (@TypeOf(scene), usize) void, kind: PointerKind, x: f64, y: f64, id: i64, button: u8) bool {
             if (n == 0 or button >= 3) return false;
             var free: ?*Lane = null;
             const lane = for (&self.lanes) |*l| {
@@ -2172,7 +2245,8 @@ pub fn PointerState(comptime n: usize) type {
             var any = false;
             var event = kind;
             while (true) {
-                groupsLoop: for (groups, 0..) |g, i| {
+                groupsLoop: for (order) |i| {
+                    const g = groups[i];
                     for (g.scopes) |j| if (lane.gesture[j].claims != 0) continue :groupsLoop;
                     const state = &lane.gesture[i];
                     var inside = hits[i];
@@ -3211,7 +3285,7 @@ test "group click pairs by pointer and button, including overlap and cancellatio
         .{ .kind = .exit, .x = 7, .count = 2 },
         .{ .kind = .up, .x = 7, .count = 2 },
     }) |e| {
-        _ = p.send(&.{g}, &scene, Probe.visible, Probe.world, Probe.action, e.kind, e.x, 5, e.id, e.button);
+        _ = p.send(&.{g}, &.{0}, &scene, Probe.visible, Probe.world, Probe.action, e.kind, e.x, 5, e.id, e.button);
         try std.testing.expectEqual(e.count, scene.count);
     }
 }
@@ -3240,9 +3314,33 @@ test "capture observers pass the release, claims suppress only their subtree and
         groups[1].scopes = &.{0};
         var p: PointerState(3) = .{};
         var scene = Probe{};
-        for ([_]PointerKind{ .down, .up }) |kind| _ = p.send(&groups, &scene, Probe.visible, Probe.world, Probe.action, kind, 5, 5, 0, 0);
+        for ([_]PointerKind{ .down, .up }) |kind| _ = p.send(&groups, &.{ 0, 1, 2 }, &scene, Probe.visible, Probe.world, Probe.action, kind, 5, 5, 0, 0);
         try std.testing.expectEqualSlices(usize, &.{ 1, if (claim) 0 else 1, 1 }, &scene.fired);
-        _ = p.send(&groups, &scene, Probe.visible, Probe.world, Probe.action, .up, 5, 5, 0, 0);
+        _ = p.send(&groups, &.{ 0, 1, 2 }, &scene, Probe.visible, Probe.world, Probe.action, .up, 5, 5, 0, 0);
         try std.testing.expectEqual(if (claim) @as(usize, 1) else 2, scene.fired[1]);
     }
+}
+
+test "recomputed pointer groups order capture outer-to-inner and rebuild claims" {
+    const square = [_][2]f32{ .{ 0, 0 }, .{ 10, 0 }, .{ 10, 10 }, .{ 0, 10 } };
+    const leaf_path = [_]usize{ 5, 6, 7, 8 };
+    const inner_path = [_]usize{ 5, 6, 7 };
+    const outer_path = [_]usize{ 5, 6 };
+    var groups = [_]PointerGroup{
+        .{ .masks = .{ 4, 0, 0 }, .capture = false, .stop = false, .path = &leaf_path, .scopes = &.{}, .blockers = &.{}, .paths = &.{.{ .points = &square }} },
+        .{ .masks = .{ 4, 0, 0 }, .capture = false, .stop = false, .path = &inner_path, .scopes = &.{}, .blockers = &.{}, .paths = &.{.{ .points = &square }} },
+        .{ .masks = .{ 4, 0, 0 }, .capture = false, .stop = false, .path = &outer_path, .scopes = &.{}, .blockers = &.{}, .paths = &.{.{ .points = &square }} },
+    };
+    var order: [groups.len]usize = undefined;
+    var scopes: [groups.len * groups.len]usize = undefined;
+    var blockers: [groups.len * groups.len]usize = undefined;
+    groups[1].capture = true;
+    groups[1].stop = true;
+    groups[2].capture = true;
+    groups[2].stop = true;
+    recomputePointerGroups(&groups, &order, &scopes, &blockers);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 0 }, &order);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, groups[0].scopes);
+    try std.testing.expectEqualSlices(usize, &.{2}, groups[1].scopes);
+    try std.testing.expectEqualSlices(usize, &.{}, groups[2].scopes);
 }

@@ -137,7 +137,8 @@ pub fn Grid(comptime nt: usize, comptime nc: usize) type {
         }
     };
 }
-pub const Action = enum { down, move, up };
+pub const Action = enum { down, move, up, exit };
+const ScrollFinger = struct { id: i64 = 0, active: bool = false };
 pub fn Scroll(comptime n: usize) type {
     return struct {
         const Self = @This();
@@ -154,12 +155,25 @@ pub fn Scroll(comptime n: usize) type {
         speed_scale: f32,
         track: Rect,
         threshold: f32,
+        clamped: bool,
+        bar_auto: bool = true,
+        thumb_size: f32 = 0,
+        bar_owner: ?usize = null,
+        track_owner: ?usize = null,
+        bar_fingers: [8]ScrollFinger = @splat(.{}),
+        bar_last_y: f32 = 0,
         raw: f32 = 0,
         dragging: bool = false,
-        last: f32 = 0,
+        drag_engaged: bool = false,
+        drag_started: bool = false,
+        last_x: f32 = 0,
+        last_y: f32 = 0,
         time: f32 = 0,
         velocity: f32 = 0,
         accel: f32 = 0,
+        last_frame_raw: f32 = 0,
+        fingers: [8]ScrollFinger = @splat(.{}),
+        owner: ?usize = null,
         running: bool = false,
         speed: f32 = 0,
         decay: f32 = 0,
@@ -186,11 +200,11 @@ pub fn Scroll(comptime n: usize) type {
         }
         pub fn offset(s: *const Self) f32 {
             const edge = std.math.clamp(s.raw, s.limit(), 0);
-            if (edge == s.raw or !(s.running or s.dragging)) return edge;
+            if (s.clamped or edge == s.raw or !(s.running or s.dragging)) return edge;
             return edge + std.math.copysign(std.math.pow(f32, @abs(s.raw - edge), s.elastic), s.raw - edge);
         }
         pub fn thumb(s: *const Self) [2]f32 {
-            const height = s.track[3] * (if (s.extent() == 0) @as(f32, 1) else @min(1, s.view() / s.extent()));
+            const height = if (s.bar_auto) s.track[3] * (if (s.extent() == 0) @as(f32, 1) else @min(1, s.view() / s.extent())) else s.thumb_size;
             const travel = s.track[3] - height;
             const y = if (s.limit() == 0) 0 else s.offset() / s.limit() * travel;
             return .{ @max(y, 0), height + @min(0, y) - @max(0, y - travel) };
@@ -204,51 +218,188 @@ pub fn Scroll(comptime n: usize) type {
             const i = s.bindings[host] orelse return box(.{ 0, 0, 0, 0 });
             return box(.{ s.viewport[0] + s.pad[0], s.viewport[1] + s.pad[2] + s.start(i) + s.offset(), s.viewport[2] - s.pad[0] - s.pad[1], s.heights[i] });
         }
-        pub fn pointer(s: *Self, action: Action, x: f32, y: f32, t: f32) void {
+        fn fingerIndex(s: *Self, id: i64) ?usize {
+            for (s.fingers, 0..) |f, i| if (f.active and f.id == id) return i;
+            return null;
+        }
+        fn pressedOtherThan(s: *Self, index: usize) bool {
+            for (s.fingers, 0..) |f, i| if (i != index and f.active) return true;
+            return false;
+        }
+        fn primeDrag(s: *Self, x: f32, y: f32, t: f32) void {
+            s.running = false;
+            s.dragging = true;
+            s.drag_engaged = false;
+            s.last_x = x;
+            s.last_y = y;
+            _ = t;
+            s.time = 0;
+            s.accel = 0;
+            s.velocity = 0;
+            s.last_frame_raw = s.raw;
+        }
+        fn releaseDrag(s: *Self, fling: bool) void {
+            if (!s.dragging) return;
+            s.dragging = false;
+            s.drag_engaged = false;
+            s.owner = null;
+            s.running = true;
+            s.decay = s.friction;
+            s.landing = null;
+            s.speed = if (fling and s.limit() < 0 and @abs(s.accel) > 100) s.accel * 0.16 * 0.16 * 0.1 * s.speed_scale else 0;
+            s.target = std.math.clamp(s.raw, s.limit(), 0);
+            if (fling and s.snap and s.limit() < 0) {
+                const end = -(s.raw + s.speed / s.decay);
+                var goal: f32 = 0;
+                for (0..n) |i| {
+                    const p = s.start(i);
+                    if (@abs(end - p) < @abs(end - goal)) goal = p;
+                }
+                if (@abs(end + s.limit()) < @abs(end - goal)) goal = -s.limit();
+                s.landing = @max(-goal, s.limit());
+                s.speed = (s.landing.? - s.raw) * s.decay;
+            }
+        }
+        pub fn active(s: *const Self) bool {
+            return s.dragging or s.running or s.bar_owner != null;
+        }
+        fn inside(r: [4]f32, x: f32, y: f32) bool {
+            return x >= r[0] and x < r[0] + r[2] and y >= r[1] and y < r[1] + r[3];
+        }
+        fn thumbRect(s: *const Self) [4]f32 {
+            const th = s.thumb();
+            return .{ s.track[0], s.track[1] + th[0], s.track[2], th[1] };
+        }
+        fn hitTrack(s: *Self, y: f32) void {
+            const height = s.thumb()[1];
+            const travel = s.track[3] - height;
+            if (travel <= 0) return;
+            s.raw = std.math.clamp((y - s.track[1]) / travel * s.limit(), s.limit(), 0);
+        }
+        fn dragThumb(s: *Self, y: f32) void {
+            const height = s.thumb()[1];
+            const travel = s.track[3] - height;
+            const max_offset = s.limit();
+            if (travel <= 0 or max_offset == 0) return;
+            const delta = y - s.bar_last_y;
+            const thumb_offset = s.raw / max_offset * travel + delta;
+            s.raw = std.math.clamp(thumb_offset / travel * max_offset, max_offset, 0);
+            s.bar_last_y = y;
+        }
+        fn barFingerIndex(s: *Self, id: i64) ?usize {
+            for (s.bar_fingers, 0..) |f, i| if (f.active and f.id == id) return i;
+            return null;
+        }
+        fn barPressedOtherThan(s: *Self, index: usize) bool {
+            for (s.bar_fingers, 0..) |f, i| if (i != index and f.active) return true;
+            return false;
+        }
+        fn activateBarFinger(s: *Self, id: i64) ?usize {
+            if (s.barFingerIndex(id)) |i| return i;
+            for (s.bar_fingers, 0..) |f, i| {
+                if (!f.active) {
+                    s.bar_fingers[i] = .{ .id = id, .active = true };
+                    return i;
+                }
+            }
+            return null;
+        }
+        pub fn pointer(s: *Self, action: Action, x: f32, y: f32, t: f32, id: i64) void {
+            s.drag_started = false;
+            if (s.track[2] > 0 and s.track[3] > 0) {
+                var consume_bar = false;
+                switch (action) {
+                    .down => {
+                        const on_thumb = inside(s.thumbRect(), x, y);
+                        const on_track = inside(s.track, x, y);
+                        if (on_thumb or on_track) {
+                            consume_bar = true;
+                            const i = s.activateBarFinger(id) orelse return;
+                            if (on_thumb) {
+                                s.bar_owner = i;
+                                s.bar_last_y = y;
+                                s.running = false;
+                            } else if (s.track_owner == null) {
+                                s.track_owner = i;
+                                s.hitTrack(y);
+                            }
+                        }
+                    },
+                    .move => {
+                        if (s.barFingerIndex(id)) |i| {
+                            consume_bar = true;
+                            if (s.bar_owner == null and s.track_owner == null) {
+                                s.bar_owner = i;
+                                s.bar_last_y = y;
+                            } else if (s.bar_owner != null and s.bar_owner.? == i) {
+                                s.dragThumb(y);
+                            }
+                        }
+                    },
+                    .up, .exit => {
+                        if (s.barFingerIndex(id)) |i| {
+                            consume_bar = true;
+                            s.bar_fingers[i].active = false;
+                            if (s.track_owner != null and s.track_owner.? == i) s.track_owner = null;
+                            if (s.bar_owner != null and s.bar_owner.? == i) {
+                                s.bar_owner = null;
+                                if (!s.barPressedOtherThan(i)) {
+                                    s.velocity = 0;
+                                    s.accel = 0;
+                                }
+                            }
+                        }
+                    },
+                }
+                if (consume_bar) return;
+            }
             switch (action) {
                 .down => {
                     const r = s.viewport;
                     if (x < r[0] or x >= r[0] + r[2] or y < r[1] or y >= r[1] + r[3]) return;
-                    s.running = false;
-                    s.dragging = true;
-                    s.last = y;
-                    s.accel = 0;
-                    s.velocity = 0;
-                    s.time = 0;
+                    if (s.fingerIndex(id) != null) return;
+                    var slot: ?usize = null;
+                    for (s.fingers, 0..) |f, i| {
+                        if (!f.active) {
+                            slot = i;
+                            break;
+                        }
+                    }
+                    const i = slot orelse return;
+                    s.fingers[i] = .{ .id = id, .active = true };
+                    s.owner = i;
+                    s.primeDrag(x, y, t);
                 },
                 .move => {
-                    if (!s.dragging or @abs(y - s.last) <= s.threshold and s.time == 0) return;
-                    const dy = (y - s.last) * s.multiplier;
-                    const now = @trunc(t * 1e6);
-                    const dt = (now - s.time) / 1e6;
+                    const i = s.fingerIndex(id) orelse return;
+                    if (s.owner == null or !s.fingers[s.owner.?].active) {
+                        s.owner = i;
+                        s.primeDrag(x, y, t);
+                    }
+                    if (s.owner.? != i) return;
+                    const delta = y - s.last_y;
+                    if (!s.drag_engaged) {
+                        if (@abs(delta) <= s.threshold) return;
+                        s.drag_engaged = true;
+                        s.drag_started = true;
+                    }
+                    const dy = delta * s.multiplier;
+                    const dt = t - s.time;
                     if (dt > 0) {
                         const speed = dy / dt;
                         s.accel = (speed + s.velocity) / dt;
                         s.velocity = speed;
                     }
-                    s.time = now;
-                    s.last = y;
+                    s.time = t;
+                    s.last_x = x;
+                    s.last_y = y;
                     s.raw += dy;
                 },
-                .up => {
-                    if (!s.dragging) return;
-                    s.dragging = false;
-                    s.running = true;
-                    s.decay = s.friction;
-                    s.landing = null;
-                    s.speed = if (s.limit() < 0 and @abs(s.accel) > 100) s.accel * 0.16 * 0.16 * 0.1 * s.speed_scale else 0;
-                    s.target = std.math.clamp(s.raw, s.limit(), 0);
-                    if (s.snap and s.limit() < 0) {
-                        const end = -(s.raw + s.speed / s.decay);
-                        var goal: f32 = 0;
-                        for (0..n) |i| {
-                            const p = s.start(i);
-                            if (@abs(end - p) < @abs(end - goal)) goal = p;
-                        }
-                        if (@abs(end + s.limit()) < @abs(end - goal)) goal = -s.limit();
-                        s.landing = @max(-goal, s.limit());
-                        s.speed = (s.landing.? - s.raw) * s.decay;
-                    }
+                .up, .exit => {
+                    const i = s.fingerIndex(id) orelse return;
+                    s.fingers[i].active = false;
+                    if (s.owner == null or s.owner.? != i) return;
+                    s.releaseDrag(action == .up and !s.pressedOtherThan(i));
                 },
             }
         }
@@ -256,6 +407,9 @@ pub fn Scroll(comptime n: usize) type {
             for (s.heights, 0..) |h, i| s.starts[i + 1] = s.starts[i] + h + s.gap;
             if (n == 0) return;
             s.update(dt);
+            const moved = s.raw != s.last_frame_raw;
+            if ((s.dragging or s.running or s.bar_owner != null) and !moved) s.velocity = 0;
+            s.last_frame_raw = s.raw;
             // StateMachineInstance drains advanceInternal(0) after layout.
             if (s.running) s.update(0);
         }
@@ -313,10 +467,16 @@ pub fn step(state: anytype, dt: f32) void {
         if (@hasDecl(field.type, "advance")) obj.advance(dt) else obj.reflow();
     }
 }
-pub fn pointer(state: anytype, action: Action, x: f32, y: f32, t: f32) void {
+pub fn pointer(state: anytype, action: Action, x: f32, y: f32, t: f32, id: i64) bool {
+    var started = false;
     inline for (std.meta.fields(@TypeOf(state.*))) |field| {
-        if (@hasDecl(field.type, "pointer")) @field(state, field.name).pointer(action, x, y, t);
+        if (@hasDecl(field.type, "pointer")) {
+            @field(state, field.name).pointer(action, x, y, t, id);
+            if (@hasField(field.type, "drag_started") and @field(state, field.name).drag_started) started = true;
+            if (action == .move and @hasField(field.type, "drag_engaged") and @field(state, field.name).drag_engaged) started = true;
+        }
     }
+    return started;
 }
 
 // RIVE_INPUTS is keyed by elapsed ticks. Pointer coordinates here, like
@@ -330,5 +490,5 @@ pub fn scheduled(state: anytype, event: []const u8, elapsed: f32) void {
     const x = std.fmt.parseFloat(f32, args.next() orelse return) catch return;
     const y = std.fmt.parseFloat(f32, args.next() orelse return) catch return;
     const t = if (args.next()) |text| std.fmt.parseFloat(f32, text) catch return else elapsed;
-    pointer(state, action, x, y, t);
+    _ = pointer(state, action, x, y, t, 0);
 }
