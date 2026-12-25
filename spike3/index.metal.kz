@@ -230,6 +230,15 @@ fn envU64(comptime name: [:0]const u8, default: u64) u64 {
     return std.fmt.parseInt(u64, v, 10) catch default;
 }
 
+fn traceEnabled(comptime name: [:0]const u8) bool {
+    const Slot = struct { var value: usize = 0; };
+    const cached = @atomicLoad(usize, &Slot.value, .monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = std.posix.getenv(name) != null;
+    @atomicStore(usize, &Slot.value, if (enabled) @as(usize, 2) else @as(usize, 1), .monotonic);
+    return enabled;
+}
+
 
 
 
@@ -781,14 +790,29 @@ fn roundClampDim(v: f64) u64 {
 
 const FrameSize = struct { w: u64, h: u64 };
 
-fn desiredSize() FrameSize {
+fn desiredEnvSize() ?FrameSize {
+    const Slot = struct {
+        var state: usize = 0;
+        var size: FrameSize = .{ .w = 0, .h = 0 };
+    };
+    const state = @atomicLoad(usize, &Slot.state, .acquire);
+    if (state == 1) return null;
+    if (state == 2) return Slot.size;
     const ew = std.posix.getenv("SPIKE3_FB_W");
     const eh = std.posix.getenv("SPIKE3_FB_H");
     if (ew != null and eh != null) {
         const w = envU64("SPIKE3_FB_W", 500);
         const h = envU64("SPIKE3_FB_H", 500);
-        return .{ .w = @min(@max(w, @as(u64, 1)), @as(u64, 8192)), .h = @min(@max(h, @as(u64, 1)), @as(u64, 8192)) };
+        Slot.size = .{ .w = @min(@max(w, @as(u64, 1)), @as(u64, 8192)), .h = @min(@max(h, @as(u64, 1)), @as(u64, 8192)) };
+        @atomicStore(usize, &Slot.state, 2, .release);
+        return Slot.size;
     }
+    @atomicStore(usize, &Slot.state, 1, .release);
+    return null;
+}
+
+fn desiredSize() FrameSize {
+    if (desiredEnvSize()) |size| return size;
     const w = frame_w_req;
     const h = frame_h_req;
     if (w > 0 and h > 0 and std.math.isFinite(w) and std.math.isFinite(h)) {
@@ -896,6 +920,16 @@ fn metalMatInverse(m: [6]f64) ?[6]f64 {
 }
 
 const PathSeg = struct { verb: u8, pts: [6]f64 };
+
+fn sameF64Bits(a: f64, b: f64) bool {
+    return @as(u64, @bitCast(a)) == @as(u64, @bitCast(b));
+}
+
+fn sameF64ArrayBits(a: []const f64, b: []const f64) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!sameF64Bits(x, y)) return false;
+    return true;
+}
 const PathData = struct {
     baked_trim: bool = false,
     scripted: bool = false,
@@ -977,6 +1011,41 @@ fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
         steps *= 2;
     }
     return steps;
+}
+
+var fill_steps_scratch: std.ArrayList(usize) = .empty;
+
+fn fillStepSignature() []const usize {
+    fill_steps_scratch.clearRetainingCapacity();
+    var cx: f64 = 0;
+    var cy: f64 = 0;
+    var sx: f64 = 0;
+    var sy: f64 = 0;
+    for (cur_path.segs.items) |seg| {
+        switch (seg.verb) {
+            0 => {
+                cx = seg.pts[0];
+                cy = seg.pts[1];
+                sx = cx;
+                sy = cy;
+            },
+            1 => {
+                cx = seg.pts[0];
+                cy = seg.pts[1];
+            },
+            3 => {
+                fill_steps_scratch.append(std.heap.page_allocator, fillSteps(cx, cy, &seg.pts)) catch @panic("spike3 metal: fill step allocation failed");
+                cx = seg.pts[4];
+                cy = seg.pts[5];
+            },
+            4 => {
+                cx = sx;
+                cy = sy;
+            },
+            else => {},
+        }
+    }
+    return fill_steps_scratch.items;
 }
 
 // One span per regular shape-local cubic. Index by the first outgoing
@@ -1334,7 +1403,7 @@ fn bindGradient(enc: MTLId, gd: GradDraw) void {
     const A = std.heap.page_allocator;
     const nst = gd.stops.len / 5;
     const params = gradParams(gd, nst);
-    if (std.posix.getenv("SPIKE3_TRACE_GRAD") != null) {
+    if (traceEnabled("SPIKE3_TRACE_GRAD")) {
         const c = currentCtm();
         std.debug.print("grad kind={d} ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) rot={d:.2} g=({d:.2},{d:.2})-({d:.2},{d:.2}) inv=({d:.3},{d:.3},{d:.3},{d:.3},{d:.3},{d:.3}) op={d:.4}\n", .{ gd.kind, c[4], c[5], c[0], c[3], gd.rot, gd.sx, gd.sy, gd.ex, gd.ey, params[0], params[1], params[2], params[3], params[4], params[5], gd.opacity });
         for (0..nst) |si| {
@@ -1406,25 +1475,31 @@ fn fillGrid(x: f64) f64 {
     return @round(projected * 16) / 16;
 }
 
-fn fillVerts(tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
+fn fillVerts(pts: []const f64, tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
     const nv = tris.len;
-    const vbuf = vertexScratch(nv + 3);
+    const np = pts.len / 2;
+    const scratch = vertexScratch(nv + 3 + np);
+    const vbuf = scratch[0 .. nv + 3];
+    const projected = scratch[nv + 3 ..][0..np];
     var left: f32 = 1;
     var bottom: f32 = 1;
     var right: f32 = -1;
     var top: f32 = -1;
     const m = currentCtm();
-    for (tris, 0..) |pi, vi| {
-        const lx = flat_pts.items[@as(usize, @intCast(pi)) * 2];
-        const ly = flat_pts.items[@as(usize, @intCast(pi)) * 2 + 1];
+    for (0..np) |pi| {
+        const lx = pts[pi * 2];
+        const ly = pts[pi * 2 + 1];
         // Snap fill edges on the device grid only after the full transform.
         const px = fillGrid(m[0] * lx + m[2] * ly + m[4]);
         const py = fillGrid(m[1] * lx + m[3] * ly + m[5]);
-        vbuf[vi] = .{
+        projected[pi] = .{
             .x = @floatCast(px / @as(f64, @floatFromInt(FB_W)) * 2.0 - 1.0),
             .y = @floatCast(1.0 - py / @as(f64, @floatFromInt(FB_H)) * 2.0),
             .r = r, .g = g, .b = b, .a = a,
         };
+    }
+    for (tris, 0..) |pi, vi| {
+        vbuf[vi] = projected[@as(usize, @intCast(pi))];
         left = @min(left, vbuf[vi].x);
         bottom = @min(bottom, vbuf[vi].y);
         right = @max(right, vbuf[vi].x);
@@ -1499,7 +1574,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     // the live CTM so animated transforms track (baked world coords went
     // stale the moment a shape's transform was keyframed — echo inner
     // feathers ate 56k px of live-positioned ink).
-    const vbuf = fillVerts(tris, 1, 1, 1, 1);
+    const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
     return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex);
 }
 
@@ -1552,7 +1627,7 @@ fn immutableClip(tex: MTLId) bool {
     for (static_clips[0..static_count]) |*entry| {
         if (entry.texture == tex) return true;
     }
-    return false;
+    return PersistentLocalClips.owns(tex);
 }
 
 fn resetStaticClips() void {
@@ -1562,6 +1637,7 @@ fn resetStaticClips() void {
         std.heap.page_allocator.free(entry.pts);
     }
     static_count = 0;
+    PersistentLocalClips.reset();
     // At most 32 MiB of BGRA pixels per target.
     static_limit = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_CLIPCACHE") orelse "1", "0"))
         0
@@ -1646,6 +1722,55 @@ const LocalClips = struct {
     }
 };
 
+const PersistentLocalClips = struct {
+    const Entry = struct {
+        parent: MTLId,
+        texture: MTLId,
+        matrix: [6]f64,
+        odd: bool,
+        verbs: []f64,
+        pts: []f64,
+    };
+    var entries: [16]Entry = undefined;
+    var count: usize = 0;
+
+    fn owns(tex: MTLId) bool {
+        for (entries[0..count]) |entry| if (entry.texture == tex) return true;
+        return false;
+    }
+
+    fn find(parent: MTLId, odd: bool, verbs: []const f64, pts: []const f64) MTLId {
+        const matrix = currentCtm();
+        for (entries[0..count]) |*entry| {
+            if (entry.parent == parent and entry.odd == odd and
+                std.mem.eql(f64, &entry.matrix, &matrix) and
+                std.mem.eql(f64, entry.verbs, verbs) and std.mem.eql(f64, entry.pts, pts))
+                return entry.texture;
+        }
+        return null;
+    }
+
+    fn remember(parent: MTLId, tex: MTLId, odd: bool, verbs: []const f64, pts: []const f64) void {
+        const a = std.heap.page_allocator;
+        const v = a.dupe(f64, verbs) catch return;
+        const p = a.dupe(f64, pts) catch {
+            a.free(v);
+            return;
+        };
+        entries[count] = .{ .parent = parent, .texture = tex, .matrix = currentCtm(), .odd = odd, .verbs = v, .pts = p };
+        count += 1;
+    }
+
+    fn reset() void {
+        for (entries[0..count]) |*entry| {
+            mtlSend(void, entry.texture, mtlSel("release"));
+            std.heap.page_allocator.free(entry.verbs);
+            std.heap.page_allocator.free(entry.pts);
+        }
+        count = 0;
+    }
+};
+
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
     ReplayKey.op(.clipPushImpl, .{verbs, pts, useCtm, evenOdd, requestMajority});
     if (clip_depth >= clip_stack.len) return;
@@ -1669,7 +1794,10 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
         Coverage.phase == null and static_limit != 0 and
         (immutableClip(parent) or LocalClips.owns(parent));
     if (local) {
-        if (LocalClips.find(parent, evenOdd, verbs, pts)) |tex| {
+        var reused: MTLId = null;
+        if (immutableClip(parent)) reused = PersistentLocalClips.find(parent, evenOdd, verbs, pts);
+        if (reused == null) reused = LocalClips.find(parent, evenOdd, verbs, pts);
+        if (reused) |tex| {
             if (clip_depth == 0) {
                 root_band = SideBand.capture(verbs, pts, currentCtm());
                 if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
@@ -1679,7 +1807,9 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
             return;
         }
     }
-    const pin = local and LocalClips.count < static_limit and verbs.len + pts.len <= LocalClips.data.len - LocalClips.used;
+    const persistent_pin = local and immutableClip(parent) and
+        static_count + PersistentLocalClips.count < static_limit and verbs.len + pts.len <= 8192;
+    const pin = local and !persistent_pin and LocalClips.count < static_limit and verbs.len + pts.len <= LocalClips.data.len - LocalClips.used;
     const cacheable = !useCtm and static_limit != 0 and immutableClip(parent) and verbs.len + pts.len <= 8192;
     if (cacheable) {
         for (static_clips[0..static_count]) |*entry| {
@@ -1729,7 +1859,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     // useCtm=false: world-space pts (clip nodes, viewport) rasterize under an
     // identity CTM. useCtm=true: shape-local pts (inner-feather clip) take the
     // live transform like draw paths do.
-    const vbuf = fillVerts(tris, 1, 1, 1, 1);
+    const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
     if (!useCtm) ctm_depth = savedDepth;
     const ctex = clipNewMask();
     if (ctex == null) return;
@@ -1751,9 +1881,10 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
-    Discovery.submitMask(cb, cacheable and static_count < static_limit);
+    Discovery.submitMask(cb, cacheable and static_count + PersistentLocalClips.count < static_limit);
+    if (persistent_pin) PersistentLocalClips.remember(parent, ctex, evenOdd, verbs, pts);
     if (pin) LocalClips.remember(parent, ctex, evenOdd, verbs, pts);
-    if (cacheable and static_count < static_limit) rememberClip(parent, ctex, evenOdd, majority, verbs, pts);
+    if (cacheable and static_count + PersistentLocalClips.count < static_limit) rememberClip(parent, ctex, evenOdd, majority, verbs, pts);
     if (clip_depth == 0 and useCtm) {
         root_band = SideBand.capture(verbs, pts, currentCtm());
         if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
@@ -1763,7 +1894,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     HardClip.record(vbuf[0..nv]);
     clip_stack[clip_depth] = ctex;
     clip_depth += 1;
-    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
+    if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
 }
 
 fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool, majority: bool) void {
@@ -1788,7 +1919,7 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
 fn clipPop() void {
     ReplayKey.op(.clipPop, .{});
     if (clip_depth == 1) majority_root = false;
-    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
+    if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("CLIPPOP pre={d}\n", .{clip_depth});
     if (clip_depth == 0) return;
     static_inset = .{};
     clip_depth -= 1;
@@ -1979,7 +2110,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     ReplayMasks.save(blurred);
     clip_stack[clip_depth] = blurred;
     clip_depth += 1;
-    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
+    if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
 }
 
 // A stable draw position is only a lookup hint. Check the path and every
@@ -2007,19 +2138,32 @@ const SavedGeometry = struct {
     stroke: ?StrokeStyle,
     geometry: Geometry,
     refine: bool,
+    fill_steps: []const usize = &.{},
+    flat_pts: []const f64 = &.{},
+    fill_tris: []const u32 = &.{},
+
+    fn samePath(self: *const SavedGeometry, path: []const PathSeg) bool {
+        if (path.len != self.path.len) return false;
+        for (self.path, path) |*a, *b| {
+            if (a.verb != b.verb or !sameF64ArrayBits(&a.pts, &b.pts)) return false;
+        }
+        return true;
+    }
 
     fn matches(self: *const SavedGeometry, color: [4]f32, stroke: ?StrokeStyle) bool {
         const path = cur_path.segs.items;
         if (path.len != self.path.len or !std.mem.eql(f32, &self.color, &color) or
             !std.mem.eql(f64, &self.matrix, &currentCtm()) or !std.meta.eql(self.stroke, stroke)) return false;
-        for (self.path, path) |*a, *b| {
-            if (a.verb != b.verb or !std.mem.eql(f64, &a.pts, &b.pts)) return false;
-        }
-        return true;
+        return self.samePath(path);
+    }
+
+    fn matchesFillSource(self: *const SavedGeometry, steps: []const usize) bool {
+        return self.stroke == null and self.fill_tris.len != 0 and
+            std.mem.eql(usize, self.fill_steps, steps) and self.samePath(cur_path.segs.items);
     }
 };
 
-var saved_geometry: [256]?SavedGeometry = @splat(null);
+var saved_geometry: [512]?SavedGeometry = @splat(null);
 var geometry_index: usize = 0;
 var geometry_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var geometry_budget: usize = 0;
@@ -2762,7 +2906,7 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         if (seg.verb == 3) break true;
     } else false);
     const eligible = TESS_CACHE and (stroke == null or cache_strokes) and
-        std.posix.getenv("SPIKE3_TRACE_MAT") == null;
+        !traceEnabled("SPIKE3_TRACE_MAT");
     var replay: ?*?SavedGeometry = null;
     if (shift and eligible and geometry_budget != 0 and Coverage.cursor < Coverage.slots.len) {
         const slot = &Coverage.slots[Coverage.cursor];
@@ -2778,9 +2922,17 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         replay = slot;
     }
     const cache = !shift and eligible and index < saved_geometry.len;
+    var fill_steps: []const usize = &.{};
+    var fill_steps_ready = false;
+    var flat_reuse: ?*const SavedGeometry = null;
     if (cache) {
         if (saved_geometry[index]) |*entry| {
             if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
+            if (stroke == null) {
+                fill_steps = fillStepSignature();
+                fill_steps_ready = true;
+                if (entry.matchesFillSource(fill_steps)) flat_reuse = entry;
+            }
         }
     }
     const grid_cache = !shift and eligible and Coverage.phase != null and
@@ -2792,6 +2944,10 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     }
     Coverage.refine = refine;
     defer Coverage.refine = false;
+    var fill_batch: ?Triangles = null;
+    defer if (fill_batch) |batch| batch.deinit();
+    var fresh_fill_pts: []const f64 = &.{};
+    var fresh_fill_tris: []const u32 = &.{};
     const verts = if (stroke) |style| blk: {
         var grid = false;
         if (style.scripted and style.base == null and style.thickness > 0) {
@@ -2803,12 +2959,17 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         if (stroke_xy.items.len < 6) return null;
         break :blk strokeVertices(color, grid or outline != .chords);
     } else blk: {
+        if (flat_reuse) |entry| {
+            break :blk fillVerts(entry.flat_pts, entry.fill_tris, color[0], color[1], color[2], color[3]);
+        }
         flattenCurrentPath();
         if (flat_pts.items.len < 6) return null;
         const batch = collectTris();
-        defer batch.deinit();
+        fill_batch = batch;
         if (batch.indices.len == 0) return null;
-        break :blk fillVerts(batch.indices, color[0], color[1], color[2], color[3]);
+        fresh_fill_pts = flat_pts.items;
+        fresh_fill_tris = batch.indices;
+        break :blk fillVerts(fresh_fill_pts, fresh_fill_tris, color[0], color[1], color[2], color[3]);
     };
     if (shift) {
         if (replay) |slot| Coverage.remember(slot, verts, color, stroke);
@@ -2823,11 +2984,24 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     }
     const path = cur_path.segs.items;
     const size = verts.len * @sizeOf(MVtx);
-    const cost = path.len * @sizeOf(PathSeg) + size;
+    if (stroke == null and !fill_steps_ready) {
+        fill_steps = fillStepSignature();
+        fill_steps_ready = true;
+    }
+    var cost = path.len * @sizeOf(PathSeg) + size;
+    if (stroke == null) cost += fill_steps.len * @sizeOf(usize) +
+        fresh_fill_pts.len * @sizeOf(f64) + fresh_fill_tris.len * @sizeOf(u32);
     if (cost > geometry_budget) return transient;
     geometry_budget -= cost;
     const alloc = geometry_arena.allocator();
     const segments = alloc.dupe(PathSeg, path) catch return transient;
+    var entry = SavedGeometry{ .path = segments, .matrix = currentCtm(), .color = color,
+        .stroke = stroke, .geometry = undefined, .refine = refine };
+    if (stroke == null) {
+        entry.fill_steps = alloc.dupe(usize, fill_steps) catch return transient;
+        entry.flat_pts = alloc.dupe(f64, fresh_fill_pts) catch return transient;
+        entry.fill_tris = alloc.dupe(u32, fresh_fill_tris) catch return transient;
+    }
     var geometry = Geometry{ .len = verts.len };
     // Large uploads normally copy into the vertex ring on each frame.
     // Keep an immutable Metal buffer instead, with a CPU fallback.
@@ -2836,8 +3010,8 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
             mtlSel("newBufferWithBytes:length:options:"), @ptrCast(verts.ptr), size, 0);
     }
     if (geometry.buffer == null) geometry.bytes = alloc.dupe(MVtx, verts) catch return transient;
-    saved_geometry[index] = .{ .path = segments, .matrix = currentCtm(), .color = color,
-        .stroke = stroke, .geometry = geometry, .refine = refine };
+    entry.geometry = geometry;
+    saved_geometry[index] = entry;
     return geometry;
 }
 
@@ -2943,7 +3117,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     const vbuf = prepareGeometry(color, null) orelse return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, color, null, blend, amt);
     const nv = vbuf.len - 3;
-    if (std.posix.getenv("SPIKE3_TRACE_MAT") != null) {
+    if (traceEnabled("SPIKE3_TRACE_MAT")) {
         const c = currentCtm();
         var x0: f64 = 1e9; var y0: f64 = 1e9; var x1: f64 = -1e9; var y1: f64 = -1e9;
         var pi: usize = 0;
@@ -2984,7 +3158,7 @@ fn drawGradientPath(gd: GradDraw) void {
     const vbuf = prepareGeometry(.{ 1, 1, 1, 1 }, null) orelse return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, .{1,1,1,1}, gd, gd.blend, gd.amt);
     const nv = vbuf.len - 3;
-    if (std.posix.getenv("SPIKE3_TRACE_MAT") != null) {
+    if (traceEnabled("SPIKE3_TRACE_MAT")) {
         const c = currentCtm();
         var x0: f64 = 1e9; var y0: f64 = 1e9; var x1: f64 = -1e9; var y1: f64 = -1e9;
         var pi: usize = 0;
@@ -3845,11 +4019,81 @@ pub const BoundNumberRun = @import("rive/binding.zig").Run;
 
 // Metal paths use 3/4 for cubic/close. Convert at the boundary so the
 // retained runtime handler and scene compiler measure the same curves.
+var trim_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var trim_scratch_active = false;
+const trim_scratch_retain: usize = 256 * 1024;
+
+const SavedPathEffect = struct {
+    input: []const PathSeg,
+    output: []const PathSeg,
+    dash: []const f64,
+    has_dash: bool,
+    start: f64,
+    end: f64,
+    offset: f64,
+    mode: f64,
+    fill: bool,
+    offset_percent: bool,
+    measure: [6]f64,
+    cur: [2]f64,
+    path_start: [2]f64,
+
+    fn matches(self: *const SavedPathEffect, path: []const PathSeg, start_: f64, end_: f64, offset_: f64, mode_: f64, fill_: bool, dash_: ?[]const f64, offset_percent_: bool, measure_: [6]f64) bool {
+        if (path.len != self.input.len or !sameF64Bits(self.start, start_) or !sameF64Bits(self.end, end_) or
+            !sameF64Bits(self.offset, offset_) or !sameF64Bits(self.mode, mode_) or self.fill != fill_ or
+            self.offset_percent != offset_percent_ or !sameF64ArrayBits(&self.measure, &measure_)) return false;
+        if ((dash_ != null) != self.has_dash) return false;
+        if (dash_) |d| {
+            if (!sameF64ArrayBits(self.dash, d)) return false;
+        }
+        for (self.input, path) |*a, *b| {
+            if (a.verb != b.verb or !sameF64ArrayBits(&a.pts, &b.pts)) return false;
+        }
+        return true;
+    }
+};
+
+var path_effect_cache: [256]?SavedPathEffect = @splat(null);
+var path_effect_index: usize = 0;
+var path_effect_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var path_effect_budget: usize = 4 * 1024 * 1024;
+
 fn applyPathEffect(start: f64, end: f64, offset: f64, mode: f64, fill: bool, dash: ?[]const f64, offsetPercent: bool) void {
+    if (trim_scratch_active) @panic("spike3 metal: nested path trim scratch");
+    trim_scratch_active = true;
+    defer {
+        trim_scratch_active = false;
+        _ = trim_arena.reset(.{ .retain_with_limit = trim_scratch_retain });
+    }
     const trim = koru_kr.koru_trim;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+    const effect_index = path_effect_index;
+    path_effect_index += 1;
+    const measure: [6]f64 = if (strokeBase) |base|
+        metalMatMul(metalMatInverse(base) orelse return, currentCtm())
+    else .{ 1, 0, 0, 1, 0, 0 };
+    const back = metalMatInverse(measure) orelse return;
+    var effect_slot: ?*?SavedPathEffect = null;
+    if (effect_index < path_effect_cache.len) {
+        const slot = &path_effect_cache[effect_index];
+        if (slot.*) |*entry| {
+            if (entry.matches(cur_path.segs.items, start, end, offset, mode, fill, dash, offsetPercent, measure)) {
+                resetPath();
+                if (cur_path.segs.capacity < entry.output.len) growList(&cur_path.segs, entry.output.len);
+                for (entry.output) |seg| cur_path.segs.appendAssumeCapacity(seg);
+                cur_path.cur = entry.cur;
+                cur_path.start = entry.path_start;
+                return;
+            }
+        }
+        effect_slot = slot;
+    }
+    const input_len = cur_path.segs.items.len;
+    var input_copy = std.ArrayList(PathSeg).empty;
+    defer input_copy.deinit(std.heap.page_allocator);
+    if (effect_slot) |slot| {
+        if (slot.* == null) input_copy.appendSlice(std.heap.page_allocator, cur_path.segs.items) catch {};
+    }
+    const alloc = trim_arena.allocator();
     const verbs = alloc.alloc(u8, cur_path.segs.items.len) catch @panic("trim allocation");
     var points = std.ArrayList(trim.V2).empty;
     for (cur_path.segs.items, verbs) |seg, *v| {
@@ -3861,10 +4105,6 @@ fn applyPathEffect(start: f64, end: f64, offset: f64, mode: f64, fill: bool, das
     }
     var tv = std.ArrayList(u8).empty;
     var trimPoints = std.ArrayList(trim.V2).empty;
-    const measure: [6]f64 = if (strokeBase) |base|
-        metalMatMul(metalMatInverse(base) orelse return, currentCtm())
-    else .{ 1, 0, 0, 1, 0, 0 };
-    const back = metalMatInverse(measure) orelse return;
     if (strokeBase != null) transformEffectPoints(points.items, measure);
     trim.trim_event.handler(&.{ .request = .{
         .dash = dash, .dashOffsetPercent = offsetPercent,
@@ -3896,6 +4136,35 @@ fn applyPathEffect(start: f64, end: f64, offset: f64, mode: f64, fill: bool, das
         },
         else => unreachable,
     };
+    if (effect_slot) |slot| {
+        if (slot.* == null and input_copy.items.len == input_len) {
+            const output = cur_path.segs.items;
+            const dash_len = if (dash) |d| d.len else 0;
+            const cost = (input_len + output.len) * @sizeOf(PathSeg) + dash_len * @sizeOf(f64);
+            if (cost <= path_effect_budget) {
+                path_effect_budget -= cost;
+                const cache_alloc = path_effect_arena.allocator();
+                const input_store = cache_alloc.dupe(PathSeg, input_copy.items) catch @panic("trim cache allocation");
+                const output_store = cache_alloc.dupe(PathSeg, output) catch @panic("trim cache allocation");
+                const dash_store: []const f64 = if (dash) |d| cache_alloc.dupe(f64, d) catch @panic("trim cache allocation") else &.{};
+                slot.* = .{
+                    .input = input_store,
+                    .output = output_store,
+                    .dash = dash_store,
+                    .has_dash = dash != null,
+                    .start = start,
+                    .end = end,
+                    .offset = offset,
+                    .mode = mode,
+                    .fill = fill,
+                    .offset_percent = offsetPercent,
+                    .measure = measure,
+                    .cur = cur_path.cur,
+                    .path_start = cur_path.start,
+                };
+            }
+        }
+    }
 }
 
 fn transformEffectPoints(points: []koru_kr.koru_trim.V2, m: [6]f64) void {
@@ -4969,6 +5238,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     Coverage.round_line = false;
     Coverage.oblique_line = false;
     geometry_index = 0;
+    path_effect_index = 0;
     frame_w_req = width;
     frame_h_req = height;
     Discovery.begin(__Scripts.len == 0);
@@ -4986,7 +5256,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
 ~proc frame.flush|zig {
     _ = f;
     if (checkCpuRecord()) return;
-    if (std.posix.getenv("SPIKE3_TRACE_FEATHER") != null and clip_depth != 0) std.debug.print("CLIPIMBALANCE depth={d}\n", .{clip_depth});
+    if (traceEnabled("SPIKE3_TRACE_FEATHER") and clip_depth != 0) std.debug.print("CLIPIMBALANCE depth={d}\n", .{clip_depth});
     // Empty scene: no draw op ever reached getFbEnc, so fb_tex is still null
     // and OUT_BMP/FB_W/H still hold defaults. Force one encoder — its clear
     // load action lands the canonical transparent frame — so readback writes
