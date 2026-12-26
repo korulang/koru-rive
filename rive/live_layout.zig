@@ -145,6 +145,8 @@ pub fn Scroll(comptime n: usize) type {
         viewport: Rect,
         pad: [4]f32,
         heights: [n]f32,
+        widths: [n]f32 = @splat(0),
+        defer_realize: bool = false,
         gap: f32,
         multiplier: f32,
         snap: bool,
@@ -180,6 +182,7 @@ pub fn Scroll(comptime n: usize) type {
         target: f32 = 0,
         landing: ?f32 = null,
         hosts: [n]?usize = @splat(null),
+        realize_open: bool = true,
         // A slot lives across mounts. Always rebind its logical row before paint.
         bindings: [n]?usize = @splat(null),
         pool: [n]usize = undefined,
@@ -216,7 +219,7 @@ pub fn Scroll(comptime n: usize) type {
         pub fn rowMatrix(s: *const Self, index: usize) Matrix {
             const host = s.hosts[index] orelse return box(.{ 0, 0, 0, 0 });
             const i = s.bindings[host] orelse return box(.{ 0, 0, 0, 0 });
-            return box(.{ s.viewport[0] + s.pad[0], s.viewport[1] + s.pad[2] + s.start(i) + s.offset(), s.viewport[2] - s.pad[0] - s.pad[1], s.heights[i] });
+            return box(.{ s.viewport[0] + s.pad[0], s.viewport[1] + s.pad[2] + s.start(i) + s.offset(), s.widths[i], s.heights[i] });
         }
         fn fingerIndex(s: *Self, id: i64) ?usize {
             for (s.fingers, 0..) |f, i| if (f.active and f.id == id) return i;
@@ -407,6 +410,7 @@ pub fn Scroll(comptime n: usize) type {
             for (s.heights, 0..) |h, i| s.starts[i + 1] = s.starts[i] + h + s.gap;
             if (n == 0) return;
             s.update(dt);
+            if (s.defer_realize) s.realize_open = true;
             const moved = s.raw != s.last_frame_raw;
             if ((s.dragging or s.running or s.bar_owner != null) and !moved) s.velocity = 0;
             s.last_frame_raw = s.raw;
@@ -437,25 +441,27 @@ pub fn Scroll(comptime n: usize) type {
                 first -|= s.buffer;
                 end = @min(n, end + s.buffer);
             }
-            for (&s.hosts, 0..) |*host, i| {
-                if (i >= first and i < end) continue;
-                if (host.*) |id| {
-                    s.bindings[id] = null;
-                    s.pool[s.free] = id;
-                    s.free += 1;
-                    host.* = null;
+            if (s.realize_open) {
+                for (&s.hosts, 0..) |*host, i| {
+                    if (i >= first and i < end) continue;
+                    if (host.*) |id| {
+                        s.bindings[id] = null;
+                        s.pool[s.free] = id;
+                        s.free += 1;
+                        host.* = null;
+                    }
                 }
-            }
-            for (s.hosts[first..end], first..) |host, i| {
-                if (host != null) continue;
-                if (s.free > 0) {
-                    s.free -= 1;
-                    s.hosts[i] = s.pool[s.free];
-                } else {
-                    s.hosts[i] = s.created;
-                    s.created += 1;
+                for (s.hosts[first..end], first..) |host, i| {
+                    if (host != null) continue;
+                    if (s.free > 0) {
+                        s.free -= 1;
+                        s.hosts[i] = s.pool[s.free];
+                    } else {
+                        s.hosts[i] = s.created;
+                        s.created += 1;
+                    }
+                    s.bindings[s.hosts[i].?] = i;
                 }
-                s.bindings[s.hosts[i].?] = i;
             }
         }
     };
