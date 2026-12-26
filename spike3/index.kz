@@ -9063,6 +9063,8 @@ const ChildIndex = struct {
     defer blendWrites.deinit(allocator);
     var holdWrites = std.ArrayList(u8).empty;
     defer holdWrites.deinit(allocator);
+    var evalSmK = std.AutoHashMap(u64, i64).init(allocator);
+    defer evalSmK.deinit();
     var grpIt = propTracks.iterator();
     var grpIdx: usize = 0;
     while (grpIt.next()) |entry| : (grpIdx += 1) {
@@ -9437,6 +9439,7 @@ const ChildIndex = struct {
         appended.append(allocator, appItem.*) catch unreachable;
         trackEvals.put(key, evalName) catch unreachable;
         bindVals.put(evalName, fallback) catch unreachable;
+        evalSmK.put(key, list[0].smK) catch unreachable;
     }
 
     // Resolve authored paths while the file graph is available. Runtime
@@ -9453,10 +9456,26 @@ const ChildIndex = struct {
         const slotKey = (@as(u64,src.vm) << 32) | src.property;
         slotCount.put(slotKey, (slotCount.get(slotKey) orelse 0) + 1) catch unreachable;
     }
+    // sm_vm mirror slots. Singleton (vm,property) sources mirror directly.
+    // List-row synthesis fans one VM property out into per-row copies which
+    // the flattened SM evaluates uniformly — first-row-wins mirrors the row
+    // values into the shared slot the way the single flattened evaluation
+    // consumes them. Restricted to synthesized row paths (name[i]/prop):
+    // independent multi-instance duplicates keep the conservative no-slot
+    // behavior because their values can genuinely diverge.
+    var slotAssigned = std.AutoHashMap(u64, void).init(allocator);
+    defer slotAssigned.deinit();
     for (bindingBuilder.sources.items) |*src| {
         const slotKey = (@as(u64,src.vm) << 32) | src.property;
-        if (slotCount.get(slotKey).? == 1 and (src.initial.kind==.number or src.initial.kind==.index or src.initial.kind==.boolean or src.initial.kind==.trigger))
-            if (vmKeyToVi.get(slotKey)) |vi| { src.slot = @intCast(vi); };
+        if (src.initial.kind!=.number and src.initial.kind!=.index and src.initial.kind!=.boolean and src.initial.kind!=.trigger) continue;
+        const count = slotCount.get(slotKey).?;
+        const rowCopy = std.mem.indexOfScalar(u8, src.path, '[') != null;
+        if (count == 1 or (rowCopy and !slotAssigned.contains(slotKey))) {
+            if (vmKeyToVi.get(slotKey)) |vi| {
+                src.slot = @intCast(vi);
+                slotAssigned.put(slotKey, {}) catch unreachable;
+            }
+        }
     }
     bindingCompiler.emit(liveWriter, plan) catch unreachable;
     // Use the ordinary track expression path for live transforms. Do not
@@ -11133,6 +11152,54 @@ const ChildIndex = struct {
         scode.appendSlice(allocator, blendWrites.items) catch unreachable;
         // VM trigger fires are one-advance marks: every SM tick this call has
         // seen them; clear before the clock step so the next advance is clean.
+        // Reverse keyframe bridge — rive-cpp's notifyPropertyChanged path:
+        // keyframes write through property setters, reverse-bound edges carry
+        // the write target->source and forward consumers update same-frame
+        // (updateDataBinds after advance). Keyframed evaluators are
+        // mask-gated internally, so evaluating one here yields exactly the
+        // value the SM currently drives — child-SM-driven tracks included
+        // (virtualize_blendmode's blender ramp, unreachable to the probation
+        // bridge by design). Evaluated once per frame per (obj,prop); every
+        // reverse edge on that property — all row scopes — receives the write.
+        {
+            var revBlock = std.ArrayList(u8).empty;
+            defer revBlock.deinit(allocator);
+            var revGroups = std.AutoHashMap(u64, std.ArrayList(usize)).init(allocator);
+            defer {
+                var rit = revGroups.valueIterator();
+                while (rit.next()) |v| v.deinit(allocator);
+                revGroups.deinit();
+            }
+            for (plan.edges, 0..) |e, ei| {
+                if (!e.reverse() or e.initial.kind != .number) continue;
+                const tkey = (@as(u64, @intCast(e.object)) << 16) | @as(u64, e.key);
+                if (!trackEvals.contains(tkey)) continue;
+                const g = revGroups.getOrPut(tkey) catch unreachable;
+                if (!g.found_existing) g.value_ptr.* = std.ArrayList(usize).empty;
+                g.value_ptr.append(allocator, ei) catch unreachable;
+            }
+            var rgit = revGroups.iterator();
+            var revAny = false;
+            while (rgit.next()) |rg| {
+                const tkey = rg.key_ptr.*;
+                const ev = trackEvals.get(tkey) orelse continue;
+                const smK = evalSmK.get(tkey) orelse -2;
+                if (!revAny) {
+                    revBlock.appendSlice(allocator, "    if (s.data.clock.active) { const __rg = s.bindings(); var __revd = false;\n") catch unreachable;
+                    revAny = true;
+                }
+                const maskExpr = if (!anySm) "" else if (smK >= 0) std.fmt.allocPrint(allocator, ", s.sm_anim_mask_{d}", .{smK}) catch unreachable else ", s.sm_anim_mask";
+                revBlock.writer(allocator).print("    {{ const __rv = {s}(s{s});", .{ ev, maskExpr }) catch unreachable;
+                for (rg.value_ptr.items) |ei| {
+                    revBlock.writer(allocator).print(" if (__rg.edit({d}, .{{.kind=.number,.n=__rv}})) __revd = true;", .{ei}) catch unreachable;
+                }
+                revBlock.appendSlice(allocator, " }\n") catch unreachable;
+            }
+            if (revAny) {
+                revBlock.appendSlice(allocator, "    if (__revd) { __rg.advance(0); __rg.sync(&s.sm_vm,&s.sm_vmpend); } }\n") catch unreachable;
+                scode.appendSlice(allocator, revBlock.items) catch unreachable;
+            }
+        }
         scode.appendSlice(allocator,"    if (s.data.clock.active) s.bindings().collect(&s.sm_vm);\n") catch unreachable;
         scode.appendSlice(allocator, "    @memset(s.sm_vmpend[0..], 0);\n") catch unreachable;
         if (rootTimeline != null and joyCount > 0) {
