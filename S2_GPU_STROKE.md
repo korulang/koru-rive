@@ -142,3 +142,49 @@ chords strokes skipping expansion; pixel gate echo+vbm+cl2 12-frame BMP
 byte-cmp vs arc-tip builds (NOTE: scene is COMPTIME-baked via
 ~paintScene line in index.kz — SPIKE3_RIV env does NOT work in these
 builds; must edit index.kz:16674 per scene and rebuild BOTH binaries).
+
+## S3 addendum — widened gate: round joins + round/square caps (2026-12-27)
+
+Gate widened from join==0/cap==0 to join in {0,1,2}, cap in {0,1,2}
+(env-tunable SPIKE3_GPU_JMAX / SPIKE3_GPU_CMAX, defaults 2/2). Still
+excludes cubics, feather, projection!=null paths per original contract.
+
+Layout v2: StrokeVP.spare = {join_kind, cap_kind, steps}.
+steps = disc fan step count = strokeDisc's count*4, computed on CPU as
+clamp(ceil(7.1*sqrt(half*dscale)/4),2,32)*4 with
+dscale = sqrt(max(m0^2+m1^2, m2^2+m3^2)) — identical to CPU.
+Per-edge stride = J+6 where J = join==1 ? steps*3 : 9.
+End region per contour: closed -> J seam-join slots; open ->
+cap==1: steps*6 (two discs), cap==2: 12 (two quads), cap==0: 0.
+
+Join decode: join_kind==1 -> full strokeDisc fan at every non-first
+non-degenerate edge vertex (CPU strokeJoin returns disc before the
+turn test when scale==null — unconditional). Fan corner fcn 0/1/2 =
+center / arc step ft / arc step ft+1, alpha = tau/steps, per-step f32
+cos/sin (NOT iterative rotation — see below). join_kind 0/2 keep the
+S2 miter/bevel decode.
+
+End decode: closed+join==1 -> seam disc at startPt (first ND edge);
+open+cap==1 -> two discs at startPt/endPt; open+cap==2 -> two
+strokeQuad(p, p+outward*half) with outward = -firstDir / +lastDir.
+
+BUG FOUND via blob verifier (not eyeballing): quad corner qs4 emitted
+b+n; CPU strokeQuad vertex order is (a+n,b+n,b-n | a+n,b-n,a-n) so
+qs4 must be b-n. Same slip in square-cap decode (qs4 -> tip-n).
+Caught by dumping per-emit work blobs (SPIKE3_GPU_DUMP) and diffing a
+Python port of the shader decode against a Python port of the CPU
+emitters tri-for-tri — 92 mismatched tris on a 93-edge ellipse, exactly
+one per edge. Fixed both sites; verifier then reports missing=0
+extra=0 on all dumped classes (join 0/1 x cap 0/1).
+
+f32-vs-f64-rotation worry (iterative f64 rotate in CPU strokeDisc vs
+per-step f32 cos/sin in shader) proved MOOT: after the qs4 fix the
+decode is byte-exact on all 12 echo frames — the ulp deltas never
+crossed a pixel threshold. Keep per-step f32 trig.
+
+Result: echo 12/12 byte-exact, GPU on vs off, join<=2 cap<=2.
+Emits 944 -> 3320 per 120f (3.5x); GPU verts 240K -> 2.59M.
+Scoped timers (interleaved, cumulative counters at f=60/f=120 dumps):
+stroke-prep arm delta grows with scene weight — window A ~34us/f,
+window B ~210us/f; impl-only ~18.5us/f -> ~127us/f. S2 was ~20us/f.
+Remaining rejection class on echo: cubics=600 (local_curve spans).

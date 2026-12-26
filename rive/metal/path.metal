@@ -417,10 +417,15 @@ struct StrokeVP {
 };
 
 // work blob (buffer 2), u32 words:
-//   [0]=ncontours [1]=total_edges [2]=closed_count [3]=pad
-//   contours: ncont * 4 u32 {pt_off, count, closed, edge_base}
+//   [0]=ncontours [1]=total_edges [2]=pad [3]=pad
+//   contours: ncont * 4 u32 {pt_off, count, closed, end_off}
 //   edges:    E * 2 u32 {contour_idx, i}
-//   ends:     C * 1 u32 {contour_idx}
+// Vertex layout v2 (join/cap are stroke-uniform, carried in vp.spare):
+//   join_kind 0=miter 1=round(disc) 2=bevel ; cap_kind 0=butt 1=round 2=square
+//   J = join slots per join = join_kind==1 ? steps*3 : 9
+//   edge stride = J + 6 (join region then quad)
+//   per contour end region: closed -> J (seam join) ; open -> cap_kind==1 ?
+//   steps*6 (two discs) : cap_kind==2 ? 12 (two quads) : 0
 
 vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                           device const float4* pts [[buffer(1)]],
@@ -429,24 +434,40 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
     VOut o;
     uint ncont = work[0];
     uint E = work[1];
-    uint C = work[2];
-    uint e15 = E * 15;
+    uint join_kind = uint(vp->spare[0] + 0.5f);
+    uint cap_kind = uint(vp->spare[1] + 0.5f);
+    uint steps = uint(vp->spare[2] + 0.5f);
+    uint J = join_kind == 1 ? steps * 3 : 9;
+    uint stride = J + 6;
+    uint eRegion = E * stride;
+    uint capFan = steps * 6;
 
     uint cidx, i;
-    uint slot;      // 0..8 join tris, 9..14 quad
+    uint slot;
     bool is_end = false;
-    if (vid < e15) {
-        uint e = vid / 15;
-        slot = vid - e * 15;
+    uint end_slot = 0;
+    if (vid < eRegion) {
+        uint e = vid / stride;
+        slot = vid - e * stride;
         uint eb = 4 + ncont * 4 + e * 2;
         cidx = work[eb];
         i = work[eb + 1];
     } else {
-        uint r = (vid - e15) / 9;
-        uint eo = 4 + ncont * 4 + E * 2;
-        cidx = work[eo + r];
-        slot = (vid - e15) - r * 9;
-        is_end = true;
+        uint rem = vid - eRegion;
+        uint acc = 0;
+        for (uint c = 0; c < ncont; c++) {
+            uint rc = 4 + c * 4;
+            uint es = work[rc + 2] != 0 ? J :
+                (cap_kind == 1 ? capFan : (cap_kind == 2 ? 12u : 0u));
+            if (rem >= acc and rem < acc + es) {
+                cidx = c;
+                end_slot = rem - acc;
+                is_end = true;
+                break;
+            }
+            acc += es;
+        }
+        if (!is_end) { cidx = 0; end_slot = 0; is_end = true; }
     }
 
     // contour record
@@ -493,7 +514,7 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
         DS len = ds_sqrt(l2);
         bool degenerate = ds_le(len, ds2(vp->c1e9[0], vp->c1e9[1]));
 
-        if (slot >= 9) {
+        if (slot >= J) {
             // quad: 2 tris, corners (a+n, b+n, b-n) and (a+n, b-n, a-n)
             if (degenerate) {
                 outp = a; valid = true;
@@ -505,15 +526,15 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                 DS ty = ds_mul(ds_mul(dx, inv), halfW);
                 DS nx2 = ds_neg(tx);
                 DS ny2 = ty;
-                // corner select: qs = slot-9 in 0..5
-                uint qs = slot - 9;
+                // corner select: qs = slot-J in 0..5
+                uint qs = slot - J;
                 // tri0: (a+n, b+n, b-n); tri1: (a+n, b-n, a-n)
                 // corner positions: pick sign pair per corner
                 // c0: a+n ; c1: b+n ; c2: b-n ; c3: a+n ; c4: b-n ; c5: a-n
                 Pt base; DS sx, sy; bool useB;
                 if (qs == 0 || qs == 3) { base = a; sx = nx2; sy = ny2; }
-                else if (qs == 1 || qs == 4) { base = b; sx = nx2; sy = ny2; }
-                else if (qs == 2) { base = b; sx = ds_neg(nx2); sy = ds_neg(ny2); }
+                else if (qs == 1) { base = b; sx = nx2; sy = ny2; }
+                else if (qs == 2 || qs == 4) { base = b; sx = ds_neg(nx2); sy = ds_neg(ny2); }
                 else { base = a; sx = ds_neg(nx2); sy = ds_neg(ny2); }
                 outp.x = ds_add(base.x, sx);
                 outp.y = ds_add(base.y, sy);
@@ -542,7 +563,32 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                     break;
                 }
             }
-            if (degenerate || pk < 0) {
+            if (join_kind == 1) {
+                // round join: full disc fan at the edge start, emitted for
+                // every non-first non-degenerate edge (CPU strokeJoin returns
+                // strokeDisc before any turn test when scale == null).
+                if (degenerate || pk < 0) {
+                    outp = a; valid = true;
+                } else {
+                    uint ft = slot / 3;
+                    uint fcn = slot - ft * 3;
+                    float alpha = 6.28318530718f / float(steps);
+                    float c0 = cos(float(ft) * alpha);
+                    float s0 = sin(float(ft) * alpha);
+                    float c1, s1;
+                    if (ft + 1 == steps) { c1 = 1.0f; s1 = 0.0f; }
+                    else { c1 = cos(float(ft + 1) * alpha); s1 = sin(float(ft + 1) * alpha); }
+                    DS ox = ds_mul_f32(halfW, c0);
+                    DS oy = ds_mul_f32(halfW, s0);
+                    DS ox1 = ds_mul_f32(halfW, c1);
+                    DS oy1 = ds_mul_f32(halfW, s1);
+                    Pt pos;
+                    if (fcn == 0) pos = a;
+                    else if (fcn == 1) { pos.x = ds_add(a.x, ox); pos.y = ds_add(a.y, oy); }
+                    else { pos.x = ds_add(a.x, ox1); pos.y = ds_add(a.y, oy1); }
+                    outp = pos; valid = true;
+                }
+            } else if (degenerate || pk < 0) {
                 outp = a; valid = true; // degenerate: collapse to a
             } else {
                 // next dir = current edge dir
@@ -574,23 +620,24 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                     uint cn = slot - t * 3;
                     Pt pos;
                     if (t == 0) {
-                        // refine ? (p - a_off, u, v) : (p, u, v)
-                        if (vp->refine > 0.5f) {
+                        // join 0 only: refine ? (p - a_off, u, v) : (p, u, v)
+                        // join 2 (bevel) always takes the plain (p, u, v) tri.
+                        if (vp->refine > 0.5f and join_kind == 0) {
                             if (cn == 0) { pos.x = ds_sub(a.x, aox); pos.y = ds_sub(a.y, aoy); }
                             else if (cn == 1) pos = u; else pos = v;
                         } else {
                             if (cn == 0) pos = a; else if (cn == 1) pos = u; else pos = v;
                         }
                     } else if (t == 1) {
-                        // refine ? (p - b_off, u, v) : degenerate
-                        if (vp->refine > 0.5f) {
+                        // refine ? (p - b_off, u, v) : degenerate (join 0 only)
+                        if (vp->refine > 0.5f and join_kind == 0) {
                             if (cn == 0) { pos.x = ds_sub(a.x, box); pos.y = ds_sub(a.y, boy); }
                             else if (cn == 1) pos = u; else pos = v;
                         } else { pos = a; }
                     } else {
-                        // tip: denom = 1 + dot ; denom >= 0.125 -> (u, tip, v) else degenerate
+                        // tip (join 0 only): denom = 1 + dot ; denom >= 0.125 -> (u, tip, v)
                         DS denom = ds_add(one, dot);
-                        if (ds_ge(denom, ds2(vp->c125[0], vp->c125[1]))) {
+                        if (join_kind == 0 and ds_ge(denom, ds2(vp->c125[0], vp->c125[1]))) {
                             // tip = p + (a_off + b_off)/denom
                             DS sx = ds_add(aox, box);
                             DS sy = ds_add(aoy, boy);
@@ -606,10 +653,10 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
             }
         }
     } else {
-        // ---- end join (closed contours only) ----
-        // find first & last non-degenerate edges
+        // ---- end region: closed seam join or open caps ----
+        // find first & last non-degenerate edges, their dirs and endpoints
         int firstK = -1; int lastK = -1;
-        Pt firstDir, lastDir, startPt;
+        Pt firstDir, lastDir, startPt, endPt;
         for (int k = 0; k < (int)edges_n; k++) {
             float4 qa = pts[pt_off + k];
             float4 qb = pts[pt_off + ((k + 1) % count)];
@@ -628,59 +675,135 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                 }
                 lastK = k;
                 lastDir.x = ds_div(ddx, ll); lastDir.y = ds_div(ddy, ll);
+                endPt = bb;
             }
         }
-        if (firstK < 0 || lastK < 0 || firstK == lastK) {
-            // single non-degenerate edge (or none): CPU emits strokeJoin(startPt,last,first)
-            // with last==first dir -> turn ~0 -> typically nothing; collapse to startPt
-            if (firstK >= 0) outp = startPt; else outp = pt2(ds2(0,0), ds2(0,0));
-            valid = true;
-        } else {
-            // join at startPt between lastDir (prev/outgoing) and firstDir (next/incoming)
-            // same join math as above with p = startPt, prev = lastDir, next = firstDir
-            DS turn = ds_sub(ds_mul(lastDir.x, firstDir.y), ds_mul(lastDir.y, firstDir.x));
-            DS dot = ds_add(ds_mul(lastDir.x, firstDir.x), ds_mul(lastDir.y, firstDir.y));
-            DS absTurn = turn.hi < 0.0f ? ds_neg(turn) : turn;
-            Pt p = startPt;
-            if (ds_lt(absTurn, ds2(vp->c1e9[0], vp->c1e9[1]))) {
-                outp = p; valid = true;
-            } else {
-                DS side = ds_gt(turn, ds2(0.0f,0.0f)) ? halfW : ds_neg(halfW);
-                DS aox = ds_mul(lastDir.y, side);
-                DS aoy = ds_neg(ds_mul(lastDir.x, side));
-                DS box = ds_mul(firstDir.y, side);
-                DS boy = ds_neg(ds_mul(firstDir.x, side));
-                Pt u, v;
-                u.x = ds_add(p.x, aox); u.y = ds_add(p.y, aoy);
-                v.x = ds_add(p.x, box); v.y = ds_add(p.y, boy);
-                uint t = slot / 3;
-                uint cn = slot - t * 3;
-                Pt pos;
-                if (t == 0) {
-                    if (vp->refine > 0.5f) {
-                        if (cn == 0) { pos.x = ds_sub(p.x, aox); pos.y = ds_sub(p.y, aoy); }
-                        else if (cn == 1) pos = u; else pos = v;
-                    } else {
-                        if (cn == 0) pos = p; else if (cn == 1) pos = u; else pos = v;
-                    }
-                } else if (t == 1) {
-                    if (vp->refine > 0.5f) {
-                        if (cn == 0) { pos.x = ds_sub(p.x, box); pos.y = ds_sub(p.y, boy); }
-                        else if (cn == 1) pos = u; else pos = v;
-                    } else { pos = p; }
+        if (closed != 0) {
+            // seam join at startPt between lastDir (prev) and firstDir (next)
+            if (join_kind == 1) {
+                // round join: disc at the seam vertex whenever any
+                // non-degenerate edge exists (even a single one).
+                if (firstK < 0) {
+                    outp = pt2(ds2(0,0), ds2(0,0)); valid = true;
                 } else {
-                    DS denom = ds_add(one, dot);
-                    if (ds_ge(denom, ds2(vp->c125[0], vp->c125[1]))) {
-                        DS sx = ds_add(aox, box);
-                        DS sy = ds_add(aoy, boy);
-                        DS tx2 = ds_div(sx, denom);
-                        DS ty2 = ds_div(sy, denom);
-                        Pt tip;
-                        tip.x = ds_add(p.x, tx2); tip.y = ds_add(p.y, ty2);
-                        if (cn == 0) pos = u; else if (cn == 1) pos = tip; else pos = v;
-                    } else { pos = p; }
+                    uint ft = end_slot / 3;
+                    uint fcn = end_slot - ft * 3;
+                    float alpha = 6.28318530718f / float(steps);
+                    float c0 = cos(float(ft) * alpha);
+                    float s0 = sin(float(ft) * alpha);
+                    float c1, s1;
+                    if (ft + 1 == steps) { c1 = 1.0f; s1 = 0.0f; }
+                    else { c1 = cos(float(ft + 1) * alpha); s1 = sin(float(ft + 1) * alpha); }
+                    DS ox = ds_mul_f32(halfW, c0);
+                    DS oy = ds_mul_f32(halfW, s0);
+                    DS ox1 = ds_mul_f32(halfW, c1);
+                    DS oy1 = ds_mul_f32(halfW, s1);
+                    Pt pos;
+                    if (fcn == 0) pos = startPt;
+                    else if (fcn == 1) { pos.x = ds_add(startPt.x, ox); pos.y = ds_add(startPt.y, oy); }
+                    else { pos.x = ds_add(startPt.x, ox1); pos.y = ds_add(startPt.y, oy1); }
+                    outp = pos; valid = true;
                 }
+            } else if (firstK < 0 || lastK < 0 || firstK == lastK) {
+                // single non-degenerate edge (or none): CPU emits
+                // strokeJoin(startPt,last,first) with last==first dir ->
+                // turn ~0 -> nothing; collapse to startPt.
+                if (firstK >= 0) outp = startPt; else outp = pt2(ds2(0,0), ds2(0,0));
+                valid = true;
+            } else {
+                DS turn = ds_sub(ds_mul(lastDir.x, firstDir.y), ds_mul(lastDir.y, firstDir.x));
+                DS dot = ds_add(ds_mul(lastDir.x, firstDir.x), ds_mul(lastDir.y, firstDir.y));
+                DS absTurn = turn.hi < 0.0f ? ds_neg(turn) : turn;
+                Pt p = startPt;
+                if (ds_lt(absTurn, ds2(vp->c1e9[0], vp->c1e9[1]))) {
+                    outp = p; valid = true;
+                } else {
+                    DS side = ds_gt(turn, ds2(0.0f,0.0f)) ? halfW : ds_neg(halfW);
+                    DS aox = ds_mul(lastDir.y, side);
+                    DS aoy = ds_neg(ds_mul(lastDir.x, side));
+                    DS box = ds_mul(firstDir.y, side);
+                    DS boy = ds_neg(ds_mul(firstDir.x, side));
+                    Pt u, v;
+                    u.x = ds_add(p.x, aox); u.y = ds_add(p.y, aoy);
+                    v.x = ds_add(p.x, box); v.y = ds_add(p.y, boy);
+                    uint t = end_slot / 3;
+                    uint cn = end_slot - t * 3;
+                    Pt pos;
+                    if (t == 0) {
+                        if (vp->refine > 0.5f and join_kind == 0) {
+                            if (cn == 0) { pos.x = ds_sub(p.x, aox); pos.y = ds_sub(p.y, aoy); }
+                            else if (cn == 1) pos = u; else pos = v;
+                        } else {
+                            if (cn == 0) pos = p; else if (cn == 1) pos = u; else pos = v;
+                        }
+                    } else if (t == 1) {
+                        if (vp->refine > 0.5f and join_kind == 0) {
+                            if (cn == 0) { pos.x = ds_sub(p.x, box); pos.y = ds_sub(p.y, boy); }
+                            else if (cn == 1) pos = u; else pos = v;
+                        } else { pos = p; }
+                    } else {
+                        DS denom = ds_add(one, dot);
+                        if (join_kind == 0 and ds_ge(denom, ds2(vp->c125[0], vp->c125[1]))) {
+                            DS sx = ds_add(aox, box);
+                            DS sy = ds_add(aoy, boy);
+                            DS tx2 = ds_div(sx, denom);
+                            DS ty2 = ds_div(sy, denom);
+                            Pt tip;
+                            tip.x = ds_add(p.x, tx2); tip.y = ds_add(p.y, ty2);
+                            if (cn == 0) pos = u; else if (cn == 1) pos = tip; else pos = v;
+                        } else { pos = p; }
+                    }
+                    outp = pos; valid = true;
+                }
+            }
+        } else {
+            // open contour caps; nothing when firstK < 0 (all degenerate)
+            if (firstK < 0) {
+                outp = pt2(ds2(0,0), ds2(0,0)); valid = true;
+            } else if (cap_kind == 1) {
+                // two full discs: [0,steps*3) at startPt, rest at endPt
+                bool second = end_slot >= steps * 3;
+                uint ft = (second ? end_slot - steps * 3 : end_slot) / 3;
+                uint fcn = (second ? end_slot - steps * 3 : end_slot) - ft * 3;
+                Pt pc = second ? endPt : startPt;
+                float alpha = 6.28318530718f / float(steps);
+                float c0 = cos(float(ft) * alpha);
+                float s0 = sin(float(ft) * alpha);
+                float c1, s1;
+                if (ft + 1 == steps) { c1 = 1.0f; s1 = 0.0f; }
+                else { c1 = cos(float(ft + 1) * alpha); s1 = sin(float(ft + 1) * alpha); }
+                DS ox = ds_mul_f32(halfW, c0);
+                DS oy = ds_mul_f32(halfW, s0);
+                DS ox1 = ds_mul_f32(halfW, c1);
+                DS oy1 = ds_mul_f32(halfW, s1);
+                Pt pos;
+                if (fcn == 0) pos = pc;
+                else if (fcn == 1) { pos.x = ds_add(pc.x, ox); pos.y = ds_add(pc.y, oy); }
+                else { pos.x = ds_add(pc.x, ox1); pos.y = ds_add(pc.y, oy1); }
                 outp = pos; valid = true;
+            } else if (cap_kind == 2) {
+                // two square caps: strokeQuad(p, p + outward*half, half)
+                // [0,6) start cap outward = -firstDir ; [6,12) end = +lastDir
+                bool second = end_slot >= 6;
+                uint qs = second ? end_slot - 6 : end_slot;
+                Pt pc = second ? endPt : startPt;
+                Pt od = second ? lastDir : pt2(ds_neg(firstDir.x), ds_neg(firstDir.y));
+                // n = half * perp(od) = half*(-od.y, od.x) ; tip = pc + od*half
+                DS nx = ds_neg(ds_mul(od.y, halfW));
+                DS ny = ds_mul(od.x, halfW);
+                DS txx = ds_mul(od.x, halfW);
+                DS tyy = ds_mul(od.y, halfW);
+                // corners: (p+n, tip+n, tip-n), (p+n, tip-n, p-n)
+                Pt tip;
+                tip.x = ds_add(pc.x, txx); tip.y = ds_add(pc.y, tyy);
+                Pt pos;
+                if (qs == 0 || qs == 3) { pos.x = ds_add(pc.x, nx); pos.y = ds_add(pc.y, ny); }
+                else if (qs == 1) { pos.x = ds_add(tip.x, nx); pos.y = ds_add(tip.y, ny); }
+                else if (qs == 2 || qs == 4) { pos.x = ds_sub(tip.x, nx); pos.y = ds_sub(tip.y, ny); }
+                else { pos.x = ds_sub(pc.x, nx); pos.y = ds_sub(pc.y, ny); }
+                outp = pos; valid = true;
+            } else {
+                outp = pt2(ds2(0,0), ds2(0,0)); valid = true;
             }
         }
     }
