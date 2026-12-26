@@ -204,6 +204,11 @@ def _player_version(spec):
     return spec.get("browser_version") or os.environ.get("RIVE_EXPECT") or "2.37.0"
 
 
+def _root_playback(spec):
+    # render_browser omits stateMachines for an absent or empty name.
+    return "machine" if spec.get("sm") else "autoplay"
+
+
 def build_ours(spec, tag, *, workdir=None):
     """-> (png_path, error). Cached binary per (riv,ab,w,h,tick)."""
     riv = resolve_riv(spec["riv"])
@@ -238,8 +243,9 @@ def build_ours(spec, tag, *, workdir=None):
     # SPIKE3_MESH gate (type-109 Mesh draws are emission-gated) — it joins
     # the key like novmc/vn.
     version = _player_version(spec)
+    root_playback = _root_playback(spec)
     backdrop = "|transparent" if spec.get("transparent") else ""
-    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}{backdrop}|player={version}|{src_hash()}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{riv}|{spec['ab']}|{w}x{h}|t{tick}|ad{n_adv}|root={root_playback}|lr{int(_lr(spec))}|nv{int(novmc)}|vn{spec.get('vm_name','')}|vi{spec.get('vm_inst','')}|ie{_ie_key(spec)}|ms{int(bool(spec.get('mesh')))}{backdrop}|player={version}|{src_hash()}".encode()).hexdigest()[:12]
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(THUMBS, exist_ok=True)
     exe = f"{CACHE}/gate_{key}"
@@ -261,7 +267,8 @@ def build_ours(spec, tag, *, workdir=None):
         else:
             open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
         env = _env(RIVE_EXPECT=version, SPIKE3_RIV=riv, SPIKE3_AB=spec["ab"],
-                   SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h))
+                   SPIKE3_FB_W=str(w), SPIKE3_FB_H=str(h),
+                   SPIKE3_ROOT_PLAYBACK=root_playback)
         if spec.get("transparent"):
             env["SPIKE3_TRANSPARENT"] = "1"
         if _lr(spec):
@@ -612,8 +619,7 @@ def build_frames(spec, tag, *, workdir=None, all_frames=False, frame_count=10, p
     """-> (paths, perf) — ours frame PNGs + {compile_seconds, ms_per_frame}."""
     riv = resolve_riv(spec["riv"])
     w, h = spec["w"], spec["h"]
-    # render_browser omits stateMachines for an absent or empty name.
-    root_playback = "machine" if spec.get("sm") else "autoplay"
+    root_playback = _root_playback(spec)
     novmc = not spec.get("bind_vm")
     # ours schedule env: legacy `inputs` verbatim, or the SPIKE3_INPUTS-
     # expressible subset of input_events (number sm.set, t>=1). Keyed on the

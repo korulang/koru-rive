@@ -51,5 +51,12 @@ class BrowserCaptures(unittest.TestCase):
                 self.assertIsNone(image.getbbox())
 
 
+class RootPlaybackSelection(unittest.TestCase):
+    def test_matches_browser_default_policy(self):
+        self.assertEqual(sb._root_playback({}), "autoplay")
+        self.assertEqual(sb._root_playback({"sm": ""}), "autoplay")
+        self.assertEqual(sb._root_playback({"sm": "State Machine 1"}), "machine")
+
+
 if __name__ == "__main__":
     unittest.main()
