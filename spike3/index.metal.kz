@@ -1032,6 +1032,8 @@ fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
 }
 
 var fill_steps_scratch: std.ArrayList(usize) = .empty;
+var fill_steps_override: ?[]const usize = null;
+var fill_steps_idx: usize = 0;
 
 fn fillStepSignature() []const usize {
     fill_steps_scratch.clearRetainingCapacity();
@@ -1160,6 +1162,10 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
     flat_pts.clearRetainingCapacity();
     flat_counts.clearRetainingCapacity();
     flat_closed.clearRetainingCapacity();
+    // Bounded over-estimate: each cubic emits at most ~steps+1 points and each
+    // verb at most a handful; 24 per segment covers the pow2-step ceiling used
+    // in practice while keeping the per-point append check grow-free.
+    flat_pts.ensureTotalCapacity(std.heap.page_allocator, cur_path.segs.items.len * 24 + 16) catch {};
     var cx: f64 = 0;
     var cy: f64 = 0;
     var sx: f64 = 0;
@@ -1185,7 +1191,6 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
             3 => {
                 if (!open) { open = true; emitPt(cx, cy, &count); }
                 const px = cx; const py = cy;
-                var i: usize = 1;
                 if (projection) |proj| {
                     if (proj.emitCurve(px, py, s.pts, &count)) {
                         cx = s.pts[4]; cy = s.pts[5];
@@ -1193,12 +1198,16 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
                     }
                 }
                 const steps = switch (mode) {
-                    .fill => fillSteps(px, py, &s.pts),
+                    .fill => if (fill_steps_override) |ov| blk: {
+                        const st = ov[fill_steps_idx];
+                        fill_steps_idx += 1;
+                        break :blk st;
+                    } else fillSteps(px, py, &s.pts),
                     .stroke => strokeSteps(px, py, &s.pts, device),
                     .local_curve => localStrokeSteps(px, py, &s.pts, device),
                 };
-                while (i <= steps) : (i += 1) {
-                    const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
+                for (1..steps + 1) |si| {
+                    const t = @as(f64, @floatFromInt(si)) / @as(f64, @floatFromInt(steps));
                     const u = 1.0 - t;
                     emitPt(
                         u*u*u*px + 3.0*u*u*t*s.pts[0] + 3.0*u*t*t*s.pts[2] + t*t*t*s.pts[4],
@@ -1223,16 +1232,14 @@ fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) vo
     if (n < 3) return;
     const A = std.heap.page_allocator;
     var area: f64 = 0;
-    var ai: usize = 0;
-    while (ai < n) : (ai += 1) {
-        const bi = (ai + 1) % n;
+    for (0..n) |ai| {
+        const bi = if (ai + 1 == n) 0 else ai + 1;
         area += pts[ai * 2] * pts[bi * 2 + 1] - pts[bi * 2] * pts[ai * 2 + 1];
     }
     const orient: f64 = if (area >= 0) 1.0 else -1.0;
     var idx = std.ArrayList(u32).empty;
     defer idx.deinit(A);
-    var ii: usize = 0;
-    while (ii < n) : (ii += 1) idx.append(A, @intCast(ii)) catch {};
+    for (0..n) |ii| idx.append(A, @intCast(ii)) catch {};
     var guard: usize = 0;
     const maxit = n * n * 4 + 16;
     var fanned = false;
@@ -1241,17 +1248,18 @@ fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) vo
         const m = idx.items.len;
         var k: usize = 0;
         while (k < m) : (k += 1) {
-            const ia = idx.items[(k + m - 1) % m];
+            const ka = if (k == 0) m - 1 else k - 1;
+            const kc = if (k + 1 == m) 0 else k + 1;
+            const ia = idx.items[ka];
             const ib = idx.items[k];
-            const ic = idx.items[(k + 1) % m];
+            const ic = idx.items[kc];
             const ax = pts[ia * 2]; const ay = pts[ia * 2 + 1];
             const bx = pts[ib * 2]; const by = pts[ib * 2 + 1];
             const cx = pts[ic * 2]; const cy = pts[ic * 2 + 1];
             const cross = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
             if (cross * orient <= 1e-12) continue;
             var contains = false;
-            var j: usize = 0;
-            while (j < m) : (j += 1) {
+            for (0..m) |j| {
                 const pi = idx.items[j];
                 if (pi == ia or pi == ib or pi == ic) continue;
                 const px = pts[pi * 2]; const py = pts[pi * 2 + 1];
@@ -1271,8 +1279,7 @@ fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) vo
             break;
         }
         if (!clipped) {
-            var k2: usize = 1;
-            while (k2 + 1 < idx.items.len) : (k2 += 1) {
+            for (1..idx.items.len - 1) |k2| {
                 tris.append(A, vbase + idx.items[0]) catch {};
                 tris.append(A, vbase + idx.items[k2]) catch {};
                 tris.append(A, vbase + idx.items[k2 + 1]) catch {};
@@ -2986,6 +2993,9 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
             break :blk strokeVertices(color, entry.stroke_grid, entry.stroke_xy);
         }
         var grid = false;
+        // Outline emission is the tessellation whale: pre-size once per stroke
+        // so appendXY's per-point grow check never fires mid-soup.
+        stroke_xy.ensureTotalCapacity(std.heap.page_allocator, cur_path.segs.items.len * 512 + 4096) catch {};
         if (style.scripted and style.base == null and style.thickness > 0) {
             stroke_xy.clearRetainingCapacity();
             if (sampledCubicStroke(style.thickness / 2, style.join, style.cap, .scripted, .{ 1, 0, 0, 1, 0, 0 })) break :blk strokeVertices(color, true, stroke_xy.items);
@@ -2999,7 +3009,12 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         if (flat_reuse) |entry| {
             break :blk fillVerts(entry.flat_pts, entry.fill_tris, color[0], color[1], color[2], color[3]);
         }
+        if (fill_steps_ready) {
+            fill_steps_override = fill_steps;
+            fill_steps_idx = 0;
+        }
         flattenCurrentPath();
+        fill_steps_override = null;
         if (flat_pts.items.len < 6) return null;
         const batch = collectTris();
         fill_batch = batch;
@@ -3299,7 +3314,13 @@ fn strokeVertex(x: f64, y: f64) void {
     appendXY(&stroke_xy, x, y);
 }
 fn strokeTri(x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) void {
-    strokeVertex(x1, y1); strokeVertex(x2, y2); strokeVertex(x3, y3);
+    if (stroke_xy.capacity - stroke_xy.items.len < 6) growList(&stroke_xy, 6);
+    stroke_xy.appendAssumeCapacity(x1);
+    stroke_xy.appendAssumeCapacity(y1);
+    stroke_xy.appendAssumeCapacity(x2);
+    stroke_xy.appendAssumeCapacity(y2);
+    stroke_xy.appendAssumeCapacity(x3);
+    stroke_xy.appendAssumeCapacity(y3);
 }
 fn strokeQuad(ax: f64, ay: f64, bx: f64, by: f64, half: f64) void {
     const dx = bx - ax;
