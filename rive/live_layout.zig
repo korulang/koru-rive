@@ -477,6 +477,12 @@ pub fn Scroll(comptime n: usize) type {
                     s.birth[i] = s.clock;
                 }
             }
+            if (std.posix.getenv("SPIKE3_DEBUG_SCROLL") != null) {
+                std.debug.print("SCROLL clk={d:.2} off={d:.1} raw={d:.1} win={d}..{d} buf={d}\n", .{ @as(f32, @floatCast(s.clock)), s.offset(), s.raw, first, end, s.buffer });
+                for (s.hosts, 0..) |h, i| {
+                    if (h != null) std.debug.print("  row{d} age={d:.2} birth={d:.2}\n", .{ i, @as(f32, @floatCast(s.clock - s.birth[i])), @as(f32, @floatCast(s.birth[i])) });
+                }
+            }
         }
     };
 }

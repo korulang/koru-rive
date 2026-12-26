@@ -4890,6 +4890,13 @@ fn smRowTrajectory(alloc: std.mem.Allocator, dec: *const core.Decoded, abObj: us
         if (!pending) { steady = @as(usize, @intCast(t)) + 1; break; }
     }
     if (steady == 0 or steady > recs.items.len) return null;
+    if (std.posix.getenv("SPIKE3_DEBUG_SMTRAJ") != null) {
+        std.debug.print("SMTRAJ ab={d} nl={d} steady={d}\n", .{ abObj, nl, steady });
+        var eli: usize = 0;
+        while (eli < nl) : (eli += 1) std.debug.print("  entry layer={d} -> {d}\n", .{ eli, entryByLayer.get(@as(i64, @intCast(eli))) orelse -999 });
+        for (g.t_from, 0..) |tf, i| std.debug.print("  T{d} layer={d} from={d} to={d} flags={d} exit={d} dur={d}\n", .{ i, g.t_layer[i], tf, g.t_to[i], g.t_flags[i], g.t_exit[i], g.t_dur[i] });
+        for (recs.items[0..@min(recs.items.len, steady + 2)], 0..) |r, i| std.debug.print("  rec{d} mask={x} anim={any} st={any} state={any} fanim={any} fanmw={any} mixw={any}\n", .{ i, r.mask, r.anim, r.st, r.state, r.fanim, r.fanmw, r.mixw });
+    }
     return .{ .recs = recs.items, .steady = steady };
 }
 
@@ -4935,6 +4942,17 @@ fn emitSmRowAge(out: *std.ArrayList(u8), alloc: std.mem.Allocator, k: usize, tr:
     w.print("const __sm{d}row0 = __SmRow{d}{{ .mask = 0, .anim = @splat(-1), .st = @splat(0.0), .state = @splat(-1), .fanim = @splat(-1), .fanimt = @splat(0.0), .fanmw = @splat(1.0), .mixw = @splat(1.0), .mix = @splat(0.0), .mixt = @splat(0.0), .mixflags = @splat(0), .mixease = @splat(null) }};\n", .{ k, k }) catch unreachable;
     const srec = tr.recs[steady - 1];
     w.print("const __sm{d}steady: __SmRow{d} = {s};\n", .{ k, k, smRowRecLit(alloc, srec) }) catch unreachable;
+    // First-tick blend transient: on the tick after the newborn gray, the
+    // reference shows the row fill lerped one step toward the layer-0 anim
+    // targets with the layer-1 blend weight still at its unanimated bound
+    // value (0) — observable as mask reduced to layer 0's anim bits only.
+    var prec = srec;
+    prec.mask = 0;
+    for (prec.anim, 0..) |av, li2| {
+        if (li2 == 0 and av >= 0) prec.mask |= @as(u64, 1) << @intCast(av);
+        if (li2 != 0) { prec.anim[li2] = -1; prec.state[li2] = -1; prec.st[li2] = 0.0; }
+    }
+    w.print("const __sm{d}ping: __SmRow{d} = {s};\n", .{ k, k, smRowRecLit(alloc, prec) }) catch unreachable;
     if (steady > 1) {
         w.print("const __sm{d}tab = [_]__SmRow{d}{{", .{ k, k }) catch unreachable;
         var ai: usize = 0;
@@ -4951,6 +4969,7 @@ fn emitSmRowAge(out: *std.ArrayList(u8), alloc: std.mem.Allocator, k: usize, tr:
         w.print("    if (r.state[{d}] >= 0) r.st[{d}] += d;\n", .{ li, li }) catch unreachable;
     }
     w.writeAll("    return r;\n}\n") catch unreachable;
+    w.print("fn __sm{d}pingAge(age: f64) bool {{ return @floor(age + 0.5) == {d}.0; }}\n", .{ k, steady }) catch unreachable;
 }
 
 // Paint rank via DFS of the object forest, mirroring collectArtboard's
@@ -6654,9 +6673,43 @@ fn rowLitSubst(alloc: std.mem.Allocator, body: []const u8, needle: []const u8, r
 // Replace `s.sm_anim_mask_{k}` in a mask expression with the row-age replay
 // `__sm{k}row(row_t).mask`. The trailing char must not be a digit so machine
 // 1 never rewrites inside `sm_anim_mask_10`.
+// The reference's virtualized list shows a one-tick blend transient only on
+// the NEWEST realized row (reft7: one pink row, every other tick clean): on
+// the tick after the newborn gray, the row's blend weight lerps a single
+// step toward the layer-0 targets while the layer-1 blend weight is still at
+// its unanimated bound. __sm{k}ping holds that record; __ROW_PING (anim bit
+// 63) carries the decision into the variant bodies, which swap __row{k} and
+// every inner mask recompute to the ping record. ra is the full rowAge expr
+// `s.layout.scroll_{sc}.rowAge({i})` — sc/i are parsed back out for the
+// hosts[] newest-row scan.
 fn rowMaskSubst(alloc: std.mem.Allocator, body: []const u8, k: usize, ra: []const u8) []const u8 {
     const needle = std.fmt.allocPrint(alloc, "s.sm_anim_mask_{d}", .{k}) catch unreachable;
-    const repl = std.fmt.allocPrint(alloc, "__sm{d}row({s}).mask", .{ k, ra }) catch unreachable;
+    const sc = blk: {
+        const p = std.mem.indexOf(u8, ra, "scroll_") orelse break :blk null;
+        var j = p + "scroll_".len;
+        var v: usize = 0;
+        var nd: usize = 0;
+        while (j < ra.len and ra[j] >= '0' and ra[j] <= '9') : (j += 1) {
+            v = v * 10 + (ra[j] - '0');
+            nd += 1;
+        }
+        break :blk if (nd > 0) v else null;
+    };
+    const ri = blk: {
+        const p = std.mem.indexOf(u8, ra, "rowAge(") orelse break :blk null;
+        var j = p + "rowAge(".len;
+        var v: usize = 0;
+        var nd: usize = 0;
+        while (j < ra.len and ra[j] >= '0' and ra[j] <= '9') : (j += 1) {
+            v = v * 10 + (ra[j] - '0');
+            nd += 1;
+        }
+        break :blk if (nd > 0) v else null;
+    };
+    const repl = if (sc != null and ri != null)
+        std.fmt.allocPrint(alloc, "(if ((blk: {{ var __j: usize = {d} + 1; while (__j < s.layout.scroll_{d}.hosts.len) : (__j += 1) {{ if (s.layout.scroll_{d}.hosts[__j] != null) break :blk false; }} break :blk s.layout.scroll_{d}.hosts[{d}] != null; }}) and __sm{d}pingAge({s})) (__sm{d}ping.mask | __ROW_PING) else __sm{d}row({s}).mask)", .{ ri.?, sc.?, sc.?, sc.?, ri.?, k, ra, k, k, ra }) catch unreachable
+    else
+        std.fmt.allocPrint(alloc, "__sm{d}row({s}).mask", .{ k, ra }) catch unreachable;
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
     var rest = body;
@@ -9875,6 +9928,59 @@ const ChildIndex = struct {
             }
         }
         if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null) std.debug.print("ROWVAR rowAbs={d}\n", .{rowAbs.count()});
+        if (std.posix.getenv("SPIKE3_DEBUG_VM") != null) {
+            var voi: usize = 0;
+            while (voi < dec.objects.len) : (voi += 1) {
+                const vo = &dec.objects[voi];
+                if (vo.type_key == 435) {
+                    var vn: ?[]const u8 = null;
+                    for (vo.props) |p| {
+                        if (p.value == .bytes and std.mem.endsWith(u8, p.name, ".name")) { vn = p.value.bytes; }
+                    }
+                    std.debug.print("VM435 idx={d} name={s}\n", .{ voi, vn orelse "?" });
+                    var vj = voi + 1;
+                    while (vj < dec.objects.len and dec.objects[vj].type_key != 435 and dec.objects[vj].type_key != 53) : (vj += 1) {
+                        const po = &dec.objects[vj];
+                        if (!isVmPropertyType(po.type_key)) continue;
+                        var pn: ?[]const u8 = null;
+                        for (po.props) |p| {
+                            if (p.value == .bytes and std.mem.endsWith(u8, p.name, ".name")) { pn = p.value.bytes; }
+                        }
+                        std.debug.print("  VMProp idx={d} type={d} name={s} props:", .{ vj, po.type_key, pn orelse "?" });
+                        for (po.props) |p| std.debug.print(" [{d}]{s}", .{ p.key, p.name });
+                        std.debug.print("\n", .{});
+                    }
+                }
+                if (vo.type_key == 437) {
+                    std.debug.print("VM437 idx={d} vmId={d} props:", .{ voi, propU(vo.props, 566, ~@as(u64, 0)) });
+                    for (vo.props) |p| std.debug.print(" [{d}]{s}", .{ p.key, p.name });
+                    std.debug.print("\n", .{});
+                    var vj = voi + 1;
+                    while (vj < dec.objects.len and dec.objects[vj].type_key != 437 and dec.objects[vj].type_key != 53) : (vj += 1) {
+                        const vo2 = &dec.objects[vj];
+                        const pid = propU(vo2.props, 554, ~@as(u64, 0));
+                        if (pid == ~@as(u64, 0)) continue;
+                        std.debug.print("  VMVal idx={d} type={d} pid={d} props:", .{ vj, vo2.type_key, pid });
+                        for (vo2.props) |p| {
+                            const pv = switch (p.value) { .sint => |sv| std.fmt.allocPrint(allocator, "i{d}", .{sv}) catch "?", .uint => |uv| std.fmt.allocPrint(allocator, "u{d}", .{uv}) catch "?", .dbl => |fv| std.fmt.allocPrint(allocator, "f{d:.3}", .{fv}) catch "?", .boolean => |bv| std.fmt.allocPrint(allocator, "{s}", .{if (bv) "T" else "F"}) catch "?", .bytes => "bytes", .color => "color" };
+                            std.debug.print(" [{d}]{s}={s}", .{ p.key, p.name, pv });
+                        }
+                        std.debug.print("\n", .{});
+                    }
+                }
+            }
+        }
+        if (std.posix.getenv("SPIKE3_DEBUG_OBJ") != null) {
+            for (dec.objects, 0..) |*oo, oi| {
+                if (oi != 41 and oi != 43 and oi != 70) continue;
+                std.debug.print("OBJ{d} type={d} parent={d} props:", .{ oi, oo.type_key, oo.parent_obj });
+                for (oo.props) |p| {
+                    const pv = switch (p.value) { .sint => |sv| std.fmt.allocPrint(allocator, "i{d}", .{sv}) catch "?", .uint => |uv| std.fmt.allocPrint(allocator, "u{d}", .{uv}) catch "?", .dbl => |fv| std.fmt.allocPrint(allocator, "f{d:.3}", .{fv}) catch "?", .boolean => |bv| std.fmt.allocPrint(allocator, "{s}", .{if (bv) "T" else "F"}) catch "?", .bytes => "bytes", .color => |cv| std.fmt.allocPrint(allocator, "c{d}", .{cv}) catch "?" };
+                    std.debug.print(" [{d}]{s}={s}", .{ p.key, p.name, pv });
+                }
+                std.debug.print("\n", .{});
+            }
+        }
         if (rowAbs.count() > 0) {
             // Row-scoped SM machines: child SMs mounted on a row template.
             var rowSMS = std.ArrayList(usize).empty;
@@ -9894,6 +10000,7 @@ const ChildIndex = struct {
                     rowSMSq.append(allocator, k) catch {};
                 }
             }
+            liveWriter.writeAll("const __ROW_PING: u64 = @as(u64, 1) << 63;\n") catch unreachable;
             for (rowSMSq.items) |k| {
                 emitSmRowAge(&liveCode, allocator, k, rowTraj.get(k) orelse continue);
             }
@@ -9977,7 +10084,7 @@ const ChildIndex = struct {
                         var pmask = prod.mask;
                         for (rowSMSq.items) |k| {
                             if (prod.smk == @as(i64, @intCast(k))) {
-                                pmask = std.fmt.allocPrint(allocator, "__sm{d}row(row_t).mask", .{k}) catch unreachable;
+                                pmask = std.fmt.allocPrint(allocator, "(if ((anim & __ROW_PING) != 0) (__sm{d}ping.mask | __ROW_PING) else __sm{d}row(row_t).mask)", .{ k, k }) catch unreachable;
                                 break;
                             }
                         }
@@ -9995,7 +10102,7 @@ const ChildIndex = struct {
                     for (rowSMSq.items) |k| {
                         const rneedle = std.fmt.allocPrint(allocator, "__row{d}.", .{k}) catch continue;
                         if (std.mem.indexOf(u8, body, rneedle) != null) {
-                            rowDecls.writer(allocator).print("    const __row{d} = __sm{d}row(row_t);\n", .{ k, k }) catch unreachable;
+                            rowDecls.writer(allocator).print("    const __row{d} = if ((anim & __ROW_PING) != 0) __sm{d}ping else __sm{d}row(row_t);\n", .{ k, k, k }) catch unreachable;
                         }
                     }
                     const usesS = std.mem.indexOf(u8, body, "s.") != null or std.mem.indexOf(u8, body, "(s,") != null or std.mem.indexOf(u8, body, "(s)") != null;
