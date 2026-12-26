@@ -225,6 +225,17 @@ fn checkCpuRecord() bool {
     return CPU_RECORD;
 }
 
+var CPU_REC_TESS_CHECKED: bool = false;
+var CPU_REC_TESS: bool = false;
+
+fn cpuRecTess() bool {
+    if (!CPU_REC_TESS_CHECKED) {
+        CPU_REC_TESS = (std.posix.getenv("SPIKE3_CPU_REC_TESS") != null);
+        CPU_REC_TESS_CHECKED = true;
+    }
+    return CPU_REC_TESS;
+}
+
 fn envU64(comptime name: [:0]const u8, default: u64) u64 {
     const v = std.posix.getenv(name) orelse return default;
     return std.fmt.parseInt(u64, v, 10) catch default;
@@ -910,6 +921,13 @@ fn currentCtm() [6]f64 {
     if (ctm_depth == 0) return .{ 1, 0, 0, 1, 0, 0 };
     return ctm_stack[ctm_depth - 1];
 }
+
+// A singular CTM collapses every vertex to one point: zero-area triangles,
+// no fragments, no depth or stencil writes. Drawing is pure encode+GPU waste.
+fn singularCtm() bool {
+    const c = currentCtm();
+    return c[0] * c[3] - c[1] * c[2] == 0;
+}
 fn metalMatInverse(m: [6]f64) ?[6]f64 {
     const det = m[0] * m[3] - m[1] * m[2];
     if (det == 0) return null;
@@ -947,7 +965,7 @@ fn pushSeg(verb: u8, pts: []const f64) void {
     cur_path.segs.appendAssumeCapacity(s);
 }
 fn finishScriptPath() void {
-    if (!checkCpuRecord()) cur_path.scripted = true;
+    if (!checkCpuRecord() or cpuRecTess()) cur_path.scripted = true;
 }
 fn resetPath() void {
     cur_path.scripted = false;
@@ -1777,7 +1795,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     ensureFrame();
     const parent = clipBound();
     static_inset = .{};
-    if (std.posix.getenv("SPIKE3_NO_CLIP") != null) {
+    if (traceEnabled("SPIKE3_NO_CLIP")) {
         clip_stack[clip_depth] = parent;
         clip_depth += 1;
         return;
@@ -1898,7 +1916,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
 }
 
 fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool, majority: bool) void {
-    if (std.posix.getenv("SPIKE3_TRACE_CLIP") != null) std.debug.print("CLIP_PUSH verbs={d} pts={d} first={d:.1},{d:.1}\n", .{ verbs.len, pts.len, if (pts.len > 0) pts[0] else 0, if (pts.len > 1) pts[1] else 0 });
+    if (traceEnabled("SPIKE3_TRACE_CLIP")) std.debug.print("CLIP_PUSH verbs={d} pts={d} first={d:.1},{d:.1}\n", .{ verbs.len, pts.len, if (pts.len > 0) pts[0] else 0, if (pts.len > 1) pts[1] else 0 });
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 14, .a = @floatFromInt(verbs.len), .b = @floatFromInt(pts.len), .c = if (evenOdd) 1 else 0 });
         return;
@@ -1907,7 +1925,7 @@ fn clipPush(verbs: []f64, pts: []f64, evenOdd: bool, majority: bool) void {
 }
 
 fn clipPushLocal(verbs: []f64, pts: []f64) void {
-    if (std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") != null) {
+    if (traceEnabled("SPIKE3_DBG_NOCLIPLOCAL")) {
         static_inset = .{};
         clip_stack[clip_depth] = clipBound();
         clip_depth += 1;
@@ -2042,7 +2060,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     cover[1].x = 3;
     cover[2].y = 3;
     renderTriangles(.{ .len = 3, .bytes = &cover }, grad, blend, amt, mask, false);
-    if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("feature outerFeather\n", .{});
+    if (traceEnabled("SPIKE3_TRACE")) std.debug.print("feature outerFeather\n", .{});
     closeColor();
     for ([_]MTLId{src, mask}) |tex| {
         if (clip_pool_n < clip_pool.len) {
@@ -2082,7 +2100,7 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     const src = rasterizeMask(verbs, usePts, clip_full_tex);
     if (src == null) return;
     // A hard inner edge still needs the exterior and the parent clip.
-    const radius = if (std.posix.getenv("SPIKE3_NO_BLUR") != null or strength <= 0) 0 else featherRadius(strength);
+    const radius = if (traceEnabled("SPIKE3_NO_BLUR") or strength <= 0) 0 else featherRadius(strength);
     var overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
     // The fill stencil already clips the hard exterior to this same rim.
     const inset = strength == 0 and shifted.items.len != 0 and
@@ -2314,7 +2332,7 @@ const MaskForecast = struct {
     fn start(n: u32) bool {
         const prior = &grids[n / 16];
         if (prior.len == 0 or prior.width != FB_W or prior.height != FB_H or
-            ReplayMasks.pipeline == null or !TESS_CACHE or std.posix.getenv("SPIKE3_FULL_REPLAY") != null) return false;
+            ReplayMasks.pipeline == null or !TESS_CACHE or traceEnabled("SPIKE3_FULL_REPLAY")) return false;
         tiles = prior.tiles;
         table = ReplayMasks.inverse(prior.words[0..prior.len], tiles);
         return table != null;
@@ -2413,10 +2431,10 @@ const ReplayMasks = struct {
         cursor = 0;
         reading = packed_table != null;
         collecting = !reading and !failed and
-            std.posix.getenv("SPIKE3_MASK_BYPASS") == null and
-            std.posix.getenv("SPIKE3_NO_CLIP") == null and
-            std.posix.getenv("SPIKE3_DBG_NOCLIPLOCAL") == null and
-            std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") == null and
+            !traceEnabled("SPIKE3_MASK_BYPASS") and
+            !traceEnabled("SPIKE3_NO_CLIP") and
+            !traceEnabled("SPIKE3_DBG_NOCLIPLOCAL") and
+            !traceEnabled("SPIKE3_DBG_NOFEATHERMASK") and
             ((AttachmentPolicy.enabled and n % 16 == 0 and MaskForecast.start(n)) or
                 (n % 16 == 1 and ReplayRegion.active()));
     }
@@ -2608,7 +2626,7 @@ const ReplayRegion = struct {
 
     fn begin() void {
         plan.begin(FB_W, FB_H);
-        if (!TESS_CACHE or std.posix.getenv("SPIKE3_FULL_REPLAY") != null) plan.valid = false;
+        if (!TESS_CACHE or traceEnabled("SPIKE3_FULL_REPLAY")) plan.valid = false;
     }
 
     // Limit rasterization to the bounding rectangle of all live tiles.
@@ -3143,6 +3161,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     ReplayKey.paint(.drawSolidPath, .{ even_odd, r, g, b, a, blend, amt });
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
+    if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, color, null, blend, amt);
     const nv = vbuf.len - 3;
     if (traceEnabled("SPIKE3_TRACE_MAT")) {
@@ -3160,6 +3179,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
         std.debug.print("  tris={d} pts={d}\n", .{ nv, flat_pts.items.len });
     }
     if ((blend == 3 or blend == 18) and clip_depth == 0 and !source_active and drawFractionalRect(color, blend, amt)) return;
+    if (singularCtm()) return;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
@@ -3184,6 +3204,7 @@ fn drawGradientPath(gd: GradDraw) void {
     ReplayKey.paint(.drawGradientPath, .{ gd });
     if (gd.stops.len < 5) return;
     const vbuf = prepareGeometry(.{ 1, 1, 1, 1 }, null) orelse return;
+    if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, .{1,1,1,1}, gd, gd.blend, gd.amt);
     const nv = vbuf.len - 3;
     if (traceEnabled("SPIKE3_TRACE_MAT")) {
@@ -3199,6 +3220,7 @@ fn drawGradientPath(gd: GradDraw) void {
         }
         std.debug.print("drawGrad ctm=({d:.1},{d:.1}) sc=({d:.2},{d:.2}) op={d:.2} kind={d} bbox=({d:.0},{d:.0})-({d:.0},{d:.0})\n", .{ c[4], c[5], c[0], c[3], gd.opacity, gd.kind, x0, y0, x1, y1 });
     }
+    if (singularCtm()) return;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
@@ -3224,7 +3246,7 @@ fn pathMove(f: i64, x: f64, y: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 3, .a = x, .b = y });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (path_painted) {
         resetPath();
@@ -3239,7 +3261,7 @@ fn pathCubic(f: i64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) voi
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 5, .a = c1x, .b = c1y, .c = c2x, .d = c2y, .e = x, .g = y });
-        return;
+        if (!cpuRecTess()) return;
     }
     pushSeg(3, &.{ c1x, c1y, c2x, c2y, x, y });
     cur_path.cur = .{ x, y };
@@ -3249,7 +3271,7 @@ fn strokeGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 10, .a = @floatFromInt(kind), .b = opacity, .c = thickness });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops }, thickness, join, cap);
 }
@@ -3260,13 +3282,13 @@ var strokeBase: ?[6]f64 = null;
 ~pub tor path.bakedTrim { f: i64 }
 ~proc path.bakedTrim|zig {
     _ = f;
-    if (!checkCpuRecord()) cur_path.baked_trim = true;
+    if (!checkCpuRecord() or cpuRecTess()) cur_path.baked_trim = true;
 }
 
 ~pub tor path.worldStroke { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
 ~proc path.worldStroke|zig {
     _ = f;
-    if (checkCpuRecord()) return;
+    if (checkCpuRecord() and !cpuRecTess()) return;
     const base = [6]f64{ a, b, c, d, e, g };
     strokeBase = if (ctm_depth > 1) metalMatMul(ctm_stack[ctm_depth - 2], base) else base;
 }
@@ -3943,6 +3965,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
         .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
+    if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 1 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active and
         drawHorizontalCapsule(color, thickness / 2)) return;
@@ -3951,6 +3974,7 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
             if (drawFractionalBox(color, corners, blend, amt)) return;
         }
     }
+    if (strokeBase == null and singularCtm()) return;
     renderTriangles(geometry, null, blend, amt, clipBound(), a < 1 or blend != 3);
 }
 fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) void {
@@ -3964,7 +3988,9 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
     }
     const geometry = prepareGeometry(.{ 0, 0, 0, 0 },
         .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .gradient = true, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
+    if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, .{1,1,1,1}, gd, gd.blend, gd.amt);
+    if (strokeBase == null and singularCtm()) return;
     renderTriangles(geometry, gd, gd.blend, gd.amt, clipBound(), true);
 }
 
@@ -3972,7 +3998,7 @@ fn pushTransform(f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 1, .a = a, .b = b, .c = c, .d = d, .e = e, .g = g });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (ctm_depth >= ctm_stack.len) @panic("spike3 metal: transform stack overflow");
     const local = [6]f64{ a, b, c, d, e, g };
@@ -3986,7 +4012,7 @@ fn popTransform(f: i64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 2 });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (ctm_depth > 0) ctm_depth -= 1;
 }
@@ -4000,7 +4026,7 @@ fn pathLine(f: i64, x: f64, y: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 4, .a = x, .b = y });
-        return;
+        if (!cpuRecTess()) return;
     }
     pushSeg(1, &.{ x, y });
     cur_path.cur = .{ x, y };
@@ -4015,7 +4041,7 @@ fn pathClose(f: i64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 6 });
-        return;
+        if (!cpuRecTess()) return;
     }
     pushSeg(4, &.{});
     cur_path.cur = cur_path.start;
@@ -4208,7 +4234,7 @@ fn transformEffectPoints(points: []koru_kr.koru_trim.V2, m: [6]f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 19, .a = off, .b = @floatFromInt(spec.len), .c = @floatFromInt(offPct) });
-        return;
+        if (!cpuRecTess()) return;
     }
     applyPathEffect(0, 0, off, 0, false, spec, offPct != 0);
 }
@@ -4218,7 +4244,7 @@ fn transformEffectPoints(points: []koru_kr.koru_trim.V2, m: [6]f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 18, .a = s, .b = e });
-        return;
+        if (!cpuRecTess()) return;
     }
     applyPathEffect(s, e, off, m, fill, null, false);
 }
@@ -4227,7 +4253,7 @@ fn fillSolid(f: i64, r: f64, g: f64, b: f64, a: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawSolidPath(false, r, g, b, a, 3, 0);
 }
@@ -4304,7 +4330,7 @@ fn strokeSolid(f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawStrokePath(r, g, b, a, thickness, join, cap, 3, 0);
 }
@@ -4319,7 +4345,7 @@ fn fillGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: 
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 9, .a = @floatFromInt(kind), .b = opacity });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops });
 }
@@ -4334,7 +4360,7 @@ fn fillGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: 
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 11, .a = opacity, .b = tx, .c = ty });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (scx == 0 or scy == 0) {
         flattenCurrentPath();
@@ -4350,7 +4376,7 @@ fn fillGradient(f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: 
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 12, .a = opacity, .b = thickness });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (scx == 0 or scy == 0) {
         flattenCurrentPath();
@@ -4692,7 +4718,7 @@ fn renderScriptCanvas(d: ScriptGpu.Draw, index: usize, opacity: f64, tick: f64) 
     mtlSend(void, enc, mtlSel("endEncoding"));
     mtlSend(void, cb, mtlSel("commit"));
     submit(cb);
-    if (std.posix.getenv("SPIKE3_TRACE") != null) std.debug.print("feature gpu {s} {d}x{d} vertices={d} count={d} opacity={d} tick={d}\n", .{ d.pipeline.shader.name, d.width, d.height, d.vertices, d.count, opacity * d.opacity, tick });
+    if (traceEnabled("SPIKE3_TRACE")) std.debug.print("feature gpu {s} {d}x{d} vertices={d} count={d} opacity={d} tick={d}\n", .{ d.pipeline.shader.name, d.width, d.height, d.vertices, d.count, opacity * d.opacity, tick });
     if (tick == @as(f64, @floatFromInt(envU64("SPIKE3_GPU_CAPTURE_TICK", 0)))) {
         if (std.posix.getenv("SPIKE3_GPU_CAPTURE")) |dir| {
             mtlSend(void, cb, mtlSel("waitUntilCompleted"));
@@ -4843,7 +4869,7 @@ fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64
         dv.items[v * 2] = m[0] * qx + m[2] * qy + m[4];
         dv.items[v * 2 + 1] = m[1] * qx + m[3] * qy + m[5];
     }
-    if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
+    if (traceEnabled("SPIKE3_DEBUG_MESH")) {
         var x0: f64 = 1e30; var x1: f64 = -1e30; var y0: f64 = 1e30; var y1: f64 = -1e30;
         for (0..nv) |v| {
             const X = dv.items[v * 2]; const Y = dv.items[v * 2 + 1];
@@ -4914,7 +4940,7 @@ fn drawMeshTexture(img: DecodedImg, source: bool, boneMats: []f64, verts: []f64,
         dv[v * 2] = m[0] * qx + m[2] * qy + m[4];
         dv[v * 2 + 1] = m[1] * qx + m[3] * qy + m[5];
     }
-    if (std.posix.getenv("SPIKE3_DEBUG_TEXVERT") != null) {
+    if (traceEnabled("SPIKE3_DEBUG_TEXVERT")) {
         const cm = currentCtm();
         for (0..nv) |v| {
             const lx = dv[v * 2];
@@ -4964,7 +4990,7 @@ fn drawMeshTexture(img: DecodedImg, source: bool, boneMats: []f64, verts: []f64,
         }
     }
     if (k == 0) return;
-    if (std.posix.getenv("SPIKE3_DEBUG_TEXMESH") != null) {
+    if (traceEnabled("SPIKE3_DEBUG_TEXMESH")) {
         var x0: f64 = 1e30; var x1: f64 = -1e30; var y0: f64 = 1e30; var y1: f64 = -1e30;
         for (0..k) |ki| {
             const vx = @as(f64, tv[ki].x); const vy = @as(f64, tv[ki].y);
@@ -5015,7 +5041,7 @@ fn drawMeshTexture(img: DecodedImg, source: bool, boneMats: []f64, verts: []f64,
         recordOp(.{ .kind = 13, .a = w, .b = h, .c = ox, .d = oy });
         return;
     }
-    if (std.posix.getenv("SPIKE3_DEBUG_IMGOP") != null) std.debug.print("IMGOP o={d:.4} w={d} h={d}\n", .{ o, w, h });
+    if (traceEnabled("SPIKE3_DEBUG_IMGOP")) std.debug.print("IMGOP o={d:.4} w={d} h={d}\n", .{ o, w, h });
     const img = decodeImage(bytes) orelse { resetPath(); return; };
     resetPath();
     const dw = if (w > 0) w else @as(f64, @floatFromInt(img.w));
@@ -5039,7 +5065,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawSolidPath(false, r, g, b, a, blendU8(blend), amt);
 }
@@ -5049,7 +5075,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 7, .a = r, .b = g, .c = b, .d = a, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawSolidPath(true, r, g, b, a, blendU8(blend), amt);
 }
@@ -5059,7 +5085,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 8, .a = r, .b = g, .c = b, .d = a, .e = thickness, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawStrokePath(r, g, b, a, thickness, join, cap, blendU8(blend), amt);
 }
@@ -5069,7 +5095,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 9, .a = @floatFromInt(kind), .b = opacity, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt });
 }
@@ -5079,7 +5105,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 10, .a = @floatFromInt(kind), .b = opacity, .c = thickness, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     drawStrokeGradientPath(.{ .kind = kind, .opacity = opacity, .sx = sx, .sy = sy, .ex = ex, .ey = ey, .stops = stops, .blend = blendU8(blend), .amt = amt }, thickness, join, cap);
 }
@@ -5089,7 +5115,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 11, .a = opacity, .b = tx, .c = ty, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (scx == 0 or scy == 0) {
         flattenCurrentPath();
@@ -5105,7 +5131,7 @@ fn blendU8(blend: i64) u8 {
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 12, .a = opacity, .b = thickness, .blend = blendU8(blend), .amt = amt });
-        return;
+        if (!cpuRecTess()) return;
     }
     if (scx == 0 or scy == 0) {
         flattenCurrentPath();
@@ -5192,7 +5218,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
         recordOp(.{ .kind = 16, .b = strength });
         return;
     }
-    outer_strength = if (strength > 0 and std.posix.getenv("SPIKE3_NO_BLUR") == null) strength else 0;
+    outer_strength = if (strength > 0 and !traceEnabled("SPIKE3_NO_BLUR")) strength else 0;
 }
 
 ~pub tor feather.pop { f: i64 }
@@ -5212,7 +5238,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
         return;
     }
     if (pts.len < 4) return;
-    if (std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null) {
+    if (traceEnabled("SPIKE3_DBG_NOFEATHERMASK")) {
         static_inset = .{};
         clip_stack[clip_depth] = clipBound();
         clip_depth += 1;
@@ -5246,7 +5272,7 @@ fn setOuterFeather(f: i64, strength: f64) void {
     _ = f;
     if (checkCpuRecord()) {
         rec_ops.clearRetainingCapacity();
-        return;
+        if (!cpuRecTess()) return;
     }
     // The generated frame handler owns the key slots for this asset generation.
     const LiteralKeys = struct { var values: [__imageLiterals.len]?u64 = @splat(null); };
