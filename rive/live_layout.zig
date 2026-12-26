@@ -185,6 +185,12 @@ pub fn Scroll(comptime n: usize) type {
         realize_open: bool = true,
         // A slot lives across mounts. Always rebind its logical row before paint.
         bindings: [n]?usize = @splat(null),
+        // Per-row SM birth clock: each realized row's item-artboard state
+        // machine starts at its own realization tick, so rowAge(i) is the
+        // row instance's age in SM ticks (virtualize_blendmode's staggered
+        // blender ramp). clock advances once per advance() call.
+        clock: f64 = 0,
+        birth: [n]f64 = @splat(0),
         pool: [n]usize = undefined,
         free: usize = 0,
         created: usize = 0,
@@ -220,6 +226,12 @@ pub fn Scroll(comptime n: usize) type {
             const host = s.hosts[index] orelse return box(.{ 0, 0, 0, 0 });
             const i = s.bindings[host] orelse return box(.{ 0, 0, 0, 0 });
             return box(.{ s.viewport[0] + s.pad[0], s.viewport[1] + s.pad[2] + s.start(i) + s.offset(), s.widths[i], s.heights[i] });
+        }
+        // SM-tick age of the row instance bound to logical slot `index`:
+        // zero until realized, then clock minus the realization tick.
+        pub fn rowAge(s: *const Self, index: usize) f64 {
+            if (s.hosts[index] == null) return 0;
+            return s.clock - s.birth[index];
         }
         fn fingerIndex(s: *Self, id: i64) ?usize {
             for (s.fingers, 0..) |f, i| if (f.active and f.id == id) return i;
@@ -407,6 +419,7 @@ pub fn Scroll(comptime n: usize) type {
             }
         }
         pub fn advance(s: *Self, dt: f32) void {
+            s.clock += @as(f64, dt) * 30.0;
             for (s.heights, 0..) |h, i| s.starts[i + 1] = s.starts[i] + h + s.gap;
             if (n == 0) return;
             s.update(dt);
@@ -461,6 +474,7 @@ pub fn Scroll(comptime n: usize) type {
                         s.created += 1;
                     }
                     s.bindings[s.hosts[i].?] = i;
+                    s.birth[i] = s.clock;
                 }
             }
         }

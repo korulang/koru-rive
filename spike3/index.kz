@@ -952,7 +952,7 @@ const BgRect = struct {
 // placement (0=before,1=after).
 const DrawRun = struct { target: usize, anchor: usize, after: bool, rules: usize = 0, orphan: bool = false };
 const MeshRaster = struct { id: usize, w: u32, h: u32 };
-const DrawCmd = struct { followBase: ?[]const u8 = null, cell: ?ScrollCell = null, raster: ?MeshRaster = null, sample: ?MeshRaster = null, sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, rankRow: usize = 0, rankDepth: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
+const DrawCmd = struct { followBase: ?[]const u8 = null, cell: ?ScrollCell = null, raster: ?MeshRaster = null, sample: ?MeshRaster = null, sourceSlot: ?usize = null, idx: usize, wm: Mat2, base: Mat2, is_image: bool = false, is_text: bool = false, textBase: ?[]const u8 = null, is_mesh: bool = false, is_layout: bool = false, opq: ?[]const u8 = null, anim: ?[]const u8 = null, bg: ?BgRect = null, bgWorld: ?[]const u8 = null, rankAnchor: ?usize = null, rankRow: usize = 0, rankDepth: ?usize = null, seq: u32 = 0, trank: usize = std.math.maxInt(usize), spine: []const SpineEntry = &.{}, clip: ?[4]f32 = null, run: ?DrawRun = null, rowVm: ?RowBind = null, scrollX: ?[]const u8 = null, scrollY: ?[]const u8 = null, rowAge: ?[]const u8 = null, lwm: ?[]const u8 = null, lwmAnim: ?[]const u8 = null };
 // Draws whose ancestor chain carries keyframed transform props (13-17) get a
 // generated __dmat_<id> fn composing the chain at runtime; spec records what
 // the emitter needs (object index, type-92 base prefix, per-draw anim mask).
@@ -4711,6 +4711,248 @@ fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.Sm
     return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .ok = ok };
 }
 
+// Per-row SM state-at-age for virtualized-list rows. Each realized row runs
+// its item artboard's SM from its own birth tick, so the mask/anim/state
+// fields the evals read are a pure function of row age — but only for SMs
+// whose tick semantics are data-independent: no inputs (classic conditions
+// all skip against the empty input table), no VM/trigger/artboard conditions,
+// and only instant transitions (every t_dur == 0 -> mix_left stays 0, so
+// fanim never enters the mask and the mix weights sit at their settled
+// values). For those, simulate __tickSmChild's layer/transition loop once
+// per tick at compile time and record the post-tick fields; the emitted
+// __sm{k}row(age) replays the record (ages past the quiescent tick grow
+// state_times linearly). Returns null when the graph is not safely
+// simulable — the caller then keeps the shared global SM state.
+const SmRowRec = struct {
+    mask: u64,
+    anim: []i64,
+    st: []f64,
+    state: []i64,
+    fanim: []i64,
+    fanimt: []f64,
+    fanmw: []f64,
+    mixw: []f64,
+    mix: []f64,
+    mixt: []f64,
+    mixflags: []u8,
+    mixease: []?core.Ease,
+};
+const SmRowTrajectory = struct { recs: []SmRowRec, steady: usize };
+
+fn smRowTrajectory(alloc: std.mem.Allocator, dec: *const core.Decoded, abObj: usize, inputsLen: usize, g: core.SmGraph) ?SmRowTrajectory {
+    const nl = g.layers;
+    if (nl <= 0 or inputsLen != 0) return null;
+    if (g.vmc_ti.len > 0 or g.vmt_ti.len > 0 or g.abc_ti.len > 0) return null;
+    for (g.t_dur) |d| if (d != 0.0) return null;
+    for (g.t_ease) |e| if (e != null) return null;
+    var entryByLayer = std.AutoHashMapUnmanaged(i64, i64){};
+    for (g.entry_layers, g.entry_slots) |el, es| entryByLayer.put(alloc, el, es) catch {};
+    defer entryByLayer.deinit(alloc);
+    const n = @max(nl, 1);
+    const states = alloc.alloc(i64, n) catch unreachable;
+    const stateTimes = alloc.alloc(f64, n) catch unreachable;
+    const outAnims = alloc.alloc(i64, n) catch unreachable;
+    const fanim = alloc.alloc(i64, n) catch unreachable;
+    const fanimt = alloc.alloc(f64, n) catch unreachable;
+    const fanmw = alloc.alloc(f64, n) catch unreachable;
+    const mixw = alloc.alloc(f64, n) catch unreachable;
+    const mix = alloc.alloc(f64, n) catch unreachable;
+    const mixt = alloc.alloc(f64, n) catch unreachable;
+    const mixflags = alloc.alloc(u8, n) catch unreachable;
+    const mixease = alloc.alloc(?core.Ease, n) catch unreachable;
+    for (0..n) |i| {
+        states[i] = -1;
+        stateTimes[i] = 0.0;
+        outAnims[i] = -1;
+        fanim[i] = -1;
+        fanimt[i] = 0.0;
+        fanmw[i] = 1.0;
+        mixw[i] = 1.0;
+        mix[i] = 0.0;
+        mixt[i] = 0.0;
+        mixflags[i] = 0;
+        mixease[i] = null;
+    }
+    var recs = std.ArrayList(SmRowRec).empty;
+    errdefer recs.deinit(alloc);
+    var steady: usize = 0;
+    var t: i64 = 0;
+    while (t < 1024) : (t += 1) {
+        var li: usize = 0;
+        while (li < @as(usize, @intCast(nl))) : (li += 1) {
+            const entry = entryByLayer.get(@as(i64, @intCast(li))) orelse -1;
+            if (states[li] < 0 and entry >= 0) states[li] = entry;
+            if (states[li] < 0) continue;
+            stateTimes[li] += 1.0;
+            mixw[li] = 1.0;
+            fanim[li] = -1;
+            fanmw[li] = 1.0;
+            mixease[li] = null;
+            var iter: usize = 0;
+            while (iter < 100) : (iter += 1) {
+                var fired = false;
+                var pass: usize = 0;
+                while (pass < 2) : (pass += 1) {
+                    var i: usize = 0;
+                    while (i < g.t_from.len) : (i += 1) {
+                        if (g.t_layer[i] != @as(i64, @intCast(li))) continue;
+                        const isAny = g.t_from[i] == -1;
+                        if ((pass == 0) != isAny) continue;
+                        if (!isAny and g.t_from[i] != states[li]) continue;
+                        if (g.t_to[i] == states[li]) continue;
+                        if ((g.t_flags[i] & 1) != 0) continue;
+                        var exitOk = true;
+                        var outgoing = stateTimes[li];
+                        if ((g.t_flags[i] & 4) != 0) {
+                            const sd = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) animationTicks(dec, abObj, g.anims[@intCast(states[li])]) else 0.0;
+                            const ex = if ((g.t_flags[i] & 8) != 0) g.t_exit[i] / 100.0 * sd else g.t_exit[i] / 1000.0 * 30.0;
+                            exitOk = sd <= 0.0 or stateTimes[li] >= ex;
+                            if ((g.t_flags[i] & 16) != 0) outgoing = ex;
+                        }
+                        if (!exitOk) continue;
+                        fanim[li] = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) g.anims[@intCast(states[li])] else -1;
+                        mixease[li] = g.t_ease[i];
+                        fanmw[li] = if (mix[li] > 0.0) 0.0 else 1.0;
+                        fanimt[li] = outgoing;
+                        states[li] = g.t_to[i];
+                        stateTimes[li] = 0.0;
+                        mix[li] = 0.0;
+                        mixt[li] = 0.0;
+                        mixw[li] = 1.0;
+                        mixflags[li] = g.t_flags[i];
+                        fired = true;
+                        break;
+                    }
+                    if (fired) break;
+                }
+                if (!fired) break;
+            }
+            outAnims[li] = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) g.anims[@intCast(states[li])] else -1;
+        }
+        var mask: u64 = 0;
+        li = 0;
+        while (li < @as(usize, @intCast(nl))) : (li += 1) {
+            if (outAnims[li] >= 0) mask |= @as(u64, 1) << @intCast(outAnims[li]);
+        }
+        const ra = alloc.alloc(i64, n) catch unreachable;
+        const rs = alloc.alloc(f64, n) catch unreachable;
+        const rc = alloc.alloc(i64, n) catch unreachable;
+        const rf = alloc.alloc(i64, n) catch unreachable;
+        const rft = alloc.alloc(f64, n) catch unreachable;
+        const rfw = alloc.alloc(f64, n) catch unreachable;
+        const rw = alloc.alloc(f64, n) catch unreachable;
+        const rm = alloc.alloc(f64, n) catch unreachable;
+        const rxt = alloc.alloc(f64, n) catch unreachable;
+        const rfl = alloc.alloc(u8, n) catch unreachable;
+        const rme = alloc.alloc(?core.Ease, n) catch unreachable;
+        li = 0;
+        while (li < @as(usize, @intCast(nl))) : (li += 1) {
+            ra[li] = outAnims[li];
+            rs[li] = stateTimes[li];
+            rc[li] = states[li];
+            rf[li] = fanim[li];
+            rft[li] = fanimt[li];
+            rfw[li] = fanmw[li];
+            rw[li] = mixw[li];
+            rm[li] = mix[li];
+            rxt[li] = mixt[li];
+            rfl[li] = mixflags[li];
+            rme[li] = mixease[li];
+        }
+        const nlu = @as(usize, @intCast(nl));
+        recs.append(alloc, .{ .mask = mask, .anim = ra[0..nlu], .st = rs[0..nlu], .state = rc[0..nlu], .fanim = rf[0..nlu], .fanimt = rft[0..nlu], .fanmw = rfw[0..nlu], .mixw = rw[0..nlu], .mix = rm[0..nlu], .mixt = rxt[0..nlu], .mixflags = rfl[0..nlu], .mixease = rme[0..nlu] }) catch unreachable;
+        // Quiescence: no transition can ever fire again — every candidate is
+        // either flag1-skipped, from/to-mismatched, or exit-time pending.
+        // Exit-time pendings fire deterministically once state_times reaches
+        // the threshold, so they keep the trajectory live; anything else
+        // means the post-tick state is final.
+        var pending = false;
+        li = 0;
+        while (li < @as(usize, @intCast(nl))) : (li += 1) {
+            if (states[li] < 0) continue;
+            var i: usize = 0;
+            while (i < g.t_from.len) : (i += 1) {
+                if (g.t_layer[i] != @as(i64, @intCast(li))) continue;
+                const isAny = g.t_from[i] == -1;
+                if (!isAny and g.t_from[i] != states[li]) continue;
+                if (g.t_to[i] == states[li]) continue;
+                if ((g.t_flags[i] & 1) != 0) continue;
+                var fireable = true;
+                if ((g.t_flags[i] & 4) != 0) {
+                    const sd = if (states[li] >= 0 and @as(usize, @intCast(states[li])) < g.anims.len) animationTicks(dec, abObj, g.anims[@intCast(states[li])]) else 0.0;
+                    const ex = if ((g.t_flags[i] & 8) != 0) g.t_exit[i] / 100.0 * sd else g.t_exit[i] / 1000.0 * 30.0;
+                    fireable = !(sd <= 0.0 or stateTimes[li] >= ex);
+                }
+                if (fireable) { pending = true; break; }
+            }
+            if (pending) break;
+        }
+        if (!pending) { steady = @as(usize, @intCast(t)) + 1; break; }
+    }
+    if (steady == 0 or steady > recs.items.len) return null;
+    return .{ .recs = recs.items, .steady = steady };
+}
+
+// One __SmRow literal for an emitted age record.
+fn smRowRecLit(alloc: std.mem.Allocator, rec: SmRowRec) []const u8 {
+    var o = std.ArrayList(u8).empty;
+    defer o.deinit(alloc);
+    const w = o.writer(alloc);
+    w.print(".{{ .mask = {d}, .anim = .{{", .{rec.mask}) catch unreachable;
+    for (rec.anim) |v| w.print(" {d},", .{v}) catch unreachable;
+    w.writeAll(" }, .st = .{") catch unreachable;
+    for (rec.st) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .state = .{") catch unreachable;
+    for (rec.state) |v| w.print(" {d},", .{v}) catch unreachable;
+    w.writeAll(" }, .fanim = .{") catch unreachable;
+    for (rec.fanim) |v| w.print(" {d},", .{v}) catch unreachable;
+    w.writeAll(" }, .fanimt = .{") catch unreachable;
+    for (rec.fanimt) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .fanmw = .{") catch unreachable;
+    for (rec.fanmw) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .mixw = .{") catch unreachable;
+    for (rec.mixw) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .mix = .{") catch unreachable;
+    for (rec.mix) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .mixt = .{") catch unreachable;
+    for (rec.mixt) |v| w.print(" {s},", .{ff(alloc, v)}) catch unreachable;
+    w.writeAll(" }, .mixflags = .{") catch unreachable;
+    for (rec.mixflags) |v| w.print(" {d},", .{v}) catch unreachable;
+    w.writeAll(" }, .mixease = @splat(null) }") catch unreachable;
+    return o.toOwnedSlice(alloc) catch unreachable;
+}
+
+// Emit __SmRow{k} + __sm{k}row(age) + lookup table for one qualified
+// row-scoped SM. Ages are 1-based tick counts: age < 1 is the unstarted
+// newborn (entry states not yet ticked -> mask 0, the gray transient);
+// ages 1..steady-1 replay recorded ticks; age >= steady replays the
+// quiescent record with state_times grown by the elapsed ticks.
+fn emitSmRowAge(out: *std.ArrayList(u8), alloc: std.mem.Allocator, k: usize, tr: SmRowTrajectory) void {
+    const w = out.writer(alloc);
+    const nl = tr.recs[0].anim.len;
+    const steady = tr.steady;
+    w.print("const __SmRow{d} = struct {{ mask: u64, anim: [{d}]i64, st: [{d}]f64, state: [{d}]i64, fanim: [{d}]i64, fanimt: [{d}]f64, fanmw: [{d}]f64, mixw: [{d}]f64, mix: [{d}]f64, mixt: [{d}]f64, mixflags: [{d}]u8, mixease: [{d}]?__core.Ease }};\n", .{ k, nl, nl, nl, nl, nl, nl, nl, nl, nl, nl, nl }) catch unreachable;
+    w.print("const __sm{d}row0 = __SmRow{d}{{ .mask = 0, .anim = @splat(-1), .st = @splat(0.0), .state = @splat(-1), .fanim = @splat(-1), .fanimt = @splat(0.0), .fanmw = @splat(1.0), .mixw = @splat(1.0), .mix = @splat(0.0), .mixt = @splat(0.0), .mixflags = @splat(0), .mixease = @splat(null) }};\n", .{ k, k }) catch unreachable;
+    const srec = tr.recs[steady - 1];
+    w.print("const __sm{d}steady: __SmRow{d} = {s};\n", .{ k, k, smRowRecLit(alloc, srec) }) catch unreachable;
+    if (steady > 1) {
+        w.print("const __sm{d}tab = [_]__SmRow{d}{{", .{ k, k }) catch unreachable;
+        var ai: usize = 0;
+        while (ai < steady - 1) : (ai += 1) {
+            w.print(" {s},", .{smRowRecLit(alloc, tr.recs[ai])}) catch unreachable;
+        }
+        w.writeAll(" };\n") catch unreachable;
+    }
+    w.print("fn __sm{d}row(age: f64) __SmRow{d} {{\n    if (!(age >= 1.0)) return __sm{d}row0;\n    const a = @floor(age + 0.5);\n", .{ k, k, k }) catch unreachable;
+    if (steady > 1) w.print("    if (a < {d}.0) return __sm{d}tab[@intCast(a) - 1];\n", .{ steady, k }) catch unreachable;
+    w.print("    var r = __sm{d}steady;\n    const d = a - {d}.0;\n", .{ k, steady }) catch unreachable;
+    var li: usize = 0;
+    while (li < nl) : (li += 1) {
+        w.print("    if (r.state[{d}] >= 0) r.st[{d}] += d;\n", .{ li, li }) catch unreachable;
+    }
+    w.writeAll("    return r;\n}\n") catch unreachable;
+}
+
 // Paint rank via DFS of the object forest, mirroring collectArtboard's
 // artboard recursion (NestedArtboard expands to the child artboard's tree at
 // the instance's position). Flat shape-index order misorders sibling groups
@@ -5528,6 +5770,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     }
                     if(liveScroll(dec,cidx,i,rootAb))|scroll|{
                         const id=dec.objects[scroll].slot;
+                        d.rowAge=std.fmt.allocPrint(alloc,"s.layout.scroll_{d}.rowAge({d})",.{id,visIdx-1}) catch unreachable;
                         const gate=std.fmt.allocPrint(alloc,"(if(s.layout.scroll_{d}.hosts[{d}]!=null) @as(f64,1) else @as(f64,0))",.{id,visIdx-1}) catch unreachable;
                         d.opq=if(d.opq)|old|std.fmt.allocPrint(alloc,"({s})*{s}",.{old,gate}) catch unreachable else gate;
                         if(d.idx==itemAb and d.bg!=null and d.bg.?.listItem){
@@ -6339,6 +6582,100 @@ fn colorChannelExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.All
     return null;
 }
 
+// ---- per-row eval variants -------------------------------------------------
+// Virtualized-list rows realize their item artboard's state machine at
+// different birth ticks. __eval_Nr mirrors __eval_N with the row instance's
+// own clocks: layer state/fanim times read row_t (the scroll slot's birth
+// age), steady-state weights collapse to their settled values, and sm_vm
+// reads on row-synthesized sources resolve through the producing eval's own
+// row variant. evalVariants maps a propTracks key to its variant name; a
+// null rowAge (non-scroll draw) keeps the shared eval.
+fn kfExprV(evals: *std.AutoHashMap(u64, []const u8), rvars: *const std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, idx: usize, prop: u16, clock: []const u8, anim: ?[]const u8, rowAge: ?[]const u8, rsms: []const usize) ?[]const u8 {
+    const key: u64 = (@as(u64, idx) << 16) | @as(u64, prop);
+    if (rowAge) |ra| {
+        if (anim) |a| {
+            if (rvars.get(key)) |v| {
+                var ma = a;
+                for (rsms) |k| ma = rowMaskSubst(alloc, ma, k, ra);
+                return std.fmt.allocPrint(alloc, "{s}({s}, {s}, {s})", .{ v, clock, ma, ra }) catch null;
+            }
+            if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null) std.debug.print("ROWVAR miss idx={d} prop={d} ra={s} rvars={d}\n", .{ idx, prop, ra, rvars.count() });
+        } else if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null) std.debug.print("ROWVAR noanim idx={d} prop={d} ra={s}\n", .{ idx, prop, ra });
+    } else if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null and rvars.count() > 0) std.debug.print("ROWVAR nullra idx={d} prop={d} rvars={d}\n", .{ idx, prop, rvars.count() });
+    return kfExpr(evals, alloc, idx, prop, clock, anim);
+}
+
+fn colorChannelExprV(evals: *std.AutoHashMap(u64, []const u8), rvars: *const std.AutoHashMap(u64, []const u8), alloc: std.mem.Allocator, si: ?usize, bi: ?usize, ch: usize, anim: ?[]const u8, rowAge: ?[]const u8, rsms: []const usize) ?[]const u8 {
+    if (si) |s| if (kfExprV(evals, rvars, alloc, s, colKey(ch, 37), "s", anim, rowAge, rsms)) |e| return e;
+    if (bi) |b| return kfExprV(evals, rvars, alloc, b, colKey(ch, 836), "s", anim, rowAge, rsms);
+    return null;
+}
+
+// Replace every `s.{field}_{k}[<digits>]` occurrence in an emitted eval body.
+fn rowFieldSubst(alloc: std.mem.Allocator, body: []const u8, field: []const u8, k: usize, repl: []const u8) []const u8 {
+    const needle = std.fmt.allocPrint(alloc, "s.{s}_{d}[", .{ field, k }) catch unreachable;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var rest = body;
+    while (std.mem.indexOf(u8, rest, needle)) |at| {
+        out.appendSlice(alloc, rest[0..at]) catch unreachable;
+        var j = at + needle.len;
+        const dstart = j;
+        while (j < rest.len and rest[j] >= '0' and rest[j] <= '9') : (j += 1) {}
+        if (j < rest.len and rest[j] == ']') {
+            out.appendSlice(alloc, repl) catch unreachable;
+            out.appendSlice(alloc, "[") catch unreachable;
+            out.appendSlice(alloc, rest[dstart..j]) catch unreachable;
+            out.appendSlice(alloc, "]") catch unreachable;
+            rest = rest[j + 1 ..];
+        } else {
+            out.appendSlice(alloc, needle) catch unreachable;
+            rest = rest[at + needle.len ..];
+        }
+    }
+    out.appendSlice(alloc, rest) catch unreachable;
+    return out.toOwnedSlice(alloc) catch unreachable;
+}
+
+// Replace every literal `needle` occurrence in an emitted eval body.
+fn rowLitSubst(alloc: std.mem.Allocator, body: []const u8, needle: []const u8, repl: []const u8) []const u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var rest = body;
+    while (std.mem.indexOf(u8, rest, needle)) |at| {
+        out.appendSlice(alloc, rest[0..at]) catch unreachable;
+        out.appendSlice(alloc, repl) catch unreachable;
+        rest = rest[at + needle.len ..];
+    }
+    out.appendSlice(alloc, rest) catch unreachable;
+    return out.toOwnedSlice(alloc) catch unreachable;
+}
+
+// Replace `s.sm_anim_mask_{k}` in a mask expression with the row-age replay
+// `__sm{k}row(row_t).mask`. The trailing char must not be a digit so machine
+// 1 never rewrites inside `sm_anim_mask_10`.
+fn rowMaskSubst(alloc: std.mem.Allocator, body: []const u8, k: usize, ra: []const u8) []const u8 {
+    const needle = std.fmt.allocPrint(alloc, "s.sm_anim_mask_{d}", .{k}) catch unreachable;
+    const repl = std.fmt.allocPrint(alloc, "__sm{d}row({s}).mask", .{ k, ra }) catch unreachable;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    var rest = body;
+    while (std.mem.indexOf(u8, rest, needle)) |at| {
+        const end = at + needle.len;
+        const boundary = end >= rest.len or !(rest[end] >= '0' and rest[end] <= '9');
+        if (!boundary) {
+            out.appendSlice(alloc, rest[0..end]) catch unreachable;
+            rest = rest[end..];
+            continue;
+        }
+        out.appendSlice(alloc, rest[0..at]) catch unreachable;
+        out.appendSlice(alloc, repl) catch unreachable;
+        rest = rest[end..];
+    }
+    out.appendSlice(alloc, rest) catch unreachable;
+    return out.toOwnedSlice(alloc) catch unreachable;
+}
+
 // ---- blend modes ----------------------------------------------------------
 // rive-cpp resolution (shape.cpp:342 syncShapePaintBlendModes,
 // shape_paint.cpp:109 ShapePaint::blendMode, blend_mode.hpp):
@@ -6353,7 +6690,7 @@ fn colorChannelExpr(evals: *std.AutoHashMap(u64, []const u8), alloc: std.mem.All
 // additive draws. mode/amt that resolve to plain srcOver return on=false so
 // the emit stays byte-identical to the pre-blend stream.
 const BlendEmit = struct { on: bool, mode: u8, amt: []const u8 };
-fn blendEmit(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), paintIdx: ?usize, drawableIdx: usize, clock: []const u8, anim: ?[]const u8) BlendEmit {
+fn blendEmit(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *std.AutoHashMap(u64, []const u8), rvars: *const std.AutoHashMap(u64, []const u8), paintIdx: ?usize, drawableIdx: usize, clock: []const u8, anim: ?[]const u8, rowAge: ?[]const u8, rsms: []const usize) BlendEmit {
     var mode: u64 = propU(dec.objects[drawableIdx].props, 23, 3);
     var amtIdx: usize = drawableIdx;
     var amtKey: u16 = 450;
@@ -6368,7 +6705,7 @@ fn blendEmit(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals: *st
         }
     }
     if (mode == 3) return .{ .on = false, .mode = 3, .amt = "0" };
-    const amtKf = kfExpr(trackEvals, alloc, amtIdx, amtKey, clock, anim);
+    const amtKf = kfExprV(trackEvals, rvars, alloc, amtIdx, amtKey, clock, anim, rowAge, rsms);
     if (mode == 12) {
         if (amtKf == null and boundPropF(dec, amtIdx, amtKey, amtDflt) <= 0) {
             return .{ .on = false, .mode = 3, .amt = "0" };
@@ -8638,6 +8975,10 @@ const ChildIndex = struct {
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
+    // SM-path eval bodies kept for the row-variant pass after the binding
+    // plan resolves which sm_vm slots are row-synthesized.
+    var evalBodies = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer evalBodies.deinit();
     // Bind-pose value per eval fn (evalKf at clock 0) for the SVG serializer,
     // which must emit literals rather than the runtime __eval_N(s.clock) expr.
     var bindVals = std.StringHashMap([]const u8).init(allocator);
@@ -9429,6 +9770,7 @@ const ChildIndex = struct {
                 }
             }
             const bodyBytes = body.toOwnedSlice(allocator) catch unreachable;
+            evalBodies.put(key, bodyBytes) catch {};
             // Zig rejects unused fn params — discard s/anim exactly when the
             // emitted body never references them. Constant bodies and
             // blend1d-only bodies can reference neither (blend1d contrib
@@ -9505,6 +9847,171 @@ const ChildIndex = struct {
         }) catch unreachable;
         trackEvals.put(key,name) catch unreachable;
         bindVals.put(name,fallback) catch unreachable;
+    }
+
+    // Row-scoped eval variants (__eval_Nr): rows of a virtualized list
+    // realize their item artboard's SM at different birth ticks, so each
+    // row evaluates its own ramp. Variant bodies substitute the row-local
+    // clocks for the shared per-layer SM fields and resolve row-synthesized
+    // sm_vm reads through the producing eval's variant; row draws pass
+    // s.layout.scroll_N.rowAge(i) at the call site (evalVariants below).
+    var evalVariants = std.AutoHashMap(u64, []const u8).init(allocator);
+    defer evalVariants.deinit();
+    // childSms indices whose SM state is emitted per-row (__sm{k}row); the
+    // mask argument of every row-eval call site resolves through it.
+    var rowSMSq = std.ArrayList(usize).empty;
+    defer rowSMSq.deinit(allocator);
+    {
+        // Item artboards of virtualized (live-scroll) lists.
+        var rowAbs = std.AutoHashMap(usize, void).init(allocator);
+        defer rowAbs.deinit();
+        for (dec.objects, 0..) |*lo, li| {
+            if (lo.type_key != 559) continue;
+            if (liveScroll(&dec, &cidx, li, ab) == null) continue;
+            const lrows = listRowsSpike(&dec, li, allocator, null);
+            defer if (lrows.len > 0) allocator.free(lrows);
+            for (lrows) |lr| {
+                if (itemArtboardForRowSpike(&dec, li, lr.vmId)) |ia| rowAbs.put(ia, {}) catch {};
+            }
+        }
+        if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null) std.debug.print("ROWVAR rowAbs={d}\n", .{rowAbs.count()});
+        if (rowAbs.count() > 0) {
+            // Row-scoped SM machines: child SMs mounted on a row template.
+            var rowSMS = std.ArrayList(usize).empty;
+            defer rowSMS.deinit(allocator);
+            for (childSms.items, 0..) |cs, k| {
+                if (rowAbs.contains(cs.abObj)) rowSMS.append(allocator, k) catch {};
+            }
+            // Per-row SM state: only graphs whose tick semantics are
+            // data-independent (smRowTrajectory) get a __sm{k}row(age)
+            // replay; the rest keep reading the shared global fields.
+            var rowTraj = std.AutoHashMap(usize, SmRowTrajectory).init(allocator);
+            defer rowTraj.deinit();
+            for (rowSMS.items) |k| {
+                const cs = childSms.items[k];
+                if (smRowTrajectory(allocator, &dec, cs.abObj, cs.inputs.len, cs.graph)) |tr| {
+                    rowTraj.put(k, tr) catch {};
+                    rowSMSq.append(allocator, k) catch {};
+                }
+            }
+            for (rowSMSq.items) |k| {
+                emitSmRowAge(&liveCode, allocator, k, rowTraj.get(k) orelse continue);
+            }
+            // sm_vm slots fed by synthesized per-row sources ([] paths) and
+            // the eval producing each through the reverse keyframe bridge.
+            const RowProd = struct { key: u64, name: []const u8, mask: []const u8, smk: i64 };
+            var rowVi = std.AutoHashMap(usize, void).init(allocator);
+            defer rowVi.deinit();
+            for (plan.sources) |src| {
+                if (src.slot) |sl| {
+                    if (std.mem.indexOfScalar(u8, src.path, '[') != null) rowVi.put(sl, {}) catch {};
+                }
+            }
+            var viProducer = std.AutoHashMap(usize, RowProd).init(allocator);
+            defer viProducer.deinit();
+            for (plan.edges) |e| {
+                if (!e.reverse() or e.initial.kind != .number) continue;
+                const tkey = (@as(u64, @intCast(e.object)) << 16) | @as(u64, e.key);
+                const ev = trackEvals.get(tkey) orelse continue;
+                const sl = plan.sources[e.source].slot orelse continue;
+                if (!rowVi.contains(sl) or viProducer.contains(sl)) continue;
+                const smK = evalSmK.get(tkey) orelse -2;
+                const mask = if (smK >= 0) std.fmt.allocPrint(allocator, "s.sm_anim_mask_{d}", .{smK}) catch unreachable else "s.sm_anim_mask";
+                viProducer.put(sl, .{ .key = tkey, .name = ev, .mask = mask, .smk = smK }) catch {};
+            }
+            if (rowSMSq.items.len > 0 or viProducer.count() > 0) {
+                // Shared per-layer SM fields -> the row-age replay struct
+                // __row{k} (emitted by emitSmRowAge). Every entry names the
+                // __SmRow member the field maps to; rowFieldSubst preserves
+                // the [layer] index.
+                const RowFields = [_]struct { f: []const u8, m: []const u8 }{
+                    .{ .f = "sm_state_time", .m = "st" },
+                    .{ .f = "sm_fanimt", .m = "fanimt" },
+                    .{ .f = "sm_fanim", .m = "fanim" },
+                    .{ .f = "sm_fanmw", .m = "fanmw" },
+                    .{ .f = "sm_mixw", .m = "mixw" },
+                    .{ .f = "sm_mixease", .m = "mixease" },
+                    .{ .f = "sm_mix_flags", .m = "mixflags" },
+                    .{ .f = "sm_mixt", .m = "mixt" },
+                    .{ .f = "sm_mix", .m = "mix" },
+                    .{ .f = "sm_state", .m = "state" },
+                    .{ .f = "sm_anim", .m = "anim" },
+                };
+                // Pass 1: row-clock substitution decides which evals need a
+                // variant; sm_vm substitution resolves in pass 2 once every
+                // variant's existence is known.
+                var varNeed = std.AutoHashMap(u64, []const u8).init(allocator);
+                defer varNeed.deinit();
+                var bodiesIt = evalBodies.iterator();
+                while (bodiesIt.next()) |be| {
+                    var body = be.value_ptr.*;
+                    var changed = false;
+                    for (rowSMSq.items) |k| {
+                        for (RowFields) |rf| {
+                            const repl = std.fmt.allocPrint(allocator, "__row{d}.{s}", .{ k, rf.m }) catch unreachable;
+                            const next = rowFieldSubst(allocator, body, rf.f, k, repl);
+                            if (!std.mem.eql(u8, next, body)) { body = next; changed = true; }
+                        }
+                    }
+                    var usesVm = false;
+                    var vki = rowVi.keyIterator();
+                    while (vki.next()) |vi| {
+                        const needle = std.fmt.allocPrint(allocator, "s.sm_vm[{d}]", .{vi.*}) catch continue;
+                        if (std.mem.indexOf(u8, body, needle) != null) { usesVm = true; break; }
+                    }
+                    if (changed or usesVm) varNeed.put(be.key_ptr.*, body) catch {};
+                }
+                // Pass 2: sm_vm reads on row-synthesized slots call the
+                // producing eval's row variant (or its shared form when the
+                // producer has no row-local state of its own). The mask
+                // argument resolves through the producer machine's own row
+                // replay when it is row-scoped.
+                var bodiesIt2 = varNeed.iterator();
+                while (bodiesIt2.next()) |be| {
+                    var body = be.value_ptr.*;
+                    var vit = rowVi.keyIterator();
+                    while (vit.next()) |vi| {
+                        const prod = viProducer.get(vi.*) orelse continue;
+                        const needle = std.fmt.allocPrint(allocator, "s.sm_vm[{d}]", .{vi.*}) catch continue;
+                        const pname = trackEvals.get(prod.key) orelse prod.name;
+                        var pmask = prod.mask;
+                        for (rowSMSq.items) |k| {
+                            if (prod.smk == @as(i64, @intCast(k))) {
+                                pmask = std.fmt.allocPrint(allocator, "__sm{d}row(row_t).mask", .{k}) catch unreachable;
+                                break;
+                            }
+                        }
+                        const repl = if (varNeed.contains(prod.key))
+                            std.fmt.allocPrint(allocator, "{s}r(s, {s}, row_t)", .{ pname, pmask }) catch unreachable
+                        else
+                            std.fmt.allocPrint(allocator, "{s}(s, {s})", .{ pname, pmask }) catch unreachable;
+                        body = rowLitSubst(allocator, body, needle, repl);
+                    }
+                    const ename = trackEvals.get(be.key_ptr.*) orelse continue;
+                    const vname = std.fmt.allocPrint(allocator, "{s}r", .{ename}) catch unreachable;
+                    evalVariants.put(be.key_ptr.*, vname) catch {};
+                    var rowDecls = std.ArrayList(u8).empty;
+                    defer rowDecls.deinit(allocator);
+                    for (rowSMSq.items) |k| {
+                        const rneedle = std.fmt.allocPrint(allocator, "__row{d}.", .{k}) catch continue;
+                        if (std.mem.indexOf(u8, body, rneedle) != null) {
+                            rowDecls.writer(allocator).print("    const __row{d} = __sm{d}row(row_t);\n", .{ k, k }) catch unreachable;
+                        }
+                    }
+                    const usesS = std.mem.indexOf(u8, body, "s.") != null or std.mem.indexOf(u8, body, "(s,") != null or std.mem.indexOf(u8, body, "(s)") != null;
+                    const usesAnim = std.mem.indexOf(u8, body, "(anim &") != null or std.mem.indexOf(u8, body, ", anim)") != null;
+                    const usesRowT = std.mem.indexOf(u8, body, "row_t") != null or rowDecls.items.len > 0;
+                    liveWriter.print("fn {s}(s: *Scene, anim: u64, row_t: f64) f64 {{\n", .{vname}) catch unreachable;
+                    if (!usesS) liveWriter.writeAll("    _ = s;\n") catch unreachable;
+                    if (!usesAnim) liveWriter.writeAll("    _ = anim;\n") catch unreachable;
+                    if (!usesRowT) liveWriter.writeAll("    _ = row_t;\n") catch unreachable;
+                    liveWriter.writeAll(rowDecls.items) catch unreachable;
+                    liveWriter.writeAll(body) catch unreachable;
+                    liveWriter.writeAll("}\n") catch unreachable;
+                }
+                if (std.posix.getenv("SPIKE3_DEBUG_ROWVAR") != null) std.debug.print("ROWVAR rowAbs={d} rowSMS={d} rowSMSq={d} rowVi={d} viProd={d} varNeed={d} variants={d}\n", .{ rowAbs.count(), rowSMS.items.len, rowSMSq.items.len, rowVi.count(), viProducer.count(), varNeed.count(), evalVariants.count() });
+            }
+        }
     }
 
     // Numeric runs reuse their own font, size, spacing and paint. Keep
@@ -10146,6 +10653,25 @@ const ChildIndex = struct {
             sc.appendSlice(allocator,boardWrites.items) catch unreachable;
             sc.appendSlice(allocator,"    if (!matched) return error.Unsupported;\n}\n") catch unreachable;
         }
+        // Keyframed scrollPercentY (prop 762) on a live ScrollConstraint owns
+        // the scroll position — rive-cpp applies the animation write during
+        // advance, before the constraint's own update. Assigning raw ahead of
+        // layout.step makes the virtualization window (top = -offset()) follow
+        // the keyframed sweep on the same advance: rows recycle through the
+        // window as it moves, which is virtualize_blendmode's cascade driver.
+        // @hasField guards scenes whose layout struct emits no such field.
+        var scrollDrive = std.ArrayList(u8).empty;
+        defer scrollDrive.deinit(allocator);
+        for (dec.objects, 0..) |so, si| {
+            if (so.type_key != 521) continue;
+            if (std.posix.getenv("SPIKE3_DEBUG_SCROLL") != null) std.debug.print("SCROLLCAND idx={d} slot={d}\n", .{ si, so.slot });
+            if (kfExpr(&trackEvals, allocator, si, 762, "s", if (anySm) "s.sm_anim_mask" else null)) |pct| {
+                if (std.posix.getenv("SPIKE3_DEBUG_SCROLL") != null) std.debug.print("SCROLLDRIVE idx={d} slot={d} pct={s}\n", .{ si, so.slot, pct });
+                scrollDrive.writer(allocator).print(
+                    "    if (@hasField(@TypeOf(s.layout), \"scroll_{d}\")) s.layout.scroll_{d}.raw = @floatCast(({s}) * s.layout.scroll_{d}.limit());\n",
+                    .{ so.slot, so.slot, pct, so.slot }) catch unreachable;
+            }
+        }
         sc.appendSlice(allocator,
             \\pub fn pointer(s:*@This(),kind:__core.PointerKind,x:f64,y:f64,id:i64,button:u8) bool {
             \\    s.paint.epoch +%= 1; s.ptr_x=x; s.ptr_y=y; s.ptr_tick=@intFromFloat(@round(s.clock));
@@ -10174,6 +10700,9 @@ const ChildIndex = struct {
             \\    __deliverReports(s);
             \\    __advanceSm(s, playback_dt);
             \\    __stepPins(s);
+        ) catch unreachable;
+        sc.appendSlice(allocator, scrollDrive.items) catch unreachable;
+        sc.appendSlice(allocator,
             \\    __layout.step(&s.layout,@floatCast(playback_dt)); s.layout_time+=@floatCast(playback_dt);
             \\    __updateScripts(s) catch |err| std.debug.panic("Script update failed: {}", .{err});
             \\}
@@ -12796,11 +13325,11 @@ const ChildIndex = struct {
                 // paint path — a list-item artboard's bg fill is exactly where
                 // virtualize_blendmode's red/green blend anims land.
                 const bAnimE = dc.anim orelse smAnimArg;
-                const brX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_R, "s", bAnimE) else null;
+                const brX = if (bg.solid) |si| kfExprV(&trackEvals, &evalVariants, allocator, si, COL_R, "s", bAnimE, dc.rowAge, rowSMSq.items) else null;
                 if (std.posix.getenv("SPIKE3_DEBUG_BG") != null) std.debug.print("BGEMIT idx={d} solid={?d} rX={} gX={} bX={} aX={}\n", .{ dc.idx, bg.solid, brX != null, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) != null else false, if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) != null else false });
-                const bgX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_G, "s", bAnimE) else null;
-                const bbX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_B, "s", bAnimE) else null;
-                const baX = if (bg.solid) |si| kfExpr(&trackEvals, allocator, si, COL_A, "s", bAnimE) else null;
+                const bgX = if (bg.solid) |si| kfExprV(&trackEvals, &evalVariants, allocator, si, COL_G, "s", bAnimE, dc.rowAge, rowSMSq.items) else null;
+                const bbX = if (bg.solid) |si| kfExprV(&trackEvals, &evalVariants, allocator, si, COL_B, "s", bAnimE, dc.rowAge, rowSMSq.items) else null;
+                const baX = if (bg.solid) |si| kfExprV(&trackEvals, &evalVariants, allocator, si, COL_A, "s", bAnimE, dc.rowAge, rowSMSq.items) else null;
                 const aBase: []const u8 = baX orelse ff(allocator, a);
                 const localAlpha = opacityProduct(&trackEvals, allocator, &dec, i, clock, bAnimE);
                 const aFinal = paintAlpha(allocator, aBase, localAlpha, dc.opq);
@@ -12826,13 +13355,13 @@ const ChildIndex = struct {
                         const sc = children[0];
                         const bound = animatedBoundColorObj(&dec, &trackEvals, sc);
                         const rgba = paintColorBound(&dec, &cidx, pi);
-                        const alpha = colorChannelExpr(&trackEvals, allocator, sc, bound, 3, bAnimE);
+                        const alpha = colorChannelExprV(&trackEvals, &evalVariants, allocator, sc, bound, 3, bAnimE, dc.rowAge, rowSMSq.items);
                         if (rgba >> 24 == 0 and alpha == null) continue;
                         const strokeArgs = allocator.alloc(ast.Arg, 8) catch unreachable;
                         strokeArgs[0] = mkArg.f(allocator, "f", frame);
                         for ([_][]const u8{ "r", "g", "b" }, 0..) |channel, ch| {
                             const component = (rgba >> @intCast(16 - 8 * ch)) & 255;
-                            const expr = colorChannelExpr(&trackEvals, allocator, sc, bound, ch, bAnimE);
+                            const expr = colorChannelExprV(&trackEvals, &evalVariants, allocator, sc, bound, ch, bAnimE, dc.rowAge, rowSMSq.items);
                             strokeArgs[ch + 1] = mkArg.f(allocator, channel, expr orelse ff(allocator, @as(f64, @floatFromInt(component)) / 255.0));
                         }
                         const opacity = alpha orelse ff(allocator, @as(f64, @floatFromInt(rgba >> 24)) / 255.0);
@@ -12909,12 +13438,12 @@ const ChildIndex = struct {
                         const solid = solidColorIdx(&dec, pi).?;
                         const bound = animatedBoundColorObj(&dec, &trackEvals, solid);
                         const color = paintColorBound(&dec, &cidx, pi);
-                        const be = blendEmit(allocator, &dec, &trackEvals, pi, i, clock, maskAnim);
+                        const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, pi, i, clock, maskAnim, dc.rowAge, rowSMSq.items);
                         const args = allocator.alloc(ast.Arg, if (be.on) 7 else 5) catch unreachable;
                         args[0] = mkArg.f(allocator, "f", frame);
                         for ([_][]const u8{ "r", "g", "b", "a" }, [_]u5{ 16, 8, 0, 24 }, 0..) |name, shift, ch| {
                             const literal = @as(f64, @floatFromInt((color >> shift) & 255)) / 255;
-                            const channel = colorChannelExpr(&trackEvals, allocator, solid, bound, ch, maskAnim) orelse ff(allocator, literal);
+                            const channel = colorChannelExprV(&trackEvals, &evalVariants, allocator, solid, bound, ch, maskAnim, dc.rowAge, rowSMSq.items) orelse ff(allocator, literal);
                             args[1 + ch] = mkArg.f(allocator, name, if (ch != 3) channel else paintAlpha(allocator, channel, opacityProduct(&trackEvals, allocator, &dec, i, clock, maskAnim), dc.opq));
                         }
                         if (be.on) {
@@ -13040,7 +13569,7 @@ const ChildIndex = struct {
                     const gkind: i64 = if (gi.kind == 17) 1 else 0;
                     const paint = dec.objects[gi.grad_idx].parent_obj;
                     const be: BlendEmit = if (layoutPaint and paint >= 0)
-                        blendEmit(allocator, &dec, &trackEvals, @intCast(paint), i, clock, gAnimE)
+                        blendEmit(allocator, &dec, &trackEvals, &evalVariants, @intCast(paint), i, clock, gAnimE, dc.rowAge, rowSMSq.items)
                     else .{ .on = false, .mode = 3, .amt = "0" };
                     const args = allocator.alloc(ast.Arg, if (be.on) 10 else 8) catch unreachable;
                     args[0] = mkArg.f(allocator, "f", frame);
@@ -13161,7 +13690,7 @@ const ChildIndex = struct {
                     if (dc.opq) |pre| break :blk std.fmt.allocPrint(allocator, "({s}) * ({s})", .{ pre, oo }) catch oo;
                     break :blk oo;
                 } else if (dc.opq) |pre| pre else "1.0";
-                const be = blendEmit(allocator, &dec, &trackEvals, null, i, clock, dc.anim orelse smAnimArg);
+                const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, null, i, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                 var slices = ImageSlices{};
                 defer slices.deinit(allocator);
                 if (slices.build(allocator, &dec, &cidx, i, ib.w, ib.h, ox, oy)) {
@@ -13224,7 +13753,7 @@ const ChildIndex = struct {
                     pn = po.parent_obj;
                 }
             }
-            const mbe = blendEmit(allocator, &dec, &trackEvals, null, meshBlendIdx, clock, dc.anim orelse smAnimArg);
+            const mbe = blendEmit(allocator, &dec, &trackEvals, &evalVariants, null, meshBlendIdx, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
             const mExtra: usize = if (mbe.on) 2 else 0;
             if (std.posix.getenv("SPIKE3_DEBUG_MESH") != null) {
                 std.debug.print("MESHOP idx={d} anim={} opq={} op={?s}", .{ i, dc.anim != null, dc.opq != null, ownOp });
@@ -13913,7 +14442,7 @@ const ChildIndex = struct {
                                 // SolidColor::applyTo rounds the modulated alpha to a byte.
                                 const a = if (fade != null) @round(baseAlpha * opacity * 255.0) / 255.0 else baseAlpha;
                                 const aExpr = paintAlpha(allocator, ff(allocator, a), liveAlpha, dc.opq);
-                                const be = blendEmit(allocator, &dec, &trackEvals, paintIdx, i, clock, dc.anim orelse smAnimArg);
+                                const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, paintIdx, i, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                                 const nExtra: usize = if (be.on) 2 else 0;
                                 const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
@@ -14190,13 +14719,13 @@ const ChildIndex = struct {
             const bcIdx = if (solidIdx) |si| animatedBoundColorObj(&dec, &trackEvals, si) else null;
             if (std.posix.getenv("SPIKE3_TRACE_FILL") != null) std.debug.print("FILLEMIT dc={d} paint={d} solid={?d} bc={?d}\n", .{ dc.idx, paintIdx, solidIdx, bcIdx });
             const aAnim = dc.anim orelse smAnimArg;
-            const aX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 3, aAnim);
+            const aX = colorChannelExprV(&trackEvals, &evalVariants, allocator, solidIdx, bcIdx, 3, aAnim, dc.rowAge, rowSMSq.items);
             const colorA0 = (color >> 24) & 0xFF;
             if (paintGradient == null and colorA0 == 0 and aX == null) continue;
 
             // Effective blend for this paint: paint.blendModeValue(747) wins
             // unless 127-inherit, else the shape drawable's (23/450).
-            const be = blendEmit(allocator, &dec, &trackEvals, paintIdx, i, clock, dc.anim orelse smAnimArg);
+            const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, paintIdx, i, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
             const beExtra: usize = if (be.on) 2 else 0;
 
             // Inner Feather(533): clip to the shape's own path, draw the
@@ -14219,7 +14748,7 @@ const ChildIndex = struct {
                 const invColor = rowPaintColor(&dec, &cidx, paintIdx, dc.rowVm);
                 const invSolid = solidColorIdx(&dec, paintIdx);
                 const invBc = if (invSolid) |si| animatedBoundColorObj(&dec, &trackEvals, si) else null;
-                const invAX = colorChannelExpr(&trackEvals, allocator, invSolid, invBc, 3, dc.anim orelse smAnimArg);
+                const invAX = colorChannelExprV(&trackEvals, &evalVariants, allocator, invSolid, invBc, 3, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                 if (((invColor >> 24) & 0xFF) == 0 and invAX == null) continue;
             }
             if (feathered) {
@@ -14686,7 +15215,7 @@ const ChildIndex = struct {
                         invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillAngularGradientBlend" else "draw.fillAngularGradient", args)) catch unreachable;
                     } else {
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
-                        const thickE = kfExpr(&trackEvals, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg);
+                        const thickE = kfExprV(&trackEvals, &evalVariants, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
                         const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
@@ -14724,7 +15253,7 @@ const ChildIndex = struct {
                     invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillGradientBlend" else "draw.fillGradient", args)) catch unreachable;
                 } else {
                     const thick = @as(f64, propF(paint.props, 47, 1.0));
-                    const thickE = kfExpr(&trackEvals, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg);
+                    const thickE = kfExprV(&trackEvals, &evalVariants, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                     const join = propU(paint.props, 49, 0);
                     const cap = propU(paint.props, 48, 0);
                     const args = allocator.alloc(ast.Arg, 11 + beExtra) catch unreachable;
@@ -14752,10 +15281,10 @@ const ChildIndex = struct {
                     const b = @as(f64, @floatFromInt(color & 0xFF)) / 255.0;
                     // Color-keyframed channels ride __eval_N like transforms;
                     // paint opacity (prop 46) composes into alpha when keyed.
-                    const rX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 0, aAnim);
-                    const gX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 1, aAnim);
-                    const bX = colorChannelExpr(&trackEvals, allocator, solidIdx, bcIdx, 2, aAnim);
-                    const popX = kfExpr(&trackEvals, allocator, paintIdx, 46, "s", dc.anim orelse smAnimArg);
+                    const rX = colorChannelExprV(&trackEvals, &evalVariants, allocator, solidIdx, bcIdx, 0, aAnim, dc.rowAge, rowSMSq.items);
+                    const gX = colorChannelExprV(&trackEvals, &evalVariants, allocator, solidIdx, bcIdx, 1, aAnim, dc.rowAge, rowSMSq.items);
+                    const bX = colorChannelExprV(&trackEvals, &evalVariants, allocator, solidIdx, bcIdx, 2, aAnim, dc.rowAge, rowSMSq.items);
+                    const popX = kfExprV(&trackEvals, &evalVariants, allocator, paintIdx, 46, "s", dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                     const chainOp = chainOpacityExpr(&trackEvals, allocator, &dec, i, clock, dc.anim orelse smAnimArg);
                     const aArg: []const u8 = blk: {
                         const colA = aX orelse ff(allocator, @as(f64, @floatFromInt((color >> 24) & 0xFF)) / 255.0);
@@ -14786,7 +15315,7 @@ const ChildIndex = struct {
                         invs.append(allocator, mkInv.f(allocator, home, if (even_odd) "draw.fillEvenOdd" else if (be.on) "draw.fillBlend" else "draw.fill", args)) catch unreachable;
                     } else {
                         const thick = @as(f64, propF(paint.props, 47, 1.0));
-                        const thickE = kfExpr(&trackEvals, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg);
+                        const thickE = kfExprV(&trackEvals, &evalVariants, allocator, paintIdx, 47, "s", dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
                         const join = propU(paint.props, 49, 0);
                         const cap = propU(paint.props, 48, 0);
                         const args = allocator.alloc(ast.Arg, 8 + beExtra) catch unreachable;

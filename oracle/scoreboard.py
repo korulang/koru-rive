@@ -84,6 +84,7 @@ from PIL import Image
 import pixel_oracle as po
 
 GATE_KZ = """// scoreboard gate — generated per spec; advance dt baked.
+~import std/io
 ~import kr/spike3
 
 ~kr/spike3:create(): s |> kr/spike3:advance(s, dt: {dt}) |> kr/spike3:render(s) |> kr/spike3:free(s)
@@ -262,7 +263,7 @@ def build_ours(spec, tag, *, workdir=None):
             chain = " |> ".join(
                 f"kr/spike3:advance(s, dt: {repr(1.0 / 30.0)})" for _ in range(n_adv))
             open(kz, "w").write(
-                "~import kr/spike3\n\n"
+                "~import std/io\n~import kr/spike3\n\n"
                 f"~kr/spike3:create(): s |> {chain} |> kr/spike3:render(s) |> kr/spike3:free(s)\n")
         else:
             open(kz, "w").write(GATE_KZ.format(dt=f"{tick / 30.0:.6f}"))
