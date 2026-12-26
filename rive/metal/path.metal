@@ -135,7 +135,8 @@ static float3 blendB(uint mode, float3 cb, float3 cs) {
 }
 static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
     if (bp.mode == 12u) {
-        float ae = aS * (1.0 - bp.amt);
+        // ORACLE-EXPERIMENT: canvas2d 'lighter' is binary — nonzero amount composes full addition
+        float ae = bp.amt > 0.0 ? 0.0 : aS;
         return float4(cs * aS + dst.rgb * (1.0 - ae), ae + dst.a * (1.0 - ae));
     }
     float aB = dst.a;

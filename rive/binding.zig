@@ -490,7 +490,6 @@ pub const Graph = struct {
         return true;
     }
     pub fn advance(g: Graph, dt: f32) void {
-        if (dt > 0) g.clock.frames = @min(2, g.clock.frames + 1);
         for (g.sources, 0..) |*s, i| {
             if (s.incoming) |n| {
                 _ = g.write(i, .{ .kind = s.value.kind, .n = n });
@@ -534,6 +533,7 @@ pub const Graph = struct {
             t.dirty = false;
             t.done = true;
         }
+        if (dt > 0) g.clock.frames = @min(2, g.clock.frames + 1);
     }
     // Initial values on an attached relative to-source binding are writes
     // to the host. No foreign object indices survive an artboard swap.

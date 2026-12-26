@@ -512,11 +512,14 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
         var speed: f64 = 1.0;
         var loop: u8 = 1;
         var quantize_fps: f64 = 0;
+        var duration = ks[ks.len - 1].fr;
         if (e.key_ptr.owner >= 0 and e.key_ptr.owner < n) {
             const ao = &dec.objects[@intCast(e.key_ptr.owner)];
             quantize_fps = core.quantizeFps(ao.props);
             speed = propF(ao.props, 58, 1.0);
             loop = @intCast(propU(ao.props, 59, 1));
+            const afps = propNumF(ao.props, 56, 60);
+            if (afps > 0) duration = propNumF(ao.props, 57, 60) * 30.0 / afps;
         }
         const cb: u16 = e.key_ptr.prop;
         for (0..4) |ch| {
@@ -534,7 +537,7 @@ fn extractColorTracks(alloc: std.mem.Allocator, dec: *const core.Decoded) []core
                 const cv: u32 = @intCast((@as(u64, k.col) >> shift) & 0xFF);
                 keys[ki] = .{ .frame = k.fr, .value = @as(f64, @floatFromInt(cv)) / 255.0, .interp = k.interp, .ease = null };
             }
-            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = ks[ks.len - 1].fr, .quantize_fps = quantize_fps, .owner = e.key_ptr.owner }) catch {};
+            out.append(alloc, .{ .ab = e.key_ptr.ab, .obj_slot = e.key_ptr.slot, .prop_key = cp, .keys = keys, .speed = speed, .loop = loop, .duration = duration, .quantize_fps = quantize_fps, .owner = e.key_ptr.owner }) catch {};
         }
     }
     return out.toOwnedSlice(alloc) catch &.{};
@@ -8629,6 +8632,12 @@ const ChildIndex = struct {
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
+    // Per keyframed (obj,prop): how the group's tracks are driven. The reverse
+    // keyframe bridge reads this to decide whether evaluating is always live
+    // (ungated timeline), root-SM-gated on mask bits, or unreachable (child SM).
+    const RevGate = struct { bits: u64, ungated: bool, child: bool };
+    var revGates = std.AutoHashMap(u64, RevGate).init(allocator);
+    defer revGates.deinit();
     // Bind-pose value per eval fn (evalKf at clock 0) for the SVG serializer,
     // which must emit literals rather than the runtime __eval_N(s.clock) expr.
     var bindVals = std.StringHashMap([]const u8).init(allocator);
@@ -9434,6 +9443,22 @@ const ChildIndex = struct {
         appended.append(allocator, appItem.*) catch unreachable;
         trackEvals.put(key, evalName) catch unreachable;
         bindVals.put(evalName, fallback) catch unreachable;
+        {
+            var rgBits: u64 = 0;
+            var rgUngated = false;
+            var rgChild = false;
+            for (list) |te| {
+                if (te.smK >= 0) rgChild = true;
+                if (te.autoplayTime != null) {
+                    // Root-timeline autoplay drives the eval directly — always
+                    // live once playback starts, whatever the SM mask holds.
+                    rgUngated = true;
+                } else if (te.gateId >= 0) {
+                    if (te.smK == -1 and te.gateId < 64) rgBits |= @as(u64, 1) << @intCast(te.gateId);
+                } else rgUngated = true;
+            }
+            revGates.put(key, .{ .bits = rgBits, .ungated = rgUngated, .child = rgChild }) catch unreachable;
+        }
     }
 
     // Resolve authored paths while the file graph is available. Runtime
@@ -9957,7 +9982,7 @@ const ChildIndex = struct {
             eventFields.writer(allocator).print(",\n    ev_layers_{d}: [{d}]__events.Layer = @splat(.{{}}), ev_counts_{d}: [{d}]u64 = @splat(0)", .{ instance, cs.graph.layers, instance, stats.slots }) catch unreachable;
         }
         flowFields(allocator,&dec,&cidx,ab,&sc);
-        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const CompiledScene = struct {{ layout:__Layout=.{{}}, layout_time:f32=0, clock: f64, f: i64, script_opacity: f64 = 1.0, scripts_started: bool = false, child_ticks: ?f64 = null, child_board: ?*const __vector.BackgroundBoard = null, has_debug: bool = true, has_schedule: bool = true, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_flags: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixease: [{d}]?__core.Ease = @splat(null), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
+        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const CompiledScene = struct {{ layout:__Layout=.{{}}, layout_time:f32=0, clock: f64, f: i64, script_opacity: f64 = 1.0, playback_started: bool = false, child_ticks: ?f64 = null, child_board: ?*const __vector.BackgroundBoard = null, has_debug: bool = true, has_schedule: bool = true, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_flags: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixease: [{d}]?__core.Ease = @splat(null), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", scripts: [{d}]*__vector.Instance = undefined", .{scriptCount}) catch unreachable) catch unreachable;
         if (bindingBuilder.scripts.items.len != 0) {
             sc.writer(allocator).print(", conv_hooks: [{d}]__live.ScriptHook = undefined", .{bindingBuilder.scripts.items.len}) catch unreachable;
@@ -10133,14 +10158,16 @@ const ChildIndex = struct {
             \\    s.step(dt,dt);
             \\}
             \\fn step(s: *@This(), dt: f64, script_dt: f64) void {
+            \\    const playback_dt = if (s.playback_started) dt else 0;
+            \\    const effective_script_dt = if (s.playback_started) script_dt else 0;
+            \\    s.playback_started = true;
             \\    inline for (__Scripts,0..) |T,i| {
-            \\        if (@hasDecl(T,"advance")) T.advance(s.scripts[i], script_dt) catch |err| std.debug.panic("Script advance failed: {}", .{err});
+            \\        if (@hasDecl(T,"advance")) T.advance(s.scripts[i], effective_script_dt) catch |err| std.debug.panic("Script advance failed: {}", .{err});
             \\    }
-            \\    if (__Scripts.len != 0) s.scripts_started = true;
             \\    __deliverReports(s);
-            \\    __advanceSm(s, dt);
+            \\    __advanceSm(s, playback_dt);
             \\    __stepPins(s);
-            \\    __layout.step(&s.layout,@floatCast(dt)); s.layout_time+=@floatCast(dt);
+            \\    __layout.step(&s.layout,@floatCast(playback_dt)); s.layout_time+=@floatCast(playback_dt);
             \\    __updateScripts(s) catch |err| std.debug.panic("Script update failed: {}", .{err});
             \\}
             \\pub fn pointerScroll(s: *@This(), x: f64, y: f64, dx: f64, dy: f64) bool {
@@ -11125,6 +11152,41 @@ const ChildIndex = struct {
         if (rootTimeline != null and joyCount > 0) {
             scode.appendSlice(allocator, joyAnim.items) catch unreachable;
             scode.appendSlice(allocator, joyNorm.items) catch unreachable;
+        }
+        // Reverse keyframe bridge (rive-cpp ComponentDirt::BindingsTarget):
+        // keyframes mutate through property setters, and reverse-bound VM
+        // sources observe the mutation within the same advance (updatePass
+        // processes the dirt after layers apply). Koru keyframes are pure
+        // per-frame evals, so the mutation is bridged explicitly: evaluate
+        // the keyed target at the frame's final clocks, edit the reverse
+        // edge, and propagate target->source->dependents once more with
+        // dt=0 (converter time already advanced this frame) before render.
+        {
+            var bridge = std.ArrayList(u8).empty;
+            var bridgeCount: usize = 0;
+            for (plan.edges, 0..) |e, ei| {
+                if (!e.reverse() or e.scope != 0 or e.parent_list != null) continue;
+                if (e.initial.kind != .number) continue;
+                const bkey = (@as(u64, e.object) << 16) | e.key;
+                const evalName = trackEvals.get(bkey) orelse continue;
+                const gates = revGates.get(bkey) orelse continue;
+                if (gates.child) continue;
+                const call = if (anySm)
+                    std.fmt.allocPrint(allocator, "{s}(s, s.sm_anim_mask)", .{evalName}) catch unreachable
+                else
+                    std.fmt.allocPrint(allocator, "{s}(s)", .{evalName}) catch unreachable;
+                if (!gates.ungated and gates.bits != 0) {
+                    bridge.writer(allocator).print("        if ((s.sm_anim_mask & 0x{x}) != 0) _ = g.edit({d}, .{{ .kind = .number, .n = {s} }});\n", .{ gates.bits, ei, call }) catch unreachable;
+                } else {
+                    bridge.writer(allocator).print("        _ = g.edit({d}, .{{ .kind = .number, .n = {s} }});\n", .{ ei, call }) catch unreachable;
+                }
+                bridgeCount += 1;
+            }
+            if (bridgeCount > 0) {
+                scode.appendSlice(allocator, "    if (s.data.clock.active) {\n        const g = s.bindings();\n") catch unreachable;
+                scode.appendSlice(allocator, bridge.items) catch unreachable;
+                scode.appendSlice(allocator, "        g.advance(0);\n        g.sync(&s.sm_vm, &s.sm_vmpend);\n    }\n") catch unreachable;
+            }
         }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
@@ -15917,7 +15979,7 @@ const ScriptChild = struct { s: *Scene, f: i64, a: f64, b: f64, c: f64, d: f64, 
 ~proc advance|zig {
     // Initial script time is zero even when the frame driver supplies dt.
     // A zero-length first frame still consumes that initialization step.
-    s.step(dt, if (s.scripts_started) dt else 0);
+    s.step(dt, dt);
 }
 
 // Frame-series driver: advance(dt) + render per step, saving each BMP as

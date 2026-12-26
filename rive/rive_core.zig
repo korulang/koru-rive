@@ -1786,6 +1786,7 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
         var quantize_fps: f64 = 0;
         var wStart: f64 = 0.0;
         var wSpan: f64 = 0.0;
+        var duration = keys.items[keys.items.len - 1].frame;
         if (animIdx >= 0 and animIdx < n) {
             const ao = &dec.objects[@intCast(animIdx)];
             quantize_fps = quantizeFps(ao.props);
@@ -1798,6 +1799,8 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
             // work-area offset must shift the eval clock or pre-work-area
             // tracks wrongly hold their first key.
             const afps: f64 = if (propByKeyK(ao.props, 56)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
+            const duration_frames: f64 = if (propByKeyK(ao.props, 57)) |fv| switch (fv) { .uint => |u| @floatFromInt(u), .dbl => |d| d, else => 60 } else 60;
+            if (afps > 0) duration = duration_frames * 30.0 / afps;
             const wa = if (propByKeyK(ao.props, 62)) |fv| switch (fv) { .boolean => |b| b, else => false } else false;
             const numProp = struct {
                 fn get(props: []const Prop, key: u16) f64 {
@@ -1814,9 +1817,6 @@ pub fn extractTracks(allocator: std.mem.Allocator, dec: *const Decoded) []KfTrac
                 }
             }
         }
-        // duration = last keyframe tick (max frame·30/fps); explicit
-        // duration(57)/work-area(60-62) is a later refinement.
-        const duration = keys.items[keys.items.len - 1].frame;
         out.append(allocator, .{ .ab = entry.key_ptr.ab, .obj_slot = entry.key_ptr.slot, .prop_key = entry.key_ptr.key, .keys = keys.toOwnedSlice(allocator) catch keys.items, .speed = speed, .loop = loop, .duration = duration, .start = wStart, .span = wSpan, .quantize_fps = quantize_fps, .owner = animIdx }) catch {};
     }
     return out.toOwnedSlice(allocator) catch &.{};
@@ -3107,6 +3107,21 @@ test "uint tracks read omitted zero and explicit 631, hold enums and round chann
             break;
         } else return error.NoTrack;
     }
+}
+
+test "authored animation duration extends a track beyond its last key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/fix_rectangle.riv", 1024 * 1024);
+    const dec = decode(alloc, bytes) orelse return error.Decode;
+    for (extractTracks(alloc, &dec)) |tr| {
+        if (tr.obj_slot != 15 or tr.prop_key != 37) continue;
+        try std.testing.expectEqual(@as(f64, 5), tr.keys[tr.keys.len - 1].frame);
+        try std.testing.expectEqual(@as(f64, 10), tr.duration);
+        return;
+    }
+    return error.NoTrack;
 }
 
 test "smForArtboard honors authored defaultStateMachineId ordinal and falls back to first" {
