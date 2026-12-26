@@ -51,6 +51,10 @@ fn propU(props: []const core.Prop, key: u16, default: u64) u64 {
     if (propByKey(props, key)) |v| return switch (v) { .uint => |x| x, else => default };
     return default;
 }
+fn propI(props: []const core.Prop, key: u16, default: i64) i64 {
+    if (propByKey(props, key)) |v| return switch (v) { .sint => |x| x, .uint => |x| @as(i64, @intCast(x)), else => default };
+    return default;
+}
 fn matIdent() Mat2 { return .{ 1, 0, 0, 1, 0, 0 }; }
 fn matMul(a: Mat2, b: Mat2) Mat2 {
     return .{
@@ -933,6 +937,10 @@ const BgRect = struct {
     grad: ?GradInfo = null,
     solid: ?usize = null,
     listItem: bool = false,
+    unitW: ?[]const u8 = null,
+    unitH: ?[]const u8 = null,
+    unitRect: ?[]const u8 = null,
+    unitMount: ?usize = null,
 };
 // DrawRules(49)/DrawTarget(48) retarget: a drawable governed by a rules object
 // leaves the main paint list and splices as a contiguous run before/after the
@@ -2693,6 +2701,20 @@ fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize
 }
 
 // Root layout records are scene state. Slot numbers remain stable across imports.
+fn versionPart(s: []const u8) u32 {
+    const end = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+    return std.fmt.parseInt(u32, s[0..end], 10) catch 0;
+}
+fn gridRuntimeSupported() bool {
+    const v = std.posix.getenv("RIVE_EXPECT") orelse "2.37.0";
+    const major = versionPart(v);
+    const first = std.mem.indexOfScalar(u8, v, '.') orelse return false;
+    const rest = v[first + 1 ..];
+    const minor = versionPart(rest);
+    const second = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
+    const patch = if (second == rest.len) 0 else versionPart(rest[second + 1 ..]);
+    return major > 2 or (major == 2 and (minor > 39 or (minor == 39 and patch >= 2)));
+}
 fn gridSigned(raw:u64)i64 {
     const v:i64=@intCast(raw>>1);
     return if(raw&1==1) -v-1 else v;
@@ -2705,7 +2727,7 @@ fn flowFields(a:std.mem.Allocator,dec:*const core.Decoded,ci:*const ChildIndex,a
         if(owningArtboard(dec,i)!=ab)continue;
         if(o.type_key==409){
             const st=layoutStyleProps(dec,ci,i);
-            if(propU(st,1059,0)!=1)continue;
+            if(propU(st,1059,0)!=1 or !gridRuntimeSupported())continue;
             var tracks=std.ArrayList(u8).empty;
             var cells=std.ArrayList(u8).empty;
             var nt:usize=0;
@@ -2721,7 +2743,7 @@ fn flowFields(a:std.mem.Allocator,dec:*const core.Decoded,ci:*const ChildIndex,a
                     for(ci.get(@intCast(ch)))|pi|{
                         if(dec.objects[pi].type_key!=1068)continue;
                         const q=dec.objects[pi].props;
-                        cells.writer(a).print(".col={d},.row={d},.w={d},.h={d}",.{gridSigned(propU(q,1047,0)),gridSigned(propU(q,1048,0)),propU(q,1049,1),propU(q,1050,1)}) catch unreachable;
+                        cells.writer(a).print(".col={d},.row={d},.w={d},.h={d}",.{propI(q,1047,0),propI(q,1048,0),propU(q,1049,1),propU(q,1050,1)}) catch unreachable;
                     }
                     cells.appendSlice(a,"},") catch unreachable;
                     nc+=1;
@@ -5501,7 +5523,10 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                         d.opq=if(d.opq)|old|std.fmt.allocPrint(alloc,"({s})*{s}",.{old,gate}) catch unreachable else gate;
                         if(d.idx==itemAb and d.bg!=null and d.bg.?.listItem){
                             d.bg.?.w=1;d.bg.?.h=1;
-                            d.bgWorld=bgCompose(alloc,worldLitExpr(alloc,baseMat),std.fmt.allocPrint(alloc,"s.layout.scroll_{d}.rowMatrix({d})",.{id,visIdx-1}) catch unreachable);
+                            const rowMat=std.fmt.allocPrint(alloc,"s.layout.scroll_{d}.rowMatrix({d})",.{id,visIdx-1}) catch unreachable;
+                            d.bg.?.unitW=std.fmt.allocPrint(alloc,"({s})[0]",.{rowMat}) catch unreachable;
+                            d.bg.?.unitH=std.fmt.allocPrint(alloc,"({s})[3]",.{rowMat}) catch unreachable;
+                            d.bgWorld=bgCompose(alloc,worldLitExpr(alloc,baseMat),rowMat);
                         }else{
                             d.scrollY=std.fmt.allocPrint(alloc,"@as(f64,s.layout.scroll_{d}.offset())*{s}",.{id,ff(alloc,baseMat[3])}) catch unreachable;
                         }
@@ -5541,7 +5566,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 const parent:usize=@intCast(o.parent_obj);
                 var matrix:?[]const u8=null;
                 var clip:?[4]f32=null;
-                if(dec.objects[parent].type_key==409 and propU(layoutStyleProps(dec,cidx,parent),1059,0)==1){
+                if(dec.objects[parent].type_key==409 and propU(layoutStyleProps(dec,cidx,parent),1059,0)==1 and gridRuntimeSupported()){
                     var ordinal:usize=0;
                     for(cidx.get(@intCast(parent)))|ch|{
                         if(ch==i)break;
@@ -5571,6 +5596,8 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if(itemBgRect(dec,cidx,i))|bg|{
                         var unit=bg;
                         unit.w=1;unit.h=1;
+                        unit.unitW=std.fmt.allocPrint(alloc,"({s})[0]",.{m}) catch unreachable;
+                        unit.unitH=std.fmt.allocPrint(alloc,"({s})[3]",.{m}) catch unreachable;
                         draws.append(alloc,.{.idx=i,.wm=baseMat,.base=baseMat,.bg=unit,.bgWorld=bgCompose(alloc,worldLitExpr(alloc,baseMat),m),.clip=clip,.opq=opEff,.anim=anim,.spine=spine}) catch unreachable;
                     }
                     continue;
@@ -5614,6 +5641,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 if (fr[2] > 0 and fr[3] > 0) {
                     if (itemBgRect(dec, cidx, i)) |bg0| {
                         var bgRt: ?[]const u8 = null;
+                        var bgUnitRect: ?[]const u8 = null;
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             // The live evaluator must use the same root rule.
                             lrtMark(lrt, i, solved == null, solved != null);
@@ -5621,8 +5649,9 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                                 else std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable;
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
                             bgRt = lrtEmitBgLwm(lrt, alloc, rectFn, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
+                            bgUnitRect = rectFn;
                         }
-                        const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid, .unitRect = bgUnitRect } else .{ .w = fr[2], .h = fr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, fr[0] - abOrgOff[0], fr[1] - abOrgOff[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, bgRt, clock, anim), .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
@@ -5659,12 +5688,15 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (std.posix.getenv("SPIKE3_TRACE_LC") != null) std.debug.print("LCBG ab={d} idx={d} lr=({d:.1},{d:.1},{d:.1},{d:.1})\n", .{ abIdx, i, lr[0], lr[1], lr[2], lr[3] });
                     if (itemBgRect(dec, cidx, i)) |bg0| {
                         var bgRt: ?[]const u8 = null;
+                        var bgUnitRect: ?[]const u8 = null;
                         if (lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
                             lrtMark(lrt, i, false, true);
                             const oo = lrtOoffExprs(lrt, alloc, evals, dec, cidx, abIdx, abOrgOff);
-                            bgRt = lrtEmitBgLwm(lrt, alloc, std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
+                            const rectFn = std.fmt.allocPrint(alloc, "__lrectL_{d}", .{i}) catch unreachable;
+                            bgRt = lrtEmitBgLwm(lrt, alloc, rectFn, if (bgBase != null) matIdent() else baseMat, oo.x, oo.y, null);
+                            bgUnitRect = rectFn;
                         }
-                        const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid } else .{ .w = lr[2], .h = lr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        const bg: BgRect = if (bgRt != null) .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid, .unitRect = bgUnitRect } else .{ .w = lr[2], .h = lr[3], .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
                         const lwm: Mat2 = .{ 1, 0, 0, 1, lr[0] - abOrgOff[0], lr[1] - abOrgOff[1] };
                         draws.append(alloc, .{ .idx = i, .wm = matMul(baseMat, lwm), .base = baseMat, .bg = bg, .bgWorld = bgWorldExpr(alloc, bgBase, lwm, bgRt, clock, anim), .lwm = bgRt, .opq = opEff, .anim = anim, .spine = spine }) catch unreachable;
                     }
@@ -5734,6 +5766,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 var flexBox: ?[4]f32 = null;
                 var mountRtName: ?[]const u8 = null;
                 var mountBgRt: ?[]const u8 = null;
+                var mountOccurrence: ?usize = null;
                 if (o.type_key == 452) {
                     // Flex-mount path requires DECLARED participation: the
                     // instance scale-type overrides (667/668). Mounts without
@@ -5769,6 +5802,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                             const mf = lrtEmitMountFns(lrt, alloc, evals, dec, cidx, i, baseMat, @intCast(abp), ooff, ox, oy, occurrence);
                             mountRtName = mf.mount;
                             mountBgRt = mf.bg;
+                            mountOccurrence = occurrence;
                         }
                     } else if (ip >= 0 and dec.objects[@intCast(ip)].type_key == 409) {
                         var org = layoutOriginSpike(dec, cidx, i);
@@ -5828,7 +5862,8 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     if (mountBgRt) |lrtFn| {
                         // Runtime box: unit-square path, __lwm_ carries
                         // base·[w,0,0,h,x,y]; parent mask gates the solve.
-                        bg = .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid };
+                        const unitRectFn = std.fmt.allocPrint(alloc, "__lrect_{d}", .{i}) catch unreachable;
+                        bg = .{ .w = 1, .h = 1, .color = bg0.color, .grad = bg0.grad, .solid = bg0.solid, .unitMount = mountOccurrence, .unitRect = unitRectFn };
                         bgLwm = lrtFn;
                     } else if (flexBox) |fb| {
                         // Mounted background AABB in content space (artboard.cpp:2372).
@@ -12811,10 +12846,31 @@ const ChildIndex = struct {
                 // approximate Stroke(24) paints as fills, as the solid path does).
                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
                 const gAnimE = dc.anim orelse smAnimArg;
-                const sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
-                const syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
-                const exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
-                const eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
+                var sxE = kfExpr(&trackEvals, allocator, gi.grad_idx, 42, "s", gAnimE) orelse ff(allocator, gi.sx);
+                var syE = kfExpr(&trackEvals, allocator, gi.grad_idx, 33, "s", gAnimE) orelse ff(allocator, gi.sy);
+                var exE = kfExpr(&trackEvals, allocator, gi.grad_idx, 34, "s", gAnimE) orelse ff(allocator, gi.ex);
+                var eyE = kfExpr(&trackEvals, allocator, gi.grad_idx, 35, "s", gAnimE) orelse ff(allocator, gi.ey);
+                if (bg.unitW != null or bg.unitRect != null) {
+                    var unitWE: ?[]const u8 = bg.unitW;
+                    var unitHE: ?[]const u8 = bg.unitH;
+                    if (bg.unitRect) |rfn| {
+                        const uAnim = dc.lwmAnim orelse (dc.anim orelse smAnimArg) orelse "0";
+                        const rcall = std.fmt.allocPrint(allocator, "{s}({s}, {s})", .{ rfn, clock, uAnim }) catch unreachable;
+                        const effective = if (bg.unitMount) |mountIdx|
+                            std.fmt.allocPrint(allocator, "s.mount_{d}.background({s})", .{ mountIdx, rcall }) catch unreachable
+                        else rcall;
+                        unitWE = std.fmt.allocPrint(allocator, "({s})[2]", .{effective}) catch unreachable;
+                        unitHE = std.fmt.allocPrint(allocator, "({s})[3]", .{effective}) catch unreachable;
+                    }
+                    if (unitWE) |uw| {
+                        sxE = std.fmt.allocPrint(allocator, "(({s}) / ({s}))", .{ sxE, uw }) catch unreachable;
+                        exE = std.fmt.allocPrint(allocator, "(({s}) / ({s}))", .{ exE, uw }) catch unreachable;
+                    }
+                    if (unitHE) |uh| {
+                        syE = std.fmt.allocPrint(allocator, "(({s}) / ({s}))", .{ syE, uh }) catch unreachable;
+                        eyE = std.fmt.allocPrint(allocator, "(({s}) / ({s}))", .{ eyE, uh }) catch unreachable;
+                    }
+                }
                 var gcode = std.ArrayList(u8).empty;
                 gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
                 for (stops) |s| {
