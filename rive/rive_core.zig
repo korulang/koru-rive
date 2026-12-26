@@ -1115,6 +1115,11 @@ fn propEntry(key: u16) ?PropEntry {
     }.f);
 }
 
+pub fn propertyFieldId(key: u16) i32 {
+    const entry = propEntry(key) orelse return -1;
+    return entry.field;
+}
+
 fn readVarU64(b: []const u8, pos: *usize) ?u64 {
     var v: u64 = 0;
     var s: u6 = 0;

@@ -52,6 +52,9 @@ pub const Edge = struct {
     first: usize = 0,
     count: usize = 0,
     initial: Value = .{},
+    // For an edge feeding a scripted converter input, the converter ordinal
+    // invalidated whenever this input target is recomputed.
+    script_input: ?usize = null,
     pub fn forward(e: Edge) bool {
         return e.flags & 1 == 0 or e.flags & 2 != 0;
     }
@@ -69,13 +72,18 @@ pub const Token = struct {
 };
 pub const Op = struct { tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
 pub const Plan = struct { sources: []const Source = &.{}, edges: []const Edge = &.{}, ops: []const Op = &.{}, animations: usize = 0 };
+pub const Transformer = struct {
+    ctx: *anyopaque,
+    apply: *const fn (ctx: *anyopaque, factor: f32) f32,
+};
 const Segment = struct {
     from: f64 = 0,
     to: f64 = 0,
     color: bool = false,
     t: f32 = 0,
-    fn sample(self: Segment, duration: f32) f64 {
-        const f = if (duration <= 0) @as(f32, 1) else @min(1, self.t / duration);
+    fn sample(self: Segment, duration: f32, transform: ?Transformer) f64 {
+        var f = if (duration <= 0) @as(f32, 1) else @min(1, self.t / duration);
+        if (transform) |tr| f = tr.apply(tr.ctx, f);
         if (self.color) {
             const a: u32 = @intFromFloat(self.from);
             const b: u32 = @intFromFloat(self.to);
@@ -104,7 +112,7 @@ pub const Motion = struct {
     }
     // Rive advances the old segment before observing this frame's input.
     // On a retarget the new segment's origin follows the old trajectory.
-    fn update(m: *Motion, input: f64, dt: f32, duration: f32, first: bool, color: bool) f64 {
+    fn update(m: *Motion, input: f64, dt: f32, duration: f32, first: bool, color: bool, transform: ?Transformer) f64 {
         if (!m.seeded or first or duration <= 0) {
             m.* = .{ .seeded = true, .current = input, .a = .{ .from = input, .to = input, .color = color } };
             return input;
@@ -112,7 +120,7 @@ pub const Motion = struct {
         var seg = m.currentSegment();
         if (dt > 0 and m.current != seg.to) {
             if (m.smooth) {
-                m.b.from = m.a.sample(duration);
+                m.b.from = m.a.sample(duration, transform);
                 if (m.a.t >= duration) {
                     m.a = m.b;
                     m.smooth = false;
@@ -120,7 +128,7 @@ pub const Motion = struct {
                 } else m.a.t += dt;
             }
             seg.t += dt;
-            m.current = seg.sample(duration);
+            m.current = seg.sample(duration, transform);
         }
         if (input != seg.to) {
             if (seg.t != 0 and m.current != seg.to) {
@@ -180,7 +188,7 @@ fn arithmetic(x: f32, y: f32, op: u32, rev: bool) ?f32 {
         else => null,
     };
 }
-fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, first: bool) ?Value {
+fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, first: bool, hooks: []const ScriptHook) ?Value {
     const x: f32 = @floatCast(input.n);
     const y = op.args[0];
     switch (op.id) {
@@ -232,12 +240,25 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
             if (op.flag & 4 != 0) z = @abs(@mod(z, span) + a[i]);
             var f = (z - a[i]) / span;
             if (op.flag & 8 != 0) f = 1 - f;
-            if (op.flag & 16 != 0) f = if (f <= 0) 0 else 1;
+            if (op.flag & 128 != 0) {
+                const ord = op.flag >> 8;
+                if (ord < hooks.len) {
+                    const hook = hooks[ord];
+                    if (hook.transform) |apply| {
+                        if (f > 0 and f < 1) f = apply(hook.ctx, f);
+                    }
+                }
+            } else if (op.flag & 16 != 0) f = if (f <= 0) 0 else 1;
             return Value.number(f * a[j + 1] + (1 - f) * a[j]);
         },
         534 => {
             if (input.kind != .number and input.kind != .color) return null;
-            return .{ .kind = input.kind, .n = motions[op.anim].update(input.n, dt, y, first, input.kind == .color) };
+            var transform: ?Transformer = null;
+            if (op.flag != std.math.maxInt(u32) and op.flag < hooks.len) {
+                const hook = hooks[op.flag];
+                if (hook.transform) |apply| transform = .{ .ctx = hook.ctx, .apply = apply };
+            }
+            return .{ .kind = input.kind, .n = motions[op.anim].update(input.n, dt, y, first, input.kind == .color, transform) };
         },
         else => return null,
     }
@@ -333,12 +354,22 @@ pub fn Storage(comptime ns: usize, comptime ne: usize, comptime na: usize) type 
         }
     };
 }
+// A scripted converter instance compiled into the scene. The hook owns no
+// state itself; ctx points at the scene's script instance. A null result is
+// the reference empty DataValue: the chain fails and the target is unchanged.
+// Input passthrough is only for a missing VM or missing conversion method.
+pub const ScriptHook = struct {
+    ctx: *anyopaque,
+    convert: ?*const fn (ctx: *anyopaque, input: Value, reverse: bool) ?Value = null,
+    transform: ?*const fn (ctx: *anyopaque, factor: f32) f32 = null,
+};
 pub const Graph = struct {
     plan: Plan,
     sources: []Cell,
     targets: []Target,
     motions: []Motion,
     clock: *Clock,
+    hooks: []const ScriptHook = &.{},
     pub fn reset(g: Graph) void {
         g.clock.* = .{ .active = true };
         @memset(g.motions, .{});
@@ -407,10 +438,33 @@ pub const Graph = struct {
                 v = formula(op, @floatCast(v.n), @floatCast(m.current)) orelse return null;
             } else if (op.id == 177) {
                 v = template(op, &v, g.sources) orelse return null;
-            } else v = convert(op, v, rev, g.motions, dt, g.clock.frames < 2) orelse return null;
+            } else if (op.id == 629) {
+                if (op.flag < g.hooks.len) {
+                    const hook = g.hooks[op.flag];
+                    if (hook.convert) |convertHook| {
+                        v = convertHook(hook.ctx, v, rev) orelse return null;
+                    }
+                }
+            } else v = convert(op, v, rev, g.motions, dt, g.clock.frames < 2, g.hooks) orelse return null;
             if (!std.math.isFinite(v.n)) return null;
         }
         return v;
+    }
+    fn invalidateConverter(g: Graph, ord: usize, input_edge: usize) void {
+        for (g.plan.edges, g.targets, 0..) |e, *t, i| {
+            if (i == input_edge) continue;
+            for (g.plan.ops[e.first..][0..e.count]) |op| {
+                const uses_script = switch (op.id) {
+                    629, 534 => op.flag == ord,
+                    519 => op.flag & 128 != 0 and op.flag >> 8 == ord,
+                    else => false,
+                };
+                if (uses_script) {
+                    t.seen = g.sources[e.source].version +% 1;
+                    break;
+                }
+            }
+        }
     }
     fn push(g: Graph, e: Edge, t: *Target) void {
         const v = if (e.initial.kind == .trigger) blk: {
@@ -462,14 +516,18 @@ pub const Graph = struct {
             if (e.forward() and (!t.done or t.seen != s.version or animated)) {
                 if (e.initial.kind == .trigger) {
                     if (t.done and t.seen != s.version) t.value.n += 1;
-                } else if (g.chain(e, s.value, false, dt)) |v| {
+                    } else if (g.chain(e, s.value, false, dt)) |v| {
+                    var updated = true;
                     if (e.key == 296 and e.options.len > 0 and (v.kind == .number or v.kind == .index)) {
                         const k = @round(v.n);
                         if (k >= 0 and k < @as(f64, @floatFromInt(e.options.len))) {
                             const slot = e.options[@intFromFloat(k)];
                             if (slot != std.math.maxInt(u32)) t.value = Value.reference(.index, slot);
                         }
-                    } else if (v.kind == e.initial.kind) t.value = v else if (v.kind == .index and e.initial.kind == .number) t.value = Value.number(v.n) else if (v.kind == .number and e.initial.kind == .index and v.n >= 0) t.value = .{ .kind = .index, .n = @round(v.n) };
+                    } else if (v.kind == e.initial.kind) t.value = v else if (v.kind == .index and e.initial.kind == .number) t.value = Value.number(v.n) else if (v.kind == .number and e.initial.kind == .index and v.n >= 0) t.value = .{ .kind = .index, .n = @round(v.n) } else updated = false;
+                    if (updated) {
+                        if (e.script_input) |ord| g.invalidateConverter(ord, i);
+                    }
                 }
                 t.seen = s.version;
             }
@@ -602,6 +660,62 @@ test "reverse chains run backwards, dirty priority, once and no echo" {
     try std.testing.expect(!g.edit(1, Value.number(2)));
 }
 
+fn countHook(ctx: *anyopaque, input: Value, reverse: bool) ?Value {
+    _ = reverse;
+    const count: *usize = @ptrCast(@alignCast(ctx));
+    count.* += 1;
+    return Value.number(input.n + 10);
+}
+
+test "script input recomputation invalidates its converter edges" {
+    var st = Storage(2, 2, 0){};
+    const g = st.open(.{
+        .sources = &.{ .{ .path = "input", .initial = Value.number(2) }, .{ .path = "x", .initial = Value.number(1) } },
+        .edges = &.{
+            .{ .object = 9, .key = 243, .source = 0, .script_input = 0 },
+            .{ .object = 10, .key = 13, .source = 1, .first = 0, .count = 1 },
+        },
+        .ops = &.{.{ .id = 629, .flag = 0 }},
+    });
+    var calls: usize = 0;
+    const hooks = [_]ScriptHook{.{ .ctx = &calls, .convert = countHook }};
+    var hooked = g;
+    hooked.hooks = &hooks;
+    hooked.advance(0);
+    try std.testing.expectEqual(1, calls);
+    try std.testing.expectEqual(11, hooked.targets[1].value.n);
+    try std.testing.expect(hooked.set("input", Value.number(5)));
+    hooked.advance(0.016);
+    try std.testing.expectEqual(2, calls);
+    try std.testing.expectEqual(5, hooked.targets[0].value.n);
+    try std.testing.expectEqual(11, hooked.targets[1].value.n);
+}
+
+fn nullHook(ctx: *anyopaque, input: Value, reverse: bool) ?Value {
+    _ = ctx;
+    _ = input;
+    _ = reverse;
+    return null;
+}
+
+test "script null conversion fails while a missing hook passes through" {
+    var st = Storage(1, 1, 0){};
+    const plan = Plan{
+        .sources = &.{.{ .path = "x", .initial = Value.number(7) }},
+        .edges = &.{.{ .object = 9, .key = 13, .source = 0, .first = 0, .count = 1 }},
+        .ops = &.{.{ .id = 629, .flag = 0 }},
+    };
+    const plain = st.open(plan);
+    plain.advance(0);
+    try std.testing.expectEqual(7, plain.targets[0].value.n);
+    plain.reset();
+    var hooked = plain;
+    const hooks = [_]ScriptHook{.{ .ctx = @ptrFromInt(1), .convert = nullHook }};
+    hooked.hooks = &hooks;
+    hooked.advance(0);
+    try std.testing.expectEqual(0, hooked.targets[0].value.n);
+}
+
 test "trigger observation, first-frame reverse, coalescing and no feedback" {
     var st = Storage(1, 1, 0){};
     const g = st.open(.{
@@ -628,7 +742,7 @@ test "trigger observation, first-frame reverse, coalescing and no feedback" {
     try std.testing.expectEqual(15, g.sources[0].value.n);
     for (0..2) |i| {
         const n: f64 = @floatFromInt(i);
-        try std.testing.expectEqual(n + 1, convert(.{ .id = 504 }, .{ .kind = .trigger, .n = n }, false, &.{}, 0, true).?.n);
-        try std.testing.expectEqual(1 - n, convert(.{ .id = 535 }, Value.boolean(i != 0), true, &.{}, 0, true).?.n);
+        try std.testing.expectEqual(n + 1, convert(.{ .id = 504 }, .{ .kind = .trigger, .n = n }, false, &.{}, 0, true, &.{}).?.n);
+        try std.testing.expectEqual(1 - n, convert(.{ .id = 535 }, Value.boolean(i != 0), true, &.{}, 0, true, &.{}).?.n);
     }
 }

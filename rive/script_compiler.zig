@@ -15,6 +15,7 @@ const Value = union(enum) {
     table: *Table,
     function: usize,
     captured_slot: usize,
+    module: usize,
     fn str(v: Value) Err!Str {
         return if (v == .string) v.string else error.Invalid;
     }
@@ -79,6 +80,7 @@ const Op = enum(u8) {
     DIVRK = 72,
     JUMPXEQKNIL = 77,
     POWK = 44,
+    CONCAT = 49,
     NEWTABLE = 53,
     DUPTABLE = 54,
     SETLIST = 55,
@@ -280,12 +282,17 @@ fn blocks(alloc: Alloc, code: Str) Err![]Block {
     return map;
 }
 
-const Binding = union(enum) { data, builtin: Str, constructor: Str, function: usize };
+const Binding = union(enum) { data, builtin: Str, constructor: Str, function: usize, constant_string: Str, module: usize };
+const ModuleInfo = struct {
+    fields: std.StringHashMapUnmanaged(Value) = .empty,
+};
+pub const ModuleSource = struct { name: Str, bytes: Str };
+
 const Emitter = struct {
     uses_data: bool = false,
     alloc: Alloc,
     out: std.ArrayList(u8) = .empty,
-    functions: []Proto,
+    functions: std.ArrayList(Proto),
     entry: usize,
     factory: ?usize = null,
     // Only single-assignment module functions have a static identity.
@@ -294,6 +301,186 @@ const Emitter = struct {
     callbacks: std.StringHashMapUnmanaged(usize) = .empty,
     capture_count: usize = 0,
     diagnostic: ?*Diagnostic = null,
+    // Compile-time module resolution. Module entry protos are interpreted
+    // statically and never emitted; their closures join the function list.
+    module_sources: std.StringHashMapUnmanaged(Str) = .empty,
+    modules: std.ArrayList(ModuleInfo) = .empty,
+    module_names: std.StringHashMapUnmanaged(usize) = .empty,
+    module_entries: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    emitted: std.ArrayList(bool) = .empty,
+
+    fn resolveModule(e: *Emitter, name: Str) Err!usize {
+        if (e.module_names.get(name)) |idx| return idx;
+        const bytes = e.module_sources.get(name) orelse return error.Unsupported;
+        // Parse the module blob and merge its protos after the current list.
+        var r = Reader{ .bytes = bytes };
+        if (try r.byte() != 0) return error.Unsupported;
+        const version = try r.byte();
+        if ((version != 6 and version != 7) or try r.byte() != 3) return error.Unsupported;
+        const ns = try r.count();
+        if (ns > r.bytes.len) return error.Invalid;
+        const strings = try e.alloc.alloc(Str, ns);
+        for (strings) |*s| s.* = try r.take(try r.count());
+        if (try r.byte() != 0) return error.Unsupported;
+        const nf = try r.count();
+        if (nf > 1024) return error.Limit;
+        const offset = e.functions.items.len;
+        const base = try e.functions.addManyAsSlice(e.alloc, nf);
+        for (base) |*p| p.* = try r.proto(e.alloc, strings);
+        try e.emitted.appendNTimes(e.alloc, false, nf);
+        const entry = try r.count();
+        if (entry >= nf) return error.Invalid;
+        // Remap blob-local proto references into the merged list.
+        for (base) |*p| {
+            for (p.constants) |*v| {
+                if (v.* == .function) {
+                    if (v.function >= nf) return error.Invalid;
+                    v.function += offset;
+                }
+            }
+            if (p.children.len != 0) {
+                const remapped = try e.alloc.alloc(usize, p.children.len);
+                for (remapped, p.children) |*out, child| {
+                    if (child >= nf) return error.Invalid;
+                    out.* = child + offset;
+                }
+                p.children = remapped;
+            }
+        }
+        const index = e.modules.items.len;
+        try e.modules.append(e.alloc, .{});
+        try e.module_names.put(e.alloc, name, index);
+        try e.module_entries.put(e.alloc, entry + offset, {});
+        e.modules.items[index] = try e.interpretModule(entry + offset);
+        return index;
+    }
+
+    // Compile-time interpretation of the module factory idiom: require,
+    // table creation and closure binding only. Anything else is rejected so
+    // a module with runtime behavior can never be silently miscompiled.
+    fn interpretModule(e: *Emitter, entry: usize) Err!ModuleInfo {
+        const Reg = union(enum) { unknown, string: Str, require, module: usize, function: usize, table: usize };
+        var regs: [256]Reg = @splat(.unknown);
+        var tables: std.ArrayList(std.StringHashMapUnmanaged(Value)) = .empty;
+        const p = e.functions.items[entry];
+        const k = p.constants;
+        var info = ModuleInfo{};
+        var pc: usize = 0;
+        const words = p.code.len / 4;
+        while (pc < words) {
+            const i = try Instruction.read(p.code, pc);
+            pc = i.next;
+            switch (i.op) {
+                .NOP, .PREPVARARGS => {},
+                .LOADNIL, .LOADN, .LOADB => regs[i.a] = .unknown,
+                .MOVE => regs[i.a] = regs[i.b],
+                .LOADK => {
+                    const v = try at(k, i.d);
+                    regs[i.a] = if (v == .string) .{ .string = v.string } else .unknown;
+                },
+                .GETIMPORT => {
+                    const imp = try at(k, i.d);
+                    if (imp != .builtin) return error.Unsupported;
+                    regs[i.a] = if (eq(imp.builtin, "require")) .require else .unknown;
+                },
+                .CALL => {
+                    if (regs[i.a] != .require or i.b != 2 or i.c != 2) return error.Unsupported;
+                    if (regs[i.a + 1] != .string) return error.Unsupported;
+                    regs[i.a] = .{ .module = try e.resolveModule(regs[i.a + 1].string) };
+                },
+                .NEWTABLE, .DUPTABLE => {
+                    const id = tables.items.len;
+                    try tables.append(e.alloc, .empty);
+                    regs[i.a] = .{ .table = id };
+                },
+                .DUPCLOSURE, .NEWCLOSURE => {
+                    const child_id = if (i.op == .NEWCLOSURE) blk: {
+                        if (i.d >= p.children.len) return error.Invalid;
+                        break :blk p.children[i.d];
+                    } else blk: {
+                        const f = try at(k, i.d);
+                        if (f != .function) return error.Unsupported;
+                        break :blk f.function;
+                    };
+                    if (child_id >= e.functions.items.len) return error.Invalid;
+                    const child = &e.functions.items[child_id];
+                    if (child.bound) return error.Unsupported;
+                    child.bound = true;
+                    for (child.captures) |*cap| {
+                        if (pc >= words) return error.Invalid;
+                        const capture = try Instruction.read(p.code, pc);
+                        if (capture.op != .CAPTURE) return error.Unsupported;
+                        pc = capture.next;
+                        switch (regs[capture.b]) {
+                            .module => |mid| cap.* = .{ .module = mid },
+                            .function => |fid| cap.* = .{ .function = fid },
+                            else => return error.Unsupported,
+                        }
+                    }
+                    regs[i.a] = .{ .function = child_id };
+                },
+                .GETUPVAL => {
+                    if (!p.bound) return error.Invalid;
+                    switch (try at(p.captures, i.b)) {
+                        .module => |mid| regs[i.a] = .{ .module = mid },
+                        .function => |fid| regs[i.a] = .{ .function = fid },
+                        else => return error.Unsupported,
+                    }
+                },
+                .GETTABLEKS => {
+                    const key = try (try at(k, i.aux)).str();
+                    switch (regs[i.b]) {
+                        .module => |mid| {
+                            const fv = e.modules.items[mid].fields.get(key) orelse return error.Unsupported;
+                            regs[i.a] = switch (fv) {
+                                .function => |fid| .{ .function = fid },
+                                else => return error.Unsupported,
+                            };
+                        },
+                        .table => |tid| {
+                            const fv = tables.items[tid].get(key) orelse {
+                                regs[i.a] = .unknown;
+                                continue;
+                            };
+                            regs[i.a] = switch (fv) {
+                                .function => |fid| .{ .function = fid },
+                                .module => |mid| .{ .module = mid },
+                                else => .unknown,
+                            };
+                        },
+                        else => return error.Unsupported,
+                    }
+                },
+                .SETTABLEKS => {
+                    if (regs[i.b] != .table) return error.Unsupported;
+                    const key = try (try at(k, i.aux)).str();
+                    const value: Value = switch (regs[i.a]) {
+                        .function => |fid| .{ .function = fid },
+                        .module => |mid| .{ .module = mid },
+                        else => return error.Unsupported,
+                    };
+                    try tables.items[regs[i.b].table].put(e.alloc, key, value);
+                },
+                .RETURN => {
+                    if (i.b == 1) return info;
+                    if (regs[i.a] != .table) return error.Unsupported;
+                    var it = tables.items[regs[i.a].table].iterator();
+                    while (it.next()) |kv| try info.fields.put(e.alloc, kv.key_ptr.*, kv.value_ptr.*);
+                    return info;
+                },
+                else => return error.Unsupported,
+            }
+        }
+        return error.Unsupported;
+    }
+
+    fn calleeStatic(e: *Emitter, fid: usize) bool {
+        if (fid >= e.functions.items.len) return false;
+        for (e.functions.items[fid].captures) |cap| {
+            if (cap == .captured_slot) return false;
+        }
+        return true;
+    }
 
     fn emit(e: *Emitter, comptime fmt: Str, args: anytype) Err!void {
         try e.out.print(e.alloc, fmt, args);
@@ -313,7 +500,7 @@ const Emitter = struct {
         while (end > start) : (end -= 1) if (map[end].label == start) try e.emit("L{d}: {{\n", .{end});
     }
     fn function(e: *Emitter, id: usize) Err!void {
-        const p = e.functions[id];
+        const p = e.functions.items[id];
         const map = try blocks(e.alloc, p.code);
         if (map.len == 0 or p.slots == 0) return error.Invalid;
         const k = p.constants;
@@ -376,13 +563,18 @@ const Emitter = struct {
                 .LOADB => try e.emit("v[{d}]=.{{.boolean={}}};\n", .{ a, b != 0 }),
                 .LOADN => try e.emit("v[{d}]=N({d});\n", .{ a, i.signed }),
                 .LOADK => {
+                    const constant = try at(k, d);
+                    if (constant == .string) names[a] = .{ .constant_string = constant.string };
                     try e.emit("v[{d}]=", .{a});
-                    try e.literal(try at(k, d));
+                    try e.literal(constant);
                     try e.emit(";\n", .{});
                 },
                 .MOVE => {
                     names[a] = names[b];
-                    if (names[a] == .data) try e.emit("v[{d}]=v[{d}];\n", .{ a, b });
+                    // Constant strings annotate the compile-time binding but
+                    // still carry a runtime value; only purely static bindings
+                    // (functions, modules, builtins) leave no register trace.
+                    if (names[a] == .data or names[a] == .constant_string) try e.emit("v[{d}]=v[{d}];\n", .{ a, b });
                 },
                 .DUPCLOSURE, .NEWCLOSURE => {
                     // NEWCLOSURE indexes the parent's child list, not its constant pool.
@@ -399,7 +591,7 @@ const Emitter = struct {
                         break :blk f.function;
                     };
                     if (a >= p.slots or child_id >= id) return error.Invalid;
-                    const child = &e.functions[child_id];
+                    const child = &e.functions.items[child_id];
                     if (i.op == .DUPCLOSURE and id != e.entry and child.captures.len != 0) return error.Unsupported;
                     if (child.bound) return error.Unsupported;
                     child.bound = true;
@@ -410,7 +602,8 @@ const Emitter = struct {
                         pc = capture.next;
                         switch (names[capture.b]) {
                             .function => |fid| cap.* = .{ .function = fid },
-                            .data => {
+                            .module => |mid| cap.* = .{ .module = mid },
+                            .data, .constant_string => {
                                 cap.* = .{ .captured_slot = e.capture_count };
                                 try e.emit("s.captures[{d}]=v[{d}];\n", .{ e.capture_count, capture.b });
                                 e.capture_count += 1;
@@ -437,6 +630,7 @@ const Emitter = struct {
                     if (!p.bound) return error.Invalid;
                     switch (try at(p.captures, b)) {
                         .function => |fid| names[a] = .{ .function = fid },
+                        .module => |mid| names[a] = .{ .module = mid },
                         .captured_slot => |slot| {
                             names[a] = .data;
                             try e.emit("v[{d}]=s.captures[{d}];\n", .{ a, slot });
@@ -474,6 +668,13 @@ const Emitter = struct {
                 .CALL => {
                     const end = if (b == 0) top orelse return error.Unsupported else a + b;
                     if (end <= a or end > p.slots) return error.Invalid;
+                    if (old == .builtin and eq(old.builtin, "require")) {
+                        // Module resolution is fully static: the call leaves no
+                        // runtime trace and the register binds a module table.
+                        if (b != 2 or c != 2 or names[a + 1] != .constant_string) return error.Unsupported;
+                        names[a] = .{ .module = try e.resolveModule(names[a + 1].constant_string) };
+                        continue;
+                    }
                     if (old == .builtin and eq(old.builtin, "ipairs") and c == 4 and b == 2) {
                         try e.emit("v[{d}]=N(0);\n", .{a + 2});
                         continue;
@@ -509,10 +710,13 @@ const Emitter = struct {
                             try e.emit("try s.native(.@\"{s}\",v[{d}..{d}]);\n", .{ @tagName(op), a + 1, end });
                         },
                         .function => |fid| {
-                            if (fid >= id) return error.Unsupported;
+                            // Upward calls are safe when the callee captures only
+                            // compile-time bindings; runtime capture slots would be
+                            // clobbered by overlapping lifetimes.
+                            if (fid >= id and !e.calleeStatic(fid)) return error.Unsupported;
                             try e.emit("try f{d}(s,v[{d}..{d}]);\n", .{ fid, a + 1, end });
                         },
-                        .data => return error.Unsupported,
+                        .data, .constant_string, .module => return error.Unsupported,
                     }
                     if (pair) {
                         names[a + 1] = .data;
@@ -542,7 +746,14 @@ const Emitter = struct {
                 .GETTABLEN => try e.emit("v[{d}]=try v[{d}].get({d});\n", .{ a, b, c + 1 }),
                 .SETTABLE => try e.emit("try s.put(v[{d}],try v[{d}].uint(),v[{d}]);\n", .{ b, c, a }),
                 .SETTABLEN => try e.emit("try s.put(v[{d}],{d},v[{d}]);\n", .{ b, c + 1, a }),
-                .GETTABLEKS => try e.emit("v[{d}]=try v[{d}].field(\"{f}\");\n", .{ a, b, std.zig.fmtString(try (try at(k, aux)).str()) }),
+                .GETTABLEKS => {
+                    const key = try (try at(k, aux)).str();
+                    if (names[b] == .module) {
+                        const fv = e.modules.items[names[b].module].fields.get(key) orelse return error.Unsupported;
+                        if (fv != .function) return error.Unsupported;
+                        names[a] = .{ .function = fv.function };
+                    } else try e.emit("v[{d}]=try v[{d}].field(\"{f}\");\n", .{ a, b, std.zig.fmtString(key) });
+                },
                 .SETTABLEKS => {
                     const key = try (try at(k, aux)).str();
                     if (old == .function) {
@@ -571,6 +782,10 @@ const Emitter = struct {
                     for (b..end, aux..) |j, index| try e.emit("try s.put(v[{d}],{d},v[{d}]);\n", .{ a, index, j });
                 },
                 .LENGTH => try e.emit("v[{d}]=try v[{d}].length();\n", .{ a, b }),
+                .CONCAT => {
+                    if (c < b) return error.Invalid;
+                    try e.emit("v[{d}]=try s.concat(v[{d}..{d}]);\n", .{ a, b, c + 1 });
+                },
                 .MOD => try e.emit("v[{d}]=try v[{d}].modulo(v[{d}]);\n", .{ a, b, c }),
                 .MUL => try e.emit("v[{d}]=try v[{d}].multiply(v[{d}]);\n", .{ a, b, c }),
                 .MINUS => try e.emit("v[{d}]=N(-(try v[{d}].n()));\n", .{ a, b }),
@@ -680,6 +895,14 @@ pub fn compilePathEffect(allocator: Alloc, bytes: Str, slot: usize, diagnostic: 
 }
 
 fn compileModule(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool, path_effect: bool, diagnostic: ?*Diagnostic) Err!Str {
+    return compileModuleImpl(allocator, bytes, slot, is_gpu, path_effect, false, &.{}, diagnostic);
+}
+
+pub fn compileConverter(allocator: Alloc, bytes: Str, slot: usize, modules: []const ModuleSource, diagnostic: ?*Diagnostic) Err!Str {
+    return compileModuleImpl(allocator, bytes, slot, false, false, true, modules, diagnostic);
+}
+
+fn compileModuleImpl(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool, path_effect: bool, converter: bool, module_sources: []const ModuleSource, diagnostic: ?*Diagnostic) Err!Str {
     if (diagnostic) |diag| diag.* = .{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -699,16 +922,54 @@ fn compileModule(allocator: Alloc, bytes: Str, slot: usize, is_gpu: bool, path_e
     for (funcs) |*p| p.* = try r.proto(a, strings);
     const entry = try r.count();
     if (entry >= nf) return error.Invalid;
-    var e = Emitter{ .alloc = a, .functions = funcs, .entry = entry, .diagnostic = diagnostic };
+    var functions = std.ArrayList(Proto).empty;
+    try functions.appendSlice(a, funcs);
+    var e = Emitter{ .alloc = a, .functions = functions, .entry = entry, .diagnostic = diagnostic };
+    try e.emitted.appendNTimes(a, false, nf);
+    for (module_sources) |ms| try e.module_sources.put(a, ms.name, ms.bytes);
     try e.emit("const __Script{d}=struct {{\nconst V=__vector.Value; const S=__vector.Instance; const E=__vector.Err; const N=__vector.num;\n", .{slot});
     try e.function(entry);
+    e.emitted.items[entry] = true;
     const factory = e.factory orelse return error.Unsupported;
     // Luau serializes children before parents. Bind each closure before
-    // compiling any GETUPVAL in its body.
-    var j = funcs.len;
-    while (j > 0) {
-        j -= 1;
-        if (j != entry) try e.function(j);
+    // compiling any GETUPVAL in its body. Module resolution can grow the
+    // list during emission, so iterate until every proto is covered.
+    while (true) {
+        var pending = false;
+        var j = e.functions.items.len;
+        while (j > 0) {
+            j -= 1;
+            if (e.emitted.items[j] or e.module_entries.contains(j)) continue;
+            e.emitted.items[j] = true;
+            try e.function(j);
+            pending = true;
+        }
+        if (!pending) break;
+    }
+    if (converter) {
+        if (diagnostic) |diag| diag.uses_data = e.uses_data;
+        try e.emit("fn create(comptime inputs:[]const __vector.Input) E!*S {{\nconst s=try S.create(&.{{}},{d});errdefer s.destroy();\n", .{e.capture_count});
+        if (e.uses_data) try e.emit("s.models=&__script_models_{d};\n", .{slot});
+        try e.emit("_ = try f{d}(s,&.{{}});s.state=try f{d}(s,&.{{}});\ninline for(inputs)|input|try s.bind(input);\n", .{ entry, factory });
+        if (e.callbacks.get("init")) |f| try e.emit("if(!(try f{d}(s,&.{{s.state,.nil}})).truth())return error.Invalid;\n", .{f});
+        try e.emit("return s;\n}}\n", .{});
+        // The bridge adapts live binding values to scripted data values. A
+        // script type error inside the conversion empties the result, exactly
+        // like the protected Lua call in the reference runtime; compiler and
+        // resource failures stay loud.
+        for ([_][]const u8{ "convert", "reverseConvert" }) |method| {
+            const f = e.callbacks.get(method) orelse continue;
+            const live_name = if (method.len == 7) "convertLive" else "reverseLive";
+            try e.emit("fn {s}(s:*S, x:__live.Value) E!?__live.Value {{\n", .{live_name});
+            try e.emit("const input = switch (x.kind) {{\n.number => try s.dataValue(.number, x.n, \"\"),\n.string => try s.dataValue(.string, 0, x.text()),\n.boolean => try s.dataValue(.boolean, x.n, \"\"),\n.color => try s.dataValue(.color, x.n, \"\"),\nelse => return null,\n}};\n", .{});
+            try e.emit("s.begin();\nconst result = f{d}(s,&.{{s.state,input}}) catch |err| switch (err) {{\nerror.Invalid => return null,\nelse => return err,\n}};\n", .{f});
+            try e.emit("if (result != .data_value) return null;\nconst dv = result.data_value;\nreturn switch (dv.kind) {{\n.number => __live.Value.number(dv.n),\n.string => __live.Value.string(dv.s) orelse return null,\n.boolean => __live.Value.boolean(dv.n != 0),\n.color => __live.Value.color(@intFromFloat(dv.n)),\n}};\n}}\n", .{});
+        }
+        if (e.callbacks.get("transform")) |f| {
+            try e.emit("fn transformLive(s:*S,x:f64) E!f64 {{\ns.begin();\nconst result=f{d}(s,&.{{s.state,N(x)}}) catch |err| switch (err) {{\nerror.Invalid => return x,\nelse => return err,\n}};\nreturn switch (result) {{\n.number => result.number,\n.string => std.fmt.parseFloat(f64,result.string) catch 0,\nelse => 0,\n}};\n}}\n", .{f});
+        }
+        try e.emit("}};\n", .{});
+        return allocator.dupe(u8, e.out.items);
     }
     try e.emit("fn create(size:__vector.Point,comptime inputs:[]const __vector.Input,shaders:[]const __vector.gpu.Shader) E!*S {{\nconst s=try S.create(shaders,{d});errdefer s.destroy();\n", .{e.capture_count});
     if (diagnostic) |diag| {
@@ -771,24 +1032,26 @@ test "emit native branches and arithmetic and reject dynamic calls" {
         .constants = &.{},
         .captures = &.{},
     }};
-    var e = Emitter{ .alloc = arena.allocator(), .functions = &functions, .entry = 1 };
+    var list_1 = std.ArrayList(Proto).empty;
+    try list_1.appendSlice(arena.allocator(), &functions);
+    var e = Emitter{ .alloc = arena.allocator(), .functions = list_1, .entry = 1 };
     try e.function(0);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "break :L2") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try v[0].add(v[1])") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try v[0].modulo(v[1])") != null);
     var diag = Diagnostic{};
     e.diagnostic = &diag;
-    functions[0].code = &.{ 21, 0, 1, 2, 22, 0, 2, 0 };
+    e.functions.items[0].code = &.{ 21, 0, 1, 2, 22, 0, 2, 0 };
     try std.testing.expectError(error.Unsupported, e.function(0));
     try std.testing.expectEqualStrings("CALL f0 pc0", diag.symbol());
     diag = .{};
-    functions[0].code = &.{ 255, 0, 0, 0 };
+    e.functions.items[0].code = &.{ 255, 0, 0, 0 };
     try std.testing.expectError(error.Unsupported, e.function(0));
     try std.testing.expectEqualStrings("OP_255 f0 pc0", diag.symbol());
     diag = .{};
     var k = [_]Value{.{ .builtin = "unknown.api" }};
-    functions[0].constants = &k;
-    functions[0].code = &.{ 12, 0, 0, 0, 0, 0, 0, 0, 21, 0, 1, 2, 22, 0, 2, 0 };
+    e.functions.items[0].constants = &k;
+    e.functions.items[0].code = &.{ 12, 0, 0, 0, 0, 0, 0, 0, 21, 0, 1, 2, 22, 0, 2, 0 };
     try std.testing.expectError(error.UnknownBuiltin, e.function(0));
     try std.testing.expectEqualStrings("unknown.api", diag.symbol());
     k[0] = .{ .builtin = "Path.new" };
@@ -827,21 +1090,23 @@ test "single-assignment globals become direct calls and factory callbacks" {
         64, 0, 2, 0, 8,  0, 0, 198, 3, 0, 0, 0,
         64, 0, 4, 0, 22, 0, 2, 0,
     };
-    var e = Emitter{ .alloc = arena.allocator(), .functions = &f, .entry = 3 };
+    var list_3 = std.ArrayList(Proto).empty;
+    try list_3.appendSlice(arena.allocator(), &f);
+    var e = Emitter{ .alloc = arena.allocator(), .functions = list_3, .entry = 3 };
     try e.function(3);
     try e.function(1);
     try e.function(2);
     try std.testing.expectEqual(@as(usize, 1), e.callbacks.get("update").?);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try f0(s,v[2..2])") != null);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "update") == null);
-    f[3].code = &.{ 7, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0 };
+    e.functions.items[3].code = &.{ 7, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0 };
     try std.testing.expectError(error.MutableGlobal, e.function(3));
-    f[1].code = f[3].code;
+    e.functions.items[1].code = e.functions.items[3].code;
     try std.testing.expectError(error.MutableGlobal, e.function(1));
-    f[1].code = &.{ 7, 0, 0, 0, 1, 0, 0, 0 };
+    e.functions.items[1].code = &.{ 7, 0, 0, 0, 1, 0, 0, 0 };
     constants[1] = .{ .string = "unbound" };
     try std.testing.expectError(error.UnknownGlobal, e.function(1));
-    f[1].code = &.{ 7, 0, 0, 0 };
+    e.functions.items[1].code = &.{ 7, 0, 0, 0 };
     try std.testing.expectError(error.Invalid, e.function(1));
 }
 
@@ -859,12 +1124,14 @@ test "three-component import resolves Data constructors only and validates all i
     var reader = Reader{ .bytes = &bytes };
     var functions = [_]Proto{try reader.proto(arena.allocator(), &.{ "Data", "ProbeChipVM", "new" })};
     var diag = Diagnostic{};
-    var e = Emitter{ .alloc = arena.allocator(), .functions = &functions, .entry = 1, .diagnostic = &diag };
+    var list_1 = std.ArrayList(Proto).empty;
+    try list_1.appendSlice(arena.allocator(), &functions);
+    var e = Emitter{ .alloc = arena.allocator(), .functions = list_1, .entry = 1, .diagnostic = &diag };
     try e.function(0);
     try std.testing.expect(e.uses_data);
     try std.testing.expect(std.mem.indexOf(u8, e.out.items, "try s.construct(\"ProbeChipVM\")") != null);
     reader = .{ .bytes = &bytes };
-    functions[0] = try reader.proto(arena.allocator(), &.{ "Other", "ProbeChipVM", "new" });
+    e.functions.items[0] = try reader.proto(arena.allocator(), &.{ "Other", "ProbeChipVM", "new" });
     try std.testing.expectError(error.UnknownBuiltin, e.function(0));
     try std.testing.expectEqualStrings("Other.ProbeChipVM.new", diag.symbol());
     var bad = bytes;
@@ -915,19 +1182,21 @@ test "NEWCLOSURE resolves local child indices and captures values for a direct c
         21, 1, 1, 2,
         22, 1, 2, 0,
     };
-    var e = Emitter{ .alloc = arena.allocator(), .functions = &f, .entry = 3 };
+    var list_3 = std.ArrayList(Proto).empty;
+    try list_3.appendSlice(arena.allocator(), &f);
+    var e = Emitter{ .alloc = arena.allocator(), .functions = list_3, .entry = 3 };
     try e.function(2);
     try e.function(1);
     for ([_]Str{ "s.captures[0]=v[0];", "try f1(s,v[2..2]);", "v[1]=s.captures[0];", "return v[0];" }) |snippet|
         try std.testing.expect(std.mem.indexOf(u8, e.out.items, snippet) != null);
 
-    f[2].children = &.{};
+    e.functions.items[2].children = &.{};
     try std.testing.expectError(error.Invalid, e.function(2));
-    f[2].children = &.{1};
-    f[1].bound = false;
-    f[2].code = &.{ 19, 1, 0, 0, 70, 1, 0, 0 }; // by-reference capture
+    e.functions.items[2].children = &.{1};
+    e.functions.items[1].bound = false;
+    e.functions.items[2].code = &.{ 19, 1, 0, 0, 70, 1, 0, 0 }; // by-reference capture
     try std.testing.expectError(error.Unsupported, e.function(2));
-    f[1].code = &.{ 22, 0, 0, 0 }; // no open call
+    e.functions.items[1].code = &.{ 22, 0, 0, 0 }; // no open call
     try std.testing.expectError(error.Unsupported, e.function(1));
 }
 
@@ -945,7 +1214,9 @@ test "factory initializes late fields after callbacks without replacing the call
         22, 0, 2, 0,
     };
     var f = [_]Proto{.{ .slots = 2, .code = &code, .constants = &k, .captures = &.{} }};
-    var e = Emitter{ .alloc = arena.allocator(), .functions = &f, .entry = 1, .factory = 0 };
+    var list_f = std.ArrayList(Proto).empty;
+    try list_f.appendSlice(arena.allocator(), &f);
+    var e = Emitter{ .alloc = arena.allocator(), .functions = list_f, .entry = 1, .factory = 0 };
     try e.globals.put(e.alloc, "draw", 0);
     try e.function(0);
     try std.testing.expect(e.callbacks.contains("draw"));

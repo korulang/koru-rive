@@ -9606,8 +9606,132 @@ const ChildIndex = struct {
         // Script payloads are compiler inputs. Emit a native type per layout.
         var scriptCode: std.ArrayList(u8) = .empty;
         var scriptInputs: std.ArrayList(u8) = .empty;
-        var scriptCount: usize = 0;
+        // Scripted data converters occupy the lowest positional script slots.
+        // Their compiled types come from the binding plan; ordinary scripted
+        // drawables and path effects continue after them without renumbering.
+        var scriptCount: usize = bindingBuilder.scripts.items.len;
+        for (bindingBuilder.scripts.items, 0..) |conv, conv_ord| {
+            if (conv.uses_data) {
+                const models = scriptCode.writer(allocator);
+                models.print("const __script_models_{d} = [_]__vector.Model{{\n", .{conv_ord}) catch unreachable;
+                for (dec.objects, 0..) |model, mi| {
+                    if (model.type_key != 435) continue;
+                    const modelName = propByKey(model.props, 557) orelse continue;
+                    models.print(".{{.name=\"{f}\",.strings=&.{{", .{std.zig.fmtString(modelName.bytes)}) catch unreachable;
+                    var pid: i64 = 0;
+                    var supported = true;
+                    while (vmPropertyAtSpike(&dec, mi, pid)) |pi| : (pid += 1) {
+                        const prop = dec.objects[pi];
+                        if (prop.type_key != 443) {
+                            supported = false;
+                            continue;
+                        }
+                        const key = propByKey(prop.props, 557) orelse @panic("missing view model property name");
+                        models.print("\"{f}\",", .{std.zig.fmtString(key.bytes)}) catch unreachable;
+                    }
+                    models.print("}},.supported={}}},\n", .{supported}) catch unreachable;
+                }
+                models.writeAll("};\n") catch unreachable;
+            }
+            scriptCode.appendSlice(allocator, conv.zig) catch unreachable;
+            const shim = scriptCode.writer(allocator);
+            shim.print("const __ConvShim{d}=struct {{\n    inst:*__vector.Instance,\n    g:__live.Graph,\n    fn convert(ctx:*anyopaque,input:__live.Value,reverse:bool)?__live.Value {{\n        const self:*__ConvShim{d}=@ptrCast(@alignCast(ctx));\n", .{conv_ord, conv_ord}) catch unreachable;
+            var shim_has_input = false;
+            for (bindingBuilder.script_inputs.items) |si| {
+                if (si.converter == conv_ord) shim_has_input = true;
+            }
+            if (conv.kind == .interpolator and !shim_has_input) shim.writeAll("        _ = self;\n") catch unreachable;
+            for (bindingBuilder.script_inputs.items) |si| {
+                if (si.converter != conv_ord) continue;
+                const input_obj = dec.objects[si.object];
+                const fname = std.zig.fmtString(si.name);
+                switch (input_obj.type_key) {
+                    611, 626 => shim.print("        {{const v=self.g.targets[{d}].value; __Script{d}.S.setInputValue(self.inst,\"{f}\",__vector.num(v.n)) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                    627 => shim.print("        {{const v=self.g.targets[{d}].value; if (v.kind==.string) __Script{d}.S.setInputValue(self.inst,\"{f}\",.{{.string=v.text()}}) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                    631 => shim.print("        {{const v=self.g.targets[{d}].value; __Script{d}.S.setInputValue(self.inst,\"{f}\",.{{.boolean=v.n!=0}}) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                    else => {},
+                }
+            }
+            const has_forward = std.mem.indexOf(u8, conv.zig, "fn convertLive") != null;
+            const has_reverse = std.mem.indexOf(u8, conv.zig, "fn reverseLive") != null;
+            shim.writeAll("        if (reverse) {\n") catch unreachable;
+            if (has_reverse) {
+                shim.print("            const converted = __Script{d}.reverseLive(self.inst,input) catch @panic(\"script converter runtime failure\");\n            if (converted) |v| return v;\n            return null;\n", .{conv_ord}) catch unreachable;
+            } else shim.writeAll("            return input;\n") catch unreachable;
+            shim.writeAll("        } else {\n") catch unreachable;
+            if (has_forward) {
+                shim.print("            const converted = __Script{d}.convertLive(self.inst,input) catch @panic(\"script converter runtime failure\");\n            if (converted) |v| return v;\n            return null;\n", .{conv_ord}) catch unreachable;
+            } else shim.writeAll("            return input;\n") catch unreachable;
+            shim.writeAll("        }\n    }\n") catch unreachable;
+            if (conv.kind == .interpolator) {
+                const has_transform = std.mem.indexOf(u8, conv.zig, "fn transformLive") != null;
+                shim.writeAll("    fn transform(ctx:*anyopaque,factor:f32) f32 {\n        const self:*__ConvShim") catch unreachable;
+                shim.print("{d}", .{conv_ord}) catch unreachable;
+                shim.writeAll("=@ptrCast(@alignCast(ctx));\n") catch unreachable;
+                for (bindingBuilder.script_inputs.items) |si| {
+                    if (si.converter != conv_ord) continue;
+                    const input_obj = dec.objects[si.object];
+                    const fname = std.zig.fmtString(si.name);
+                    switch (input_obj.type_key) {
+                        611, 626 => shim.print("        {{const v=self.g.targets[{d}].value; __Script{d}.S.setInputValue(self.inst,\"{f}\",__vector.num(v.n)) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                        627 => shim.print("        {{const v=self.g.targets[{d}].value; if (v.kind==.string) __Script{d}.S.setInputValue(self.inst,\"{f}\",.{{.string=v.text()}}) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                        631 => shim.print("        {{const v=self.g.targets[{d}].value; __Script{d}.S.setInputValue(self.inst,\"{f}\",.{{.boolean=v.n!=0}}) catch {{}};}}\n", .{si.edge, conv_ord, fname}) catch unreachable,
+                        else => {},
+                    }
+                }
+                if (has_transform) {
+                    shim.print("        return @floatCast(__Script{d}.transformLive(self.inst,factor) catch @panic(\"script interpolator runtime failure\"));\n", .{conv_ord}) catch unreachable;
+                } else shim.writeAll("        return factor;\n") catch unreachable;
+                shim.writeAll("    }\n") catch unreachable;
+            }
+            shim.writeAll("};\n") catch unreachable;
+        }
         sc.appendSlice(allocator, "const __vector = @import(\"rive/vector_script.zig\");\nfn __initScripts(instance: *Scene) void {\n") catch unreachable;
+        for (bindingBuilder.scripts.items, 0..) |conv, conv_ord| {
+            sc.writer(allocator).print("    instance.scripts[{d}] = __Script{d}.create(&.{{\n", .{conv_ord, conv_ord}) catch unreachable;
+            var ii = conv.object + 1;
+            while (ii < dec.objects.len) : (ii += 1) {
+                const input = dec.objects[ii];
+                const input_types = [_]u64{ 611, 621, 626, 627, 631 };
+                if (!std.mem.containsAtLeastScalar(u64, &input_types, 1, input.type_key)) break;
+                const input_ix = ii;
+                if (ii + 1 < dec.objects.len and dec.objects[ii + 1].type_key == 447) ii += 1;
+                const name = propByKey(input.props, 4) orelse continue;
+                var bound_initial: ?@import("rive/binding.zig").Value = null;
+                for (bindingBuilder.script_inputs.items) |si| {
+                    if (si.converter == conv_ord and si.object == input_ix) bound_initial = plan.sources[plan.edges[si.edge].source].initial;
+                }
+                switch (input.type_key) {
+                    611 => {
+                        const initial = if (bound_initial) |v| v.n else propF(input.props, 243, 0);
+                        sc.writer(allocator).print("        .{{.name=\"{f}\",.value={d}}},\n", .{std.zig.fmtString(name.bytes), initial}) catch unreachable;
+                    },
+                    626 => {
+                        var color: u32 = if (propByKey(input.props, 836)) |v| switch (v) { .color => v.color, .uint => @intCast(v.uint), else => 0 } else 0;
+                        if (bound_initial) |v| color = @intFromFloat(v.n);
+                        sc.writer(allocator).print("        .{{.name=\"{f}\",.value={d}}},\n", .{std.zig.fmtString(name.bytes), @as(f64, @floatFromInt(color))}) catch unreachable;
+                    },
+                    627 => {
+                        const text = propByKey(input.props, 561) orelse core.PropValue{ .bytes = "" };
+                        if (bound_initial) |v| {
+                            if (v.kind == .string) sc.writer(allocator).print("        .{{.name=\"{f}\",.text=\"{f}\"}},\n", .{std.zig.fmtString(name.bytes), std.zig.fmtString(v.text())}) catch unreachable;
+                        } else if (text == .bytes) sc.writer(allocator).print("        .{{.name=\"{f}\",.text=\"{f}\"}},\n", .{std.zig.fmtString(name.bytes), std.zig.fmtString(text.bytes)}) catch unreachable;
+                    },
+                    631 => {
+                        const initial = if (bound_initial) |v| v.n != 0 else propB(input.props, 245, false);
+                        sc.writer(allocator).print("        .{{.name=\"{f}\",.boolean={}}},\n", .{std.zig.fmtString(name.bytes), initial}) catch unreachable;
+                    },
+                    else => {},
+                }
+            }
+            sc.appendSlice(allocator, "    }) catch |err| std.debug.panic(\"Script converter init failed: {}\", .{err});\n") catch unreachable;
+            sc.writer(allocator).print("    instance.conv_shim_{d} = .{{.inst=instance.scripts[{d}],.g=undefined}};\n", .{conv_ord, conv_ord}) catch unreachable;
+            if (conv.kind == .converter) {
+                sc.writer(allocator).print("    instance.conv_hooks[{d}] = .{{.ctx=&instance.conv_shim_{d},.convert=__ConvShim{d}.convert}};\n", .{conv_ord, conv_ord, conv_ord}) catch unreachable;
+            } else {
+                sc.writer(allocator).print("    instance.conv_hooks[{d}] = .{{.ctx=&instance.conv_shim_{d},.transform=__ConvShim{d}.transform}};\n", .{conv_ord, conv_ord, conv_ord}) catch unreachable;
+            }
+        }
         if (useGpuScripts) {
             const gpu = @import("rive/script_gpu.zig");
             sc.appendSlice(allocator, "    const shaders = comptime &[_]__vector.gpu.Shader{\n") catch unreachable;
@@ -9800,6 +9924,12 @@ const ChildIndex = struct {
         flowFields(allocator,&dec,&cidx,ab,&sc);
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const CompiledScene = struct {{ layout:__Layout=.{{}}, layout_time:f32=0, clock: f64, f: i64, script_opacity: f64 = 1.0, scripts_started: bool = false, child_ticks: ?f64 = null, child_board: ?*const __vector.BackgroundBoard = null, has_debug: bool = true, has_schedule: bool = true, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_flags: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixease: [{d}]?__core.Ease = @splat(null), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", scripts: [{d}]*__vector.Instance = undefined", .{scriptCount}) catch unreachable) catch unreachable;
+        if (bindingBuilder.scripts.items.len != 0) {
+            sc.writer(allocator).print(", conv_hooks: [{d}]__live.ScriptHook = undefined", .{bindingBuilder.scripts.items.len}) catch unreachable;
+            for (bindingBuilder.scripts.items, 0..) |_, conv_ord| {
+                sc.writer(allocator).print(", conv_shim_{d}: __ConvShim{d} = undefined", .{conv_ord, conv_ord}) catch unreachable;
+            }
+        }
         sc.appendSlice(allocator, holdFields.items) catch unreachable;
         sc.writer(allocator).print(",\n    events: __events.Queue({d}) = .{{}}, ev_layers: [{d}]__events.Layer = @splat(.{{}}), ev_counts: [{d}]u64 = @splat(0)", .{ if (eventCount == 0) @as(usize,0) else @max(64,eventCount*2), nLayers, eventStats.slots }) catch unreachable;
         sc.appendSlice(allocator, eventFields.items) catch unreachable;
@@ -9914,7 +10044,15 @@ const ChildIndex = struct {
             sc.appendSlice(allocator,runCode.items) catch unreachable;
             sc.appendSlice(allocator,"else=>unreachable,};}\n") catch unreachable;
         }
-        sc.appendSlice(allocator,"pub fn bindings(s: *@This()) __live.Graph { return s.data.open(__plan); }\n") catch unreachable;
+        if (bindingBuilder.scripts.items.len == 0) {
+            sc.appendSlice(allocator,"pub fn bindings(s: *@This()) __live.Graph { return s.data.open(__plan); }\n") catch unreachable;
+        } else {
+            sc.appendSlice(allocator,"pub fn bindings(s: *@This()) __live.Graph { var g = s.data.open(__plan); g.hooks = s.conv_hooks[0..];\n") catch unreachable;
+            for (bindingBuilder.scripts.items, 0..) |_, conv_ord| {
+                sc.writer(allocator).print("    s.conv_shim_{d}.g = g;\n", .{conv_ord}) catch unreachable;
+            }
+            sc.appendSlice(allocator,"    return g; }\n") catch unreachable;
+        }
         sc.appendSlice(allocator, "pub fn reportedEvents(s: *const @This()) []const __events.Record { return s.events.items(); }\n") catch unreachable;
         if (rootTimeline != null) sc.appendSlice(allocator,
             \\pub fn seekTimeline(s: *@This(), seconds: f32) void {
@@ -15470,6 +15608,7 @@ pub const Scene = @field(@This(), "CompiledScene");
             std.mem.startsWith(u8, kv, "RIVE_INPUTS=")) s.has_schedule = true;
     }
     __initScripts(s);
+    _ = s.bindings();
     return s;
 }
 

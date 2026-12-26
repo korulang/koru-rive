@@ -2,6 +2,7 @@
 const std = @import("std");
 const core = @import("rive_core.zig");
 const live = @import("binding.zig");
+const compiler = @import("script_compiler.zig");
 const Alloc = std.mem.Allocator;
 const Obj = core.RivObj;
 const Str = []const u8;
@@ -94,6 +95,15 @@ const Manifest = struct {
     }
 };
 const Context = struct { vm: u32, instance: ?usize, parent: ?usize, path: Str, first: usize, end: usize = 0, copy: usize = 0 };
+// A scripted data converter admitted into the plan. zig is the generated
+// converter struct source (compileConverter output); codegen emits it into
+// the scene and wires instance hooks positionally by ordinal. object/asset
+// are decoded-stream indexes, kept for input resolution and diagnostics.
+pub const ScriptKind = enum { converter, interpolator };
+pub const ScriptConv = struct { object: usize, asset: usize, zig: Str, uses_data: bool = false, kind: ScriptKind = .converter };
+// An input edge of a scripted converter: edge indexes the plan edge feeding
+// the input, name is the script-side input field.
+pub const InputBind = struct { converter: usize, edge: usize, object: usize, name: Str };
 const Member = struct { name: Str, child: ?usize = null, source: ?usize = null };
 const SourceKey = struct { copy: usize, instance: usize, property: usize };
 pub const Builder = struct {
@@ -102,6 +112,10 @@ pub const Builder = struct {
     manifest: Manifest = .{},
     models: std.ArrayList(usize) = .empty,
     converters: std.ArrayList(usize) = .empty,
+    interpolators: std.ArrayList(usize) = .empty,
+    assets: std.ArrayList(usize) = .empty,
+    scripts: std.ArrayList(ScriptConv) = .empty,
+    script_inputs: std.ArrayList(InputBind) = .empty,
     contexts: std.ArrayList(Context) = .empty,
     members: std.ArrayList(Member) = .empty,
     sources: std.ArrayList(live.Source) = .empty,
@@ -118,14 +132,20 @@ pub const Builder = struct {
     next_copy: usize = 1,
     pub fn init(a: Alloc, d: *const core.Decoded) !Builder {
         var b = Builder{ .a = a, .d = d };
-        for (d.objects, 0..) |o, i| switch (o.type_key) {
-            435 => try b.models.append(a, i),
-            177, 488, 489, 490, 499, 500, 504, 514, 515, 516, 517, 519, 530, 531, 532, 534, 535, 536, 568, 591, 617, 629 => try b.converters.append(a, i),
-            642 => if (i + 1 < d.objects.len and d.objects[i + 1].type_key == 106) {
-                try b.manifest.read(a, bytes(d.objects[i + 1], 212));
-            },
-            else => {},
-        };
+        var backboard = true;
+        for (d.objects, 0..) |o, i| {
+            if (o.type_key == 1) backboard = false;
+            switch (o.type_key) {
+                435 => try b.models.append(a, i),
+                177, 488, 489, 490, 499, 500, 504, 514, 515, 516, 517, 519, 530, 531, 532, 534, 535, 536, 568, 591, 617, 629 => try b.converters.append(a, i),
+                28, 138, 139, 174, 175, 972 => if (backboard) try b.interpolators.append(a, i),
+                642 => if (i + 1 < d.objects.len and d.objects[i + 1].type_key == 106) {
+                    try b.manifest.read(a, bytes(d.objects[i + 1], 212));
+                },
+                105, 141, 406, 649, 529, 1071, 970 => try b.assets.append(a, i),
+                else => {},
+            }
+        }
         return b;
     }
     fn instance(b: *Builder, vm: u32, ord: u64) ?usize {
@@ -335,6 +355,101 @@ pub const Builder = struct {
         if (queue.items.len == 0) return null;
         return queue.items;
     }
+    // Module sources for require resolution: every module-flagged script
+    // asset, under both its plain name and its folder-qualified path.
+    fn moduleSources(b: *Builder) ![]compiler.ModuleSource {
+        var out: std.ArrayList(compiler.ModuleSource) = .empty;
+        for (b.d.objects, 0..) |o, i| {
+            if (o.type_key != 529 or prop(o, 914) == null) continue;
+            if (i + 1 >= b.d.objects.len or b.d.objects[i + 1].type_key != 106) continue;
+            const payload = bytes(b.d.objects[i + 1], 212);
+            const name = bytes(o, 203);
+            try out.append(b.a, .{ .name = name, .bytes = payload });
+            const folder = bytes(o, 926);
+            if (folder.len != 0) {
+                try out.append(b.a, .{ .name = try std.fmt.allocPrint(b.a, "{s}/{s}", .{ folder, name }), .bytes = payload });
+            }
+        }
+        return out.items;
+    }
+    fn scriptConverter(b: *Builder, ix: usize) !?usize {
+        const o = b.d.objects[ix];
+        const id = u(o, 892, none);
+        if (id >= b.assets.items.len) return null;
+        const asset_ix = b.assets.items[@intCast(id)];
+        const asset = b.d.objects[asset_ix];
+        if (asset.type_key != 529 or asset_ix + 1 >= b.d.objects.len) return null;
+        if (b.d.objects[asset_ix + 1].type_key != 106) return null;
+        const payload = bytes(b.d.objects[asset_ix + 1], 212);
+        if (payload.len == 0) return null;
+        const modules = try b.moduleSources();
+        var diagnostic: compiler.Diagnostic = .{};
+        const zig = compiler.compileConverter(b.a, payload, b.scripts.items.len, modules, &diagnostic) catch return null;
+        const ord = b.scripts.items.len;
+        try b.scripts.append(b.a, .{ .object = ix, .asset = asset_ix, .zig = zig, .uses_data = diagnostic.uses_data, .kind = .converter });
+        return ord;
+    }
+    fn scriptInterpolator(b: *Builder, ix: usize) !?usize {
+        const o = b.d.objects[ix];
+        const id = u(o, 1015, none);
+        if (id >= b.assets.items.len) return null;
+        const asset_ix = b.assets.items[@intCast(id)];
+        const asset = b.d.objects[asset_ix];
+        if (asset.type_key != 529 or asset_ix + 1 >= b.d.objects.len) return null;
+        if (b.d.objects[asset_ix + 1].type_key != 106) return null;
+        const payload = bytes(b.d.objects[asset_ix + 1], 212);
+        if (payload.len == 0) return null;
+        const modules = try b.moduleSources();
+        var diagnostic: compiler.Diagnostic = .{};
+        const zig = compiler.compileConverter(b.a, payload, b.scripts.items.len, modules, &diagnostic) catch return null;
+        const ord = b.scripts.items.len;
+        try b.scripts.append(b.a, .{ .object = ix, .asset = asset_ix, .zig = zig, .uses_data = diagnostic.uses_data, .kind = .interpolator });
+        return ord;
+    }
+    // Serialized default value of a script input object.
+    fn inputInitial(o: Obj) ?live.Value {
+        return switch (o.type_key) {
+            611 => live.Value.number(f(o, 243, 0)),
+            626 => live.Value.color(if (prop(o, 836)) |v| switch (v) { .color => v.color, .uint => @intCast(v.uint), else => 0 } else 0),
+            627 => live.Value.string(bytes(o, 561)),
+            631 => live.Value.boolean(if (prop(o, 245)) |v| switch (v) { .boolean => v.boolean, .uint => v.uint != 0, else => false } else false),
+            else => null,
+        };
+    }
+    // Input binds sit in the stream directly after their input object,
+    // inside the converter's object run — outside any artboard walk. They
+    // are ordinary source-to-target edges whose target is the input's value
+    // property, emitted ahead of every converter edge so advance ordering
+    // feeds inputs before conversions read them.
+    fn inputBinds(b: *Builder, ctx: usize, conv_ord: usize, ix: usize) anyerror!bool {
+        const input_types = [_]u64{ 611, 621, 626, 627, 631 };
+        var j = ix + 1;
+        while (j < b.d.objects.len) : (j += 1) {
+            const input = b.d.objects[j];
+            if (!std.mem.containsAtLeastScalar(u64, &input_types, 1, input.type_key)) break;
+            const name = bytes(input, 4);
+            if (j + 1 < b.d.objects.len and b.d.objects[j + 1].type_key == 447) {
+                const bo = b.d.objects[j + 1];
+                j += 1;
+                const flags: u8 = @truncate(u(bo, 587, 0));
+                const key = std.math.cast(u16, u(bo, 586, none)) orelse return false;
+                const initial = inputInitial(input) orelse return false;
+                const source = (try b.resolve(ctx, bytes(bo, 588), flags & 16 != 0, false)) orelse return false;
+                const first = b.ops.items.len;
+                const before = b.animations;
+                const cid = u(bo, 660, none);
+                var budget: usize = 64;
+                if (cid != none and !try b.flatten(ctx, cid, &budget)) {
+                    b.ops.shrinkRetainingCapacity(first);
+                    b.animations = before;
+                    return false;
+                }
+                try b.edges.append(b.a, .{ .object = j - 1, .key = key, .scope = 0, .source = source, .flags = flags, .first = first, .count = b.ops.items.len - first, .initial = initial, .script_input = conv_ord });
+                try b.script_inputs.append(b.a, .{ .converter = conv_ord, .edge = b.edges.items.len - 1, .object = j - 1, .name = name });
+            }
+        }
+        return true;
+    }
     fn flatten(b: *Builder, ctx: usize, id: u64, budget: *usize) !bool {
         if (id >= b.converters.items.len or budget.* == 0) return false;
         budget.* -= 1;
@@ -381,13 +496,31 @@ pub const Builder = struct {
                 op.args[0] = f(o, 681, 1);
             },
             519 => {
-                if (u(o, 714, none) != none) return false;
                 op.flag = @truncate(u(o, 715, 0));
                 if (u(o, 713, 1) == 0) op.flag |= 16;
+                const iid = u(o, 714, none);
+                if (iid != none) {
+                    if (iid >= b.interpolators.items.len) return false;
+                    const interp_ix = b.interpolators.items[@intCast(iid)];
+                    if (b.d.objects[interp_ix].type_key != 972) return false;
+                    const ord = (try b.scriptInterpolator(interp_ix)) orelse return false;
+                    if (ord > 0xffffff) return false;
+                    if (!try b.inputBinds(ctx, ord, interp_ix)) return false;
+                    op.flag |= 128 | @as(u32, @intCast(ord)) << 8;
+                }
                 op.args = .{ f(o, 716, 1), f(o, 717, 1), f(o, 718, 1), f(o, 719, 1) };
             },
             534 => {
-                if (u(o, 758, none) != none) return false;
+                op.flag = std.math.maxInt(u32);
+                const iid = u(o, 758, none);
+                if (iid != none) {
+                    if (iid >= b.interpolators.items.len) return false;
+                    const interp_ix = b.interpolators.items[@intCast(iid)];
+                    if (b.d.objects[interp_ix].type_key != 972) return false;
+                    const ord = (try b.scriptInterpolator(interp_ix)) orelse return false;
+                    if (!try b.inputBinds(ctx, ord, interp_ix)) return false;
+                    op.flag = @intCast(ord);
+                }
                 op.args[0] = f(o, 756, 1);
                 op.anim = b.animations;
                 b.animations += 1;
@@ -398,6 +531,14 @@ pub const Builder = struct {
                 op.flag = if (model < b.models.items.len) @intCast(model) else std.math.maxInt(u32);
             },
             504, 531, 535, 591, 617 => {},
+            629 => {
+                const ord = (try b.scriptConverter(ix)) orelse return false;
+                // Input edges first: their op chains complete inside their own
+                // spans, then this op joins the outer chain last. Scripted
+                // objects are cloned per use, so input edges clone with them.
+                if (!try b.inputBinds(ctx, ord, ix)) return false;
+                op.flag = @intCast(ord);
+            },
             else => return false,
         }
         for (op.args) |x| if (!std.math.isFinite(x)) return false;
@@ -432,11 +573,15 @@ pub const Builder = struct {
         const initial = get(target, key, kind) orelse return false;
         const first = b.ops.items.len;
         const before = b.animations;
+        const edges_before = b.edges.items.len;
+        const inputs_before = b.script_inputs.items.len;
         const id = u(o, 660, none);
         var budget: usize = 64;
         if (id != none and !try b.flatten(ctx, id, &budget)) {
             b.ops.shrinkRetainingCapacity(first);
             b.animations = before;
+            b.edges.shrinkRetainingCapacity(edges_before);
+            b.script_inputs.shrinkRetainingCapacity(inputs_before);
             return false;
         }
         const choices = if (key == 296) try b.options(ix, source) else &.{};
@@ -583,6 +728,7 @@ pub fn emit(w: anytype, p: live.Plan) !void {
         try w.print(".{{.object={d},.key={d},.scope={d},.action={},.source={d},.flags={d},.first={d},.count={d},.initial=", .{ e.object, e.key, e.scope, e.action, e.source, e.flags, e.first, e.count });
         try literal(w, e.initial);
         if (e.parent_list) |parent| try w.print(",.parent_list={d},.row={d}", .{ parent, e.row });
+        if (e.script_input) |ord| try w.print(",.script_input={d}", .{ord});
         if (e.options.len != 0) {
             try w.writeAll(",.options=&.{");
             for (e.options) |slot| try w.print("{d},", .{slot});

@@ -345,7 +345,7 @@ pub const Stroke = struct {
         return paint;
     }
 };
-pub const Input = struct { name: Str, boolean: ?bool = null, value: f64 = 0, artboard: ?Point = null, board: ?*const BackgroundBoard = null };
+pub const Input = struct { name: Str, boolean: ?bool = null, value: f64 = 0, text: ?Str = null, artboard: ?Point = null, board: ?*const BackgroundBoard = null };
 
 // Immutable templates for local artboards with a single solid background.
 // A script may instantiate one in draw() every frame without retaining memory.
@@ -446,6 +446,21 @@ pub const Builtin = enum {
     @"table.insert",
     transform,
     write,
+    @"DataValue.number",
+    @"DataValue.string",
+    @"DataValue.boolean",
+    @"DataValue.color",
+    isNumber,
+    isString,
+    isBoolean,
+    isColor,
+    @"string.len",
+    @"string.sub",
+    @"string.byte",
+    @"string.lower",
+    @"string.upper",
+    tonumber,
+    @"Color.alpha",
 };
 fn eq(x: Str, y: Str) bool {
     return std.mem.eql(u8, x, y);
@@ -473,6 +488,30 @@ pub const Model = struct {
     strings: []const Str,
     supported: bool = true,
 };
+
+pub const DataKind = enum { number, string, boolean, color };
+// Scripted converter values are typed wrappers. Strings reference instance
+// heap memory; numeric, boolean and color payloads share one slot.
+pub const DataValue = struct {
+    kind: DataKind,
+    n: f64 = 0,
+    s: Str = "",
+    pub fn colorBits(dv: *const DataValue) u32 {
+        return @intFromFloat(dv.n);
+    }
+};
+
+// Luau number formatting is %.14g through libc, matching lua_number2str.
+pub fn formatNumber(a: Alloc, x: f64) Err!Str {
+    if (!std.math.isFinite(x)) return error.Invalid;
+    const C = struct {
+        extern "c" fn snprintf([*]u8, usize, [*:0]const u8, ...) c_int;
+    };
+    var buf: [64]u8 = undefined;
+    const len = C.snprintf(&buf, buf.len, "%.14g", x);
+    if (len < 0 or len >= buf.len) return error.Invalid;
+    return try a.dupe(u8, buf[0..@intCast(len)]);
+}
 
 pub const Value = union(enum) {
     data: []const Model,
@@ -521,6 +560,7 @@ pub const Value = union(enum) {
     source_renderer,
     view,
     gpu_sampler,
+    data_value: *DataValue,
 
     fn affine(v: Value) Err!Transform {
         return switch (v) {
@@ -578,6 +618,7 @@ pub const Value = union(enum) {
         return v.table;
     }
     pub fn length(v: Value) Err!Value {
+        if (v == .string) return num(@floatFromInt(v.string.len));
         if (v == .path_data) return num(@floatFromInt(v.path_data.items.len));
         if (v == .command) return num(switch (v.command) {
             .move, .line => 1,
@@ -637,6 +678,23 @@ pub const Value = union(enum) {
             .cubic => "cubicTo",
             .close => "close",
         } };
+        if (v == .data_value) {
+            const dv = v.data_value;
+            if (eq(key, "value")) return switch (dv.kind) {
+                .number => num(dv.n),
+                .string => .{ .string = dv.s },
+                .boolean => .{ .boolean = dv.n != 0 },
+                .color => num(dv.n),
+            };
+            if (dv.kind == .color) {
+                const c = dv.colorBits();
+                if (eq(key, "red")) return num(@floatFromInt((c >> 16) & 255));
+                if (eq(key, "green")) return num(@floatFromInt((c >> 8) & 255));
+                if (eq(key, "blue")) return num(@floatFromInt(c & 255));
+                if (eq(key, "alpha")) return num(@floatFromInt((c >> 24) & 255));
+            }
+            return error.Unsupported;
+        }
         if (v == .data) {
             for (v.data) |*desc| if (eq(desc.name, key)) return .{ .schema = desc };
             return .nil;
@@ -811,6 +869,7 @@ pub const Instance = struct {
         if (input.boolean) |b| return self.set(self.state, input.name, .{ .boolean = b });
         if (input.board) |board| return self.set(self.state, input.name, .{ .board = board });
         if (input.artboard) |size| return self.set(self.state, input.name, .{ .artboard = size });
+        if (input.text) |text| return self.set(self.state, input.name, .{ .string = try self.heap.allocator().dupe(u8, text) });
         try self.inputs.put(self.heap.allocator(), input.name, input.value);
         try self.set(self.state, input.name, num(input.value));
     }
@@ -846,6 +905,32 @@ pub const Instance = struct {
         self.dirty = true;
         self.active = true;
     }
+    // Runtime input write used by binding glue: the key is comptime in
+    // generated shims, the value arbitrary. Unlike inputChanged this does
+    // not require a numeric input registered at create time — converter
+    // inputs of every kind land here.
+    pub fn setInputValue(self: *Instance, comptime key: Str, value: Value) Err!void {
+        try self.set(self.state, key, value);
+    }
+    // Luau concatenation coerces numbers with the tostring format and
+    // rejects every other non-string operand.
+    pub fn concat(self: *Instance, parts: []const Value) Err!Value {
+        const a = self.heap.allocator();
+        var out = std.ArrayList(u8).empty;
+        for (parts) |part| {
+            switch (part) {
+                .string => |s| try out.appendSlice(a, s),
+                .number => |x| try out.appendSlice(a, try formatNumber(a, x)),
+                else => return error.Invalid,
+            }
+        }
+        return .{ .string = out.items };
+    }
+    pub fn dataValue(self: *Instance, kind: DataKind, n: f64, s: Str) Err!Value {
+        const dv = try self.heap.allocator().create(DataValue);
+        dv.* = .{ .kind = kind, .n = n, .s = s };
+        return .{ .data_value = dv };
+    }
     pub fn begin(self: *Instance) void {
         if (self.scratch) |*scratch| {
             scratch.reset();
@@ -868,6 +953,31 @@ pub const Instance = struct {
         try t.put(try self.writeAllocator(t, val), i, val);
     }
     pub fn set(self: *Instance, v: Value, comptime key: Str, val: Value) Err!void {
+        if (v == .data_value) {
+            const dv = v.data_value;
+            if (eq(key, "value")) {
+                switch (dv.kind) {
+                    .number => dv.n = try val.n(),
+                    .string => dv.s = try val.str(),
+                    .boolean => dv.n = if (val.truth()) 1 else 0,
+                    .color => dv.n = @floatFromInt(try val.uint()),
+                }
+                return;
+            }
+            if (dv.kind == .color) {
+                const shifts = .{ .{ "red", 16 }, .{ "green", 8 }, .{ "blue", 0 }, .{ "alpha", 24 } };
+                inline for (shifts) |pair| {
+                    if (eq(key, pair[0])) {
+                        const channel: u32 = (try val.uint()) & 255;
+                        const shift: u5 = pair[1];
+                        const mask: u32 = ~(@as(u32, 255) << shift);
+                        dv.n = @floatFromInt((dv.colorBits() & mask) | (channel << shift));
+                        return;
+                    }
+                }
+            }
+            return error.Unsupported;
+        }
         if (v == .string_property and eq(key, "value")) {
             v.string_property.* = try val.str();
             return;
@@ -930,8 +1040,61 @@ pub const Instance = struct {
             .string => x,
             .boolean => .{ .string = if (x.boolean) "true" else "false" },
             .nil => .{ .string = "nil" },
+            .number => .{ .string = try formatNumber(a, x.number) },
             else => error.Unsupported,
         };
+        if (name == .tonumber) {
+            switch (x) {
+                .number => return x,
+                .string => |s| {
+                    const trimmed = std.mem.trim(u8, s, " \t\n\r");
+                    if (trimmed.len == 0) return .nil;
+                    const parsed = std.fmt.parseFloat(f64, trimmed) catch return .nil;
+                    if (!std.math.isFinite(parsed)) return .nil;
+                    return num(parsed);
+                },
+                else => return .nil,
+            }
+        }
+        if (name == .@"DataValue.number" or name == .@"DataValue.string" or name == .@"DataValue.boolean" or name == .@"DataValue.color") {
+            const kind: DataKind = switch (name) {
+                .@"DataValue.number" => .number,
+                .@"DataValue.string" => .string,
+                .@"DataValue.boolean" => .boolean,
+                else => .color,
+            };
+            return self.dataValue(kind, 0, "");
+        }
+        if (name == .isNumber) return .{ .boolean = x == .data_value and x.data_value.kind == .number };
+        if (name == .isString) return .{ .boolean = x == .data_value and x.data_value.kind == .string };
+        if (name == .isBoolean) return .{ .boolean = x == .data_value and x.data_value.kind == .boolean };
+        if (name == .isColor) return .{ .boolean = x == .data_value and x.data_value.kind == .color };
+        if (name == .@"string.len") return num(@floatFromInt((try x.str()).len));
+        if (name == .@"string.byte") {
+            const s = try x.str();
+            var pos: i64 = if (y == .nil) 1 else @intFromFloat(try y.n());
+            if (pos < 0) pos += @as(i64, @intCast(s.len)) + 1;
+            if (pos < 1 or pos > @as(i64, @intCast(s.len))) return .nil;
+            return num(@floatFromInt(s[@intCast(pos - 1)]));
+        }
+        if (name == .@"string.sub") {
+            const s = try x.str();
+            const len: i64 = @intCast(s.len);
+            var start: i64 = @intFromFloat(try y.n());
+            var end: i64 = if (z == .nil) -1 else @intFromFloat(try z.n());
+            if (start < 0) start = len + start + 1;
+            if (end < 0) end = len + end + 1;
+            if (start < 1) start = 1;
+            if (end > len) end = len;
+            if (start > end) return .{ .string = "" };
+            return .{ .string = s[@intCast(start - 1)..@intCast(end)] };
+        }
+        if (name == .@"string.lower" or name == .@"string.upper") {
+            const s = try x.str();
+            const out = try a.dupe(u8, s);
+            for (out) |*ch| ch.* = if (name == .@"string.lower") std.ascii.toLower(ch.*) else std.ascii.toUpper(ch.*);
+            return .{ .string = out };
+        }
         if (name == .@"string.format") {
             const format = try x.str();
             var out = std.ArrayList(u8).empty;
@@ -1018,11 +1181,22 @@ pub const Instance = struct {
         }
         if (name == .@"Color.rgb" or name == .@"Color.rgba") {
             const alpha: u32 = if (name == .@"Color.rgb") 255 else try (try at(args, 3)).uint();
-            return num(@floatFromInt((alpha << 24) | ((try x.uint()) << 16) | ((try y.uint()) << 8) | try z.uint()));
+            return num(@floatFromInt(((alpha & 255) << 24) | (((try x.uint()) & 255) << 16) | (((try y.uint()) & 255) << 8) | (try z.uint() & 255)));
         }
-        if (name == .@"Color.red") return num(@floatFromInt(((try x.uint()) >> 16) & 255));
-        if (name == .@"Color.green") return num(@floatFromInt(((try x.uint()) >> 8) & 255));
-        if (name == .@"Color.blue") return num(@floatFromInt((try x.uint()) & 255));
+        if (name == .@"Color.red" or name == .@"Color.green" or name == .@"Color.blue" or name == .@"Color.alpha") {
+            const shifts = .{ .{ Builtin.@"Color.red", 16 }, .{ Builtin.@"Color.green", 8 }, .{ Builtin.@"Color.blue", 0 }, .{ Builtin.@"Color.alpha", 24 } };
+            var shift: u5 = 0;
+            inline for (shifts) |pair| {
+                if (name == pair[0]) shift = pair[1];
+            }
+            const c = try x.uint();
+            if (y == .number) {
+                const channel: u32 = try y.uint();
+                const mask: u32 = ~(@as(u32, 255) << shift);
+                return num(@floatFromInt((c & mask) | ((channel & 255) << shift)));
+            }
+            return num(@floatFromInt((c >> shift) & 255));
+        }
         if (name == .@"Gradient.linear" or name == .@"Gradient.radial") {
             const items = (try z.tab()).array.items;
             if (items.len < 2 or items.len > 64) return error.Limit;
