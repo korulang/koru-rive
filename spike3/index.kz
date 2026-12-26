@@ -8632,12 +8632,6 @@ const ChildIndex = struct {
     var appended = std.ArrayList(ast.Item).empty;
     var trackEvals = std.AutoHashMap(u64, []const u8).init(allocator);
     defer trackEvals.deinit();
-    // Per keyframed (obj,prop): how the group's tracks are driven. The reverse
-    // keyframe bridge reads this to decide whether evaluating is always live
-    // (ungated timeline), root-SM-gated on mask bits, or unreachable (child SM).
-    const RevGate = struct { bits: u64, ungated: bool, child: bool };
-    var revGates = std.AutoHashMap(u64, RevGate).init(allocator);
-    defer revGates.deinit();
     // Bind-pose value per eval fn (evalKf at clock 0) for the SVG serializer,
     // which must emit literals rather than the runtime __eval_N(s.clock) expr.
     var bindVals = std.StringHashMap([]const u8).init(allocator);
@@ -9443,22 +9437,6 @@ const ChildIndex = struct {
         appended.append(allocator, appItem.*) catch unreachable;
         trackEvals.put(key, evalName) catch unreachable;
         bindVals.put(evalName, fallback) catch unreachable;
-        {
-            var rgBits: u64 = 0;
-            var rgUngated = false;
-            var rgChild = false;
-            for (list) |te| {
-                if (te.smK >= 0) rgChild = true;
-                if (te.autoplayTime != null) {
-                    // Root-timeline autoplay drives the eval directly — always
-                    // live once playback starts, whatever the SM mask holds.
-                    rgUngated = true;
-                } else if (te.gateId >= 0) {
-                    if (te.smK == -1 and te.gateId < 64) rgBits |= @as(u64, 1) << @intCast(te.gateId);
-                } else rgUngated = true;
-            }
-            revGates.put(key, .{ .bits = rgBits, .ungated = rgUngated, .child = rgChild }) catch unreachable;
-        }
     }
 
     // Resolve authored paths while the file graph is available. Runtime
@@ -10084,6 +10062,9 @@ const ChildIndex = struct {
             for (childNests.items[k].items, 0..) |_, j| {
                 sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_nestclk_{d}_{d}: f64 = 0.0", .{ k, j }) catch unreachable) catch unreachable;
             }
+            if (cs.row != null) {
+                sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ",\n    sm_rowpend_{d}: bool = true", .{k}) catch unreachable) catch unreachable;
+            }
             for (cs.inputs) |inp| {
                 const cnm = std.fmt.allocPrint(allocator, "c{d}_{s}", .{ k, sanitize.f(allocator, inp.name) }) catch unreachable;
                 if (inp.kind != 2) sc.writer(allocator).print(",\n    listener_set_{s}: bool = false", .{cnm}) catch unreachable;
@@ -10104,6 +10085,7 @@ const ChildIndex = struct {
             sc.appendSlice(allocator,runCode.items) catch unreachable;
             sc.appendSlice(allocator,"else=>unreachable,};}\n") catch unreachable;
         }
+        sc.appendSlice(allocator, if (std.posix.getenv("SPIKE3_NOVMC") != null) "pub const __bind_host = false;\n" else "pub const __bind_host = true;\n") catch unreachable;
         if (bindingBuilder.scripts.items.len == 0) {
             sc.appendSlice(allocator,"pub fn bindings(s: *@This()) __live.Graph { return s.data.open(__plan); }\n") catch unreachable;
         } else {
@@ -11106,7 +11088,11 @@ const ChildIndex = struct {
                 if(liveEdges.get((@as(u64,@intCast(cs.mount))<<16)|895) orelse null) |ei|
                     scode.writer(allocator).print("    if (!(s.data.clock.active and s.data.targets[{d}].value.n!=0)) ",.{ei}) catch unreachable;
             }
-            scode.writer(allocator).print("    __tickSmChild(s, dt, __ev{d}, &s.ev_layers_{d}, &s.ev_counts_{d}, ", .{eventInstance,eventInstance,eventInstance}) catch unreachable;
+            if (cs.row != null) {
+                scode.writer(allocator).print("    const __rowskip{d}: bool = s.sm_rowpend_{d} and dt > 0.0; if (__rowskip{d}) s.sm_rowpend_{d} = false; if (!__rowskip{d}) __tickSmChild(s, dt, __ev{d}, &s.ev_layers_{d}, &s.ev_counts_{d}, ", .{ k, k, k, k, k, eventInstance, eventInstance, eventInstance }) catch unreachable;
+            } else {
+                scode.writer(allocator).print("    __tickSmChild(s, dt, __ev{d}, &s.ev_layers_{d}, &s.ev_counts_{d}, ", .{eventInstance,eventInstance,eventInstance}) catch unreachable;
+            }
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "{s}_entry[0..], {s}_anims[0..], {s}_t_layer[0..], {s}_t_from[0..], {s}_t_to[0..], {s}_classic[0..], {s}_input_count, {s}_t_flags[0..], {s}_t_exit[0..], {s}_t_dur[0..], {s}_t_ease[0..], {s}_t_vmc[0..], {s}_vmc[0..], {s}_vmt[0..], s.sm_vmpend[0..], {s}_abc[0..], {s}, {s}, {s}_listen[0..], {s}_t_fire[0..], s.sm_vm[0..], {s}_state_dur[0..], ", .{ pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, pre, abwE, abhE, pre, pre, pre }) catch unreachable) catch unreachable;
             scode.appendSlice(allocator, std.fmt.allocPrint(allocator, "s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], s.{s}[0..], &s.{s}, {s}_input_get);\n", .{ stf, anf, tmf, mxf, mxef, faf, fafmw, mxef2, mxwf, mixtf, fatf, msf, pre }) catch unreachable) catch unreachable;
             for (cs.inputs) |inp| {
@@ -11152,41 +11138,6 @@ const ChildIndex = struct {
         if (rootTimeline != null and joyCount > 0) {
             scode.appendSlice(allocator, joyAnim.items) catch unreachable;
             scode.appendSlice(allocator, joyNorm.items) catch unreachable;
-        }
-        // Reverse keyframe bridge (rive-cpp ComponentDirt::BindingsTarget):
-        // keyframes mutate through property setters, and reverse-bound VM
-        // sources observe the mutation within the same advance (updatePass
-        // processes the dirt after layers apply). Koru keyframes are pure
-        // per-frame evals, so the mutation is bridged explicitly: evaluate
-        // the keyed target at the frame's final clocks, edit the reverse
-        // edge, and propagate target->source->dependents once more with
-        // dt=0 (converter time already advanced this frame) before render.
-        {
-            var bridge = std.ArrayList(u8).empty;
-            var bridgeCount: usize = 0;
-            for (plan.edges, 0..) |e, ei| {
-                if (!e.reverse() or e.scope != 0 or e.parent_list != null) continue;
-                if (e.initial.kind != .number) continue;
-                const bkey = (@as(u64, e.object) << 16) | e.key;
-                const evalName = trackEvals.get(bkey) orelse continue;
-                const gates = revGates.get(bkey) orelse continue;
-                if (gates.child) continue;
-                const call = if (anySm)
-                    std.fmt.allocPrint(allocator, "{s}(s, s.sm_anim_mask)", .{evalName}) catch unreachable
-                else
-                    std.fmt.allocPrint(allocator, "{s}(s)", .{evalName}) catch unreachable;
-                if (!gates.ungated and gates.bits != 0) {
-                    bridge.writer(allocator).print("        if ((s.sm_anim_mask & 0x{x}) != 0) _ = g.edit({d}, .{{ .kind = .number, .n = {s} }});\n", .{ gates.bits, ei, call }) catch unreachable;
-                } else {
-                    bridge.writer(allocator).print("        _ = g.edit({d}, .{{ .kind = .number, .n = {s} }});\n", .{ ei, call }) catch unreachable;
-                }
-                bridgeCount += 1;
-            }
-            if (bridgeCount > 0) {
-                scode.appendSlice(allocator, "    if (s.data.clock.active) {\n        const g = s.bindings();\n") catch unreachable;
-                scode.appendSlice(allocator, bridge.items) catch unreachable;
-                scode.appendSlice(allocator, "        g.advance(0);\n        g.sync(&s.sm_vm, &s.sm_vmpend);\n    }\n") catch unreachable;
-            }
         }
         scode.appendSlice(allocator, "    s.clock += dt * 30.0;\n}\n") catch unreachable;
         const sItem = allocator.create(ast.Item) catch unreachable;
@@ -15726,7 +15677,7 @@ pub const Scene = @field(@This(), "CompiledScene");
             std.mem.startsWith(u8, kv, "RIVE_INPUTS=")) s.has_schedule = true;
     }
     __initScripts(s);
-    _ = s.bindings();
+    if (@TypeOf(s.*).__bind_host) _ = s.bindings();
     return s;
 }
 
