@@ -7926,6 +7926,27 @@ const ChildIndex = struct {
         }
     }
 };
+
+// Frame-scoped memo wrapper for __eval_N (perf-arc-1): one flat store, slot =
+// (paint.epoch, eval id, anim mask, child_ticks bits). paint.epoch is bumped by
+// render() per frame and by scriptInstances per placement/source pass, so it
+// already denotes the pose; child_ticks joins the key anyway because eval
+// bodies read it directly. A collision is a miss, never a wrong value.
+fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: usize, hasAnim: bool, forceEnv: ?[]const u8) []const u8 {
+    var w = std.ArrayList(u8).empty;
+    const animDecl = if (hasAnim) ", anim: u64" else "";
+    const animKey = if (hasAnim) "anim" else "0";
+    const implCall = if (hasAnim) std.fmt.allocPrint(alloc, "{s}_impl(s, anim)", .{evalName}) catch unreachable else std.fmt.allocPrint(alloc, "{s}_impl(s)", .{evalName}) catch unreachable;
+    w.writer(alloc).print("fn {s}(s: *Scene{s}) f64 {{\n", .{ evalName, animDecl }) catch unreachable;
+    if (forceEnv) |fe| {
+        w.writer(alloc).print("    if (s.has_debug and std.posix.getenv(\"{s}\") != null) return std.fmt.parseFloat(f64, std.posix.getenv(\"{s}\").?) catch 1.0;\n", .{ fe, fe }) catch unreachable;
+    }
+    w.writer(alloc).print("    const __t: u64 = if (s.child_ticks) |__ct| @as(u64, @bitCast(__ct)) else 0;\n    const __i = @as(usize, @intCast((({s} *% 0x9E3779B97F4A7C15) ^ (__t *% 0xD6E8FEB86659FD93)) >> 53)) ^ ({d} & 2047);\n", .{ animKey, grpIdx }) catch unreachable;
+    w.writer(alloc).print("    if (s.paint.epoch != 0 and __ec_stamp[__i] == s.paint.epoch and __ec_id[__i] == {d} and __ec_anim[__i] == {s} and __ec_ticks[__i] == __t) return __ec_val[__i];\n", .{ grpIdx, animKey }) catch unreachable;
+    w.writer(alloc).print("    const __v = {s};\n    __ec_val[__i] = __v;\n    __ec_anim[__i] = {s};\n    __ec_ticks[__i] = __t;\n    __ec_id[__i] = {d};\n    __ec_stamp[__i] = s.paint.epoch;\n    return __v;\n}}\n", .{ implCall, animKey, grpIdx }) catch unreachable;
+    return w.toOwnedSlice(alloc) catch unreachable;
+}
+
 // ---- the comptime scene loader ------------------------------------------
 ~[comptime|transform]pub tor load-scene {
     invocation: *const Invocation,
@@ -8972,6 +8993,10 @@ const ChildIndex = struct {
     // Preserve the authored evaluator ABI and live skin/clip paths even
     // when only the root timeline plays. smIdx controls actual playback.
     const anySm = rootMachine != null or childSms.items.len > 0;
+    // perf-arc-1: frame-scoped __eval_N memoization (SPIKE3_MEMO_EVAL=0
+    // reproduces the unmemoized emitter for A/B).
+    const memoEvalEnv = std.posix.getenv("SPIKE3_MEMO_EVAL");
+    const memoEval = memoEvalEnv == null or std.mem.eql(u8, memoEvalEnv.?, "1");
     // trackEvals also contains constant fallbacks for inactive animations.
     // Only keys actually sampled by standalone autoplay can wake a skin.
     var autoplayTracks = std.AutoHashMap(u64, []const u8).init(allocator);
@@ -9465,6 +9490,10 @@ const ChildIndex = struct {
     defer holdWrites.deinit(allocator);
     var evalSmK = std.AutoHashMap(u64, i64).init(allocator);
     defer evalSmK.deinit();
+    if (memoEval) {
+        const ecDecls = "var __ec_val: [2048]f64 = undefined;\nvar __ec_anim: [2048]u64 = @splat(0);\nvar __ec_id: [2048]u32 = @splat(0);\nvar __ec_stamp: [2048]u64 = @splat(0);\nvar __ec_ticks: [2048]u64 = @splat(0);\n";
+        appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{ .code = ecDecls, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
+    }
     var grpIt = propTracks.iterator();
     var grpIdx: usize = 0;
     while (grpIt.next()) |entry| : (grpIdx += 1) {
@@ -9472,20 +9501,25 @@ const ChildIndex = struct {
         const list = entry.value_ptr.items;
         const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{grpIdx}) catch unreachable;
         const fallback = list[0].bindLit;
+        const branch1 = !anySm or (rootTimeline != null and list[0].ab == @as(i64, @intCast(ab)));
         var code = std.ArrayList(u8).empty;
-        if (!anySm or (rootTimeline != null and list[0].ab == @as(i64, @intCast(ab)))) {
+        if (branch1) {
             // Child machines still require the mask argument on every evaluator.
             const maskArg = if (anySm) ", _: u64" else "";
+            const implArg = if (memoEval) "_impl" else "";
+            const wrapperAnim = if (anySm) true else false;
             for (list) |te| {
                 const sampleTime = te.autoplayTime orelse continue;
                 if (!anySm and rootTimeline != null) autoplayTracks.put(key, evalName) catch unreachable;
-                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene{s}) f64 {{ return __core.evalKf(&__kf_{d}, {s}); }}\n", .{ evalName, maskArg, te.trackIdx, sampleTime }) catch unreachable) catch unreachable;
+                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}{s}(s: *Scene{s}) f64 {{ return __core.evalKf(&__kf_{d}, {s}); }}\n", .{ evalName, implArg, maskArg, te.trackIdx, sampleTime }) catch unreachable) catch unreachable;
+                if (memoEval) code.appendSlice(allocator, emitEvalCacheWrapper(allocator, evalName, grpIdx, wrapperAnim, null)) catch unreachable;
                 break;
             } else {
-                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene{s}) f64 {{ _ = s; return {s}; }}\n", .{ evalName, maskArg, fallback }) catch unreachable) catch unreachable;
+                code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}{s}(s: *Scene{s}) f64 {{ _ = s; return {s}; }}\n", .{ evalName, implArg, maskArg, fallback }) catch unreachable) catch unreachable;
+                if (memoEval) code.appendSlice(allocator, emitEvalCacheWrapper(allocator, evalName, grpIdx, wrapperAnim, null)) catch unreachable;
             }
         } else {
-            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}(s: *Scene, anim: u64) f64 {{\n", .{evalName}) catch unreachable) catch unreachable;
+            code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}{s}(s: *Scene, anim: u64) f64 {{\n", .{ evalName, if (memoEval) "_impl" else "" }) catch unreachable) catch unreachable;
             var body = std.ArrayList(u8).empty;
             if (list.len == 1) body.writer(allocator).print("    if (comptime __child_ab == __kf_{0d}.ab) {{ if (s.child_ticks) |ticks| return __core.evalKf(&__kf_{0d}, ticks); }}\n", .{list[0].trackIdx}) catch unreachable;
             const forceEnv = std.fmt.allocPrint(allocator, "SPIKE3_FORCE_EVAL_{d}", .{grpIdx}) catch unreachable;
@@ -9834,6 +9868,10 @@ const ChildIndex = struct {
             if (!usesAnim) code.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
             code.appendSlice(allocator, bodyBytes) catch unreachable;
             code.appendSlice(allocator, "}\n") catch unreachable;
+        }
+        if (memoEval and !branch1) {
+            const fe = std.fmt.allocPrint(allocator, "SPIKE3_FORCE_EVAL_{d}", .{grpIdx}) catch unreachable;
+            code.appendSlice(allocator, emitEvalCacheWrapper(allocator, evalName, grpIdx, true, fe)) catch unreachable;
         }
         const appItem = allocator.create(ast.Item) catch unreachable;
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
