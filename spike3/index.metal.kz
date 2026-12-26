@@ -137,6 +137,12 @@ var mtl_pipe_canvas: MTLId = null;
 var mtl_pipe_blend: MTLId = null;
 var mtl_pipe_blend_grad: MTLId = null;
 var mtl_pipe_blend_tex: MTLId = null;
+var mtl_pipe_gpu: MTLId = null;
+var mtl_pipe_nocolor_gpu: MTLId = null;
+var mtl_pipe_blend_gpu: MTLId = null;
+var mtl_pipe_grad_gpu: MTLId = null;
+var mtl_pipe_blend_grad_gpu: MTLId = null;
+var mtl_fnSV: MTLId = null;
 var mtl_pipe_blur: MTLId = null;
 var mtl_fnBlurV: MTLId = null;
 var mtl_fnBlurF: MTLId = null;
@@ -236,6 +242,44 @@ fn cpuRecTess() bool {
     return CPU_REC_TESS;
 }
 
+var TESS_STATS: bool = false;
+var TESS_STATS_CHECKED: bool = false;
+var st_prep: u64 = 0;
+var st_cov_hit: u64 = 0;
+var st_saved_hit: u64 = 0;
+var st_grid_hit: u64 = 0;
+var st_miss: u64 = 0;
+var st_flat_calls: u64 = 0;
+var st_cubics: u64 = 0;
+var st_flat_steps: u64 = 0;
+var st_flat_pts: u64 = 0;
+var st_tris: u64 = 0;
+var st_ear_iters: u64 = 0;
+var st_stroke_prep: u64 = 0;
+var st_stroke_scripted: u64 = 0;
+var st_stroke_reuse: u64 = 0;
+var st_stroke_base: u64 = 0;
+var st_fill_flatreuse: u64 = 0;
+var st_fill_prep: u64 = 0;
+var st_match_checks: u64 = 0;
+var st_route: [8]u64 = @splat(0);
+var st_gpu: u64 = 0;
+var st_gpu_verts: u64 = 0;
+var st_frame: u64 = 0;
+fn tessStats() bool {
+    if (!TESS_STATS_CHECKED) {
+        TESS_STATS = (std.posix.getenv("SPIKE3_TESS_STATS") != null);
+        TESS_STATS_CHECKED = true;
+    }
+    return TESS_STATS;
+}
+fn tessStatsDump() void {
+    if (!tessStats()) return;
+    std.debug.print("TESSSTATS f={d} prep={d} (fill={d} stroke={d}) cov={d} saved={d} grid={d} miss={d} matchchk={d} | flat={d} cubics={d} steps={d} pts={d} tris={d} earit={d} tricache={d}/{d} stroke(scripted={d} base={d} reuse={d}) fillreuse={d}\n", .{ st_frame, st_prep, st_fill_prep, st_stroke_prep, st_cov_hit, st_saved_hit, st_grid_hit, st_miss, st_match_checks, st_flat_calls, st_cubics, st_flat_steps, st_flat_pts, st_tris, st_ear_iters, st_tricache_hit, st_tricache_miss, st_stroke_scripted, st_stroke_base, st_stroke_reuse, st_fill_flatreuse });
+        std.debug.print("TESSROUTE chords={d} tangent={d} local_curve={d} projected_lines={d} round_polygon={d}\n", .{ st_route[0], st_route[1], st_route[2], st_route[3], st_route[4] });
+        std.debug.print("TESSGPU emits={d} verts={d}\n", .{ st_gpu, st_gpu_verts });
+}
+
 fn envU64(comptime name: [:0]const u8, default: u64) u64 {
     const v = std.posix.getenv(name) orelse return default;
     return std.fmt.parseInt(u64, v, 10) catch default;
@@ -254,12 +298,15 @@ fn traceEnabled(comptime name: [:0]const u8) bool {
 
 
 fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
-    return makePipeMode(writeMask, frag, blending, false);
+    return makePipeMode(writeMask, frag, blending, false, mtl_fnV, true);
 }
-fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool) MTLId {
+fn makePipeGpu(writeMask: u64, frag: MTLId, blending: bool) MTLId {
+    return makePipeMode(writeMask, frag, blending, false, mtl_fnSV, false);
+}
+fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool, vert: MTLId, vertexDesc: bool) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, pdesc, mtlSel("setRasterSampleCount:"), MSAA_SAMPLES);
-    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), mtl_fnV);
+    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), vert);
     mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), frag);
     const atts = mtlSend(MTLId, pdesc, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
@@ -272,22 +319,24 @@ fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool) MTL
     mtlSend1(void, u64, att0, mtlSel("setSourceAlphaBlendFactor:"), @as(u64, 1));
     mtlSend1(void, u64, att0, mtlSel("setDestinationAlphaBlendFactor:"), @as(u64, 5));
     mtlSend1(void, u64, att0, mtlSel("setWriteMask:"), writeMask);
-    const vdesc = mtlSend(MTLId, mtlCls("MTLVertexDescriptor"), mtlSel("new"));
-    const vattrs = mtlSend(MTLId, vdesc, mtlSel("attributes"));
-    const a0 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
-    mtlSend1(void, u64, a0, mtlSel("setFormat:"), @as(u64, 29));
-    mtlSend1(void, u64, a0, mtlSel("setOffset:"), @as(u64, 0));
-    mtlSend1(void, u64, a0, mtlSel("setBufferIndex:"), @as(u64, 0));
-    const a1 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
-    mtlSend1(void, u64, a1, mtlSel("setFormat:"), @as(u64, 31));
-    mtlSend1(void, u64, a1, mtlSel("setOffset:"), @as(u64, 8));
-    mtlSend1(void, u64, a1, mtlSel("setBufferIndex:"), @as(u64, 0));
-    const layouts = mtlSend(MTLId, vdesc, mtlSel("layouts"));
-    const l0 = mtlSend1(MTLId, u64, layouts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
-    mtlSend1(void, u64, l0, mtlSel("setStride:"), @as(u64, 24));
-    mtlSend1(void, u64, l0, mtlSel("setStepFunction:"), @as(u64, 1));
-    mtlSend1(void, u64, l0, mtlSel("setStepRate:"), @as(u64, 1));
-    mtlSend1(void, MTLId, pdesc, mtlSel("setVertexDescriptor:"), vdesc);
+    if (vertexDesc) {
+        const vdesc = mtlSend(MTLId, mtlCls("MTLVertexDescriptor"), mtlSel("new"));
+        const vattrs = mtlSend(MTLId, vdesc, mtlSel("attributes"));
+        const a0 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+        mtlSend1(void, u64, a0, mtlSel("setFormat:"), @as(u64, 29));
+        mtlSend1(void, u64, a0, mtlSel("setOffset:"), @as(u64, 0));
+        mtlSend1(void, u64, a0, mtlSel("setBufferIndex:"), @as(u64, 0));
+        const a1 = mtlSend1(MTLId, u64, vattrs, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
+        mtlSend1(void, u64, a1, mtlSel("setFormat:"), @as(u64, 31));
+        mtlSend1(void, u64, a1, mtlSel("setOffset:"), @as(u64, 8));
+        mtlSend1(void, u64, a1, mtlSel("setBufferIndex:"), @as(u64, 0));
+        const layouts = mtlSend(MTLId, vdesc, mtlSel("layouts"));
+        const l0 = mtlSend1(MTLId, u64, layouts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+        mtlSend1(void, u64, l0, mtlSel("setStride:"), @as(u64, 24));
+        mtlSend1(void, u64, l0, mtlSel("setStepFunction:"), @as(u64, 1));
+        mtlSend1(void, u64, l0, mtlSel("setStepRate:"), @as(u64, 1));
+        mtlSend1(void, MTLId, pdesc, mtlSel("setVertexDescriptor:"), vdesc);
+    }
     mtlSend1(void, u64, pdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
     if (regional) TileDepth.formats(pdesc);
     var err: MTLId = null;
@@ -352,6 +401,16 @@ fn mtlEnsure() bool {
     majority_blend_grad = makePipe(0xf, majority_blend_grad_fn, false) orelse return false;
     mtl_pipe_blend = makePipe(0xf, fnFB, false);
     mtl_pipe_blend_grad = makePipe(0xf, fnGB, false);
+    mtl_fnSV = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlStrokeVert"));
+    if (mtl_fnSV != null) {
+        // Vertex-shader stroke expansion never runs while ReplayRegion is
+        // active, so the gpu set needs only the ordinary (non-regional) pipes.
+        mtl_pipe_gpu = makePipeGpu(0xf, mtl_fnF, true);
+        mtl_pipe_nocolor_gpu = makePipeGpu(0, mtl_fnF, true);
+        mtl_pipe_blend_gpu = makePipeGpu(0xf, fnFB, false);
+        mtl_pipe_grad_gpu = makePipeGpu(0xf, mtl_fnG, true);
+        mtl_pipe_blend_grad_gpu = makePipeGpu(0xf, fnGB, false);
+    }
     RegionalPipes.Frag = RegionalPipes.create(lib, "regionalFrag", true, null) orelse return false;
     RegionalPipes.CapsuleFrag = RegionalPipes.create(lib, "regionalCapsuleFrag", true, null) orelse return false;
     RegionalPipes.GradFrag = RegionalPipes.create(lib, "regionalGradFrag", true, null) orelse return false;
@@ -360,6 +419,7 @@ fn mtlEnsure() bool {
     RegionalPipes.GradFragBlend = RegionalPipes.create(lib, "regionalGradFragBlend", false, null) orelse return false;
     RegionalPipes.MajorityGradBlend = RegionalPipes.create(lib, "regionalMajorityGradBlend", false, null) orelse return false;
     if (mtl_pipe == null or mtl_pipe_nocolor == null or mtl_pipe_grad == null or mtl_pipe_clip == null or mtl_pipe_blend == null or mtl_pipe_blend_grad == null) return false;
+    if (mtl_fnSV != null and (mtl_pipe_gpu == null or mtl_pipe_nocolor_gpu == null or mtl_pipe_blend_gpu == null or mtl_pipe_grad_gpu == null or mtl_pipe_blend_grad_gpu == null)) return false;
     // Nonzero winding: front-facing stencil +1, back-facing -1 (wrap). The
     // fill quad then keeps only samples whose accumulated winding != 0, which
     // is exactly SVG's default fill-rule — glyph counters stay holes.
@@ -652,7 +712,7 @@ const RegionalPipes = struct {
     fn create(lib: MTLId, comptime name: [:0]const u8, blend: bool, desc: MTLId) MTLId {
         const frag = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr(name)) orelse return null;
         defer mtlSend(void, frag, mtlSel("release"));
-        if (desc == null) return makePipeMode(0xf, frag, blend, true);
+        if (desc == null) return makePipeMode(0xf, frag, blend, true, mtl_fnV, true);
         TileDepth.formats(desc);
         mtlSend1(void, MTLId, desc, mtlSel("setFragmentFunction:"), frag);
         var err: MTLId = null;
@@ -786,6 +846,31 @@ fn bindVertices(enc: MTLId, bytes: [*]const u8, len: usize) void {
     @memcpy(dest[0..len], bytes[0..len]);
     mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vring_buf, @as(u64, vring_offset), @as(u64, 0));
     vring_offset += len;
+}
+
+// GPU stroke blob: one contiguous upload split into buffer(1) points and
+// buffer(2) work words, plus the constant StrokeVP on buffer(3).
+fn bindGpuStroke(enc: MTLId, g: GpuStroke) void {
+    const len = g.data.len;
+    vring_offset = (vring_offset + 255) & ~@as(usize, 255);
+    if (len > upload_limit or (ReplayUploads.active and vring_offset + len > (ReplayUploads.index + 1) * ReplayUploads.size)) {
+        const one = mtlSend3(MTLId, [*]const u8, u64, u64, mtl_dev,
+            mtlSel("newBufferWithBytes:length:options:"), g.data.ptr, len, 0) orelse @panic("gpu stroke upload failed");
+        defer mtlSend(void, one, mtlSel("release"));
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), one, @as(u64, 0), @as(u64, 1));
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), one, @as(u64, g.work_off), @as(u64, 2));
+    } else {
+        ReplayUploads.beforeWrite();
+        const page_offset = vring_offset;
+        ensureVring(vring_offset + len);
+        if (ReplayUploads.active) vring_offset = page_offset;
+        const dest = vring_ptr + vring_offset;
+        @memcpy(dest[0..len], g.data[0..len]);
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vring_buf, @as(u64, vring_offset), @as(u64, 1));
+        mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), vring_buf, @as(u64, vring_offset + g.work_off), @as(u64, 2));
+        vring_offset += len;
+    }
+    mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setVertexBytes:length:atIndex:"), @ptrCast(&g.vp), @sizeOf(StrokeVP), @as(u64, 3));
 }
 
 fn clearFrame() void {
@@ -1034,6 +1119,9 @@ fn fillSteps(x: f64, y: f64, pts: []const f64) usize {
 var fill_steps_scratch: std.ArrayList(usize) = .empty;
 var fill_steps_override: ?[]const usize = null;
 var fill_steps_idx: usize = 0;
+var CUBIC_DUMP: bool = false;
+var CUBIC_DUMP_CHECKED: bool = false;
+var cubic_dump_file: std.fs.File = undefined;
 
 fn fillStepSignature() []const usize {
     fill_steps_scratch.clearRetainingCapacity();
@@ -1158,6 +1246,8 @@ const StrokeProjection = struct {
 };
 
 fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
+    const ts = tessStats();
+    if (ts) st_flat_calls += 1;
     stroke_cubics.clearRetainingCapacity();
     flat_pts.clearRetainingCapacity();
     flat_counts.clearRetainingCapacity();
@@ -1189,6 +1279,7 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
                 cx = s.pts[0]; cy = s.pts[1];
             },
             3 => {
+                if (ts) { st_cubics += 1; }
                 if (!open) { open = true; emitPt(cx, cy, &count); }
                 const px = cx; const py = cy;
                 if (projection) |proj| {
@@ -1206,6 +1297,20 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
                     .stroke => strokeSteps(px, py, &s.pts, device),
                     .local_curve => localStrokeSteps(px, py, &s.pts, device),
                 };
+                if (!CUBIC_DUMP_CHECKED) {
+                    CUBIC_DUMP_CHECKED = true;
+                    CUBIC_DUMP = std.posix.getenv("SPIKE3_CUBIC_DUMP") != null;
+                    if (CUBIC_DUMP) cubic_dump_file = std.fs.cwd().createFile("/tmp/cubics.txt", .{}) catch unreachable;
+                }
+                if (CUBIC_DUMP and mode == .fill) {
+                    const m = currentCtm();
+                    var buf: [1024]u8 = undefined;
+                    dump_blk: {
+                        const line = std.fmt.bufPrint(&buf, "{d} {d} {d} {d} | {d} {d} {d} {d} {d} {d} | {d} {d} {d} {d} {d} {d}\n", .{ px, py, steps, @intFromEnum(mode), s.pts[0], s.pts[1], s.pts[2], s.pts[3], s.pts[4], s.pts[5], m[0], m[1], m[2], m[3], m[4], m[5] }) catch break :dump_blk;
+                        cubic_dump_file.writeAll(line) catch {};
+                    }
+                }
+                if (ts) st_flat_steps += steps;
                 for (1..steps + 1) |si| {
                     const t = @as(f64, @floatFromInt(si)) / @as(f64, @floatFromInt(steps));
                     const u = 1.0 - t;
@@ -1226,6 +1331,7 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
         }
     }
     if (open and count > 0) { flat_counts.append(std.heap.page_allocator, count) catch {}; flat_closed.append(std.heap.page_allocator, 0) catch {}; }
+    if (ts) st_flat_pts += flat_pts.items.len;
 }
 
 fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) void {
@@ -1243,7 +1349,9 @@ fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) vo
     var guard: usize = 0;
     const maxit = n * n * 4 + 16;
     var fanned = false;
+    const ts = tessStats();
     while (idx.items.len > 3 and guard < maxit and !fanned) : (guard += 1) {
+        if (ts) st_ear_iters += 1;
         var clipped = false;
         const m = idx.items.len;
         var k: usize = 0;
@@ -1465,12 +1573,16 @@ const Triangles = struct {
     }
 };
 
+var st_tricache_hit: u64 = 0;
+var st_tricache_miss: u64 = 0;
 fn collectTris() Triangles {
     if (!TESS_CACHE) return .{ .indices = collectTrisImpl(), .owned = true };
     const contours = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(flat_counts.items));
     const key = std.hash.Wyhash.hash(contours, std.mem.sliceAsBytes(flat_pts.items));
-    if (tri_cache.get(key)) |cached| return .{ .indices = cached, .owned = false };
+    if (tri_cache.get(key)) |cached| { if (tessStats()) st_tricache_hit += 1; return .{ .indices = cached, .owned = false }; }
+    if (tessStats()) st_tricache_miss += 1;
     const t = collectTrisImpl();
+    if (tessStats()) st_tris += @intCast(t.len);
     tri_cache.put(key, t) catch return .{ .indices = t, .owned = true };
     return .{ .indices = t, .owned = false };
 }
@@ -2142,12 +2254,84 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
 // vertex input, including the non-scaling stroke transform, on each hit.
 // Gradient parameters, blend and clip bindings remain live at draw time.
 const StrokeStyle = struct { thickness: f64, join: i64, cap: i64, base: ?[6]f64, scripted: bool, baked_trim: bool, outer_feather: bool, gradient: bool = false };
+
+// Constant parameters for mtlStrokeVert, packed as double-single float
+// pairs. Layout must match StrokeVP in rive/metal/path.metal.
+const StrokeVP = extern struct {
+    mS: [12]f32,
+    mM: [12]f32,
+    halfw: [2]f32,
+    one: [2]f32,
+    c125: [2]f32,
+    c1e9: [2]f32,
+    c16: [2]f32,
+    grid: f32,
+    refine: f32,
+    fbw: f32,
+    fbh: f32,
+    color: [4]f32,
+    spare: [4]f32,
+};
+
+// Vertex-shader stroke geometry: a packed point/work blob plus the
+// constant params. `data` aliases gpu_scratch for transient draws or the
+// geometry arena for cached entries; bind() consumes it synchronously.
+const GpuStroke = struct {
+    data: []const u8,
+    work_off: u32,
+    count: u32,
+    vp: StrokeVP,
+};
+
+var gpu_scratch: []u8 = &.{};
+var gpu_scratch_cap: usize = 0;
+var pending_gpu: ?GpuStroke = null;
+var gpu_ctx_ok: bool = false;
+var gpu_stroke_on: ?bool = null;
+
+fn gpuStroke() bool {
+    if (gpu_stroke_on == null) {
+        gpu_stroke_on = std.mem.eql(u8, std.posix.getenv("SPIKE3_GPU_STROKE") orelse "", "1");
+    }
+    return gpu_stroke_on.?;
+}
+
+fn gpuScratch(n: usize) []u8 {
+    if (gpu_scratch_cap < n) {
+        if (gpu_scratch_cap != 0) std.heap.page_allocator.free(gpu_scratch);
+        gpu_scratch = std.heap.page_allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(256), n) catch
+            @panic("spike3 metal: OOM gpu stroke");
+        gpu_scratch_cap = n;
+    }
+    return gpu_scratch[0..n];
+}
+
+fn dsF(x: f64) [2]f32 {
+    const hi: f32 = @floatCast(x);
+    return .{ hi, @floatCast(x - @as(f64, @floatCast(hi))) };
+}
+
+fn dsM(m: [6]f64) [12]f32 {
+    var out: [12]f32 = undefined;
+    for (m, 0..) |v, k| {
+        const p = dsF(v);
+        out[k * 2] = p[0];
+        out[k * 2 + 1] = p[1];
+    }
+    return out;
+}
+
 const Geometry = struct {
     len: usize,
     bytes: []const MVtx = &.{},
     buffer: MTLId = null,
+    gpu: ?GpuStroke = null,
 
     fn bind(self: Geometry, enc: MTLId) void {
+        if (self.gpu) |g| {
+            bindGpuStroke(enc, g);
+            return;
+        }
         if (self.buffer != null) {
             mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), self.buffer, 0, 0);
         } else {
@@ -2534,7 +2718,7 @@ const TileDepth = struct {
         mtlSend1(void, u64, desc, mtlSel("setDepthAttachmentPixelFormat:"), @as(u64, 260));
     }
     fn init() void {
-        no_color = makePipeMode(0, null, false, true);
+        no_color = makePipeMode(0, null, false, true, mtl_fnV, true);
         seed_state = makeDepthDS(0, 0, 0, 7, 0, 0, 7, true);
         states = .{
             makeDepthDS(6, 7, 0, 7, 255, 255, 2, false),
@@ -2935,6 +3119,8 @@ fn repeatRender() bool {
 fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     path_painted = true;
     ensureFrame();
+    const ts = tessStats();
+    if (ts) { st_prep += 1; if (stroke == null) st_fill_prep += 1 else st_stroke_prep += 1; }
     const index = geometry_index;
     geometry_index += 1;
     const shift = Coverage.shift(Coverage.classify(color, stroke));
@@ -2951,6 +3137,7 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         Coverage.cursor += 1;
         if (slot.*) |*entry| {
             if (entry.refine == refine and entry.matches(color, stroke)) {
+                if (ts) st_cov_hit += 1;
                 // bindVertices copies this scratch range before the next draw.
                 const copy = vertexScratch(entry.geometry.len);
                 @memcpy(copy, entry.geometry.bytes);
@@ -2966,7 +3153,11 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     var stroke_reuse: ?*const SavedGeometry = null;
     if (cache) {
         if (saved_geometry[index]) |*entry| {
-            if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
+            if (ts) st_match_checks += 1;
+            // GPU entries serve only draws that can bind the ordinary gpu
+            // pipes: no coverage shift and no live replay tile directory.
+            if (entry.refine == refine and entry.matches(color, stroke) and
+                (entry.geometry.gpu == null or (!shift and !ReplayRegion.active()))) { if (ts) st_saved_hit += 1; return entry.geometry; }
             if (stroke == null) {
                 fill_steps = fillStepSignature();
                 fill_steps_ready = true;
@@ -2978,20 +3169,24 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         geometry_budget != 0 and index < Coverage.fixed_grid.len;
     if (grid_cache) {
         if (Coverage.fixed_grid[index]) |*entry| {
-            if (entry.refine == refine and entry.matches(color, stroke)) return entry.geometry;
+            if (entry.refine == refine and entry.matches(color, stroke)) { if (ts) st_grid_hit += 1; return entry.geometry; }
         }
     }
     Coverage.refine = refine;
     defer Coverage.refine = false;
+    if (ts) st_miss += 1;
     var fill_batch: ?Triangles = null;
     defer if (fill_batch) |batch| batch.deinit();
     var fresh_fill_pts: []const f64 = &.{};
     var fresh_fill_tris: []const u32 = &.{};
     var fresh_stroke_grid = false;
+    var gpu_geom: ?GpuStroke = null;
     const verts = if (stroke) |style| blk: {
         if (stroke_reuse) |entry| {
+            if (ts) st_stroke_reuse += 1;
             break :blk strokeVertices(color, entry.stroke_grid, entry.stroke_xy);
         }
+        if (ts) { if (style.scripted) st_stroke_scripted += 1; if (style.base != null) st_stroke_base += 1; }
         var grid = false;
         // Outline emission is the tessellation whale: pre-size once per stroke
         // so appendXY's per-point grow check never fires mid-soup.
@@ -3001,12 +3196,23 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
             if (sampledCubicStroke(style.thickness / 2, style.join, style.cap, .scripted, .{ 1, 0, 0, 1, 0, 0 })) break :blk strokeVertices(color, true, stroke_xy.items);
             grid = scriptedLineStroke();
         }
+        gpu_ctx_ok = !shift and !ReplayRegion.active();
         const outline = buildStrokeGeometry(style.thickness, style.join, style.cap, style.baked_trim, style) orelse return null;
+        if (pending_gpu) |pg| {
+            pending_gpu = null;
+            fresh_stroke_grid = grid or outline != .chords;
+            var vp = pg.vp;
+            vp.grid = if (fresh_stroke_grid) 1 else 0;
+            vp.color = color;
+            gpu_geom = .{ .data = pg.data, .work_off = pg.work_off, .count = pg.count, .vp = vp };
+            break :blk vertexScratch(0);
+        }
         if (stroke_xy.items.len < 6) return null;
         fresh_stroke_grid = grid or outline != .chords;
         break :blk strokeVertices(color, fresh_stroke_grid, stroke_xy.items);
     } else blk: {
         if (flat_reuse) |entry| {
+            if (ts) st_fill_flatreuse += 1;
             break :blk fillVerts(entry.flat_pts, entry.fill_tris, color[0], color[1], color[2], color[3]);
         }
         if (fill_steps_ready) {
@@ -3023,6 +3229,24 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         fresh_fill_tris = batch.indices;
         break :blk fillVerts(fresh_fill_pts, fresh_fill_tris, color[0], color[1], color[2], color[3]);
     };
+    if (gpu_geom) |gg| {
+        const geometry = Geometry{ .len = gg.count, .gpu = gg };
+        // Keep only the first geometry in a slot, mirroring the vertex path.
+        if (!cache or saved_geometry[index] != null) return geometry;
+        const path = cur_path.segs.items;
+        const cost = path.len * @sizeOf(PathSeg) + gg.data.len + @sizeOf(StrokeVP);
+        if (cost > geometry_budget) return geometry;
+        geometry_budget -= cost;
+        const alloc = geometry_arena.allocator();
+        const segments = alloc.dupe(PathSeg, path) catch return geometry;
+        const data = alloc.dupe(u8, gg.data) catch return geometry;
+        const entry = SavedGeometry{ .path = segments, .matrix = currentCtm(), .color = color,
+            .stroke = stroke, .geometry = .{ .len = gg.count, .gpu = .{
+                .data = data, .work_off = gg.work_off, .count = gg.count, .vp = gg.vp } },
+            .refine = refine };
+        saved_geometry[index] = entry;
+        return entry.geometry;
+    }
     if (shift) {
         if (replay) |slot| Coverage.remember(slot, verts, color, stroke);
         return Coverage.shifted(verts);
@@ -3376,14 +3600,15 @@ fn strokeVertices(color: [4]f32, grid: bool, xy: []const f64) []MVtx {
 }
 
 fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: MTLId, union_stroke: bool) void {
-    const nv = vbuf.len;
+    const nv: usize = if (vbuf.gpu) |g| g.count else vbuf.len;
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, mask);
+    const gpu = vbuf.gpu != null;
     // The same triangles consume and clear the coverage on first hit.
     // Each MSAA sample receives paint exactly once, even at self-crossings.
     if (union_stroke) {
-        setEncPipe(enc, mtl_pipe_nocolor);
+        setEncPipe(enc, if (gpu) mtl_pipe_nocolor_gpu else mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_union);
         setEncStencilRef(enc, 1);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
@@ -3392,17 +3617,17 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
     } else setEncDs(enc, mtl_ds_always);
     if (grad) |gd| {
         if (gd.blend == 3) {
-            setEncPipe(enc, mtl_pipe_grad);
+            setEncPipe(enc, if (gpu) mtl_pipe_grad_gpu else mtl_pipe_grad);
         } else {
-            setEncPipe(enc, mtl_pipe_blend_grad);
+            setEncPipe(enc, if (gpu) mtl_pipe_blend_grad_gpu else mtl_pipe_blend_grad);
         }
         bindGradient(enc, gd);
         if (gd.blend != 3) setBlendParams(enc, gd.blend, gd.amt, 2);
     } else {
         if (blend == 3) {
-            setEncPipe(enc, mtl_pipe);
+            setEncPipe(enc, if (gpu) mtl_pipe_gpu else mtl_pipe);
         } else {
-            setEncPipe(enc, mtl_pipe_blend);
+            setEncPipe(enc, if (gpu) mtl_pipe_blend_gpu else mtl_pipe_blend);
             setBlendParams(enc, blend, amt, 0);
         }
     }
@@ -3759,9 +3984,150 @@ fn sampleStrokeChain(style: StrokeStyle) bool {
 }
 
 fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, style: StrokeStyle) ?StrokeOutline {
+    const r = buildStrokeGeometryImpl(thickness, join, cap, baked_trim, style);
+    if (r) |o| {
+        switch (o) {
+            .chords => st_route[0] += 1,
+            .tangent => st_route[1] += 1,
+            .local_curve => st_route[2] += 1,
+            .projected_lines => st_route[3] += 1,
+            .round_polygon => st_route[4] += 1,
+        }
+    }
+    return r;
+}
+
+// The post-emission route label, factored so the GPU path reports the same
+// StrokeOutline the CPU edge loop would have produced.
+fn factorOutlineLabel(wide_open: bool, cap: i64, closed_miter: bool, closed_hairline: bool, wide: WideContour, projected_trim: bool) StrokeOutline {
+    const path = cur_path.segs.items;
+    // Snap expanded polyline joins together, leaving the centerline intact.
+    if (wide_open and cap == 0 and path.len > 2) {
+        for (path[1..]) |seg| {
+            if (seg.verb != 1) break;
+        } else return .projected_lines;
+    }
+    // Quantize the expanded joins of closed line rings, leaving the source points intact.
+    if (closed_miter) {
+        for (path[1..path.len - 1]) |seg| {
+            if (seg.verb != 1) break;
+        } else return .projected_lines;
+    }
+    // Keep both sides of a subpixel outline on the same device grid.
+    if (closed_hairline) return .projected_lines;
+    // Snap the projected sides and round joins together.
+    if (wide == .round_polygon) return .round_polygon;
+    // Keep joins and connecting edges on the same grid as the analytic spans.
+    if (stroke_cubics.items.len != 0) return .local_curve;
+    if (projected_trim) {
+        for (cur_path.segs.items) |seg| if (seg.verb == 3) return .chords;
+        return .projected_lines;
+    }
+    return .chords;
+}
+
+// Pack the flattened centerline into the vertex-shader work blob: float4
+// double-single points, then the u32 contour/edge/end tables mtlStrokeVert
+// reads. Returns the route label the CPU loop would have emitted.
+fn emitStrokeGpu(m: [6]f64, s: [6]f64, half: f64, cap: i64,
+    wide_open: bool, closed_miter: bool, closed_hairline: bool,
+    wide: WideContour, projected_trim: bool) ?StrokeOutline {
+    var ncont: usize = 0;
+    var edges_total: usize = 0;
+    var closed_total: usize = 0;
+    var points_total: usize = 0;
+    for (flat_counts.items, 0..) |nc, ci| {
+        const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
+        if (nc >= 2) {
+            ncont += 1;
+            points_total += nc;
+            const edges = if (closed) nc else nc - 1;
+            edges_total += edges;
+            if (closed) closed_total += 1;
+        }
+    }
+    if (ncont == 0 or edges_total == 0) return null;
+    const work_off: usize = (points_total * 16 + 255) & ~@as(usize, 255);
+    const work_words: usize = 4 + ncont * 4 + edges_total * 2 + closed_total;
+    const blob = gpuScratch(work_off + work_words * 4);
+    const pf: [*]f32 = @ptrCast(@alignCast(blob.ptr));
+    const wu: [*]u32 = @ptrCast(@alignCast(blob.ptr + work_off));
+    wu[0] = @intCast(ncont);
+    wu[1] = @intCast(edges_total);
+    wu[2] = @intCast(closed_total);
+    wu[3] = 0;
+    var ci2: u32 = 0;
+    var pt_off: usize = 0;
+    var edge_base: u32 = 0;
+    var eoff: usize = 4 + ncont * 4;
+    var yoff: usize = eoff + edges_total * 2;
+    var fb: usize = 0;
+    for (flat_counts.items, 0..) |nc, ci| {
+        const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
+        if (nc >= 2) {
+            const edges = if (closed) nc else nc - 1;
+            const cr = 4 + @as(usize, ci2) * 4;
+            wu[cr] = @intCast(pt_off);
+            wu[cr + 1] = @intCast(nc);
+            wu[cr + 2] = if (closed) 1 else 0;
+            wu[cr + 3] = edge_base;
+            for (0..nc) |k| {
+                const x = flat_pts.items[(fb + k) * 2];
+                const y = flat_pts.items[(fb + k) * 2 + 1];
+                const xh: f32 = @floatCast(x);
+                const xl: f32 = @floatCast(x - @as(f64, @floatCast(xh)));
+                const yh: f32 = @floatCast(y);
+                const yl: f32 = @floatCast(y - @as(f64, @floatCast(yh)));
+                const o = (pt_off + k) * 4;
+                pf[o] = xh;
+                pf[o + 1] = xl;
+                pf[o + 2] = yh;
+                pf[o + 3] = yl;
+            }
+            for (0..edges) |i| {
+                wu[eoff] = ci2;
+                wu[eoff + 1] = @intCast(i);
+                eoff += 2;
+            }
+            if (closed) {
+                wu[yoff] = ci2;
+                yoff += 1;
+            }
+            edge_base += @intCast(edges);
+            ci2 += 1;
+            pt_off += nc;
+        }
+        fb += nc;
+    }
+    var vp: StrokeVP = undefined;
+    vp.mS = dsM(s);
+    vp.mM = dsM(m);
+    vp.halfw = dsF(half);
+    vp.one = .{ 1, 0 };
+    vp.c125 = .{ 0.125, 0 };
+    vp.c1e9 = dsF(1e-9);
+    vp.c16 = .{ 16, 0 };
+    vp.grid = 0;
+    vp.refine = if (Coverage.refine) 1 else 0;
+    vp.fbw = @floatCast(@as(f64, @floatFromInt(FB_W)));
+    vp.fbh = @floatCast(@as(f64, @floatFromInt(FB_H)));
+    vp.color = .{ 0, 0, 0, 0 };
+    vp.spare = .{ 0, 0, 0, 0 };
+    const label = factorOutlineLabel(wide_open, cap, closed_miter, closed_hairline, wide, projected_trim);
+    const count: u32 = @intCast(edges_total * 15 + closed_total * 9);
+    pending_gpu = .{ .data = blob, .work_off = @intCast(work_off), .count = count, .vp = vp };
+    if (tessStats()) {
+        st_gpu += 1;
+        st_gpu_verts += count;
+    }
+    return label;
+}
+
+fn buildStrokeGeometryImpl(thickness: f64, join: i64, cap: i64, baked_trim: bool, style: StrokeStyle) ?StrokeOutline {
     path_painted = true;
     if (thickness <= 0) return null;
     stroke_xy.clearRetainingCapacity();
+    pending_gpu = null;
     const half = thickness / 2.0;
     // Expand in shape space unless transformAffectsStroke is disabled.
     const basis: [6]f64 = if (strokeBase) |outer|
@@ -3852,6 +4218,16 @@ fn buildStrokeGeometry(thickness: f64, join: i64, cap: i64, baked_trim: bool, st
     };
     flattenPath(mode, projection);
     if (flat_pts.items.len < 4) return null;
+    // Vertex-shader expansion for plain local butt/miter strokes. The gate
+    // mirrors the CPU emitters' assumptions: no joins/caps/discs/cubics,
+    // no outer feather (geometryMask consumes CPU vertices), and only when
+    // the draw can use the ordinary pipes (no coverage shift, no replay).
+    if (gpu_ctx_ok and gpuStroke() and mtl_fnSV != null and
+        join == 0 and cap == 0 and stroke_cubics.items.len == 0 and
+        !style.outer_feather) {
+        if (emitStrokeGpu(m, strokeBase orelse currentCtm(), half, cap,
+            wide_open, closed_miter, closed_hairline, wide, projected_trim)) |label| return label;
+    }
     var cubic: usize = 0;
     var base: usize = 0;
     for (flat_counts.items, 0..) |nc, ci| {
@@ -5310,6 +5686,10 @@ fn setOuterFeather(f: i64, strength: f64) void {
         }
     }
     ReplayKey.begin();
+    if (tessStats()) {
+        st_frame += 1;
+        if (st_frame % 60 == 0) tessStatsDump();
+    }
     Coverage.round_line = false;
     Coverage.oblique_line = false;
     geometry_index = 0;
