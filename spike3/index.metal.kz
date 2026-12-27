@@ -548,6 +548,7 @@ const ClipGeomEntry = struct {
     flat_closed: []const u8,
     tris: []const u32,
     sig: []const usize,
+    ctm: [6]f64,
 };
 
 fn clipGeomOn() bool {
@@ -556,16 +557,24 @@ fn clipGeomOn() bool {
 }
 
 fn clipGeomHash(verbs: []const f64, pts: []const f64) u64 {
+    // Strided sampling, not a full walk: lookup verifies content with
+    // sameF64ArrayBits memcmp anyway, so the hash only has to distribute
+    // the 16384 slots. Full-FNV over every element cost O(path floats)
+    // per push — the dominant clipgeom lookup term on echo.
     var h: u64 = 1469598103934665603;
     h ^= @as(u64, @intCast(verbs.len));
     h *%= 1099511628211;
-    for (verbs) |v| {
+    h ^= @as(u64, @intCast(pts.len));
+    h *%= 1099511628211;
+    const vn = @min(verbs.len, 16);
+    for (0..vn) |i| {
+        const v = verbs[@intCast(i * verbs.len / @max(vn, 1))];
         h ^= @as(u64, @bitCast(v));
         h *%= 1099511628211;
     }
-    h ^= @as(u64, @intCast(pts.len));
-    h *%= 1099511628211;
-    for (pts) |v| {
+    const pn = @min(pts.len, 16);
+    for (0..pn) |i| {
+        const v = pts[@intCast(i * pts.len / @max(pn, 1))];
         h ^= @as(u64, @bitCast(v));
         h *%= 1099511628211;
     }
@@ -635,10 +644,24 @@ fn clipGeomLookup(verbs: []const f64, pts: []const f64) ?*const ClipGeomEntry {
         st_gc_miss += 1;
         return null;
     }
-    clipSigWalk(verbs, pts);
-    if (!std.mem.eql(usize, clip_sig_scratch.items, e.sig)) {
-        st_gc_sigmiss += 1;
-        return null;
+    // The signature is a pure function of (verbs, pts, currentCtm) —
+    // cubicStepBound takes the ctm as its only transform input and the
+    // control points come from the already-verified arrays. Bit-equal
+    // ctm therefore proves sig equality without the per-cubic walk.
+    const ctm = currentCtm();
+    var ctm_eq = true;
+    for (e.ctm, ctm) |a, b| {
+        if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b))) {
+            ctm_eq = false;
+            break;
+        }
+    }
+    if (!ctm_eq) {
+        clipSigWalk(verbs, pts);
+        if (!std.mem.eql(usize, clip_sig_scratch.items, e.sig)) {
+            st_gc_sigmiss += 1;
+            return null;
+        }
     }
     st_gc_hit += 1;
     return e;
@@ -657,6 +680,7 @@ fn clipGeomStore(verbs: []const f64, pts: []const f64, batch: Triangles) void {
         .flat_closed = alloc.dupe(u8, flat_closed.items) catch return,
         .tris = alloc.dupe(u32, batch.indices) catch return,
         .sig = sig,
+        .ctm = currentCtm(),
     };
     clip_geom_entries.append(std.heap.page_allocator, e) catch return;
     clip_geom_tab[clipGeomHash(verbs, pts) & 16383] = @intCast(clip_geom_entries.items.len);
@@ -3437,12 +3461,12 @@ fn tileRectUnion3(a: ?HardClip.Rect, b: ?HardClip.Rect, c: ?HardClip.Rect) ?Hard
 // nonsingular-CTM check. Collinear edges are ignored; a consistent nonzero
 // turn sign means every ear-clipped triangle covers disjoint interior, so
 // nonzero fill == even-odd == direct triangle coverage (stencil-free).
-fn tileConvex() bool {
-    const np = flat_pts.items.len / 2;
+fn tileConvex(pts: []const f64) bool {
+    const np = pts.len / 2;
     if (np < 3) return false;
     const m = currentCtm();
     if (@abs(m[0] * m[3] - m[1] * m[2]) < 1e-18) return false;
-    const p = flat_pts.items;
+    const p = pts;
     var sign: i64 = 0;
     var ex0: f64 = 0;
     var ey0: f64 = 0;
@@ -3558,13 +3582,15 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
     var gc_batch: ?Triangles = null;
     defer if (gc_batch) |b| b.deinit();
     var tris: []const u32 = &.{};
+    var fp: []const f64 = &.{};
+    var ncontours: usize = 0;
     if (clipGeomLookup(verbs, pts)) |e| {
-        flat_pts.clearRetainingCapacity();
-        flat_pts.appendSlice(std.heap.page_allocator, e.flat_pts) catch {};
-        flat_counts.clearRetainingCapacity();
-        flat_counts.appendSlice(std.heap.page_allocator, e.flat_counts) catch {};
-        flat_closed.clearRetainingCapacity();
-        flat_closed.appendSlice(std.heap.page_allocator, e.flat_closed) catch {};
+        // Entry slices are arena-stable: bind them directly instead of
+        // copying flat_pts/flat_counts/flat_closed back into the globals
+        // flattenCurrentPath owns. tileConvex and `single` take the
+        // contour count, so the globals stay untouched on a hit.
+        fp = e.flat_pts;
+        ncontours = e.flat_counts.len;
         tris = e.tris;
     } else {
         var pi: usize = 0;
@@ -3591,13 +3617,15 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
         flattenCurrentPath();
         const batch = collectTris();
         clipGeomStore(verbs, pts, batch);
+        fp = flat_pts.items;
+        ncontours = flat_counts.items.len;
         tris = batch.indices;
         gc_batch = batch;
         if (tessTime()) st_tcp_ns[4] += (std.time.Instant.now() catch unreachable).since(tcp0);
     }
     resetPath();
     const nv = tris.len;
-    const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
+    const vbuf = fillVerts(fp, tris, 1, 1, 1, 1);
     ClipGeom.record(vbuf[0..nv]);
     if (tessTime()) st_tcp_ns[0] += (std.time.Instant.now() catch unreachable).since(tcp0);
     const tcp1 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
@@ -3606,8 +3634,8 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
     // Even-odd parity additionally needs non-overlapping triangles, which
     // a provably convex single contour guarantees (earClip fans only on
     // degenerate input, and tileConvex rejects it).
-    const single = flat_counts.items.len == 1;
-    const simple = tileUniformWinding(vbuf[0..nv]) and (!evenOdd or (single and tileConvex()));
+    const single = ncontours == 1;
+    const simple = tileUniformWinding(vbuf[0..nv]) and (!evenOdd or (single and tileConvex(fp)));
     // Runs before the ctm_depth restore so currentCtm() matches fillVerts.
     st_tile_push += 1;
     if (single) st_tile_single += 1;
@@ -3769,13 +3797,9 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
     var gc_batch: ?Triangles = null;
     defer if (gc_batch) |b| b.deinit();
     var tris: []const u32 = &.{};
+    var fp: []const f64 = &.{};
     if (clipGeomLookup(verbs, pts)) |e| {
-        flat_pts.clearRetainingCapacity();
-        flat_pts.appendSlice(std.heap.page_allocator, e.flat_pts) catch {};
-        flat_counts.clearRetainingCapacity();
-        flat_counts.appendSlice(std.heap.page_allocator, e.flat_counts) catch {};
-        flat_closed.clearRetainingCapacity();
-        flat_closed.appendSlice(std.heap.page_allocator, e.flat_closed) catch {};
+        fp = e.flat_pts;
         tris = e.tris;
     } else {
         var pi: usize = 0;
@@ -3801,12 +3825,13 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
         flattenCurrentPath();
         const batch = collectTris();
         clipGeomStore(verbs, pts, batch);
+        fp = flat_pts.items;
         tris = batch.indices;
         gc_batch = batch;
     }
     resetPath();
     const nv = tris.len;
-    const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
+    const vbuf = fillVerts(fp, tris, 1, 1, 1, 1);
     const k = clip_depth;
     if (k >= 4 and !tile_deep and !tilePacked()) {
         tile_deep = true;
