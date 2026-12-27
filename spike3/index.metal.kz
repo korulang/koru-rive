@@ -270,6 +270,19 @@ var st_impl_ns: u64 = 0;
 var st_impl_n: u64 = 0;
 var st_stroke_ns: u64 = 0;
 var st_stroke_n: u64 = 0;
+var st_flat_ns: [3]u64 = @splat(0);
+var st_head_ns: u64 = 0;
+var st_head_n: u64 = 0;
+var st_fillarm_ns: u64 = 0;
+var st_fillarm_n: u64 = 0;
+var st_earclip_ns: u64 = 0;
+var st_earclip_n: u64 = 0;
+var st_fillverts_ns: u64 = 0;
+var st_fillverts_n: u64 = 0;
+var st_tail_ns: u64 = 0;
+var st_tail_n: u64 = 0;
+var st_prep_ns: u64 = 0;
+var st_prep_n: u64 = 0;
 var st_gpu_rej: [8]u64 = @splat(0);
 var st_frame: u64 = 0;
 var TESS_TIME: bool = false;
@@ -295,6 +308,7 @@ fn tessStatsDump() void {
         std.debug.print("TESSGPU emits={d} verts={d}\n", .{ st_gpu, st_gpu_verts });
         std.debug.print("TESSIMPL ns={d} n={d} avg_ns={d}\n", .{ st_impl_ns, st_impl_n, if (st_impl_n != 0) st_impl_ns / st_impl_n else 0 });
         std.debug.print("TESSSTROKE ns={d} n={d} avg_ns={d}\n", .{ st_stroke_ns, st_stroke_n, if (st_stroke_n != 0) st_stroke_ns / st_stroke_n else 0 });
+        std.debug.print("TESSBREAK prep_ns={d} head_ns={d} fillarm_ns={d} earclip_ns={d} fillverts_ns={d} tail_ns={d} flat_ns(fill/stroke/local)={d}/{d}/{d}\n", .{ st_prep_ns, st_head_ns, st_fillarm_ns, st_earclip_ns, st_fillverts_ns, st_tail_ns, st_flat_ns[0], st_flat_ns[1], st_flat_ns[2] });
         std.debug.print("TESSREJ join={d} cap={d} cubics={d} feather={d} proj={d} ctx={d} fn={d} pass={d}\n", .{ st_gpu_rej[0], st_gpu_rej[1], st_gpu_rej[2], st_gpu_rej[3], st_gpu_rej[4], st_gpu_rej[6], st_gpu_rej[7], st_gpu_rej[5] });
 }
 
@@ -1271,6 +1285,8 @@ const StrokeProjection = struct {
 fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
     const ts = tessStats();
     if (ts) st_flat_calls += 1;
+    const ft0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_flat_ns[@intFromEnum(mode)] += (std.time.Instant.now() catch unreachable).since(ft0); };
     stroke_cubics.clearRetainingCapacity();
     flat_pts.clearRetainingCapacity();
     flat_counts.clearRetainingCapacity();
@@ -2316,7 +2332,9 @@ var gpu_cap_max: ?i64 = null;
 
 fn gpuStroke() bool {
     if (gpu_stroke_on == null) {
-        gpu_stroke_on = std.mem.eql(u8, std.posix.getenv("SPIKE3_GPU_STROKE") orelse "", "1");
+        // Default ON: the mechanism is pixel-proven; SPIKE3_GPU_STROKE=0
+        // is the kill switch for A/B measurement.
+        gpu_stroke_on = !std.mem.eql(u8, std.posix.getenv("SPIKE3_GPU_STROKE") orelse "", "0");
     }
     return gpu_stroke_on.?;
 }
@@ -3159,6 +3177,14 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     path_painted = true;
     ensureFrame();
     const ts = tessStats();
+    const tt = tessTime();
+    const pt0 = if (tt) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tt) { st_prep_ns += (std.time.Instant.now() catch unreachable).since(pt0); st_prep_n += 1; };
+    const ht0 = if (tt) std.time.Instant.now() catch unreachable else undefined;
+    var head_done = false;
+    defer if (tt and !head_done) { st_head_ns += (std.time.Instant.now() catch unreachable).since(ht0); st_head_n += 1; };
+    var tail_t: ?std.time.Instant = null;
+    defer if (tt) { if (tail_t) |t0| { st_tail_ns += (std.time.Instant.now() catch unreachable).since(t0); st_tail_n += 1; } };
     if (ts) { st_prep += 1; if (stroke == null) st_fill_prep += 1 else st_stroke_prep += 1; }
     const index = geometry_index;
     geometry_index += 1;
@@ -3220,6 +3246,11 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
     var fresh_fill_tris: []const u32 = &.{};
     var fresh_stroke_grid = false;
     var gpu_geom: ?GpuStroke = null;
+    if (tt) {
+        st_head_ns += (std.time.Instant.now() catch unreachable).since(ht0);
+        st_head_n += 1;
+        head_done = true;
+    }
     const stroke_t0 = if (stroke != null and tessTime()) std.time.Instant.now() catch unreachable else undefined;
     const verts = if (stroke) |style| blk: {
         if (stroke_reuse) |entry| {
@@ -3260,6 +3291,8 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         fresh_stroke_grid = grid or outline_unwrapped != .chords;
         break :blk strokeVertices(color, fresh_stroke_grid, stroke_xy.items);
     } else blk: {
+        const fat0 = if (tt) std.time.Instant.now() catch unreachable else undefined;
+        defer if (tt) { st_fillarm_ns += (std.time.Instant.now() catch unreachable).since(fat0); st_fillarm_n += 1; };
         if (flat_reuse) |entry| {
             if (ts) st_fill_flatreuse += 1;
             break :blk fillVerts(entry.flat_pts, entry.fill_tris, color[0], color[1], color[2], color[3]);
@@ -3271,13 +3304,19 @@ fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
         flattenCurrentPath();
         fill_steps_override = null;
         if (flat_pts.items.len < 6) return null;
+        const et0 = if (tt) std.time.Instant.now() catch unreachable else undefined;
         const batch = collectTris();
+        if (tt) { st_earclip_ns += (std.time.Instant.now() catch unreachable).since(et0); st_earclip_n += 1; }
         fill_batch = batch;
         if (batch.indices.len == 0) return null;
         fresh_fill_pts = flat_pts.items;
         fresh_fill_tris = batch.indices;
-        break :blk fillVerts(fresh_fill_pts, fresh_fill_tris, color[0], color[1], color[2], color[3]);
+        const vt0 = if (tt) std.time.Instant.now() catch unreachable else undefined;
+        const fv = fillVerts(fresh_fill_pts, fresh_fill_tris, color[0], color[1], color[2], color[3]);
+        if (tt) { st_fillverts_ns += (std.time.Instant.now() catch unreachable).since(vt0); st_fillverts_n += 1; }
+        break :blk fv;
     };
+    if (tt) tail_t = std.time.Instant.now() catch unreachable;
     if (stroke != null and tessTime()) {
         st_stroke_ns += (std.time.Instant.now() catch unreachable).since(stroke_t0);
         st_stroke_n += 1;
