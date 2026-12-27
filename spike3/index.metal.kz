@@ -713,6 +713,40 @@ var st_blur_n: u64 = 0;
 var st_blur_mode: [8]u64 = @splat(0);
 var st_nfmask: u64 = 0;
 var st_fpi: u64 = 0;
+// Tile-frame counts at the actual Metal calls, including stencil marks.
+// No softened-path or atlas pass exists here. Track the real fused
+// silhouette cache separately and count levels reaching a paint command.
+const SubmissionStats = struct {
+    writes: usize = 0,
+    repairs: usize = 0,
+    main: usize = 0,
+    feathers: usize = 0,
+    misses: usize = 0,
+    used: usize = 0,
+    seen: [8]u32 = @splat(0),
+
+    fn note(self: *SubmissionStats, kind: enum { write, repair, mark, paint }) void {
+        if (!tileMode()) return;
+        self.main += 1;
+        switch (kind) {
+            .write => self.writes += 1,
+            .repair => self.repairs += 1,
+            .mark => {},
+            .paint => {
+                if (!clipbufOn()) return;
+                for (0..@min(clip_depth, 8)) |k| {
+                    const id = clipbuf_levels[k].id;
+                    if (clip_stack[k] == clip_full_tex and self.seen[k] != id) {
+                        self.used += 1;
+                        self.seen[k] = id;
+                    }
+                }
+            },
+        }
+    }
+};
+var submissions: SubmissionStats = .{};
+var submission_stats: bool = false;
 var st_frame: u64 = 0;
 var TESS_TIME: bool = false;
 var TESS_TIME_CHECKED: bool = false;
@@ -3536,6 +3570,7 @@ fn tileChannelClear(enc: MTLId, k: usize, region: ?HardClip.Rect) void {
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
     setEncDs(enc, mtl_ds_always);
     setEncStencilRef(enc, 0);
+    if (submission_stats) submissions.note(.mark);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, verts.len));
     if (tessStats()) {
         st_tile_draws += 1;
@@ -3727,6 +3762,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
             }
             setEncDs(enc, mtl_ds_always);
             mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+            if (submission_stats) submissions.note(.write);
             mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
             if (tessStats()) st_tile_draws += 1;
             if (!clipbufOn() and clipbufTrace()) std.debug.print("CBCOVW k={d} nv={d} v0=({d:.3},{d:.3})\n", .{ k, nv, vbuf[0].x, vbuf[0].y });
@@ -3734,6 +3770,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
             setEncPipe(enc, mtl_pipe_nocolor);
             setEncDs(enc, mtl_ds_write);
             setEncStencilRef(enc, 0);
+            if (submission_stats) submissions.note(.mark);
             mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
             if (clipbufOn()) {
                 clipbufBindUpdate(enc, cb_parent, cb_id);
@@ -3744,6 +3781,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
             }
             setEncDs(enc, if (evenOdd) mtl_ds_odd_reset else mtl_ds_test_reset);
             setEncStencilRef(enc, 0);
+            if (submission_stats) submissions.note(.write);
             mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
             if (tessStats()) st_tile_draws += 2;
         }
@@ -3801,10 +3839,12 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
     defer if (gc_batch) |b| b.deinit();
     var tris: []const u32 = &.{};
     var fp: []const f64 = &.{};
+    if (submission_stats) submissions.feathers += 1;
     if (clipGeomLookup(verbs, pts)) |e| {
         fp = e.flat_pts;
         tris = e.tris;
     } else {
+        if (submission_stats) submissions.misses += 1;
         var pi: usize = 0;
         for (verbs) |vf| {
             const code: u8 = @intFromFloat(vf);
@@ -3875,6 +3915,7 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
         setEncStencilRef(enc, 0);
+        if (submission_stats) submissions.note(.mark);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
         if (tessStats()) st_tile_draws += 1;
     }
@@ -3907,6 +3948,7 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
     }
     setEncDs(enc, mtl_ds_tile_inv);
     setEncStencilRef(enc, 0);
+    if (submission_stats) submissions.note(.write);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, wn));
     const pa = if (tessStats() or (clipbufOn() and !cbNoFeather()))
         fragPxArea(wverts[0..wn]) + if (nv > 0) fragPxArea(vbuf[0..nv]) else 0
@@ -4928,6 +4970,7 @@ fn clipbufEmitLevel(k: usize) void {
         setEncDs(enc, mtl_ds_always);
         setEncStencilRef(enc, 0);
         mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+        if (submission_stats) submissions.note(.repair);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, lv.nv));
         return;
     }
@@ -4937,6 +4980,7 @@ fn clipbufEmitLevel(k: usize) void {
             setEncPipe(enc, mtl_pipe_nocolor);
             setEncDs(enc, mtl_ds_write);
             setEncStencilRef(enc, 0);
+            if (submission_stats) submissions.note(.mark);
             mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, lv.nv));
         }
         var wv: [6]MVtx = lv.wverts;
@@ -4944,22 +4988,26 @@ fn clipbufEmitLevel(k: usize) void {
         clipbufBindUpdate(enc, parentID, lv.id);
         setEncDs(enc, mtl_ds_tile_inv);
         setEncStencilRef(enc, 0);
+        if (submission_stats) submissions.note(.repair);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, lv.wn));
     } else if (lv.simple) {
         bindVertices(enc, @ptrCast(lv.verts.items.ptr), lv.verts.items.len * @sizeOf(MVtx));
         clipbufBindUpdate(enc, parentID, lv.id);
         setEncDs(enc, mtl_ds_always);
         mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+        if (submission_stats) submissions.note(.repair);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, lv.nv));
     } else {
         bindVertices(enc, @ptrCast(lv.verts.items.ptr), lv.verts.items.len * @sizeOf(MVtx));
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
         setEncStencilRef(enc, 0);
+        if (submission_stats) submissions.note(.mark);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, lv.nv));
         clipbufBindUpdate(enc, parentID, lv.id);
         setEncDs(enc, if (lv.evenodd) mtl_ds_odd_reset else mtl_ds_test_reset);
         setEncStencilRef(enc, 0);
+        if (submission_stats) submissions.note(.repair);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, lv.nv), @as(u64, 3));
     }
 }
@@ -5522,6 +5570,7 @@ const TileDepth = struct {
         mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), no_color);
         mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), seed_state);
         mtlSend3(void, MTLId, u64, u64, enc, mtlSel("setVertexBuffer:offset:atIndex:"), mesh, 0, 0);
+        if (submission_stats) submissions.note(.paint);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, n));
     }
     fn release() void {
@@ -6163,6 +6212,7 @@ fn drawFractionalBox(color: [4]f32, corners: [4][2]f64, blend: u8, amt: f64) boo
         setBlendParams(enc, blend, amt, 0);
     }
     setEncDs(enc, mtl_ds_always);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, n));
     return true;
 }
@@ -6215,6 +6265,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     if (nv > 0) {
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
+        if (submission_stats) submissions.note(.paint);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
     const shared = !even_odd and !cur_path.scripted and !cur_path.baked_trim and static_inset.matches(cur_path.segs.items, currentCtm());
@@ -6226,6 +6277,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     }
     setEncDs(enc, if (even_odd) mtl_ds_odd_reset else mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     if (cull == .scissored) tileClipUnscissor(enc);
 }
@@ -6265,6 +6317,7 @@ fn drawGradientPath(gd: GradDraw) void {
     if (nv > 0) {
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
+        if (submission_stats) submissions.note(.paint);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
     if (gd.blend == 3) {
@@ -6276,6 +6329,7 @@ fn drawGradientPath(gd: GradDraw) void {
     setEncStencilRef(enc, 0);
     bindGradient(enc, gd);
     if (gd.blend != 3) setBlendParams(enc, gd.blend, gd.amt, 2);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     if (cull == .scissored) tileClipUnscissor(enc);
 }
@@ -6427,6 +6481,7 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
         setEncPipe(enc, if (gpu) mtl_pipe_nocolor_gpu else mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_union);
         setEncStencilRef(enc, 1);
+        if (submission_stats) submissions.note(.paint);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
         setEncStencilRef(enc, 0);
         setEncDs(enc, mtl_ds_test_reset);
@@ -6447,6 +6502,7 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
             setBlendParams(enc, blend, amt, 0);
         }
     }
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     if (cull == .scissored) tileClipUnscissor(enc);
 }
@@ -7244,6 +7300,7 @@ fn drawHorizontalCapsule(color: [4]f32, half: f64) bool {
     setEncPipe(enc, mtl_pipe_capsule);
     setEncDs(enc, mtl_ds_always);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&capsule), @sizeOf(@TypeOf(capsule)), 0);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
     return true;
 }
@@ -8019,6 +8076,7 @@ fn renderScriptCanvas(d: ScriptGpu.Draw, index: usize, opacity: f64, tick: f64) 
         mtlSend2(void,MTLId,u64,enc,mtlSel("setFragmentTexture:atIndex:"),surface.source.color orelse @panic("Missing source texture"),0);
         mtlSend2(void,MTLId,u64,enc,mtlSel("setFragmentSamplerState:atIndex:"),scriptSampler,0);
     }
+    if (submission_stats) submissions.note(.paint);
     mtlSend4(void, u64, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:instanceCount:"), if (strip) 4 else 3, 0, d.vertices, d.count);
     mtlSend(void, enc, mtlSel("endEncoding"));
     if (tessStats()) st_cmt[6] += 1;
@@ -8145,6 +8203,7 @@ fn drawImageQuad(img: DecodedImg, fitted: bool, w: f64, h: f64, ox: f64, oy: f64
     var opf: f32 = @floatCast(op);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 6));
 }
 
@@ -8325,6 +8384,7 @@ fn drawMeshTexture(img: DecodedImg, source: bool, boneMats: []f64, verts: []f64,
     var opf: f32 = @floatCast(o);
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&opf), @sizeOf(f32), @as(u64, 0));
     if (blend != 3) setBlendParams(enc, blend, amt, 1);
+    if (submission_stats) submissions.note(.paint);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, vertices.len));
 }
 
@@ -8600,6 +8660,8 @@ fn setOuterFeather(f: i64, strength: f64) void {
     }
     ReplayKey.begin();
     if (tessStats()) {
+        submission_stats = !std.mem.eql(u8, std.posix.getenv("SPIKE3_SUBMIT_STATS") orelse "1", "0");
+        submissions = .{};
         st_frame += 1;
         if (st_frame % 60 == 0) tessStatsDump();
     }
@@ -8632,6 +8694,9 @@ fn setOuterFeather(f: i64, strength: f64) void {
     // a real blank BMP at frame.begin's size and path instead of 500x500
     // uninitialized texels to /tmp/spike3-metal.bmp.
     if (fb_tex == null) _ = getFbEnc();
+    if (submission_stats and tileMode()) {
+        std.debug.print("TESSSUBMIT f={d} clip_writes={d} repairs={d} used={d} softened_misses=NA atlas_batches=NA main_batches={d} fused={d} fused_misses={d}\n", .{ st_frame, submissions.writes + submissions.repairs, submissions.repairs, submissions.used, submissions.main, submissions.feathers, submissions.misses });
+    }
     const cur_profile_cb = cur_cb;
     if (ReplayUploads.active) closePass(true);
     endCurEnc();
