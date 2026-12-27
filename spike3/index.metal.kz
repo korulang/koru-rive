@@ -778,7 +778,7 @@ fn tessStatsDump() void {
         std.debug.print("TESSSTROKE ns={d} n={d} avg_ns={d}\n", .{ st_stroke_ns, st_stroke_n, if (st_stroke_n != 0) st_stroke_ns / st_stroke_n else 0 });
         std.debug.print("TESSBREAK prep_ns={d} head_ns={d} fillarm_ns={d} earclip_ns={d} fillverts_ns={d} tail_ns={d} flat_ns(fill/stroke/local)={d}/{d}/{d} gap_ns={d} gapensure_ns={d} ef_ns(total/mtl/size)={d}/{d}/{d} efcalls={d} mtlslow={d} tcp(flat/anal/cb/enc)={d}/{d}/{d}/{d} tcp2(tess/fv/verb)={d}/{d}/{d} tif_ns={d} tif_n={d} fpi_n={d} keyhit={d} keymiss={d} keyn={d} ctmhit={d} ctmmiss={d} ctmn={d}\n", .{ st_prep_ns, st_head_ns, st_fillarm_ns, st_earclip_ns, st_fillverts_ns, st_tail_ns, st_flat_ns[0], st_flat_ns[1], st_flat_ns[2], st_gap_ns, st_gap_ensure_ns, st_ef_ns[0], st_ef_ns[1], st_ef_ns[2], st_ef_calls, st_mtl_slow, st_tcp_ns[0], st_tcp_ns[1], st_tcp_ns[2], st_tcp_ns[3], st_tcp_ns[4], st_tcp_ns[0] - st_tcp_ns[4], st_tcp_ns[5], st_tif_ns, st_tif_n, st_ph_n[12], st_key_hit, st_key_miss, st_key_calls, st_key_ctm_hit, st_key_ctm_miss, st_key_ctm_calls });
         std.debug.print("TESSGC hit={d} miss={d} sigmiss={d} store={d}\n", .{ st_gc_hit, st_gc_miss, st_gc_sigmiss, st_gc_store });
-        std.debug.print("TESSFPI a={d} b={d} c={d} d={d} n={d}\n", .{ st_fpi_a_ns, st_fpi_b_ns, st_fpi_c_ns, st_fpi_d_ns, st_fpi_n });
+        std.debug.print("TESSFPI a={d} b={d} c={d} d={d} n={d} env={d} shift={d}/{d}/{d}\n", .{ st_fpi_a_ns, st_fpi_b_ns, st_fpi_c_ns, st_fpi_d_ns, st_fpi_n, st_fpi_env_ns, st_fpi_shift_ns, st_fpi_shift_n, st_fpi_shift_pts });
         std.debug.print("TESSFRAME commits={d} commit_ns={d} wait_ns={d}({d}) enc_ns={d}({d}) drain_ns={d} gpu_busy_ns={d} gpu_cbs_max={d}\n", .{ st_cb_commits, st_cb_commit_ns, st_cb_wait_ns, st_cb_wait_n, st_enc_ns, st_enc_n, st_drain_ns, st_gpu_busy_ns, st_gpu_cbs_max });
         std.debug.print("TESSCAUSE cmt(pass/mask/covrestore/maskcap/covphase/mip/script)={d}/{d}/{d}/{d}/{d}/{d}/{d} op(clippush/clippop/geomask/blur/script/draw/feather/endenc)={d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}\n", .{ st_cmt[0], st_cmt[1], st_cmt[2], st_cmt[3], st_cmt[4], st_cmt[5], st_cmt[6], st_op[0], st_op[1], st_op[2], st_op[3], st_op[4], st_op[5], st_op[6], st_op[7] });
         std.debug.print("TESSGPUWS pass={d} geomask={d} clipbake={d} blur={d} maskcap={d} script={d} empty={d}\n", .{ st_gpu_site[0], st_gpu_site[1], st_gpu_site[2], st_gpu_site[3], st_gpu_site[4], st_gpu_site[5], st_gpu_site[7] });
@@ -4417,6 +4417,11 @@ var st_fpi_b_ns: u64 = 0;
 var st_fpi_c_ns: u64 = 0;
 var st_fpi_d_ns: u64 = 0;
 var st_fpi_n: u64 = 0;
+var st_fpi_env_ns: u64 = 0;
+var feather_shift_pts: std.ArrayList(f64) = .empty;
+var st_fpi_shift_ns: u64 = 0;
+var st_fpi_shift_n: u64 = 0;
+var st_fpi_shift_pts: u64 = 0;
 
 fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f64, spaceWorld: bool) void {
     const pht0 = phEnter(12);
@@ -4430,7 +4435,10 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     if (ReplayMasks.push()) return;
     const parent = clipBound();
     const fpi1 = if (tt) std.time.Instant.now() catch unreachable else undefined;
-    if (std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null) {
+    const envT = if (tt) std.time.Instant.now() catch unreachable else undefined;
+    const dbgNoFeatherMask = std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null;
+    if (tt) st_fpi_env_ns += (std.time.Instant.now() catch unreachable).since(envT);
+    if (dbgNoFeatherMask) {
         st_nfmask += 1;
         clip_stack[clip_depth] = clipNewMask() orelse parent;
         ClipGeom.bounds[clip_depth] = null;
@@ -4439,9 +4447,11 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     }
     // Feather offset (props 750/751) shifts the silhouette the blur sees —
     // world-space offsets convert to path-local via the inverse CTM
-    // (feather.cpp rebuildInnerPath innerOffsetTransform).
-    var shifted = std.ArrayList(f64).empty;
-    defer shifted.deinit(std.heap.page_allocator);
+    // (feather.cpp rebuildInnerPath innerOffsetTransform). The shifted
+    // stream is consumed synchronously by the matchers and the push paths
+    // below (clipGeomStore dupes on miss), so a persistent scratch is safe.
+    feather_shift_pts.clearRetainingCapacity();
+    const fpiS = if (tt) std.time.Instant.now() catch unreachable else undefined;
     const usePts = if (offX != 0 or offY != 0) blk: {
         var sx = offX;
         var sy = offY;
@@ -4451,28 +4461,35 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
                 sy = inv[1] * offX + inv[3] * offY;
             }
         }
-        shifted.ensureTotalCapacity(std.heap.page_allocator, pts.len) catch return;
+        feather_shift_pts.ensureTotalCapacity(std.heap.page_allocator, pts.len) catch return;
         for (pts, 0..) |v, i| {
-            if (i % 2 == 0) shifted.appendAssumeCapacity(v + sx) else shifted.appendAssumeCapacity(v + sy);
+            if (i % 2 == 0) feather_shift_pts.appendAssumeCapacity(v + sx) else feather_shift_pts.appendAssumeCapacity(v + sy);
         }
-        break :blk shifted.items;
+        break :blk feather_shift_pts.items;
     } else pts;
+    if (tt) {
+        st_fpi_shift_ns += (std.time.Instant.now() catch unreachable).since(fpiS);
+        if (offX != 0 or offY != 0) {
+            st_fpi_shift_n += 1;
+            st_fpi_shift_pts += @intCast(pts.len);
+        }
+    }
     const fpi2 = if (tt) std.time.Instant.now() catch unreachable else undefined;
     // A hard inner edge still needs the exterior and the parent clip.
     const radius = if (traceEnabled("SPIKE3_NO_BLUR") or strength <= 0) 0 else featherRadius(strength);
     var overlap = if (root_band) |b| b.overlap(clip_depth, verbs, pts, currentCtm(), strength, offX, offY, spaceWorld) else null;
     // The fill stencil already clips the hard exterior to this same rim.
-    const inset = strength == 0 and shifted.items.len != 0 and
+    const inset = strength == 0 and feather_shift_pts.items.len != 0 and
         (if (root_rim) |*rim| rim.matches(clip_depth, verbs, pts, currentCtm(), usePts, FB_W, FB_H) else false);
     // Save a second coverage channel only for matching hard boundaries.
     // The fill must still verify its own stencil before sampling it.
-    if (strength != 0 or (shifted.items.len == 0 and static_inset.compound == 0) or static_inset.ready) {
+    if (strength != 0 or (feather_shift_pts.items.len == 0 and static_inset.compound == 0) or static_inset.ready) {
         static_inset = .{};
     } else {
         // Coincident hard silhouettes have no exterior inside the clip.
         // For translations keep the alpha mask and let only a verified
         // matching draw consume the independent coverage channel.
-        if (static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H) and shifted.items.len == 0)
+        if (static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H) and feather_shift_pts.items.len == 0)
             overlap = .{ 0, @floatFromInt(FB_H) };
     }
     const fpi3 = if (tt) std.time.Instant.now() catch unreachable else undefined;
