@@ -540,7 +540,14 @@ var clip_geom_entries: std.ArrayList(ClipGeomEntry) = .empty;
 var clip_geom_tab: [16384]u32 = @splat(0);
 const CLIP_GEOM_MAX = 4096;
 
+var clip_variants: ?bool = null;
+fn clipVariantsOn() bool {
+    if (clip_variants == null) clip_variants = !std.mem.eql(u8, std.posix.getenv("SPIKE3_CLIP_VARIANTS") orelse "1", "0");
+    return clip_variants.?;
+}
+
 const ClipGeomEntry = struct {
+    previous: u32,
     verbs: []const f64,
     pts: []const f64,
     flat_pts: []const f64,
@@ -634,37 +641,29 @@ fn clipSigWalk(verbs: []const f64, pts: []const f64) void {
 fn clipGeomLookup(verbs: []const f64, pts: []const f64) ?*const ClipGeomEntry {
     if (!clipGeomOn() or fill_steps_override != null) return null;
     const slot = clipGeomHash(verbs, pts) & 16383;
-    const idx = clip_geom_tab[slot];
-    if (idx == 0) {
-        st_gc_miss += 1;
-        return null;
-    }
-    const e = &clip_geom_entries.items[idx - 1];
-    if (!sameF64ArrayBits(e.verbs, verbs) or !sameF64ArrayBits(e.pts, pts)) {
-        st_gc_miss += 1;
-        return null;
-    }
-    // The signature is a pure function of (verbs, pts, currentCtm) —
-    // cubicStepBound takes the ctm as its only transform input and the
-    // control points come from the already-verified arrays. Bit-equal
-    // ctm therefore proves sig equality without the per-cubic walk.
+    // Different transforms of the same local path can alternate between
+    // step signatures. Keep earlier variants reachable within the existing
+    // arena budget. Indices survive relocation of clip_geom_entries.
+    var idx = clip_geom_tab[slot];
+    var remaining: usize = if (clipVariantsOn()) 16 else 1;
+    var walked = false;
     const ctm = currentCtm();
-    var ctm_eq = true;
-    for (e.ctm, ctm) |a, b| {
-        if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b))) {
-            ctm_eq = false;
-            break;
+    while (idx != 0 and remaining != 0) : (remaining -= 1) {
+        const e = &clip_geom_entries.items[idx - 1];
+        idx = e.previous;
+        if (!sameF64ArrayBits(e.verbs, verbs) or !sameF64ArrayBits(e.pts, pts)) continue;
+        // Equal CTMs prove equal steps. Otherwise compute the live
+        // signature once, only after exact path equality.
+        if (!sameF64ArrayBits(&e.ctm, &ctm)) {
+            if (!walked) clipSigWalk(verbs, pts);
+            walked = true;
+            if (!std.mem.eql(usize, clip_sig_scratch.items, e.sig)) continue;
         }
+        st_gc_hit += 1;
+        return e;
     }
-    if (!ctm_eq) {
-        clipSigWalk(verbs, pts);
-        if (!std.mem.eql(usize, clip_sig_scratch.items, e.sig)) {
-            st_gc_sigmiss += 1;
-            return null;
-        }
-    }
-    st_gc_hit += 1;
-    return e;
+    if (walked) st_gc_sigmiss += 1 else st_gc_miss += 1;
+    return null;
 }
 
 fn clipGeomStore(verbs: []const f64, pts: []const f64, batch: Triangles) void {
@@ -672,7 +671,9 @@ fn clipGeomStore(verbs: []const f64, pts: []const f64, batch: Triangles) void {
     if (clip_geom_entries.items.len >= CLIP_GEOM_MAX) return;
     const alloc = geometry_arena.allocator();
     const sig = alloc.dupe(usize, fillStepSignature()) catch return;
+    const slot = clipGeomHash(verbs, pts) & 16383;
     const e = ClipGeomEntry{
+        .previous = if (clipVariantsOn()) clip_geom_tab[slot] else 0,
         .verbs = alloc.dupe(f64, verbs) catch return,
         .pts = alloc.dupe(f64, pts) catch return,
         .flat_pts = alloc.dupe(f64, flat_pts.items) catch return,
@@ -683,7 +684,7 @@ fn clipGeomStore(verbs: []const f64, pts: []const f64, batch: Triangles) void {
         .ctm = currentCtm(),
     };
     clip_geom_entries.append(std.heap.page_allocator, e) catch return;
-    clip_geom_tab[clipGeomHash(verbs, pts) & 16383] = @intCast(clip_geom_entries.items.len);
+    clip_geom_tab[slot] = @intCast(clip_geom_entries.items.len);
     st_gc_store += 1;
 }
 
