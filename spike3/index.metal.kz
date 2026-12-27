@@ -148,18 +148,25 @@ var mtl_fnSV: MTLId = null;
 var mtl_pipe_blur: MTLId = null;
 var mtl_fnBlurV: MTLId = null;
 var mtl_fnBlurF: MTLId = null;
+var mtl_pipe_clip_cov: MTLId = null;
+var mtl_fnClipCov: MTLId = null;
+var mtl_pipe_blur_cov: MTLId = null;
+var mtl_fnBlurCov: MTLId = null;
 // Tile-deferred clip stack: attachment 1 (RGBA8 MSAA) carries one coverage
 // channel per clip level; draws read the product through [[color(1)]].
 const PIX_FMT_RGBA8: u64 = 70;
 var att1_msaa_tex: MTLId = null;
 var att1_tex: MTLId = null;
+var att2_msaa_tex: MTLId = null;
+var att2_tex: MTLId = null;
 var mtl_pipe_tilecov: MTLId = null;
+var mtl_pipe_tilecov2: MTLId = null;
 var mtl_pipe_mat: MTLId = null;
 var mtl_ds_tile_inv: MTLId = null;
 // dirty[k] = union of regions where channel k may hold nonzero coverage
 // written earlier this frame. Channel pushes clear dirty[k] U shape bounds
 // before writing, so stale sibling occupancy never leaks into the product.
-var tile_dirty: [4]?HardClip.Rect = @splat(null);
+var tile_dirty: [8]?HardClip.Rect = @splat(null);
 const TilePipes = struct {
     var Frag: MTLId = null;
     var FragBlend: MTLId = null;
@@ -172,8 +179,36 @@ const TilePipes = struct {
     var FragT: MTLId = null;
     var FragCanvas: MTLId = null;
     var FragTBlend: MTLId = null;
+    // Attachment-1-only set: no channel reached level 4 this frame, so the
+    // pass carries no second coverage attachment and these frags skip the
+    // cov2 fetch. tile_deep flips mid-frame; the encoder boundary that
+    // follows re-issues the pass with attachment 2 bound.
+    var Frag1: MTLId = null;
+    var FragBlend1: MTLId = null;
+    var GradFrag1: MTLId = null;
+    var GradFragBlend1: MTLId = null;
+    var FragGpu1: MTLId = null;
+    var FragBlendGpu1: MTLId = null;
+    var GradFragGpu1: MTLId = null;
+    var GradFragBlendGpu1: MTLId = null;
+    var FragT1: MTLId = null;
+    var FragCanvas1: MTLId = null;
+    var FragTBlend1: MTLId = null;
 
     fn select(ordinary: MTLId) MTLId {
+        if (!tile_deep) {
+            if (ordinary == mtl_pipe) return Frag1;
+            if (ordinary == mtl_pipe_blend) return FragBlend1;
+            if (ordinary == mtl_pipe_grad) return GradFrag1;
+            if (ordinary == mtl_pipe_blend_grad) return GradFragBlend1;
+            if (ordinary == mtl_pipe_gpu) return FragGpu1;
+            if (ordinary == mtl_pipe_blend_gpu) return FragBlendGpu1;
+            if (ordinary == mtl_pipe_grad_gpu) return GradFragGpu1;
+            if (ordinary == mtl_pipe_blend_grad_gpu) return GradFragBlendGpu1;
+            if (ordinary == mtl_pipe_tex) return FragT1;
+            if (ordinary == mtl_pipe_canvas) return FragCanvas1;
+            if (ordinary == mtl_pipe_blend_tex) return FragTBlend1;
+        }
         if (ordinary == mtl_pipe) return Frag;
         if (ordinary == mtl_pipe_blend) return FragBlend;
         if (ordinary == mtl_pipe_grad) return GradFrag;
@@ -188,6 +223,9 @@ const TilePipes = struct {
         return ordinary;
     }
 };
+// True once any channel index >= 4 was written this frame — the pass then
+// carries attachment 2 and draws switch to the cov2-fetching frag set.
+var tile_deep: bool = false;
 var mtl_samp: MTLId = null;
 var fitted_sampler: MTLId = null;
 var mtl_ready = false;
@@ -425,6 +463,39 @@ var st_ph_leaf: [PH_N]u64 = @splat(0);
 var st_ph_n: [PH_N]u64 = @splat(0);
 var st_ph_wait: [PH_N]u64 = @splat(0);
 var st_clip_hist: [18]u64 = @splat(0);
+var st_tile_push: u64 = 0;
+var st_tile_single: u64 = 0;
+var st_tile_convex: u64 = 0;
+var st_tile_draws: u64 = 0;
+var st_tile_clears: u64 = 0;
+// SPIKE3_TILE_STRESS=1 injects invisible fullscreen-rect channel pushes so
+// real clips land on the deepest channel — exercises attachment 2 end to
+// end on scenes whose natural nesting never reaches it. Synthetic levels
+// are marked and drained by the matching clipPop.
+var tile_stress: bool = false;
+var tile_stress_checked: bool = false;
+var tile_stress_depth: usize = 7;
+var stress_mark: [16]bool = @splat(false);
+
+fn tileStress() bool {
+    if (!tile_stress_checked) {
+        tile_stress_checked = true;
+        if (std.posix.getenv("SPIKE3_TILE_STRESS")) |v| {
+            tile_stress = true;
+            tile_stress_depth = std.fmt.parseInt(usize, v, 10) catch 7;
+        }
+    }
+    return tile_stress;
+}
+
+fn tileStressFill() void {
+    const verbs = [_]f64{ 0, 1, 1, 1, 5 };
+    const pts = [_]f64{ -1.001, -1.001, 1.001, -1.001, 1.001, 1.001, -1.001, 1.001 };
+    while (clip_depth < tile_stress_depth and clip_depth < 7) {
+        tileClipPush(verbs[0..], pts[0..], false, false);
+        stress_mark[clip_depth - 1] = true;
+    }
+}
 var ph_depth: usize = 0;
 var ph_top_tag: usize = 0;
 
@@ -480,6 +551,7 @@ fn tessStatsDump() void {
         std.debug.print("TESSPH leaf_us={any}\n", .{leaf_us});
         std.debug.print("TESSPH wait_us={any} n={any}\n", .{ wait_us, st_ph_n });
         std.debug.print("TESSCLIP hist={any}\n", .{st_clip_hist});
+        std.debug.print("TILESTAT push={d} single={d} fast={d} draws={d} clears={d}\n", .{ st_tile_push, st_tile_single, st_tile_convex, st_tile_draws, st_tile_clears });
 }
 
 const PH_NAMES = [_][:0]const u8{ "pushSeg", "flattenPath", "earClip", "prepareGeometry", "geometryMask", "fusedInnerMask", "rasterizeMask", "blurTexture", "encodeCoverageBlur", "blurOnePass", "clipPushImpl", "clipPop", "featherPushInner", "drawOuterFeather", "drawSolidPath", "drawGradientPath", "drawStrokePath", "drawStrokeGradientPath", "renderTriangles", "closePass", "bindVertices", "fillVerts", "pushTransform", "popTransform", "getFbEnc", "submit", "renderPass", "pathMove", "pathLine", "pathCubic", "pathClose", "recordOp" };
@@ -518,14 +590,14 @@ fn traceEnabled(comptime name: [:0]const u8) bool {
 
 
 fn makePipe(writeMask: u64, frag: MTLId, blending: bool) MTLId {
-    return makePipeMode(writeMask, frag, blending, false, mtl_fnV, true, 16);
+    return makePipeMode(writeMask, frag, blending, false, mtl_fnV, true, 16, 16);
 }
 fn makePipeGpu(writeMask: u64, frag: MTLId, blending: bool) MTLId {
-    return makePipeMode(writeMask, frag, blending, false, mtl_fnSV, false, 16);
+    return makePipeMode(writeMask, frag, blending, false, mtl_fnSV, false, 16, 16);
 }
 // att1_write < 16 configures color attachment 1 as RGBA8 with that write
 // mask (0 = framebuffer-fetch only, 0xf = channel writes). 16 leaves it out.
-fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool, vert: MTLId, vertexDesc: bool, att1_write: u64) MTLId {
+fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool, vert: MTLId, vertexDesc: bool, att1_write: u64, att2_write: u64) MTLId {
     const pdesc = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
     mtlSend1(void, u64, pdesc, mtlSel("setRasterSampleCount:"), MSAA_SAMPLES);
     mtlSend1(void, MTLId, pdesc, mtlSel("setVertexFunction:"), vert);
@@ -546,6 +618,12 @@ fn makePipeMode(writeMask: u64, frag: MTLId, blending: bool, regional: bool, ver
         mtlSend1(void, u64, att1, mtlSel("setPixelFormat:"), PIX_FMT_RGBA8);
         mtlSend1(void, bool, att1, mtlSel("setBlendingEnabled:"), false);
         mtlSend1(void, u64, att1, mtlSel("setWriteMask:"), att1_write);
+    }
+    if (att2_write < 16) {
+        const att2 = mtlSend1(MTLId, u64, atts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 2));
+        mtlSend1(void, u64, att2, mtlSel("setPixelFormat:"), PIX_FMT_RGBA8);
+        mtlSend1(void, bool, att2, mtlSel("setBlendingEnabled:"), false);
+        mtlSend1(void, u64, att2, mtlSel("setWriteMask:"), att2_write);
     }
     if (vertexDesc) {
         const vdesc = mtlSend(MTLId, mtlCls("MTLVertexDescriptor"), mtlSel("new"));
@@ -621,6 +699,10 @@ fn mtlEnsure() bool {
     TileDepth.init();
     mtl_pipe_grad = makePipe(0xf, mtl_fnG, true);
     mtl_pipe_clip = makePipe(0xf, mtl_fnClip, false);
+    mtl_fnClipCov = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlClipFragCov"));
+    if (mtl_fnClipCov == null) return false;
+    mtl_pipe_clip_cov = makePipe(0xf, mtl_fnClipCov, false);
+    if (mtl_pipe_clip_cov == null) return false;
     const majority_clip_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityClip")) orelse return false;
     majority_clip = makePipe(0xf, majority_clip_fn, false) orelse return false;
     const majority_grad_fn = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlMajorityGrad")) orelse return false;
@@ -639,26 +721,46 @@ fn mtlEnsure() bool {
         mtl_pipe_grad_gpu = makePipeGpu(0xf, mtl_fnG, true);
         mtl_pipe_blend_grad_gpu = makePipeGpu(0xf, fnGB, false);
     }
-    // Tile-deferred clip channels need MSAA4's per-sample framebuffer fetch.
+    // Tile-deferred clip channels: [[color(1)]]/[[color(2)]] carry coverage.
     // att1_write=0 pipes only read [[color(1)]]; the cov pipe writes it.
-    if (MSAA_SAMPLES == 4) {
+    {
         const fnTF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileFrag")) orelse return false;
         const fnTGB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragBlend")) orelse return false;
         const fnTGF = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileGradFrag")) orelse return false;
         const fnTGGB = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileGradFragBlend")) orelse return false;
         const fnTC = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileCov")) orelse return false;
-        TilePipes.Frag = makePipeMode(0xf, fnTF, true, false, mtl_fnV, true, 0) orelse return false;
-        TilePipes.FragBlend = makePipeMode(0xf, fnTGB, false, false, mtl_fnV, true, 0) orelse return false;
-        TilePipes.GradFrag = makePipeMode(0xf, fnTGF, true, false, mtl_fnV, true, 0) orelse return false;
-        TilePipes.GradFragBlend = makePipeMode(0xf, fnTGGB, false, false, mtl_fnV, true, 0) orelse return false;
+        const fnTC2 = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileCov2")) orelse return false;
+        TilePipes.Frag = makePipeMode(0xf, fnTF, true, false, mtl_fnV, true, 0, 0) orelse return false;
+        TilePipes.FragBlend = makePipeMode(0xf, fnTGB, false, false, mtl_fnV, true, 0, 0) orelse return false;
+        TilePipes.GradFrag = makePipeMode(0xf, fnTGF, true, false, mtl_fnV, true, 0, 0) orelse return false;
+        TilePipes.GradFragBlend = makePipeMode(0xf, fnTGGB, false, false, mtl_fnV, true, 0, 0) orelse return false;
         if (mtl_fnSV != null) {
-            TilePipes.FragGpu = makePipeMode(0xf, fnTF, true, false, mtl_fnSV, false, 0) orelse return false;
-            TilePipes.FragBlendGpu = makePipeMode(0xf, fnTGB, false, false, mtl_fnSV, false, 0) orelse return false;
-            TilePipes.GradFragGpu = makePipeMode(0xf, fnTGF, true, false, mtl_fnSV, false, 0) orelse return false;
-            TilePipes.GradFragBlendGpu = makePipeMode(0xf, fnTGGB, false, false, mtl_fnSV, false, 0) orelse return false;
+            TilePipes.FragGpu = makePipeMode(0xf, fnTF, true, false, mtl_fnSV, false, 0, 0) orelse return false;
+            TilePipes.FragBlendGpu = makePipeMode(0xf, fnTGB, false, false, mtl_fnSV, false, 0, 0) orelse return false;
+            TilePipes.GradFragGpu = makePipeMode(0xf, fnTGF, true, false, mtl_fnSV, false, 0, 0) orelse return false;
+            TilePipes.GradFragBlendGpu = makePipeMode(0xf, fnTGGB, false, false, mtl_fnSV, false, 0, 0) orelse return false;
         }
-        // Channel clear/write: att0 masked off, att1 RGBA8 fully writable.
-        mtl_pipe_tilecov = makePipeMode(0, fnTC, false, false, mtl_fnV, true, 0xf) orelse return false;
+        // Attachment-1-only frags: att2_write=16 leaves attachment 2 out of
+        // the pipeline so the cov2 fetch cannot happen.
+        {
+            const fnTF1 = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileFrag1")) orelse return false;
+            const fnTGB1 = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragBlend1")) orelse return false;
+            const fnTGF1 = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileGradFrag1")) orelse return false;
+            const fnTGGB1 = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr("mtlTileGradFragBlend1")) orelse return false;
+            TilePipes.Frag1 = makePipeMode(0xf, fnTF1, true, false, mtl_fnV, true, 0, 16) orelse return false;
+            TilePipes.FragBlend1 = makePipeMode(0xf, fnTGB1, false, false, mtl_fnV, true, 0, 16) orelse return false;
+            TilePipes.GradFrag1 = makePipeMode(0xf, fnTGF1, true, false, mtl_fnV, true, 0, 16) orelse return false;
+            TilePipes.GradFragBlend1 = makePipeMode(0xf, fnTGGB1, false, false, mtl_fnV, true, 0, 16) orelse return false;
+            if (mtl_fnSV != null) {
+                TilePipes.FragGpu1 = makePipeMode(0xf, fnTF1, true, false, mtl_fnSV, false, 0, 16) orelse return false;
+                TilePipes.FragBlendGpu1 = makePipeMode(0xf, fnTGB1, false, false, mtl_fnSV, false, 0, 16) orelse return false;
+                TilePipes.GradFragGpu1 = makePipeMode(0xf, fnTGF1, true, false, mtl_fnSV, false, 0, 16) orelse return false;
+                TilePipes.GradFragBlendGpu1 = makePipeMode(0xf, fnTGGB1, false, false, mtl_fnSV, false, 0, 16) orelse return false;
+            }
+        }
+        // Channel clear/write: att0 masked off; cov writes att1, cov2 att2.
+        mtl_pipe_tilecov = makePipeMode(0, fnTC, false, false, mtl_fnV, true, 0xf, 16) orelse return false;
+        mtl_pipe_tilecov2 = makePipeMode(0, fnTC2, false, false, mtl_fnV, true, 16, 0xf) orelse return false;
     }
     RegionalPipes.Frag = RegionalPipes.create(lib, "regionalFrag", true, null) orelse return false;
     RegionalPipes.CapsuleFrag = RegionalPipes.create(lib, "regionalCapsuleFrag", true, null) orelse return false;
@@ -743,7 +845,7 @@ fn mtlEnsure() bool {
         RegionalPipes.FragTBlend = RegionalPipes.create(lib2, "regionalFragTBlend", false, bpdesc) orelse return false;
         // Tile variants read [[color(1)]]; they need dedicated descriptors —
         // pdesc/bpdesc above are shared with the regional pipes.
-        if (MSAA_SAMPLES == 4) {
+        {
             const fnTT = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragT")) orelse return false;
             const fnTTC = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragCanvas")) orelse return false;
             const fnTTB = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragTBlend")) orelse return false;
@@ -765,6 +867,10 @@ fn mtlEnsure() bool {
             mtlSend1(void, u64, tatt1, mtlSel("setPixelFormat:"), PIX_FMT_RGBA8);
             mtlSend1(void, bool, tatt1, mtlSel("setBlendingEnabled:"), false);
             mtlSend1(void, u64, tatt1, mtlSel("setWriteMask:"), @as(u64, 0));
+            const tatt2 = mtlSend1(MTLId, u64, tatts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 2));
+            mtlSend1(void, u64, tatt2, mtlSel("setPixelFormat:"), PIX_FMT_RGBA8);
+            mtlSend1(void, bool, tatt2, mtlSel("setBlendingEnabled:"), false);
+            mtlSend1(void, u64, tatt2, mtlSel("setWriteMask:"), @as(u64, 0));
             mtlSend1(void, u64, tdesc, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
             var terr2: MTLId = null;
             TilePipes.FragT = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), tdesc, &terr2);
@@ -777,6 +883,40 @@ fn mtlEnsure() bool {
             mtlSend1(void, u64, tatt0, mtlSel("setWriteMask:"), @as(u64, 0xf));
             TilePipes.FragTBlend = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), tdesc, &terr2);
             if (TilePipes.FragTBlend == null) return false;
+            // Attachment-1-only texture frags: same descriptor minus
+            // attachment 2 so cov2 is never fetched.
+            const fnTT1 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragT1")) orelse return false;
+            const fnTTC1 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragCanvas1")) orelse return false;
+            const fnTTB1 = mtlSend1(MTLId, MTLId, lib2, mtlSel("newFunctionWithName:"), cfStr("mtlTileFragTBlend1")) orelse return false;
+            const tdesc1 = mtlSend(MTLId, mtlCls("MTLRenderPipelineDescriptor"), mtlSel("new"));
+            mtlSend1(void, u64, tdesc1, mtlSel("setRasterSampleCount:"), MSAA_SAMPLES);
+            mtlSend1(void, MTLId, tdesc1, mtlSel("setVertexFunction:"), fnV2);
+            mtlSend1(void, MTLId, tdesc1, mtlSel("setFragmentFunction:"), fnTT1);
+            const tatts1 = mtlSend(MTLId, tdesc1, mtlSel("colorAttachments"));
+            const tatt01 = mtlSend1(MTLId, u64, tatts1, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+            mtlSend1(void, u64, tatt01, mtlSel("setPixelFormat:"), PIX_FMT_BGRA);
+            mtlSend1(void, bool, tatt01, mtlSel("setBlendingEnabled:"), true);
+            mtlSend1(void, u64, tatt01, mtlSel("setRgbBlendOperation:"), @as(u64, 0));
+            mtlSend1(void, u64, tatt01, mtlSel("setAlphaBlendOperation:"), @as(u64, 0));
+            mtlSend1(void, u64, tatt01, mtlSel("setSourceRGBBlendFactor:"), @as(u64, 4));
+            mtlSend1(void, u64, tatt01, mtlSel("setDestinationRGBBlendFactor:"), @as(u64, 5));
+            mtlSend1(void, u64, tatt01, mtlSel("setSourceAlphaBlendFactor:"), @as(u64, 1));
+            mtlSend1(void, u64, tatt01, mtlSel("setDestinationAlphaBlendFactor:"), @as(u64, 5));
+            const tatt11 = mtlSend1(MTLId, u64, tatts1, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
+            mtlSend1(void, u64, tatt11, mtlSel("setPixelFormat:"), PIX_FMT_RGBA8);
+            mtlSend1(void, bool, tatt11, mtlSel("setBlendingEnabled:"), false);
+            mtlSend1(void, u64, tatt11, mtlSel("setWriteMask:"), @as(u64, 0));
+            mtlSend1(void, u64, tdesc1, mtlSel("setStencilAttachmentPixelFormat:"), PIX_FMT_STENCIL);
+            TilePipes.FragT1 = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), tdesc1, &terr2);
+            if (TilePipes.FragT1 == null) return false;
+            mtlSend1(void, MTLId, tdesc1, mtlSel("setFragmentFunction:"), fnTTC1);
+            TilePipes.FragCanvas1 = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), tdesc1, &terr2);
+            if (TilePipes.FragCanvas1 == null) return false;
+            mtlSend1(void, MTLId, tdesc1, mtlSel("setFragmentFunction:"), fnTTB1);
+            mtlSend1(void, bool, tatt01, mtlSel("setBlendingEnabled:"), false);
+            mtlSend1(void, u64, tatt01, mtlSel("setWriteMask:"), @as(u64, 0xf));
+            TilePipes.FragTBlend1 = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), tdesc1, &terr2);
+            if (TilePipes.FragTBlend1 == null) return false;
         }
         const sd = mtlSend(MTLId, mtlCls("MTLSamplerDescriptor"), mtlSel("new"));
         // Ordinary images default to linear filtering and clamp-to-edge.
@@ -807,6 +947,11 @@ fn mtlEnsure() bool {
         var berr: MTLId = null;
         mtl_pipe_blur = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &berr);
         if (mtl_pipe_blur == null) return false;
+        mtl_fnBlurCov = mtlSend1(MTLId, MTLId, lib3, mtlSel("newFunctionWithName:"), cfStr("mtlBlurFragCov"));
+        if (mtl_fnBlurCov == null) return false;
+        mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), mtl_fnBlurCov);
+        mtl_pipe_blur_cov = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &berr);
+        if (mtl_pipe_blur_cov == null) return false;
         const fnMat = mtlSend1(MTLId, MTLId, lib3, mtlSel("newFunctionWithName:"), cfStr("mtlMatFrag")) orelse return false;
         mtlSend1(void, MTLId, pdesc, mtlSel("setFragmentFunction:"), fnMat);
         mtl_pipe_mat = mtlSend2(MTLId, MTLId, *MTLId, mtl_dev, mtlSel("newRenderPipelineStateWithDescriptor:error:"), pdesc, &berr);
@@ -899,11 +1044,22 @@ fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
     // framebuffer does; tileMaterialize forces the deferred resolve on spill.
     if (color_tex == msaa_tex and tileMode()) {
         const att1 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
-        mtlSend1(void, MTLId, att1, mtlSel("setTexture:"), att1_msaa_tex);
-        mtlSend1(void, MTLId, att1, mtlSel("setResolveTexture:"), att1_tex);
+        mtlSend1(void, MTLId, att1, mtlSel("setTexture:"), if (multi) att1_msaa_tex else att1_tex);
+        if (multi) mtlSend1(void, MTLId, att1, mtlSel("setResolveTexture:"), att1_tex);
         mtlSend1(void, ClearColor, att1, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
         mtlSend1(void, u64, att1, mtlSel("setLoadAction:"), load_action);
         mtlSend1(void, u64, att1, mtlSel("setStoreAction:"), store_act);
+        // Attachment 2 only exists once a channel index >= 4 has been
+        // written this frame; before that the cov1 frag set fetches nothing
+        // from it and the resolve/bandwidth cost is not paid.
+        if (tile_deep) {
+            const att2 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 2));
+            mtlSend1(void, MTLId, att2, mtlSel("setTexture:"), if (multi) att2_msaa_tex else att2_tex);
+            if (multi) mtlSend1(void, MTLId, att2, mtlSel("setResolveTexture:"), att2_tex);
+            mtlSend1(void, ClearColor, att2, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+            mtlSend1(void, u64, att2, mtlSel("setLoadAction:"), load_action);
+            mtlSend1(void, u64, att2, mtlSel("setStoreAction:"), store_act);
+        }
     }
     const satt = mtlSend(MTLId, rpd, mtlSel("stencilAttachment"));
     mtlSend1(void, MTLId, satt, mtlSel("setTexture:"), stencil_tex);
@@ -1034,7 +1190,7 @@ const RegionalPipes = struct {
     fn create(lib: MTLId, comptime name: [:0]const u8, blend: bool, desc: MTLId) MTLId {
         const frag = mtlSend1(MTLId, MTLId, lib, mtlSel("newFunctionWithName:"), cfStr(name)) orelse return null;
         defer mtlSend(void, frag, mtlSel("release"));
-        if (desc == null) return makePipeMode(0xf, frag, blend, true, mtl_fnV, true, 16);
+        if (desc == null) return makePipeMode(0xf, frag, blend, true, mtl_fnV, true, 16, 16);
         TileDepth.formats(desc);
         mtlSend1(void, MTLId, desc, mtlSel("setFragmentFunction:"), frag);
         var err: MTLId = null;
@@ -1222,6 +1378,8 @@ fn clearFrame() void {
     // The next encoder clears attachment 1 with the framebuffer, so every
     // channel starts empty and no channel carries stale occupancy.
     tile_dirty = @splat(null);
+    tile_deep = false;
+    stress_mark = @splat(false);
     if (cb_count == 0) vring_offset = 0;
     ReplayUploads.begin();
 }
@@ -1283,13 +1441,13 @@ fn allocateColorTarget() void {
     mtlSend1(void, u64, rdesc, mtlSel("setStorageMode:"), @as(u64, 0));
     fb_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
-    if (MSAA_SAMPLES == 4) {
+    {
         // Attachment 1: four RGBA8 clip-coverage channels for the tile stack.
         const adesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_RGBA8, FB_W, FB_H, false);
-        mtlSend1(void, u64, adesc, mtlSel("setTextureType:"), @as(u64, 4));
+        mtlSend1(void, u64, adesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
         mtlSend1(void, u64, adesc, mtlSel("setUsage:"), @as(u64, 4));
         mtlSend1(void, u64, adesc, mtlSel("setStorageMode:"), @as(u64, 0));
-        mtlSend1(void, u64, adesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
+        if (MSAA_SAMPLES > 1) mtlSend1(void, u64, adesc, mtlSel("setSampleCount:"), MSAA_SAMPLES);
         att1_msaa_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), adesc);
         if (att1_msaa_tex == null) @panic("spike3 metal: tile attachment allocation failed");
         const ardesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_RGBA8, FB_W, FB_H, false);
@@ -1297,6 +1455,11 @@ fn allocateColorTarget() void {
         mtlSend1(void, u64, ardesc, mtlSel("setStorageMode:"), @as(u64, 0));
         att1_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), ardesc);
         if (att1_tex == null) @panic("spike3 metal: tile resolve texture allocation failed");
+        // Attachment 2: second bank of four clip channels (levels 4-7).
+        att2_msaa_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), adesc);
+        if (att2_msaa_tex == null) @panic("spike3 metal: tile attachment 2 allocation failed");
+        att2_tex = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), ardesc);
+        if (att2_tex == null) @panic("spike3 metal: tile resolve texture 2 allocation failed");
     }
 }
 fn ensureFrame() void {
@@ -1313,7 +1476,7 @@ fn ensureFrame() void {
     resetGeometryCache();
     // Only the main framebuffer owns these slots here. Script surfaces
     // swap in their own color targets and retire them in releaseScriptCanvas.
-    for ([_]*MTLId{ &msaa_tex, &stencil_tex, &TileDepth.tex, &fb_tex, &clip_msaa_tex, &clip_full_tex, &att1_msaa_tex, &att1_tex }) |slot| {
+    for ([_]*MTLId{ &msaa_tex, &stencil_tex, &TileDepth.tex, &fb_tex, &clip_msaa_tex, &clip_full_tex, &att1_msaa_tex, &att1_tex, &att2_msaa_tex, &att2_tex }) |slot| {
         if (slot.*) |tex| mtlSend(void, tex, mtlSel("release"));
         slot.* = null;
     }
@@ -2122,7 +2285,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     // stale the moment a shape's transform was keyframed — echo inner
     // feathers ate 56k px of live-positioned ink).
     const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
-    return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex, false);
+    return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex, false, false);
 }
 
 // Hard inner feather fused bake: rasterize the silhouette once with an
@@ -2169,16 +2332,21 @@ fn fusedInnerMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     vbuf[nv] = .{ .x = -1, .y = -1, .r = 1, .g = 1, .b = 1, .a = 1 };
     vbuf[nv + 1] = .{ .x = 3, .y = -1, .r = 1, .g = 1, .b = 1, .a = 1 };
     vbuf[nv + 2] = .{ .x = -1, .y = 3, .r = 1, .g = 1, .b = 1, .a = 1 };
-    return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex, true);
+    return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex, true, parentTex == clip_full_tex and tileChannelsLive());
 }
 
 // Fill triangles use winding and a cover triangle. Stroke triangles already
 // describe the expanded outline. Write opaque coverage once even at joins.
-fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bool) MTLId {
+fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bool, chanCov: bool) MTLId {
     const pht0 = phEnter(4);
     defer phLeave(4, pht0);
     if (tessStats()) st_op[2] += 1;
     closeColor();
+    // chanCov: the caller wants this mask's coverage to include the live
+    // channel product. Resolve the channel attachments and let the frag fold
+    // them in — equivalent to baking tileMaterialize() into parentTex first.
+    const chan = chanCov and tileChannelsLive();
+    if (chan) tileChannelsResolve();
     const nv = if (stroke) geometry.len else geometry.len - 3;
     mask_geom_bounds = mvtxBounds(geometry.bytes[0..@min(nv, geometry.bytes.len)]);
     const ctex = clipNewMask();
@@ -2190,13 +2358,19 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bo
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     geometry.bind(enc);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 0));
+    if (chan) {
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att1_tex, @as(u64, 1));
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att2_tex, @as(u64, 2));
+        const td: u32 = @intCast(@min(clip_depth, 8));
+        mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&td), @sizeOf(u32), @as(u64, 0));
+    }
     if (!stroke and nv > 0) {
         mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_nocolor);
         mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), mtl_ds_write);
         mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
     }
-    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_clip);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), if (chan) mtl_pipe_clip_cov else mtl_pipe_clip);
     mtlSend1(void, MTLId, enc, mtlSel("setDepthStencilState:"), if (stroke) mtl_ds_always else if (inverted) mtl_ds_test_inv else mtl_ds_test);
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), if (stroke) 0 else nv, if (stroke) nv else 3);
@@ -2381,6 +2555,12 @@ const PersistentLocalClips = struct {
 // depth decrement; draws read the product of the live channels.
 const TileCov = extern struct { channel: u32, write: u32 };
 
+// Level k maps to attachment k/4, channel k%4; the frag takes the local
+// channel index, so the pipe selects which attachment receives the write.
+fn tileCovPipe(k: usize) MTLId {
+    return if (k < 4) mtl_pipe_tilecov else mtl_pipe_tilecov2;
+}
+
 var TILE_CLIP: i64 = 0;
 var TILE_CLIP_CHECKED: bool = false;
 fn tileClipOn() i64 {
@@ -2393,14 +2573,14 @@ fn tileClipOn() i64 {
 }
 
 fn tileMode() bool {
-    return MSAA_SAMPLES == 4 and tileClipOn() != 0 and !source_active and Coverage.phase == null and !ReplayRegion.active();
+    return tileClipOn() != 0 and !source_active and Coverage.phase == null and !ReplayRegion.active();
 }
 // Every live clip level is channel-resident: stack entries hold the
 // clip_full_tex sentinel and no texture sits above them (a texture push
 // ends the invariant until it pops). clip_depth is then the live channel
 // count, capped at four.
 fn tileChannelsLive() bool {
-    return tileMode() and clip_depth > 0 and clip_depth <= 4 and
+    return tileMode() and clip_depth > 0 and clip_depth <= 8 and
         clip_stack[clip_depth - 1] == clip_full_tex;
 }
 fn tileDraw() bool {
@@ -2409,7 +2589,7 @@ fn tileDraw() bool {
 // A push goes tile-native only with a free channel and a channel-resident
 // (or empty) parent. Majority clips keep their special mask encoding.
 fn tilePushable(majority: bool) bool {
-    return tileMode() and !majority and clip_depth < 4 and
+    return tileMode() and !majority and clip_depth < 8 and
         (clip_depth == 0 or clip_stack[clip_depth - 1] == clip_full_tex);
 }
 
@@ -2426,6 +2606,45 @@ fn tileRectUnion(a: ?HardClip.Rect, b: ?HardClip.Rect) ?HardClip.Rect {
 }
 fn tileRectUnion3(a: ?HardClip.Rect, b: ?HardClip.Rect, c: ?HardClip.Rect) ?HardClip.Rect {
     return tileRectUnion(tileRectUnion(a, b), c);
+}
+
+// Convex single-contour test on the flattened path-space polygon. Affine
+// CTMs preserve convexity, so path-space crosses decide — guarded by a
+// nonsingular-CTM check. Collinear edges are ignored; a consistent nonzero
+// turn sign means every ear-clipped triangle covers disjoint interior, so
+// nonzero fill == even-odd == direct triangle coverage (stencil-free).
+fn tileConvex() bool {
+    const np = flat_pts.items.len / 2;
+    if (np < 3) return false;
+    const m = currentCtm();
+    if (@abs(m[0] * m[3] - m[1] * m[2]) < 1e-18) return false;
+    const p = flat_pts.items;
+    var sign: i64 = 0;
+    var ex0: f64 = 0;
+    var ey0: f64 = 0;
+    var have = false;
+    for (0..np) |i| {
+        const j = (i + 1) % np;
+        const ex = p[j * 2] - p[i * 2];
+        const ey = p[j * 2 + 1] - p[i * 2 + 1];
+        const el = ex * ex + ey * ey;
+        if (el < 1e-24) continue;
+        if (have) {
+            const c = ex0 * ey - ey0 * ex;
+            const scale = @sqrt((ex0 * ex0 + ey0 * ey0) * el);
+            if (c > 1e-9 * scale) {
+                if (sign < 0) return false;
+                sign = 1;
+            } else if (c < -1e-9 * scale) {
+                if (sign > 0) return false;
+                sign = -1;
+            }
+        }
+        ex0 = ex;
+        ey0 = ey;
+        have = true;
+    }
+    return sign != 0;
 }
 
 // Pixel rect -> NDC quad, padded one pixel per side and clamped to frame.
@@ -2457,15 +2676,43 @@ fn tileChannelClear(enc: MTLId, k: usize, region: ?HardClip.Rect) void {
     if (r.width == 0 or r.height == 0) return;
     const verts = tileRectVerts(r);
     bindVertices(enc, @ptrCast(&verts), verts.len * @sizeOf(MVtx));
-    setEncPipe(enc, mtl_pipe_tilecov);
-    const tc = TileCov{ .channel = @intCast(k), .write = 0 };
+    setEncPipe(enc, tileCovPipe(k));
+    const tc = TileCov{ .channel = @intCast(k % 4), .write = 0 };
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
     setEncDs(enc, mtl_ds_always);
     setEncStencilRef(enc, 0);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, verts.len));
+    if (tessStats()) {
+        st_tile_draws += 1;
+        st_tile_clears += 1;
+    }
 }
 
-fn tileClipPush(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
+// True when every emitted triangle shares one orientation sign. Then a
+// sample's winding number is +-its covering-triangle count, so nonzero
+// fill coverage == direct-write coverage. earClip's ear pass filters on
+// cross*orient and is uniform by construction, but its fan fallback emits
+// unfiltered triples that can mix signs — this check is the gate.
+fn tileUniformWinding(vbuf: []const MVtx) bool {
+    var sign: i32 = 0;
+    var i: usize = 0;
+    while (i + 2 < vbuf.len) : (i += 3) {
+        const a = vbuf[i];
+        const b = vbuf[i + 1];
+        const c = vbuf[i + 2];
+        const cr = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (cr > 1e-12) {
+            if (sign < 0) return false;
+            sign = 1;
+        } else if (cr < -1e-12) {
+            if (sign > 0) return false;
+            sign = -1;
+        }
+    }
+    return true;
+}
+
+fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: bool) void {
     var pi: usize = 0;
     for (verbs) |vf| {
         const code: u8 = @intFromFloat(vf);
@@ -2499,25 +2746,64 @@ fn tileClipPush(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool) void {
     const nv = tris.len;
     const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
     ClipGeom.record(vbuf[0..nv]);
+    // Uniform-orientation triangles make winding != 0 identical to
+    // direct-write coverage for nonzero fill — no stencil mark needed.
+    // Even-odd parity additionally needs non-overlapping triangles, which
+    // a provably convex single contour guarantees (earClip fans only on
+    // degenerate input, and tileConvex rejects it).
+    const single = flat_counts.items.len == 1;
+    const simple = tileUniformWinding(vbuf[0..nv]) and (!evenOdd or (single and tileConvex()));
+    // Runs before the ctm_depth restore so currentCtm() matches fillVerts.
+    st_tile_push += 1;
+    if (single) st_tile_single += 1;
+    if (simple) st_tile_convex += 1;
     if (!useCtm) ctm_depth = savedDepth;
     const k = clip_depth;
+    // Channel index >= 4 lives on attachment 2: arm it and reopen the pass
+    // so this push's cov2 write has a bound target. Earlier draws this
+    // frame used the cov1 frag set, which is exactly what depth <= 4 needs.
+    // Attachment 2 was not bound at frame clear, so its channels hold stale
+    // data — mark them dirty-fullscreen so the first write to each clears
+    // the whole channel instead of trusting the (absent) frame clear.
+    if (k >= 4 and !tile_deep) {
+        tile_deep = true;
+        const full: HardClip.Rect = .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H };
+        for (4..8) |j| {
+            if (tile_dirty[j] == null) tile_dirty[j] = full;
+        }
+        endCurEnc();
+    }
     const shape_b = mvtxBounds(vbuf[0..nv]);
     const wb = mvtxBounds(vbuf[0..@min(nv + 3, vbuf.len)]);
     const enc = getFbEnc();
-    tileChannelClear(enc, k, tileRectUnion3(tile_dirty[k], wb, shape_b));
+    // Channels only ever receive 1s, so a channel never written this frame
+    // is already zero from the pass clear — a null dirty rect needs no draw.
+    const clear_r = if (tile_dirty[k]) |d| tileRectUnion3(d, wb, shape_b) else null;
+    tileChannelClear(enc, k, clear_r);
     setEncClip(enc, clip_full_tex);
     if (nv > 0) {
         bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
-        setEncPipe(enc, mtl_pipe_nocolor);
-        setEncDs(enc, mtl_ds_write);
-        setEncStencilRef(enc, 0);
-        mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
-        setEncPipe(enc, mtl_pipe_tilecov);
-        const tc = TileCov{ .channel = @intCast(k), .write = 1 };
-        mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
-        setEncDs(enc, if (evenOdd) mtl_ds_odd_reset else mtl_ds_test_reset);
-        setEncStencilRef(enc, 0);
-        mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+        if (simple) {
+            setEncPipe(enc, tileCovPipe(k));
+            const tc = TileCov{ .channel = @intCast(k % 4), .write = 1 };
+            mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
+            setEncDs(enc, mtl_ds_always);
+            mtlSend1(void, u64, enc, mtlSel("setCullMode:"), @as(u64, 0));
+            mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+            if (tessStats()) st_tile_draws += 1;
+        } else {
+            setEncPipe(enc, mtl_pipe_nocolor);
+            setEncDs(enc, mtl_ds_write);
+            setEncStencilRef(enc, 0);
+            mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+            setEncPipe(enc, tileCovPipe(k));
+            const tc = TileCov{ .channel = @intCast(k % 4), .write = 1 };
+            mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
+            setEncDs(enc, if (evenOdd) mtl_ds_odd_reset else mtl_ds_test_reset);
+            setEncStencilRef(enc, 0);
+            mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+            if (tessStats()) st_tile_draws += 2;
+        }
     }
     clip_stack[k] = clip_full_tex;
     clip_depth += 1;
@@ -2559,10 +2845,18 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
     const nv = tris.len;
     const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
     const k = clip_depth;
+    if (k >= 4 and !tile_deep) {
+        tile_deep = true;
+        const full: HardClip.Rect = .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H };
+        for (4..8) |j| {
+            if (tile_dirty[j] == null) tile_dirty[j] = full;
+        }
+        endCurEnc();
+    }
     const shape_b = mvtxBounds(vbuf[0..nv]);
     const wb = ClipGeom.parent();
     const enc = getFbEnc();
-    tileChannelClear(enc, k, tileRectUnion3(tile_dirty[k], wb, shape_b));
+    tileChannelClear(enc, k, if (tile_dirty[k]) |d| tileRectUnion3(d, wb, shape_b) else null);
     setEncClip(enc, clip_full_tex);
     if (nv > 0) {
         bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
@@ -2570,6 +2864,7 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
         setEncDs(enc, mtl_ds_write);
         setEncStencilRef(enc, 0);
         mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+        if (tessStats()) st_tile_draws += 1;
     }
     // Exterior samples (stencil == 0) take the channel write; interior
     // samples fail the test and keep the cleared zero. The write region is
@@ -2589,22 +2884,27 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
         wverts[2] = .{ .x = -1, .y = 3, .r = 1, .g = 1, .b = 1, .a = 1 };
     }
     bindVertices(enc, @ptrCast(&wverts), wn * @sizeOf(MVtx));
-    setEncPipe(enc, mtl_pipe_tilecov);
-    const tc = TileCov{ .channel = @intCast(k), .write = 1 };
+    setEncPipe(enc, tileCovPipe(k));
+    const tc = TileCov{ .channel = @intCast(k % 4), .write = 1 };
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&tc), @sizeOf(TileCov), @as(u64, 0));
     setEncDs(enc, mtl_ds_tile_inv);
     setEncStencilRef(enc, 0);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, wn));
+    if (tessStats()) st_tile_draws += 1;
     clip_stack[k] = clip_full_tex;
     ClipGeom.inherit();
     clip_depth += 1;
     tile_dirty[k] = tileRectUnion(tile_dirty[k], wr orelse .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
 }
 
-// Force-resolve attachment 1 into att1_tex. Main-pass encoders may defer the
-// MSAA resolve (AttachmentPolicy store-only actions), leaving att1_tex stale;
-// a spill must not sample it until the channels are actually resolved.
+// Force-resolve both clip attachments into att1_tex/att2_tex. Main-pass
+// encoders may defer the MSAA resolve (AttachmentPolicy store-only actions),
+// leaving the resolved textures stale; a spill must not sample them until
+// the channels are actually resolved.
 fn tileResolveAtt1() void {
+    // At one sample the main pass renders channels straight into att1_tex /
+    // att2_tex — there is no multisample buffer to resolve.
+    if (MSAA_SAMPLES == 1) return;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
@@ -2615,6 +2915,14 @@ fn tileResolveAtt1() void {
     mtlSend1(void, ClearColor, att, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
     mtlSend1(void, u64, att, mtlSel("setLoadAction:"), @as(u64, 0));
     mtlSend1(void, u64, att, mtlSel("setStoreAction:"), @as(u64, 2));
+    if (tile_deep) {
+        const attb = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 1));
+        mtlSend1(void, MTLId, attb, mtlSel("setTexture:"), att2_msaa_tex);
+        mtlSend1(void, MTLId, attb, mtlSel("setResolveTexture:"), att2_tex);
+        mtlSend1(void, ClearColor, attb, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+        mtlSend1(void, u64, attb, mtlSel("setLoadAction:"), @as(u64, 0));
+        mtlSend1(void, u64, attb, mtlSel("setStoreAction:"), @as(u64, 2));
+    }
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend(void, enc, mtlSel("endEncoding"));
@@ -2636,7 +2944,8 @@ fn tileMaterializeDepth(n: usize) MTLId {
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_mat);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att1_tex, @as(u64, 0));
-    const td: u32 = @intCast(@min(n, 4));
+    mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att2_tex, @as(u64, 1));
+    const td: u32 = @intCast(@min(n, 8));
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&td), @sizeOf(u32), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
@@ -2646,6 +2955,18 @@ fn tileMaterializeDepth(n: usize) MTLId {
 }
 fn tileMaterialize() MTLId {
     return tileMaterializeDepth(clip_depth);
+}
+
+// Flush pending channel writes and force the deferred MSAA resolve so the
+// channel attachments are readable as textures. No-op outside live channels.
+fn tileChannelsResolve() void {
+    if (!tileChannelsLive()) return;
+    // No epoch skip: under deep-clip stress the skip let bake passes sample
+    // resolve targets whose content depended on commit order — a measured
+    // run-to-run flake (~1/6 stress runs, edge-pixel diffs). Always flush
+    // and resolve; the cost is one encoder commit per bake.
+    endCurEnc();
+    tileResolveAtt1();
 }
 
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
@@ -2681,6 +3002,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
             if (!evenOdd) root_rim = InsetRim.capture(verbs, pts, currentCtm());
         }
         if (!useCtm and !evenOdd) captureInset(verbs, pts);
+        if (tileStress() and clip_depth >= 1 and !ReplayRegion.active()) tileStressFill();
         tileClipPush(verbs, pts, useCtm, evenOdd);
         return;
     }
@@ -2846,6 +3168,16 @@ fn clipPop() void {
         root_band = null;
         root_rim = null;
     }
+    // Drain stress-injected synthetic levels sitting below the popped clip.
+    while (clip_depth > 0 and stress_mark[clip_depth - 1]) {
+        stress_mark[clip_depth - 1] = false;
+        clip_depth -= 1;
+        HardClip.bounds[clip_depth] = null;
+        if (clip_depth == 0) {
+            root_band = null;
+            root_rim = null;
+        }
+    }
     // Draws bind the current clip in setEncClip. Changing an immutable
     // binding does not require resolving the framebuffer or ending its pass.
     // The clip_full_tex sentinel marks a channel-resident level: popping it
@@ -2882,11 +3214,16 @@ fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32
     if (tessStats()) st_op[3] += 1;
     ensureFrame();
     closeColor();
+    // Sentinel parent under live channels means the ancestors are
+    // channel-resident: resolve them for in-shader product instead of a
+    // materialize pass.
+    const chan = tileChannelsLive() and parentTex == clip_full_tex;
+    if (chan) tileChannelsResolve();
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     tile_blur_spill = null;
-    encodeCoverageBlur(cb, src, dst, parentTex, .{ dx, dy, sigma, radius, applyParent, 0, 0, 0 }, sb, pb);
+    encodeCoverageBlur(cb, src, dst, parentTex, .{ dx, dy, sigma, radius, applyParent, 0, 0, 0 }, sb, pb, chan);
     commit_site = 3;
     Discovery.submitMask(cb, false);
     if (tile_blur_spill) |t| {
@@ -2957,7 +3294,7 @@ fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) ?Hard
 
 // BlurParams in MSL. Clip masks clamp at the boundary. A drop shadow
 // expands into transparent padding, so out-of-bounds samples contribute zero.
-fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) void {
+fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect, chan: bool) void {
     const pht0 = phEnter(8);
     defer phLeave(8, pht0);
     const sc = blurScissorRect(params, sb, pb);
@@ -2992,9 +3329,15 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
         if (HardClip.bounds[clip_depth - 1]) |rect|
             mtlSend1(void, HardClip.Rect, enc, mtlSel("setScissorRect:"), rect);
     }
-    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), mtl_pipe_blur);
+    mtlSend1(void, MTLId, enc, mtlSel("setRenderPipelineState:"), if (chan) mtl_pipe_blur_cov else mtl_pipe_blur);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), src, @as(u64, 0));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 1));
+    if (chan) {
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att1_tex, @as(u64, 3));
+        mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), att2_tex, @as(u64, 4));
+        const td: u32 = @intCast(@min(clip_depth, 8));
+        mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&td), @sizeOf(u32), @as(u64, 1));
+    }
     // The parent includes the repeated boundary. Preserve everything
     // below it even where the fill supplies that boundary on its own.
     var ancestor = if (params[4] == 5 and clip_depth >= 2) clip_stack[clip_depth - 2] else clip_full_tex;
@@ -3074,8 +3417,8 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     const m = if (stroke) strokeBase orelse currentCtm() else currentCtm();
     const scale = @sqrt(@max(m[0]*m[0] + m[1]*m[1], m[2]*m[2] + m[3]*m[3]));
     const strength: f32 = @floatCast(outer_strength * scale);
-    const src = geometryMask(geometry, stroke, clip_full_tex, false) orelse @panic("feather coverage allocation failed");
-    const feather_parent = if (tileChannelsLive()) tileMaterialize() else clipBound();
+    const src = geometryMask(geometry, stroke, clip_full_tex, false, false) orelse @panic("feather coverage allocation failed");
+    const feather_parent = clipBound();
     const mask = blurTexture(src, featherSigma(strength), featherRadius(strength), feather_parent, false, null, false);
     if (mask == src) @panic("feather blur allocation failed");
     const v = MVtx{ .x = -1, .y = -1, .r = color[0], .g = color[1], .b = color[2], .a = color[3] };
@@ -3163,9 +3506,10 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
         if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
         return;
     }
-    // Texture consumers (fused bake, silhouette + blur) need the channel
-    // product resolved first when channels are live.
-    const parent_tex = if (tileChannelsLive()) tileMaterialize() else parent;
+    // Texture consumers (fused bake, silhouette + blur) fold the live channel
+    // product in-shader: sentinel parentTex + chanCov/cov-frag variants read
+    // the resolved attachments directly — no materialize pass, no extra commit.
+    const parent_tex = parent;
     if (fusedFeather() != 0 and radius == 0 and overlap == null and !inset and !static_inset.ready) {
         blurred = fusedInnerMask(verbs, usePts, parent_tex);
     }
@@ -3690,7 +4034,7 @@ const TileDepth = struct {
         mtlSend1(void, u64, desc, mtlSel("setDepthAttachmentPixelFormat:"), @as(u64, 260));
     }
     fn init() void {
-        no_color = makePipeMode(0, null, false, true, mtl_fnV, true, 16);
+        no_color = makePipeMode(0, null, false, true, mtl_fnV, true, 16, 16);
         seed_state = makeDepthDS(0, 0, 0, 7, 0, 0, 7, true);
         states = .{
             makeDepthDS(6, 7, 0, 7, 255, 255, 2, false),

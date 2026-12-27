@@ -24,6 +24,32 @@ fragment float4 mtlClipFrag(VOut in [[stage_in]], texture2d<float> clipTex [[tex
     float c = clipCoverage(clipTex, in.pos.xy);
     return float4(c, c, c, c);
 }
+// Channel-aware mask bake: with clip levels channel-resident, bake passes
+// bind the resolved channel attachments as textures and fold their product
+// into coverage — the value tileMaterialize would have produced, without
+// the extra fullscreen pass and commit.
+static inline float4 tileCovTexRead(texture2d<float> t, float2 p) {
+    int2 sz = int2(t.get_width(0), t.get_height(0));
+    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    return t.read(uint2(uv));
+}
+static inline float tileChannelsSampled(constant uint& td, texture2d<float> cov1, texture2d<float> cov2, float2 p) {
+    float4 c1 = tileCovTexRead(cov1, p);
+    float4 c2 = tileCovTexRead(cov2, p);
+    float c = c1.x;
+    if (td > 1) c *= c1.y;
+    if (td > 2) c *= c1.z;
+    if (td > 3) c *= c1.w;
+    if (td > 4) c *= c2.x;
+    if (td > 5) c *= c2.y;
+    if (td > 6) c *= c2.z;
+    if (td > 7) c *= c2.w;
+    return c;
+}
+fragment float4 mtlClipFragCov(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], texture2d<float> cov1 [[texture(1)]], texture2d<float> cov2 [[texture(2)]], constant uint& td [[buffer(0)]]) {
+    float c = clipCoverage(clipTex, in.pos.xy) * tileChannelsSampled(td, cov1, cov2, in.pos.xy);
+    return float4(c, c, c, c);
+}
 // The root clip is opaque at each covered sample. BGRA8 resolve
 // divides by four, so each sample contributes a distinct bit to red.
 // Keep alpha as ordinary coverage for all other consumers.
@@ -192,42 +218,84 @@ fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]
 }
 
 // ---- tile-deferred clip stack (attachment 1) -----------------------------
-// RGBA8 MSAA attachment carrying four clip levels as coverage channels.
-// Channel k holds level k's per-sample coverage; td (buffer 7) is the live
+// Two RGBA8 MSAA attachments carry eight clip levels as coverage channels.
+// Level k lives in attachment k/4, channel k%4; td (buffer 7) is the live
 // level count, so stale deeper channels never enter the product.
-static inline float tileChannels(constant uint& td, float4 cov) {
-    float c = cov.x;
-    if (td > 1) c *= cov.y;
-    if (td > 2) c *= cov.z;
-    if (td > 3) c *= cov.w;
+static inline float tileChannels(constant uint& td, float4 cov1, float4 cov2) {
+    float c = cov1.x;
+    if (td > 1) c *= cov1.y;
+    if (td > 2) c *= cov1.z;
+    if (td > 3) c *= cov1.w;
+    if (td > 4) c *= cov2.x;
+    if (td > 5) c *= cov2.y;
+    if (td > 6) c *= cov2.z;
+    if (td > 7) c *= cov2.w;
     return c;
 }
-static inline float tileCoverage(constant uint& td, float4 cov, texture2d<float> clipTex, float2 p) {
-    return tileChannels(td, cov) * clipCoverage(clipTex, p);
+static inline float tileCoverage(constant uint& td, float4 cov1, float4 cov2, texture2d<float> clipTex, float2 p) {
+    return tileChannels(td, cov1, cov2) * clipCoverage(clipTex, p);
 }
-fragment float4 mtlTileFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
-    return float4(in.col.rgb, in.col.a * tileCoverage(td, cov, clipTex, in.pos.xy));
+fragment float4 mtlTileFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant uint& td [[buffer(7)]]) {
+    return float4(in.col.rgb, in.col.a * tileCoverage(td, cov, cov2, clipTex, in.pos.xy));
 }
-fragment float4 mtlTileFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant BlendParams* bp [[buffer(0)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+fragment float4 mtlTileFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant BlendParams* bp [[buffer(0)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
     float base = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
-    float aS = in.col.a * tileChannels(td, cov) * base;
+    float aS = in.col.a * tileChannels(td, cov, cov2) * base;
     return blendCompose(*bp, in.col.rgb, aS, dst);
 }
-fragment float4 mtlTileGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant uint& td [[buffer(7)]]) {
-    return gradient(in, gp, stops, tileCoverage(td, cov, clipTex, in.pos.xy));
+fragment float4 mtlTileGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant uint& td [[buffer(7)]]) {
+    return gradient(in, gp, stops, tileCoverage(td, cov, cov2, clipTex, in.pos.xy));
 }
-fragment float4 mtlTileGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
-    return gradientBlend(in, gp, stops, tileCoverage(td, cov, clipTex, in.pos.xy), bp, dst);
+fragment float4 mtlTileGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, tileCoverage(td, cov, cov2, clipTex, in.pos.xy), bp, dst);
+}
+// Attachment-1-only variants: no live level ever reached channel 4 this
+// frame, so the pass has no second coverage attachment and these frags
+// skip the cov2 fetch entirely. td<=4 makes the cov2 product terms dead.
+static inline float tileChannels1(constant uint& td, float4 cov1) {
+    float c = cov1.x;
+    if (td > 1) c *= cov1.y;
+    if (td > 2) c *= cov1.z;
+    if (td > 3) c *= cov1.w;
+    return c;
+}
+static inline float tileCoverage1(constant uint& td, float4 cov1, texture2d<float> clipTex, float2 p) {
+    return tileChannels1(td, cov1) * clipCoverage(clipTex, p);
+}
+fragment float4 mtlTileFrag1(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    return float4(in.col.rgb, in.col.a * tileCoverage1(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileFragBlend1(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant BlendParams* bp [[buffer(0)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    float base = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
+    float aS = in.col.a * tileChannels1(td, cov) * base;
+    return blendCompose(*bp, in.col.rgb, aS, dst);
+}
+fragment float4 mtlTileGradFrag1(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant uint& td [[buffer(7)]]) {
+    return gradient(in, gp, stops, tileCoverage1(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileGradFragBlend1(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, tileCoverage1(td, cov, clipTex, in.pos.xy), bp, dst);
 }
 // Channel clear/write for clip pushes. tc = {channel, write}: write!=0 sets
 // the channel to 1 on stencil-gated samples, write==0 clears it to 0. Other
 // channels pass through untouched so sibling clip levels stay live.
+// mtlTileCov writes attachment 1 channels, mtlTileCov2 attachment 2; both
+// take the channel index local to their attachment (level % 4).
 struct TileCovOut { float4 c [[color(1)]]; };
 fragment TileCovOut mtlTileCov(VOut in [[stage_in]], float4 d1 [[color(1)]], constant uint2& tc [[buffer(0)]]) {
     float4 c = d1;
     float v = tc.y == 0 ? 0.0 : 1.0;
     if (tc.x == 0) c.x = v; else if (tc.x == 1) c.y = v; else if (tc.x == 2) c.z = v; else c.w = v;
     TileCovOut o;
+    o.c = c;
+    return o;
+}
+struct TileCovOut2 { float4 c [[color(2)]]; };
+fragment TileCovOut2 mtlTileCov2(VOut in [[stage_in]], float4 d2 [[color(2)]], constant uint2& tc [[buffer(0)]]) {
+    float4 c = d2;
+    float v = tc.y == 0 ? 0.0 : 1.0;
+    if (tc.x == 0) c.x = v; else if (tc.x == 1) c.y = v; else if (tc.x == 2) c.z = v; else c.w = v;
+    TileCovOut2 o;
     o.c = c;
     return o;
 }

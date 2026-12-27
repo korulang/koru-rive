@@ -112,21 +112,59 @@ fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], text
     return blendCompose(*bp, rgb, a, dst);
 }
 
-// Tile-deferred clip channels on attachment 1 — same product as path.metal.
-static inline float tileChannels(constant uint& td, float4 cov) {
-    float c = cov.x;
-    if (td > 1) c *= cov.y;
-    if (td > 2) c *= cov.z;
-    if (td > 3) c *= cov.w;
+// Tile-deferred clip channels on attachments 1+2 — same product as path.metal.
+static inline float tileChannels(constant uint& td, float4 cov1, float4 cov2) {
+    float c = cov1.x;
+    if (td > 1) c *= cov1.y;
+    if (td > 2) c *= cov1.z;
+    if (td > 3) c *= cov1.w;
+    if (td > 4) c *= cov2.x;
+    if (td > 5) c *= cov2.y;
+    if (td > 6) c *= cov2.z;
+    if (td > 7) c *= cov2.w;
     return c;
 }
-static inline float tileCoverage(constant uint& td, float4 cov, texture2d<float> clipTex, float2 p) {
-    return tileChannels(td, cov) * clipCoverage(clipTex, p);
+static inline float tileCoverage(constant uint& td, float4 cov1, float4 cov2, texture2d<float> clipTex, float2 p) {
+    return tileChannels(td, cov1, cov2) * clipCoverage(clipTex, p);
 }
-fragment float4 mtlTileFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
-    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * tileCoverage(td, cov, clipTex, in.pos.xy));
+fragment float4 mtlTileFragT(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant uint& td [[buffer(7)]]) {
+    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * tileCoverage(td, cov, cov2, clipTex, in.pos.xy));
 }
 fragment float4 mtlTileFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
+                              texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
+                              constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]],
+                              float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant uint& td [[buffer(7)]]) {
+    float2 p = in.pos.xy;
+    float2 lo = max(p - 0.5, min(rect.xy, rect.zw));
+    float2 hi = min(p + 0.5, max(rect.xy, rect.zw));
+    float2 overlap = saturate(hi - lo);
+    float2 uv = (p - rect.xy) / (rect.zw - rect.xy);
+    float coverage = min(overlap.x, overlap.y);
+    return imageColor(tx.sample(smp, uv), opacity * coverage * tileCoverage(td, cov, cov2, clipTex, p));
+}
+fragment float4 mtlTileFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 cov [[color(1)]], float4 cov2 [[color(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    float4 t = tx.sample(smp, in.uv, bias(-0.5f));
+    float a = t.a * (*imgOp) * tileCoverage(td, cov, cov2, clipTex, in.pos.xy);
+    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
+    return blendCompose(*bp, rgb, a, dst);
+}
+
+// Attachment-1-only variants: pass has no second coverage attachment, so
+// these skip the cov2 fetch. td<=4 keeps the product identical.
+static inline float tileChannels1(constant uint& td, float4 cov1) {
+    float c = cov1.x;
+    if (td > 1) c *= cov1.y;
+    if (td > 2) c *= cov1.z;
+    if (td > 3) c *= cov1.w;
+    return c;
+}
+static inline float tileCoverage1(constant uint& td, float4 cov1, texture2d<float> clipTex, float2 p) {
+    return tileChannels1(td, cov1) * clipCoverage(clipTex, p);
+}
+fragment float4 mtlTileFragT1(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * tileCoverage1(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileFragCanvas1(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
                               texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
                               constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]],
                               float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
@@ -136,11 +174,11 @@ fragment float4 mtlTileFragCanvas(VOut in [[stage_in]], texture2d<float> tx [[te
     float2 overlap = saturate(hi - lo);
     float2 uv = (p - rect.xy) / (rect.zw - rect.xy);
     float coverage = min(overlap.x, overlap.y);
-    return imageColor(tx.sample(smp, uv), opacity * coverage * tileCoverage(td, cov, clipTex, p));
+    return imageColor(tx.sample(smp, uv), opacity * coverage * tileCoverage1(td, cov, clipTex, p));
 }
-fragment float4 mtlTileFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+fragment float4 mtlTileFragTBlend1(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
     float4 t = tx.sample(smp, in.uv, bias(-0.5f));
-    float a = t.a * (*imgOp) * tileCoverage(td, cov, clipTex, in.pos.xy);
+    float a = t.a * (*imgOp) * tileCoverage1(td, cov, clipTex, in.pos.xy);
     float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
     return blendCompose(*bp, rgb, a, dst);
 }
