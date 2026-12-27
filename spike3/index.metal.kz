@@ -4107,7 +4107,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
         }
         if (!useCtm and !evenOdd) captureInset(verbs, pts);
         if (tileStress() and clip_depth >= 1 and !ReplayRegion.active()) tileStressFill();
-        tileClipPush(verbs, pts, useCtm, evenOdd);
+        if (!PendingClip.queue(verbs, pts, useCtm, evenOdd, false)) tileClipPush(verbs, pts, useCtm, evenOdd);
         return;
     }
     if (tileChannelsLive()) parent = tileMaterialize();
@@ -4269,6 +4269,7 @@ fn clipPop() void {
     if (clip_depth == 0) return;
     static_inset = .{};
     clip_depth -= 1;
+    if (clip_depth == PendingClip.first) PendingClip.first = 8;
     if (clipbufTrace()) std.debug.print("CBPOP to={d} on={}\n", .{ clip_depth, clipbufOn() });
     if (clip_depth == 0) clipbufDebugDump();
     HardClip.bounds[clip_depth] = null;
@@ -4684,11 +4685,16 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     HotEnv.ensure();
     if (tilePushable(false) and fusedFeather() != 0 and radius == 0 and overlap == null and !inset and !static_inset.ready and !HotEnv.clipbuf_no_feather) {
         const tif0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+        if (PendingClip.queue(verbs, usePts, true, false, true)) {
+            resetPath();
+            return;
+        }
         tileInnerFeather(verbs, usePts);
         if (tessTime()) { st_tif_ns += (std.time.Instant.now() catch unreachable).since(tif0); st_tif_n += 1; }
         if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("FEATHERPINNER depth={d}\n", .{clip_depth});
         return;
     }
+    if (PendingClip.first < 8) PendingClip.prepare();
     // Texture consumers (fused bake, silhouette + blur) fold the live channel
     // product in-shader: sentinel parentTex + chanCov/cov-frag variants read
     // the resolved attachments directly — no materialize pass, no extra commit.
@@ -4852,6 +4858,91 @@ fn clipbufOn() bool {
     if (clipbuf_env < 0) clipbuf_env = std.fmt.parseInt(i64, std.posix.getenv("SPIKE3_CLIPBUF") orelse "1", 10) catch 1;
     return clipbuf_env != 0 and tileMode();
 }
+// A tile push owns a snapshot: callers reuse path and shifted-feather
+// scratch immediately. Popping an unread suffix just discards its length.
+// The ordinary push routines still own all token and stencil transitions.
+const PendingClip = struct {
+    data: std.ArrayList(f64) = .empty,
+    split: usize = 0,
+    matrix: [6]f64 = undefined,
+    local: bool = false,
+    odd: bool = false,
+    feather: bool = false,
+
+    var slots: [8]PendingClip = @splat(.{});
+    var first: usize = 8;
+    var enabled: ?bool = null;
+
+    fn queue(verbs: []const f64, pts: []const f64, local: bool, odd: bool, feather: bool) bool {
+        if (!clipbufOn() or !tilePacked()) return false;
+        if (enabled == null) enabled = !std.mem.eql(u8, std.posix.getenv("SPIKE3_DEFER_CLIP") orelse "1", "0") and !tileStress() and !cbNoFeather();
+        if (!enabled.?) return false;
+        const k = clip_depth;
+        const slot = &slots[k];
+        slot.data.resize(std.heap.page_allocator, verbs.len + pts.len) catch @panic("spike3 metal: OOM pending clip");
+        @memcpy(slot.data.items[0..verbs.len], verbs);
+        @memcpy(slot.data.items[verbs.len..], pts);
+        slot.split = verbs.len;
+        slot.matrix = currentCtm();
+        slot.local = local;
+        slot.odd = odd;
+        slot.feather = feather;
+        first = @min(first, k);
+        ClipGeom.bounds[k] = null;
+        clip_stack[k] = clip_full_tex;
+        clip_depth += 1;
+        return true;
+    }
+
+    // A surviving draw may already hold vertex_scratch and still consult
+    // its path. Isolate clip preparation from that draw's staging storage.
+    var path = PathData{};
+    var vertices: std.ArrayList(MVtx) = .empty;
+    var points: std.ArrayList(f64) = .empty;
+    var counts: std.ArrayList(usize) = .empty;
+    var closed: std.ArrayList(u8) = .empty;
+    var cubics: std.ArrayList(StrokeCubic) = .empty;
+    var steps: std.ArrayList(usize) = .empty;
+
+    fn swapScratch() void {
+        std.mem.swap(PathData, &cur_path, &path);
+        std.mem.swap(std.ArrayList(MVtx), &vertex_scratch, &vertices);
+        std.mem.swap(std.ArrayList(f64), &flat_pts, &points);
+        std.mem.swap(std.ArrayList(usize), &flat_counts, &counts);
+        std.mem.swap(std.ArrayList(u8), &flat_closed, &closed);
+        std.mem.swap(std.ArrayList(StrokeCubic), &stroke_cubics, &cubics);
+        std.mem.swap(std.ArrayList(usize), &fill_steps_scratch, &steps);
+    }
+
+    fn prepare() void {
+        const depth = clip_depth;
+        const saved_depth = ctm_depth;
+        const matrix = currentCtm();
+        const at = if (saved_depth == 0) 0 else saved_depth - 1;
+        ctm_depth = at + 1;
+        swapScratch();
+        defer {
+            swapScratch();
+            ctm_stack[at] = matrix;
+            ctm_depth = saved_depth;
+        }
+        clip_depth = first;
+        first = 8; // recursive parent ensures see only the prepared prefix
+        while (clip_depth < depth) {
+            const slot = &slots[clip_depth];
+            ctm_stack[at] = slot.matrix;
+            const verbs = slot.data.items[0..slot.split];
+            const pts = slot.data.items[slot.split..];
+            resetPath();
+            if (slot.feather) {
+                tileInnerFeather(verbs, pts);
+            } else {
+                tileClipPush(verbs, pts, slot.local, slot.odd);
+            }
+        }
+    }
+};
+
 const ClipBufU = extern struct { parentID: u32, myID: u32 };
 const ClipBufLevel = struct {
     id: u32 = 0,
@@ -4929,6 +5020,7 @@ fn clipbufDrawTraceC(g: Geometry, r: f64, gg: f64, b: f64, a: f64, blend: u64, k
 }
 
 fn clipbufReset() void {
+    PendingClip.first = 8;
     for (&clipbuf_levels) |*lv| {
         lv.id = 0;
         lv.px = 0;
@@ -5017,6 +5109,7 @@ fn clipbufEmitLevel(k: usize) void {
 // full rebuild — same validity scan as cpp's clipIdxCurrentlyInClipBuffer.
 fn clipbufEnsure(m: i32) void {
     if (!clipbufOn() or m < 0 or clipbuf_busy) return;
+    if (PendingClip.first < 8 and PendingClip.first <= @as(usize, @intCast(m))) PendingClip.prepare();
     if (clipbufFullRebuild()) {
         // debug: emit the whole live prefix on every consumer touch
     } else if (clipbuf_content_idx == m) return;
