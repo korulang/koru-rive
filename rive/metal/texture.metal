@@ -114,6 +114,12 @@ fragment float4 mtlFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], text
 
 // Tile-deferred clip channels on attachments 1+2 — same product as path.metal.
 static inline float tileChannels(constant uint& td, float4 cov1, float4 cov2) {
+    if (td & 0x80000000u) {
+        if (td & 0x40000000u) return 1.0;
+        if (td & 0x20000000u) return 0.0;
+        uint id = (uint(cov1.g * 255.0 + 0.5) << 8) | uint(cov1.b * 255.0 + 0.5);
+        return id == (td & 0x7fffffffu) ? cov1.r : 0.0;
+    }
     float c = cov1.x;
     if (td > 1) c *= cov1.y;
     if (td > 2) c *= cov1.z;
@@ -152,6 +158,12 @@ fragment float4 mtlTileFragTBlend(VOut in [[stage_in]], uint sid [[sample_id]], 
 // Attachment-1-only variants: pass has no second coverage attachment, so
 // these skip the cov2 fetch. td<=4 keeps the product identical.
 static inline float tileChannels1(constant uint& td, float4 cov1) {
+    if (td & 0x80000000u) {
+        if (td & 0x40000000u) return 1.0;
+        if (td & 0x20000000u) return 0.0;
+        uint id = (uint(cov1.g * 255.0 + 0.5) << 8) | uint(cov1.b * 255.0 + 0.5);
+        return id == (td & 0x7fffffffu) ? cov1.r : 0.0;
+    }
     float c = cov1.x;
     if (td > 1) c *= cov1.y;
     if (td > 2) c *= cov1.z;
@@ -185,7 +197,13 @@ fragment float4 mtlTileFragTBlend1(VOut in [[stage_in]], uint sid [[sample_id]],
 
 // R8 bit-packed channels (MSAA1 only): all eight levels are bits in one
 // attachment's .r; the product is a mask test over the live bits.
+// Clip-buffer token mode (td bit31 set, low bits = clipID): RGBA8
+// pack(cov, idHi, idLo, 1), coverage valid only under the matching clipID.
 static inline float tilePacked(constant uint& td, float4 cov) {
+    if (td & 0x80000000u) {
+        uint id = (uint(cov.g * 255.0 + 0.5) << 8) | uint(cov.b * 255.0 + 0.5);
+        return id == (td & 0x7fffffffu) ? cov.r : 0.0;
+    }
     uint b = uint(cov.r * 255.0 + 0.5);
     uint live = (1u << td) - 1u;
     return ((b & live) == live) ? 1.0 : 0.0;

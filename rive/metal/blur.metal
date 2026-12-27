@@ -115,10 +115,17 @@ fragment float4 mtlBlurFragCov(BVOut in [[stage_in]], texture2d<float> src [[tex
 
 // R8 bit-packed variant (MSAA1): the eight levels arrive as one packed
 // byte texture; the product is a mask test over the live bits.
+// Clip-buffer token mode (td bit31 set): the texture is the RGBA8 clip
+// buffer and coverage is valid only where the stored clipID matches.
 static inline float tilePackedSampled2(constant uint& td, texture2d<float> t, float2 p) {
     int2 sz = int2(t.get_width(0), t.get_height(0));
     int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
-    uint b = uint(t.read(uint2(uv)).r * 255.0 + 0.5);
+    float4 c = t.read(uint2(uv));
+    if (td & 0x80000000u) {
+        uint id = (uint(c.g * 255.0 + 0.5) << 8) | uint(c.b * 255.0 + 0.5);
+        return id == (td & 0x7fffffffu) ? c.r : 0.0;
+    }
+    uint b = uint(c.r * 255.0 + 0.5);
     uint live = (1u << td) - 1u;
     return ((b & live) == live) ? 1.0 : 0.0;
 }
@@ -177,8 +184,15 @@ fragment float4 mtlMatFrag(BVOut in [[stage_in]], texture2d<float> src [[texture
 fragment float4 mtlMatFragR8(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant uint& td [[buffer(0)]]) {
     int2 sz = int2(src.get_width(0), src.get_height(0));
     int2 uv = int2(clamp(in.pos.xy, float2(0.0), float2(sz) - float2(1.0)));
-    uint b = uint(src.read(uint2(uv)).r * 255.0 + 0.5);
-    uint live = (1u << td) - 1u;
-    float c = ((b & live) == live) ? 1.0 : 0.0;
-    return float4(c, c, c, c);
+    float4 c = src.read(uint2(uv));
+    float cv;
+    if (td & 0x80000000u) {
+        uint id = (uint(c.g * 255.0 + 0.5) << 8) | uint(c.b * 255.0 + 0.5);
+        cv = id == (td & 0x7fffffffu) ? c.r : 0.0;
+    } else {
+        uint b = uint(c.r * 255.0 + 0.5);
+        uint live = (1u << td) - 1u;
+        cv = ((b & live) == live) ? 1.0 : 0.0;
+    }
+    return float4(cv, cv, cv, cv);
 }

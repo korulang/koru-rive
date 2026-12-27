@@ -303,7 +303,16 @@ fragment TileCovOut2 mtlTileCov2(VOut in [[stage_in]], float4 d2 [[color(2)]], c
 // R8 bit-packed channels (MSAA1 only): all eight clip levels live as bits
 // in one R8 attachment's .r. Coverage is binary per level at one sample,
 // so the channel product collapses to a mask test — every live bit set.
+// Clip-buffer token mode (td bit31 set, low bits = clipID): attachment 1 is
+// RGBA8 pack(cov, idHi, idLo, 1) and coverage is valid only where the
+// stored clipID matches the draw's innermost clip.
 static inline float tilePacked(constant uint& td, float4 cov) {
+    if (td & 0x80000000u) {
+        if (td & 0x40000000u) return 1.0;
+        if (td & 0x20000000u) return 0.0;
+        uint id = (uint(cov.g * 255.0 + 0.5) << 8) | uint(cov.b * 255.0 + 0.5);
+        return id == (td & 0x7fffffffu) ? cov.r : 0.0;
+    }
     uint b = uint(cov.r * 255.0 + 0.5);
     uint live = (1u << td) - 1u;
     return ((b & live) == live) ? 1.0 : 0.0;
@@ -343,6 +352,26 @@ fragment TileCovR8Out mtlTileCovR8(VOut in [[stage_in]], float4 d [[color(1)]], 
     b = tc.y == 0 ? (b & ~bit) : (b | bit);
     TileCovR8Out o;
     o.c = float4(float(b) / 255.0, 0.0, 0.0, 1.0);
+    return o;
+}
+
+// Clip-buffer update draw (validity-token mechanism): dst holds
+// pack(cov, clipID) per pixel. The frag folds the parent's stored coverage —
+// valid only where the stored ID is the parent's — and stamps its own ID.
+// parentID == 0 means no live parent (outermost level): full silhouette
+// coverage. Store-overwrite semantics mean no clears are ever needed; stale
+// pixels fail the ID check and read as zero.
+struct ClipBufU { uint parentID; uint myID; };
+struct ClipBufOut { float4 c [[color(1)]]; };
+fragment ClipBufOut mtlClipBufUpdate(VOut in [[stage_in]], float4 d [[color(1)]], constant ClipBufU& u [[buffer(0)]]) {
+    uint did = (uint(d.g * 255.0 + 0.5) << 8) | uint(d.b * 255.0 + 0.5);
+    // did == myID: re-emission reads this level's own previous write. The
+    // stored coverage is still the parent's fold (ancestors cannot change
+    // while this level sits on the stack), so keep it — the frag must be
+    // idempotent or every ensure rebuild zeroes nested coverage.
+    float pc = did == u.myID ? d.r : (u.parentID == 0 ? 1.0 : (did == u.parentID ? d.r : 0.0));
+    ClipBufOut o;
+    o.c = float4(pc, float((u.myID >> 8) & 255u) / 255.0, float(u.myID & 255u) / 255.0, 1.0);
     return o;
 }
 
