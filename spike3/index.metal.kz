@@ -433,6 +433,20 @@ var st_tail_ns: u64 = 0;
 var st_tail_n: u64 = 0;
 var st_prep_ns: u64 = 0;
 var st_prep_n: u64 = 0;
+var st_glue_dsp_ns: u64 = 0;
+var st_glue_dsp_n: u64 = 0;
+var st_glue_dgp_ns: u64 = 0;
+var st_glue_dgp_n: u64 = 0;
+var st_glue_rt_ns: u64 = 0;
+var st_glue_rt_n: u64 = 0;
+var st_glue_dst_ns: u64 = 0;
+var st_glue_dst_n: u64 = 0;
+var st_glue_a_ns: u64 = 0;
+var st_glue_b_ns: u64 = 0;
+var st_glue_c_ns: u64 = 0;
+var st_glue_rt2_ns: u64 = 0;
+var st_glue_enc_ns: u64 = 0;
+var st_glue_bind_ns: u64 = 0;
 var st_gap_ns: u64 = 0;
 var st_gap_ensure_ns: u64 = 0;
 var st_ef_ns: [3]u64 = @splat(0);
@@ -779,6 +793,8 @@ fn tessStatsDump() void {
         std.debug.print("TESSBREAK prep_ns={d} head_ns={d} fillarm_ns={d} earclip_ns={d} fillverts_ns={d} tail_ns={d} flat_ns(fill/stroke/local)={d}/{d}/{d} gap_ns={d} gapensure_ns={d} ef_ns(total/mtl/size)={d}/{d}/{d} efcalls={d} mtlslow={d} tcp(flat/anal/cb/enc)={d}/{d}/{d}/{d} tcp2(tess/fv/verb)={d}/{d}/{d} tif_ns={d} tif_n={d} fpi_n={d} keyhit={d} keymiss={d} keyn={d} ctmhit={d} ctmmiss={d} ctmn={d}\n", .{ st_prep_ns, st_head_ns, st_fillarm_ns, st_earclip_ns, st_fillverts_ns, st_tail_ns, st_flat_ns[0], st_flat_ns[1], st_flat_ns[2], st_gap_ns, st_gap_ensure_ns, st_ef_ns[0], st_ef_ns[1], st_ef_ns[2], st_ef_calls, st_mtl_slow, st_tcp_ns[0], st_tcp_ns[1], st_tcp_ns[2], st_tcp_ns[3], st_tcp_ns[4], st_tcp_ns[0] - st_tcp_ns[4], st_tcp_ns[5], st_tif_ns, st_tif_n, st_ph_n[12], st_key_hit, st_key_miss, st_key_calls, st_key_ctm_hit, st_key_ctm_miss, st_key_ctm_calls });
         std.debug.print("TESSGC hit={d} miss={d} sigmiss={d} store={d}\n", .{ st_gc_hit, st_gc_miss, st_gc_sigmiss, st_gc_store });
         std.debug.print("TESSFPI a={d} b={d} c={d} d={d} n={d} env={d} shift={d}/{d}/{d}\n", .{ st_fpi_a_ns, st_fpi_b_ns, st_fpi_c_ns, st_fpi_d_ns, st_fpi_n, st_fpi_env_ns, st_fpi_shift_ns, st_fpi_shift_n, st_fpi_shift_pts });
+        std.debug.print("TESSN prep={d} head={d} fillarm={d} earclip={d} fillverts={d} tail={d} stroke={d}\n", .{ st_prep_n, st_head_n, st_fillarm_n, st_earclip_n, st_fillverts_n, st_tail_n, st_stroke_n });
+        std.debug.print("TESSGLUE dsp={d}/{d} dgp={d}/{d} rt={d}/{d} dst={d}/{d} abc={d}/{d}/{d} enc={d} bind={d} c_n={d}\n", .{ st_glue_dsp_ns, st_glue_dsp_n, st_glue_dgp_ns, st_glue_dgp_n, st_glue_rt_ns, st_glue_rt_n, st_glue_dst_ns, st_glue_dst_n, st_glue_a_ns, st_glue_b_ns, st_glue_c_ns, st_glue_enc_ns, st_glue_bind_ns, st_glue_rt2_ns });
         std.debug.print("TESSFRAME commits={d} commit_ns={d} wait_ns={d}({d}) enc_ns={d}({d}) drain_ns={d} gpu_busy_ns={d} gpu_cbs_max={d}\n", .{ st_cb_commits, st_cb_commit_ns, st_cb_wait_ns, st_cb_wait_n, st_enc_ns, st_enc_n, st_drain_ns, st_gpu_busy_ns, st_gpu_cbs_max });
         std.debug.print("TESSCAUSE cmt(pass/mask/covrestore/maskcap/covphase/mip/script)={d}/{d}/{d}/{d}/{d}/{d}/{d} op(clippush/clippop/geomask/blur/script/draw/feather/endenc)={d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}\n", .{ st_cmt[0], st_cmt[1], st_cmt[2], st_cmt[3], st_cmt[4], st_cmt[5], st_cmt[6], st_op[0], st_op[1], st_op[2], st_op[3], st_op[4], st_op[5], st_op[6], st_op[7] });
         std.debug.print("TESSGPUWS pass={d} geomask={d} clipbake={d} blur={d} maskcap={d} script={d} empty={d}\n", .{ st_gpu_site[0], st_gpu_site[1], st_gpu_site[2], st_gpu_site[3], st_gpu_site[4], st_gpu_site[5], st_gpu_site[7] });
@@ -830,23 +846,42 @@ fn resolveMsaaSamples() u64 {
 }
 
 const TraceSlot = struct { name: [:0]const u8 = "", value: usize = 0 };
-var trace_slots: [40]TraceSlot = @splat(.{});
+var trace_slots: [128]TraceSlot = @splat(.{});
+fn traceHash(comptime name: [:0]const u8) usize {
+    var h: u64 = 1469598103934665603;
+    for (name) |c| {
+        h ^= c;
+        h *%= 1099511628211;
+    }
+    return @intCast(h % trace_slots.len);
+}
 fn traceEnabled(comptime name: [:0]const u8) bool {
     // Function-local struct declarations share one slot across comptime
     // instantiations, so the first name queried would poison every other
-    // name's cache. Key the cache by name instead.
-    for (trace_slots[0..]) |*s| {
-        if (s.name.len != 0 and std.mem.eql(u8, s.name, name)) return s.value == 2;
+    // name's cache. Key the cache by name instead — hashed to its own slot
+    // so the hot-path lookup is O(1); a name collision falls back to the
+    // full scan, preserving correctness for every name.
+    const i = traceHash(name);
+    const s = &trace_slots[i];
+    if (s.name.len == 0) {
+        const enabled = std.posix.getenv(name) != null;
+        s.name = name;
+        s.value = if (enabled) @as(usize, 2) else @as(usize, 1);
+        return enabled;
     }
-    const enabled = std.posix.getenv(name) != null;
-    for (trace_slots[0..]) |*s| {
-        if (s.name.len == 0) {
-            s.name = name;
-            s.value = if (enabled) @as(usize, 2) else @as(usize, 1);
-            break;
+    if (std.mem.eql(u8, s.name, name)) return s.value == 2;
+    for (trace_slots[0..]) |*t| {
+        if (t.name.len != 0 and std.mem.eql(u8, t.name, name)) return t.value == 2;
+    }
+    for (trace_slots[0..]) |*t| {
+        if (t.name.len == 0) {
+            const enabled = std.posix.getenv(name) != null;
+            t.name = name;
+            t.value = if (enabled) @as(usize, 2) else @as(usize, 1);
+            return enabled;
         }
     }
-    return enabled;
+    return std.posix.getenv(name) != null;
 }
 
 
@@ -1587,10 +1622,11 @@ fn maskCommit(cb: MTLId, retained: bool) void {
 fn getFbEnc() MTLId {
     const pht0 = phEnter(24);
     defer phLeave(24, pht0);
-    const pdd = std.posix.getenv("SPIKE3_PDUMP") orelse "";
+    HotEnv.ensure();
+    const pdd = HotEnv.pdump;
     if (pdd.len > 0 and cur_enc != null) {
-        const pf = std.fmt.parseInt(u64, std.posix.getenv("SPIKE3_PD_FROM") orelse "0", 10) catch 0;
-        const pt = std.fmt.parseInt(u64, std.posix.getenv("SPIKE3_PD_TO") orelse "999999", 10) catch 999999;
+        const pf = HotEnv.pd_from;
+        const pt = HotEnv.pd_to;
         if (clipbuf_draw_n >= pf and clipbuf_draw_n <= pt) {
             closePass(false);
             if (last_cb != null) mtlSend(void, last_cb, mtlSel("waitUntilCompleted"));
@@ -1755,6 +1791,69 @@ const TilePipesCB = struct {
     }
 };
 
+// Debug/dump env knobs read on hot per-draw and per-push paths. getenv is a
+// linear environ scan (~50-100ns); at ~400 draws + ~300 pushes per frame the
+// uncached reads were the single largest named glue cost. Snapshot once —
+// env does not change mid-process, same assumption as every cached knob.
+const HotEnv = struct {
+    var ready = false;
+    // setEncPipe tile branch
+    var tile_draw_trace = false;
+    var cb_cov: i64 = 0;
+    var clipbuf_drawdump: [:0]const u8 = "";
+    var dd_from: u64 = 0;
+    var dd_to: u64 = 0;
+    var r8_drawdump: [:0]const u8 = "";
+    var dd_at: u64 = 0;
+    // getFbEnc
+    var pdump: [:0]const u8 = "";
+    var pd_from: u64 = 0;
+    var pd_to: u64 = 0;
+    // featherPushInner / blur / clip push / emit / materialize
+    var dbg_no_feather_mask = false;
+    var clipbuf_no_feather = false;
+    var blur_scissor = true;
+    var cb_vertdump: [:0]const u8 = "";
+    var cb_vertdump_all: [:0]const u8 = "";
+    var cb_pdump: [:0]const u8 = "";
+    var cb_pdump_id: u32 = 0;
+    var cb_matdump: [:0]const u8 = "";
+    var cb_nods = false;
+    var cb_ensdump: [:0]const u8 = "";
+    var ens_at: u64 = 0;
+    var ens_exact = false;
+
+    fn u64v(name: [:0]const u8, default: u64) u64 {
+        return std.fmt.parseInt(u64, std.posix.getenv(name) orelse "", 10) catch default;
+    }
+    fn ensure() void {
+        if (ready) return;
+        ready = true;
+        tile_draw_trace = std.posix.getenv("SPIKE3_TILE_DRAW_TRACE") != null;
+        cb_cov = std.fmt.parseInt(i64, std.posix.getenv("SPIKE3_CB_COV") orelse "0", 10) catch 0;
+        clipbuf_drawdump = std.posix.getenv("SPIKE3_CLIPBUF_DRAWDUMP") orelse "";
+        dd_from = u64v("SPIKE3_DD_FROM", 0);
+        dd_to = u64v("SPIKE3_DD_TO", 999999);
+        r8_drawdump = std.posix.getenv("SPIKE3_R8_DRAWDUMP") orelse "";
+        dd_at = u64v("SPIKE3_DD_AT", 0);
+        pdump = std.posix.getenv("SPIKE3_PDUMP") orelse "";
+        pd_from = u64v("SPIKE3_PD_FROM", 0);
+        pd_to = u64v("SPIKE3_PD_TO", 999999);
+        dbg_no_feather_mask = std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null;
+        clipbuf_no_feather = std.posix.getenv("SPIKE3_CLIPBUF_NOFEATHER") != null;
+        blur_scissor = std.mem.eql(u8, std.posix.getenv("SPIKE3_BLUR_SCISSOR") orelse "", "1");
+        cb_vertdump = std.posix.getenv("SPIKE3_CB_VERTDUMP") orelse "";
+        cb_vertdump_all = std.posix.getenv("SPIKE3_CB_VERTDUMP_ALL") orelse "";
+        cb_pdump = std.posix.getenv("SPIKE3_CB_PDUMP") orelse "";
+        cb_pdump_id = std.fmt.parseInt(u32, std.posix.getenv("SPIKE3_CB_PDUMP") orelse "", 10) catch 0;
+        cb_matdump = std.posix.getenv("SPIKE3_CLIPBUF_MATDUMP") orelse "";
+        cb_nods = std.posix.getenv("SPIKE3_CB_NODS") != null;
+        cb_ensdump = std.posix.getenv("SPIKE3_CLIPBUF_ENSDUMP") orelse "";
+        ens_at = u64v("SPIKE3_ENS_AT", 0);
+        ens_exact = std.posix.getenv("SPIKE3_ENS_EXACT") != null;
+    }
+};
+
 fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
     var pipe = ordinary;
     var tile = false;
@@ -1769,7 +1868,8 @@ fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
         cur_enc_pipe = pipe;
     }
     if (tile) {
-        if (std.posix.getenv("SPIKE3_TILE_DRAW_TRACE") != null) {
+        HotEnv.ensure();
+        if (HotEnv.tile_draw_trace) {
             clipbuf_draw_n_dbg += 1;
             std.debug.print("TILEDRAW n={d} depth={d} topclip={}\n", .{ clipbuf_draw_n_dbg, clip_depth, clip_stack[clip_depth - 1] == clip_full_tex });
         }
@@ -1780,17 +1880,15 @@ fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
             CLIPBUF_FLAG | clipbuf_levels[clip_depth - 1].id
         else
             @intCast(clip_depth);
-        if (clipbuf_cov_dbg == -1) clipbuf_cov_dbg = std.fmt.parseInt(i64, std.posix.getenv("SPIKE3_CB_COV") orelse "0", 10) catch 0;
-        if (clipbuf_cov_dbg == 1) td |= 0x40000000;
-        if (clipbuf_cov_dbg == 2) td |= 0x20000000;
+        if (HotEnv.cb_cov == 1) td |= 0x40000000;
+        if (HotEnv.cb_cov == 2) td |= 0x20000000;
         mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&td), @sizeOf(u32), @as(u64, 7));
-        const pdir = std.posix.getenv("SPIKE3_CLIPBUF_DRAWDUMP") orelse "";
-        const ddfrom = std.fmt.parseInt(u64, std.posix.getenv("SPIKE3_DD_FROM") orelse "0", 10) catch 0;
-        const ddto = std.fmt.parseInt(u64, std.posix.getenv("SPIKE3_DD_TO") orelse "999999", 10) catch 999999;
-        const r8dir = std.posix.getenv("SPIKE3_R8_DRAWDUMP") orelse "";
+        const pdir = HotEnv.clipbuf_drawdump;
+        const ddfrom = HotEnv.dd_from;
+        const ddto = HotEnv.dd_to;
+        const r8dir = HotEnv.r8_drawdump;
         if (r8dir.len > 0 and !clipbufOn() and tile_r8_tex != null) {
-            const at_s = std.posix.getenv("SPIKE3_DD_AT") orelse "";
-            const at_n = std.fmt.parseInt(u64, at_s, 10) catch 0;
+            const at_n = HotEnv.dd_at;
             if (at_n != 0 and clipbuf_draw_n == at_n) {
                 closePass(false);
                 if (last_cb != null) mtlSend(void, last_cb, mtlSel("waitUntilCompleted"));
@@ -1805,8 +1903,7 @@ fn setEncPipe(enc: MTLId, ordinary: MTLId) void {
             }
         }
         if (pdir.len > 0 and clipbufOn() and clip_buf_tex != null) {
-            const at_s = std.posix.getenv("SPIKE3_DD_AT") orelse "";
-            const at_n = std.fmt.parseInt(u64, at_s, 10) catch 0;
+            const at_n = HotEnv.dd_at;
             const inrange = clipbuf_draw_n >= ddfrom and clipbuf_draw_n <= ddto;
             if ((at_n != 0 and clipbuf_draw_n == at_n) or inrange) {
                 endCurEnc();
@@ -3560,8 +3657,9 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
     if (tessTime()) st_tcp_ns[2] += (std.time.Instant.now() catch unreachable).since(tcp2);
     const tcp3 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
     {
-        const vdir = std.posix.getenv("SPIKE3_CB_VERTDUMP") orelse "";
-        const vdir_all = std.posix.getenv("SPIKE3_CB_VERTDUMP_ALL") orelse "";
+        HotEnv.ensure();
+        const vdir = HotEnv.cb_vertdump;
+        const vdir_all = HotEnv.cb_vertdump_all;
         if (vdir_all.len > 0) {
             var vb: [64]u8 = undefined;
             const vp = std.fmt.bufPrint(&vb, "{s}/verts-{d}-k{d}.bin", .{ vdir_all, cb_id, k }) catch unreachable;
@@ -3570,7 +3668,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
         }
         if (vdir.len > 0 and cb_id == std.fmt.parseInt(u32, vdir, 10) catch 0) {
             var vb: [64]u8 = undefined;
-            const vp = std.fmt.bufPrint(&vb, "{s}/verts-{d}.bin", .{ std.posix.getenv("SPIKE3_CB_VERTDUMP_DIR") orelse "/tmp", cb_id }) catch unreachable;
+            const vp = std.fmt.bufPrint(&vb, "{s}/verts-{d}.bin", .{ "/tmp", cb_id }) catch unreachable;
             const raw = std.mem.sliceAsBytes(clipbuf_levels[k].verts.items);
             std.fs.cwd().writeFile(.{ .sub_path = vp, .data = raw }) catch {};
             std.debug.print("CBVERTS id={d} n={d} file={s}\n", .{ cb_id, clipbuf_levels[k].verts.items.len, vp });
@@ -3638,8 +3736,8 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
     if (tessTime()) st_tcp_ns[3] += (std.time.Instant.now() catch unreachable).since(tcp3);
     if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
     if (clipbufOn() and cb_id != 0) {
-        const pd = std.posix.getenv("SPIKE3_CB_PDUMP") orelse "";
-        const want = std.fmt.parseInt(u32, pd, 10) catch 0;
+        HotEnv.ensure();
+        const want = HotEnv.cb_pdump_id;
         if (want != 0 and cb_id == want and clip_buf_tex != null) {
             closePass(false);
             if (last_cb != null) mtlSend(void, last_cb, mtlSel("waitUntilCompleted"));
@@ -3648,7 +3746,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
             const reg = Region{ .origin = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ .width = FB_W, .height = FB_H, .depth = 1 } };
             mtlSend4(void, [*]u8, u64, Region, u64, clip_buf_tex, mtlSel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), buf.ptr, FB_W * 4, reg, @as(u64, 0));
             var pbuf: [160]u8 = undefined;
-            const p = std.fmt.bufPrint(&pbuf, "{s}/push-{d}.rgba", .{ std.posix.getenv("SPIKE3_CB_PDUMP_DIR") orelse "/tmp", cb_id }) catch unreachable;
+            const p = std.fmt.bufPrint(&pbuf, "{s}/push-{d}.rgba", .{ "/tmp", cb_id }) catch unreachable;
             std.fs.cwd().writeFile(.{ .sub_path = p, .data = buf }) catch {};
             std.debug.print("CBPDUMP id={d}\n", .{cb_id});
         }
@@ -3842,7 +3940,8 @@ fn tileMaterializeDepth(n: usize) MTLId {
     if (clipbufOn() and n > 0) clipbufEnsure(@as(i32, @intCast(n)) - 1);
     if (batch_mask) endEncSoft() else endCurEnc();
     if (clipbufOn() and n > 0 and clip_buf_tex != null) {
-        const mdir = std.posix.getenv("SPIKE3_CLIPBUF_MATDUMP") orelse "";
+        HotEnv.ensure();
+        const mdir = HotEnv.cb_matdump;
         if (mdir.len > 0) {
             clipbuf_matdump_n += 1;
             const npix = @as(usize, 160 * 96);
@@ -4292,7 +4391,8 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
     // The pass clears dst first, so pixels outside the rect already hold the
     // correct zero coverage.
     if (sc) |r| {
-        if (std.mem.eql(u8, std.posix.getenv("SPIKE3_BLUR_SCISSOR") orelse "", "1"))
+        HotEnv.ensure();
+        if (HotEnv.blur_scissor)
             mtlSend1(void, HardClip.Rect, enc, mtlSel("setScissorRect:"), r);
     }
     // Hard inner modes 2 and 3 multiply all channels by parent alpha.
@@ -4436,7 +4536,8 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     const parent = clipBound();
     const fpi1 = if (tt) std.time.Instant.now() catch unreachable else undefined;
     const envT = if (tt) std.time.Instant.now() catch unreachable else undefined;
-    const dbgNoFeatherMask = std.posix.getenv("SPIKE3_DBG_NOFEATHERMASK") != null;
+    HotEnv.ensure();
+    const dbgNoFeatherMask = HotEnv.dbg_no_feather_mask;
     if (tt) st_fpi_env_ns += (std.time.Instant.now() catch unreachable).since(envT);
     if (dbgNoFeatherMask) {
         st_nfmask += 1;
@@ -4510,7 +4611,8 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
     // A hard inner feather under live channels is an inverted channel write:
     // level coverage = parent * (1 - cov), and the parent factor already
     // lives in the lower channels, so no texture is needed at all.
-    if (tilePushable(false) and fusedFeather() != 0 and radius == 0 and overlap == null and !inset and !static_inset.ready and std.posix.getenv("SPIKE3_CLIPBUF_NOFEATHER") == null) {
+    HotEnv.ensure();
+    if (tilePushable(false) and fusedFeather() != 0 and radius == 0 and overlap == null and !inset and !static_inset.ready and !HotEnv.clipbuf_no_feather) {
         const tif0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
         tileInnerFeather(verbs, usePts);
         if (tessTime()) { st_tif_ns += (std.time.Instant.now() catch unreachable).since(tif0); st_tif_n += 1; }
@@ -4700,7 +4802,6 @@ var clipbuf_draw_n: u64 = 0;
 var clipbuf_draw_n_dbg: u64 = 0;
 var clipbuf_pdump_n: u64 = 0;
 var fb_pass_n: u64 = 0;
-var clipbuf_cov_dbg: i64 = -1;
 var st_sim_push_px: f64 = 0;
 var st_sim_reemit_px: f64 = 0;
 var st_sim_reemit_n: u64 = 0;
@@ -4792,7 +4893,8 @@ fn clipbufEmitLevel(k: usize) void {
     const enc = getFbEnc();
     setEncClip(enc, clip_full_tex);
     const parentID: u32 = if (k == 0) 0 else clipbuf_levels[k - 1].id;
-    if (std.posix.getenv("SPIKE3_CB_NODS") != null) {
+    HotEnv.ensure();
+    if (HotEnv.cb_nods) {
         bindVertices(enc, @ptrCast(lv.verts.items.ptr), lv.verts.items.len * @sizeOf(MVtx));
         clipbufBindUpdate(enc, parentID, lv.id);
         setEncDs(enc, mtl_ds_always);
@@ -4860,11 +4962,11 @@ fn clipbufEnsure(m: i32) void {
         }
     }
     clipbuf_content_idx = m;
-    const edir = std.posix.getenv("SPIKE3_CLIPBUF_ENSDUMP") orelse "";
+    HotEnv.ensure();
+    const edir = HotEnv.cb_ensdump;
     if (edir.len > 0 and clip_buf_tex != null) {
-        const at_s = std.posix.getenv("SPIKE3_ENS_AT") orelse "";
-        const at_n = std.fmt.parseInt(u64, at_s, 10) catch 0;
-        const exact = std.posix.getenv("SPIKE3_ENS_EXACT") != null;
+        const at_n = HotEnv.ens_at;
+        const exact = HotEnv.ens_exact;
         if ((at_n == 0 or (clipbuf_draw_n >= at_n -% 3 and clipbuf_draw_n <= at_n +% 3)) and
             (!exact or clipbuf_draw_n == at_n)) {
             closePass(false);
@@ -6043,6 +6145,8 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     ReplayKey.paint(.drawSolidPath, .{ even_odd, r, g, b, a, blend, amt });
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
+    const glue0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_glue_dsp_ns += (std.time.Instant.now() catch unreachable).since(glue0); st_glue_dsp_n += 1; };
     if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, color, null, blend, amt);
     const nv = vbuf.len - 3;
@@ -6062,14 +6166,23 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     }
     if ((blend == 3 or blend == 18) and clip_depth == 0 and !source_active and drawFractionalRect(color, blend, amt)) return;
     if (singularCtm()) return;
+    if (tessTime()) st_glue_a_ns += (std.time.Instant.now() catch unreachable).since(glue0);
+    const ge0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
     const enc = getFbEnc();
     clipbufDrawTraceC(vbuf, r, g, b, a, blend, 0);
     // Ensure clip-buffer coverage BEFORE binding vertices: the re-emit draws
     // bind their own vertex buffers on this encoder and would clobber ours.
     if (clipbufOn() and clip_depth > 0) clipbufEnsure(@intCast(clip_depth - 1));
-    vbuf.bind(enc);
     setEncClip(enc, clipBound());
+    const ge = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    if (tessTime()) st_glue_enc_ns += ge.since(ge0);
+    vbuf.bind(enc);
+    if (tessTime()) st_glue_bind_ns += (std.time.Instant.now() catch unreachable).since(ge);
+    const ga = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
     const cull = tileClipCull(enc, if (tileDraw()) mvtxBounds(vbuf.bytes[0..@min(nv, vbuf.bytes.len)]) else null);
+    if (tessTime()) st_glue_b_ns += (std.time.Instant.now() catch unreachable).since(ga);
+    const gc = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_glue_c_ns += (std.time.Instant.now() catch unreachable).since(gc); st_glue_rt2_ns += 1; };
     if (cull == .skip) return;
     if (nv > 0) {
         setEncPipe(enc, mtl_pipe_nocolor);
@@ -6095,6 +6208,8 @@ fn drawGradientPath(gd: GradDraw) void {
     ReplayKey.paint(.drawGradientPath, .{ gd });
     if (gd.stops.len < 5) return;
     const vbuf = prepareGeometry(.{ 1, 1, 1, 1 }, null) orelse return;
+    const glue0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_glue_dgp_ns += (std.time.Instant.now() catch unreachable).since(glue0); st_glue_dgp_n += 1; };
     if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(vbuf, false, .{1,1,1,1}, gd, gd.blend, gd.amt);
     const nv = vbuf.len - 3;
@@ -6263,6 +6378,8 @@ fn strokeVertices(color: [4]f32, grid: bool, xy: []const f64) []MVtx {
 fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: MTLId, union_stroke: bool) void {
     const pht0 = phEnter(18);
     defer phLeave(18, pht0);
+    const glue0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_glue_rt_ns += (std.time.Instant.now() catch unreachable).since(glue0); st_glue_rt_n += 1; };
     if (tessStats()) st_op[5] += 1;
     const nv: usize = if (vbuf.gpu) |g| g.count else vbuf.len;
     const enc = getFbEnc();
@@ -7111,6 +7228,8 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const geometry = prepareGeometry(color,
         .{ .thickness = thickness, .join = join, .cap = cap, .base = strokeBase, .scripted = cur_path.scripted, .baked_trim = cur_path.baked_trim, .outer_feather = outer_strength > 0 }) orelse return;
+    const glue0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
+    defer if (tessTime()) { st_glue_dst_ns += (std.time.Instant.now() catch unreachable).since(glue0); st_glue_dst_n += 1; };
     if (cpuRecTess()) return;
     if (outer_strength > 0) return drawOuterFeather(geometry, true, color, null, blend, amt);
     if (MSAA_SAMPLES == 4 and cap == 1 and strokeBase == null and blend == 3 and clip_depth == 0 and !source_active and
