@@ -287,3 +287,248 @@ Gate: `MSAA_SAMPLES==4 and !source_active and Coverage.phase==null and
 PASS in fresh worktree /tmp/arc-verify; ReleaseFast compile PASS;
 echo bench smoke PASS. Generated artifacts excluded (scoreboard.json,
 spike3.svg). TILE_DEFERRED.md included via intent-to-add.
+
+## 10. AA cost-model arc — receipts and dead ends (2026-12-27, in flight)
+
+Commissioned sequence: MSAA1+tile parity -> edge-quality oracle ->
+fused-feather channel-aware bake -> easy closes -> att2@MSAA1 pin.
+
+### 10.1 Batching: MEASURED DEAD END — do not re-propose
+
+Draw-call batching (LogicalFlush/SortKey model) was priced against the
+post-tile floor and killed on measurement, not taste: after slice-1
+collapsed mask commits 439->~1/frame, ~700 residual draws/frame cost
+~0.7ms of fixed draw-setup inside an 11.2ms MSAA4 pass — the residual is
+pixel-proportional (per-sample raster x4 + triple MSAA resolve +
+attachment traffic ~5.7ms), not draw-count-proportional. Batching would
+recover <10% of the pass while importing the whole deferred-architecture
+complexity budget. Recorded here so the question stays closed unless the
+frame shape changes (e.g. CPU encode becomes the wall — see 10.5).
+
+### 10.2 Fused-feather channel-aware bake — landed, defect mostly residual
+
+`SPIKE3_FUSED_FEATHER=0` + tile was a measured 2.43x-class lever defect.
+Root cause split honestly: per feather the texture path ran
+materialize(resolve+product bake) + silhouette rasterize + H blur + V
+blur = 4 extra commits. The channel-aware bake (`mtlClipFragCov`,
+`mtlBlurFragCov`) folds the live channel product into those passes via
+the resolved attachments — materialize pass and its commit eliminated
+(−6,372 mask commits / 60f on echo = exactly one per feather), output
+byte-identical at MSAA1 AND MSAA4 across fused on/off.
+
+Residual, measured: fused0 render_us med ~42.6ms vs fused1 ~10.8ms at
+MSAA4 — the defect shrinks only ~3-5%. What remains is inherent:
+soft feathers cannot be channel writes (gaussian blur needs a texture
+neighborhood), so each feather still costs silhouette bake + 2 scissored
+blur passes. Killing the residual needs feather atlasing/amortization or
+accepting fused_inner coverage — structural, not a bake fix. (A
+channel-epoch resolve cache was tried and REMOVED — it flaked under
+deep stress, see §10.8.2.)
+
+### 10.3 att2 @ MSAA1 — PINNED
+
+SPIKE3_TILE_STRESS=5 (synthetic fullscreen channel pushes forcing real
+clips onto channels 4-7) at SPIKE3_MSAA=1: output byte-identical to the
+unstressed run, clip histogram confirms pushes landed at depth 6-7
+(att2 live), TESSCLIP/TILESTAT show ~2.3x push count from injection.
+At MSAA1 spill coverage == texture coverage (both per-pixel), so the
+spill path degrades to identical output rather than the MSAA4
+per-sample-vs-resolved edge class. att2 is claimable at MSAA1 — qualified by §10.8: conditional per-frame
+arming (cov1 frag set until a k>=4 push) landed clean at MSAA1; one
+stale-channel bug found and fixed; MSAA4 stress path retains an open
+cov-bake flake that does not touch the MSAA1 claim.
+
+### 10.4 Bit-packed R8 single-attachment — documented end-state
+
+Current: att1+att2 RGBA8 = 8 channels, 2 MSAA attachments, 2 resolves.
+End-state design (implement only after the cheap 80% measures): pack
+8 clip levels as bits into ONE R8 attachment — each level = 1 bit,
+coverage values become 0/1 masks rather than 0..1 coverage. Costs:
+loses per-sample fractional coverage on channel edges (the very thing
+MSAA4 tile buys over the texture path) — only viable at MSAA1 where
+coverage is already binary per pixel, OR paired with analytic edge
+coverage. Benefit: halves attachment bandwidth + one resolve; enables
+the cov1-only frag set unconditionally. Gate: must re-run the §9 pixel
+diff census — expect the MSAA4 edge class to widen; acceptable only if
+the AA arc lands MSAA1 as the shipping config.
+
+### 10.5 CPU encode is the predicted next wall
+
+Post-MSAA1 the frame profile flips GPU-bound -> CPU-encode-bound
+(~4.8ms encode vs ~4-5ms GPU on echo). When the GPU floor lands, the
+LogicalFlush batching architecture returns to the table for CPU reasons
+(batch state changes, fewer encoder switches) — the §10.1 dead-end
+verdict was measured at MSAA4 GPU-bound shape and does NOT automatically
+transfer. Do not start it until the MSAA1 numbers land.
+
+### 10.6 Edge-quality oracle: MSAA1 ≈ MSAA4 — the 4x tax buys noise-level quality
+
+Full-board oracle, tile-on both arms, same binary, SPIKE3_MSAA=1 vs 4
+(10-gate manifest subset, rest of board identical):
+
+| gate            | msaa4 dist | msaa1 dist | delta      |
+|-----------------|-----------:|-----------:|-----------:|
+| echo_show_demo  |   0.00326  |   0.00321  | −0.00005   |
+| cdo              |   0.00000  |   0.00044  | +0.00044   |
+| clip             |   0.00000  |   0.00180  | +0.00180   |
+| clip_svg         |   0.00000  |   0.00167  | +0.00167   |
+| clip_anim_nodes  |   0.00000  |   0.00422  | +0.00422   |
+| clip_circle      |   0.00414  |   0.00101  | −0.00313   |
+| ball_test        |   0.00000  |   0.00206  | +0.00206   |
+| hide_test        |   0.00000  |   0.00018  | +0.00018   |
+| jellyfish_test   |   0.00020  |   0.00020  |  0.00000   |
+| off_road_car     |  compile-fail at MSAA4 | 0.00309 | — |
+
+Every other board gate: delta 0.00000. Worst regression +0.00422
+(clip_anim_nodes), best improvement −0.00313 (clip_circle) — deltas are
+inside oracle noise on both sides. Honest caveat: the oracle distance is
+a summary metric; MSAA1-vs-MSAA4 pixel diffs are real (~0.24% edge
+pixels on echo) but sub-threshold for every scored gate. Whether
+sub-pixel edge aliasing is *visible* is unmeasured — the oracle says it
+does not move the needle. Verdict: the AA war is effectively WON at the
+measurement level; the analytic-coverage (inkbleed) port is NOT needed
+unless visual review contradicts the oracle.
+
+Perf, same boards (scoreboard ms/f, tile-on both arms):
+
+| gate            | msaa4 ms/f | msaa1 ms/f | speedup |
+|-----------------|-----------:|-----------:|--------:|
+| echo_show_demo  |     52.66  |     21.40  |   2.5x   |
+| jellyfish_test  |    194.35  |     42.30  |   4.6x   |
+| clip_anim_nodes  |     20.32  |      7.16  |   2.8x   |
+| cdo              |     27.71  |     10.19  |   2.7x   |
+| clip             |     12.54  |      7.73  |   1.6x   |
+| ball_test        |     12.93  |      7.78  |   1.7x   |
+| clip_svg         |     14.08  |      7.32  |   1.9x   |
+| clip_circle      |      7.31  |      5.94  |   1.2x   |
+| hide_test        |     53.56  |     53.65  |   1.0x   |
+| off_road_car     |  compile-fail | 13.72 |   —      |
+
+hide_test is fill-independent (not raster-bound) — its cost lives
+elsewhere (encode/scene complexity); the referee's 2.21x tile tax there
+is NOT an MSAA cost and does not shrink with this arc. Caveat: ms/f is
+scoreboard wall-time including scene advance — directionally strong,
+not a controlled interleave; echo bench-frames interleaved A/B gives the
+clean number: render_us med 10.67ms (MSAA4) vs 4.48ms (MSAA1) = 2.4x.
+
+### 10.7 Easy closes landed: cov1-only frag set + conditional att2
+
+Both per-fragment fetch costs killed for the common shallow case:
+
+- **cov1 frag variants** (`mtlTileFrag1`/`Blend1`/`GradFrag1`/
+  `GradFragBlend1` in path.metal; `mtlTileFragT1`/`Canvas1`/`TBlend1` in
+  texture.metal): identical shading minus the `cov2 [[color(2)]]`
+  framebuffer fetch and the cov2 product terms. Selected by
+  `TilePipes.select` when `!tile_deep`.
+- **Conditional att2**: attachment 2 and the cov2 frag set engage only
+  once a channel k>=4 is actually written (`tile_deep`, armed in both
+  push paths before `getFbEnc` so the reopened pass binds att2; sticky
+  per frame). Shallow scenes (echo peaks depth 4) never pay the second
+  attachment, its resolve, or the cov2 fetch.
+
+Byte-exactness: plain echo MSAA1 AND MSAA4 byte-identical vs the
+always-att2 build; `SPIKE3_TILE_STRESS` depth-4/5 channel-resident runs
+byte-identical at MSAA1 (12/12 + 4/4 runs).
+
+### 10.8 Stress-path flake — pinned, one fixed, one open
+
+Two distinct defects surfaced under `SPIKE3_TILE_STRESS` deep injection:
+
+1. **Stale att2 channels (FIXED)**: conditional att2 attaches attachment
+   2 mid-frame with loadAction=Load — the frame-start Clear never saw
+   it, so first-write channel clears (skipped when `tile_dirty[k]` is
+   null) trusted a clear that never happened. ~95px edge-band diffs,
+   run-dependent. Fix: on arm, mark channels 4-7 dirty-fullscreen so the
+   first write to each clears the whole channel.
+2. **Channel-resolve epoch cache (FIXED at MSAA1)**: `tile_chan_epoch`/
+   `tile_chan_resolved` let bake passes skip the flush+resolve when
+   "channels unchanged". Under stress this produced run-to-run
+   nondeterminism (~1/6 runs, 48-1432 diff bytes, edge class,
+   multi-frame state carryover, MSAA1-only manifestation). Bisected by
+   forced variants: epoch-disable = 6/6 clean; epoch-on = flaky.
+   **The cache is removed** — `tileChannelsResolve` now always
+   endCurEnc+resolves. Cost: one encoder commit per bake (resolve is a
+   no-op at MSAA1). A correct cache needs the actual hole identified
+   first — do not re-add blindly.
+3. **OPEN — MSAA4 cov-bake stress flake**: at MSAA4, cov-bake stress5
+   still differs run-to-run (277-2109 diff bytes) with the epoch cache
+   gone. Pre-existing (reproduces on the pre-conditional chancov build),
+   cov-bake-specific (FUSED_FEATHER=0 is deterministic, 4/4 identical,
+   diff-vs-base = the expected spill class), and confined to synthetic
+   deep-clip stress — plain scenes at both MSAA levels are
+   deterministic-clean (6/6 MSAA4, all plain MSAA1). Mechanism TBD —
+   suspect resolve-target sampling hazard at MSAA4 (bake frags sample
+   att1_tex/att2_tex while main-pass store actions also resolve into
+   them). Real-scene exposure is low (needs depth>4 + feathers + spills)
+   but nonzero — pin before claiming cov-bake safe at MSAA4 for deep
+   scenes. MSAA1 path is clean.
+
+### 10.9 Where the arc stands
+
+- MSAA1+tile parity: BYTE-EXACT vs texture path (verified earlier).
+- Edge oracle: MSAA1 ≈ MSAA4 (noise-level) — AA war effectively won.
+- Perf: echo render_us 10.67 -> 4.48ms (2.4x); cross-fixture 1.2-4.6x;
+  hide_test neutral (not raster-bound).
+- Easy closes: landed and byte-verified.
+- Open: MSAA4 cov-bake stress flake (§10.8.3); hide_test tile tax is
+  NOT MSAA-related (referee's 2.21x BLOCK needs its own look — likely
+  encode/scene-bound, unchanged by this arc).
+- Next predicted wall: CPU encode ~4.8ms vs GPU ~4.5ms on echo —
+  LogicalFlush batching returns to the table for CPU reasons (§10.5).
+
+### 10.10 SHIPPED: MSAA1 is the default (t18h ruling, 2026-12-27)
+
+`SPIKE3_MSAA` now defaults to 1 (`orelse "1"` at both parse sites);
+`SPIKE3_MSAA=4` restores 4x. Verified: default run byte-identical to
+explicit MSAA1; MSAA4 override byte-identical to pre-flip MSAA4.
+Default-config oracle re-run in flight (§10.6 numbers were already
+MSAA1-arm measurements, so expectations are unchanged).
+
+### 10.11 hide_test tile tax — ATTRIBUTED (2026-12-27)
+
+Fixture: hide_test.riv, 3840x2160 (8.3MP), ~4 clip pushes/frame, MSAA1.
+60f TESSFRAME: commits ~1/f, enc ~20us, drain 2.52ms ~= gpu_busy 2.12ms
+-> GPU-bound main pass. NOT the CPU-encode wall; a different beast from
+echo (which sits ~balanced at ~4.5ms). The batching-for-CPU decision
+should weigh echo's profile only.
+
+Ablation ladder (interleaved, best-of-8 render_us ms/f):
+- tile=0 texture clips, no att1:            0.77
+- deadatt: texture clips + att1 BOUND-unused: 1.33  (+0.56 = pure
+  attachment cost: 33MB load+store per pass + tile-memory pressure)
+- tile=1 full:                              2.28  (+0.95 = channel
+  machinery: cov1 fetch per fragment + push/pop cov draws)
+- shader-abl (frag ignores cov):             2.87  WORSE — [[color(n)]]
+  inputs are pass inputs, always fetched; ignoring them saves nothing
+- nofetch (scene draws bypass tile pipes):   2.85  regular frag +
+  sentinel clipTex sample is SLOWER than cov framebuffer-fetch —
+  tile frags are per-fragment cheaper than the path they replaced
+
+Tax = 0.56 attachment + 0.95 coverage machinery. NOT MSAA (grew at
+MSAA1), NOT clip count, NOT CPU encode.
+
+### 10.12 tileClipSupport cull/scissor — implemented, neutral here
+
+cov=1 requires every active channel to read 1 inside its shape, so the
+visible support is bounded by the intersection of per-channel cov-write
+bounds (new `tile_sup[8]`, excludes the fullscreen cover verts that made
+`tile_dirty` degenerate). Draws fully outside are skipped; partial
+overlaps get setScissorRect to support∩bounds. Wired into
+drawSolidPath/drawGradientPath/renderTriangles (strokes/meshes);
+ReplayRegion-owned scissor excluded; SPIKE3_TILE_CULL=0 kills.
+
+Measured: hide_test clips are FULLSCREEN (suparea ~8.29M px = whole
+FB) -> skip=0 sci=0 on 472 tile draws; echo likewise neutral
+(~4.0 vs ~4.1ms, noise). Byte-identical output vs cull-off on both
+fixtures (10 frames). Kept: correct by construction, may pay on
+clip-sparse scenes; costs one mvtxBounds per tile draw (lazy — only
+when tileDraw).
+
+Remaining hide_test closes, honestly priced: the tax is cov1 fetch on
+8.3MP of genuinely-fullscreen clip coverage — no spatial locality
+exists to exploit. (a) R8 bit-pack (§10.4): 33MB->8MB attachment AND
+cov fetch 4x narrower — attacks BOTH tax terms; now the named close.
+(b) uniform-channel cov-free frag: only if clips prove cov=1
+everywhere (corner-test for convex singles) — hide_test's clips are
+animated-edge, likely not uniform. (c) conditional att1 arm/disarm:
+pass splits return commits — parked, likely net-negative.

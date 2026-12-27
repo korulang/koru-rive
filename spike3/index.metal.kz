@@ -105,9 +105,10 @@ const CB_RING: usize = 32;
 var cb_ring: [CB_RING]MTLId = undefined;
 var cb_head: usize = 0;
 var cb_count: usize = 0;
-// SPIKE3_MSAA=1 disables MSAA (sampleCount=1; resolve becomes passthrough).
+// SPIKE3_MSAA=4 restores 4x MSAA (default is 1: the edge oracle showed the
+// 4x tax buys noise-level quality — see TILE_DEFERRED.md §10.6).
 // Diagnostic lever for the run-to-run pixel noise floor.
-var MSAA_SAMPLES: u64 = 4;
+var MSAA_SAMPLES: u64 = 1;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 253; // Stencil8. X32_Stencil8 is a view format.
 
@@ -167,6 +168,10 @@ var mtl_ds_tile_inv: MTLId = null;
 // written earlier this frame. Channel pushes clear dirty[k] U shape bounds
 // before writing, so stale sibling occupancy never leaks into the product.
 var tile_dirty: [8]?HardClip.Rect = @splat(null);
+// tile_sup[k] bounds where channel k can read 1: union of cov-write shape
+// bounds (pushes) and feather write regions. Unlike tile_dirty it excludes
+// the fullscreen cover verts, so it carries real spatial support for culling.
+var tile_sup: [8]?HardClip.Rect = @splat(null);
 const TilePipes = struct {
     var Frag: MTLId = null;
     var FragBlend: MTLId = null;
@@ -468,6 +473,10 @@ var st_tile_single: u64 = 0;
 var st_tile_convex: u64 = 0;
 var st_tile_draws: u64 = 0;
 var st_tile_clears: u64 = 0;
+var st_cull_skip: u64 = 0;
+var st_cull_sci: u64 = 0;
+var st_cull_sup_area: u64 = 0;
+var st_cull_n: u64 = 0;
 // SPIKE3_TILE_STRESS=1 injects invisible fullscreen-rect channel pushes so
 // real clips land on the deepest channel — exercises attachment 2 end to
 // end on scenes whose natural nesting never reaches it. Synthetic levels
@@ -551,7 +560,7 @@ fn tessStatsDump() void {
         std.debug.print("TESSPH leaf_us={any}\n", .{leaf_us});
         std.debug.print("TESSPH wait_us={any} n={any}\n", .{ wait_us, st_ph_n });
         std.debug.print("TESSCLIP hist={any}\n", .{st_clip_hist});
-        std.debug.print("TILESTAT push={d} single={d} fast={d} draws={d} clears={d}\n", .{ st_tile_push, st_tile_single, st_tile_convex, st_tile_draws, st_tile_clears });
+        std.debug.print("TILESTAT push={d} single={d} fast={d} draws={d} clears={d} cull(skip={d} sci={d} n={d} suparea={d})\n", .{ st_tile_push, st_tile_single, st_tile_convex, st_tile_draws, st_tile_clears, st_cull_skip, st_cull_sci, st_cull_n, st_cull_sup_area });
 }
 
 const PH_NAMES = [_][:0]const u8{ "pushSeg", "flattenPath", "earClip", "prepareGeometry", "geometryMask", "fusedInnerMask", "rasterizeMask", "blurTexture", "encodeCoverageBlur", "blurOnePass", "clipPushImpl", "clipPop", "featherPushInner", "drawOuterFeather", "drawSolidPath", "drawGradientPath", "drawStrokePath", "drawStrokeGradientPath", "renderTriangles", "closePass", "bindVertices", "fillVerts", "pushTransform", "popTransform", "getFbEnc", "submit", "renderPass", "pathMove", "pathLine", "pathCubic", "pathClose", "recordOp" };
@@ -678,7 +687,7 @@ fn mtlEnsure() bool {
     defer objc_autoreleasePoolPop(pool);
     // Blend pipelines fetch the destination via [[color(0)]] which requires
     // rasterSampleCount == attachment samples, so resolve MSAA before pipes.
-    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
+    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "1", "1")) @as(u64, 1) else @as(u64, 4);
     mtl_dev = MTLCreateSystemDefaultDevice();
     if (mtl_dev == null) return false;
     mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
@@ -1378,6 +1387,7 @@ fn clearFrame() void {
     // The next encoder clears attachment 1 with the framebuffer, so every
     // channel starts empty and no channel carries stale occupancy.
     tile_dirty = @splat(null);
+    tile_sup = @splat(null);
     tile_deep = false;
     stress_mark = @splat(false);
     if (cb_count == 0) vring_offset = 0;
@@ -1488,7 +1498,7 @@ fn ensureFrame() void {
     WAIT_FRAME = texture_output or !std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "", "draw");
     if (WAIT_FRAME) READBACK_FRAME = true;
     TESS_CACHE = !std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "1", "0");
-    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
+    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "1", "1")) @as(u64, 1) else @as(u64, 4);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     allocateColorTarget();
@@ -1514,6 +1524,7 @@ fn ensureFrame() void {
     root_rim = null;
     clip_pool_n = 0;
     tile_dirty = @splat(null);
+    tile_sup = @splat(null);
     clearFrame();
 }
 
@@ -2586,6 +2597,57 @@ fn tileChannelsLive() bool {
 fn tileDraw() bool {
     return tileChannelsLive();
 }
+// Device-pixel region where the live channel product can be nonzero: a
+// fragment only passes when every active channel reads 1, and channel k can
+// only read 1 inside its dirty rect (cov is 0 everywhere else, including
+// outside every write region). The support is therefore the intersection of
+// tile_dirty[0..clip_depth). A null dirty entry means the channel was never
+// written this frame, so its coverage is 0 everywhere and the support is
+// empty. Zero-area return = provably invisible.
+fn tileClipSupport() HardClip.Rect {
+    var r: HardClip.Rect = .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H };
+    var k: usize = 0;
+    while (k < clip_depth and k < 8) : (k += 1) {
+        const d = tile_sup[k] orelse return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+        r = rectIntersect(r, d);
+        if (r.width == 0 or r.height == 0) return r;
+    }
+    return r;
+}
+
+var tile_cull_env: ?bool = null;
+fn tileCullOn() bool {
+    if (tile_cull_env == null) {
+        tile_cull_env = !std.mem.eql(u8, std.posix.getenv("SPIKE3_TILE_CULL") orelse "1", "0");
+    }
+    return tile_cull_env.?;
+}
+
+// Returns true when the draw is provably invisible under the live channels
+// and must be skipped. Otherwise intersects the draw bounds with the clip
+// support and, when that shrinks the draw, restricts the encoder scissor so
+// fragments outside the support are never shaded. Callers must pair a true
+// "scissored" result with tileClipUnscissor after their draws.
+fn tileClipCull(enc: MTLId, bounds: ?HardClip.Rect) enum { skip, plain, scissored } {
+    // ReplayRegion owns the encoder scissor while active (setEncPipe gives
+    // it precedence over tile pipes too), so tile culling stays out.
+    if (!tileDraw() or !tileCullOn() or ReplayRegion.active()) return .plain;
+    const sup = tileClipSupport();
+    if (tessStats()) { st_cull_n += 1; st_cull_sup_area += sup.width * sup.height; }
+    if (sup.width == 0 or sup.height == 0) { if (tessStats()) st_cull_skip += 1; return .skip; }
+    const b = bounds orelse return .plain;
+    const r = rectIntersect(sup, b);
+    if (r.width == 0 or r.height == 0) { if (tessStats()) st_cull_skip += 1; return .skip; }
+    if (r.x == 0 and r.y == 0 and r.width == FB_W and r.height == FB_H) return .plain;
+    mtlSend1(void, HardClip.Rect, enc, mtlSel("setScissorRect:"), r);
+    if (tessStats()) st_cull_sci += 1;
+    return .scissored;
+}
+
+fn tileClipUnscissor(enc: MTLId) void {
+    mtlSend1(void, HardClip.Rect, enc, mtlSel("setScissorRect:"), .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
+}
+
 // A push goes tile-native only with a free channel and a channel-resident
 // (or empty) parent. Majority clips keep their special mask encoding.
 fn tilePushable(majority: bool) bool {
@@ -2808,6 +2870,7 @@ fn tileClipPush(verbs: []const f64, pts: []const f64, useCtm: bool, evenOdd: boo
     clip_stack[k] = clip_full_tex;
     clip_depth += 1;
     tile_dirty[k] = tileRectUnion(tile_dirty[k], wb orelse .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
+    tile_sup[k] = tileRectUnion(tile_sup[k], shape_b orelse .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
     if (traceEnabled("SPIKE3_TRACE_FEATHER")) std.debug.print("CLIPPUSH depth={d}\n", .{clip_depth});
 }
 
@@ -2895,6 +2958,7 @@ fn tileInnerFeather(verbs: []f64, pts: []f64) void {
     ClipGeom.inherit();
     clip_depth += 1;
     tile_dirty[k] = tileRectUnion(tile_dirty[k], wr orelse .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
+    tile_sup[k] = tileRectUnion(tile_sup[k], wr orelse .{ .x = 0, .y = 0, .width = FB_W, .height = FB_H });
 }
 
 // Force-resolve both clip attachments into att1_tex/att2_tex. Main-pass
@@ -4785,6 +4849,8 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
+    const cull = tileClipCull(enc, if (tileDraw()) mvtxBounds(vbuf.bytes[0..@min(nv, vbuf.bytes.len)]) else null);
+    if (cull == .skip) return;
     if (nv > 0) {
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
@@ -4800,6 +4866,7 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
     setEncDs(enc, if (even_odd) mtl_ds_odd_reset else mtl_ds_test_reset);
     setEncStencilRef(enc, 0);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+    if (cull == .scissored) tileClipUnscissor(enc);
 }
 
 fn drawGradientPath(gd: GradDraw) void {
@@ -4828,6 +4895,8 @@ fn drawGradientPath(gd: GradDraw) void {
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, clipBound());
+    const cull = tileClipCull(enc, if (tileDraw()) mvtxBounds(vbuf.bytes[0..@min(nv, vbuf.bytes.len)]) else null);
+    if (cull == .skip) return;
     if (nv > 0) {
         setEncPipe(enc, mtl_pipe_nocolor);
         setEncDs(enc, mtl_ds_write);
@@ -4843,6 +4912,7 @@ fn drawGradientPath(gd: GradDraw) void {
     bindGradient(enc, gd);
     if (gd.blend != 3) setBlendParams(enc, gd.blend, gd.amt, 2);
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
+    if (cull == .scissored) tileClipUnscissor(enc);
 }
 
 // Shared static implementations for scene verbs and runtime vector paths.
@@ -4976,6 +5046,9 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
     const enc = getFbEnc();
     vbuf.bind(enc);
     setEncClip(enc, mask);
+    const cull = tileClipCull(enc, if (tileDraw() and vbuf.gpu == null and vbuf.buffer == null)
+        mvtxBounds(vbuf.bytes[0..@min(nv, vbuf.bytes.len)]) else null);
+    if (cull == .skip) return;
     const gpu = vbuf.gpu != null;
     // The same triangles consume and clear the coverage on first hit.
     // Each MSAA sample receives paint exactly once, even at self-crossings.
@@ -5004,6 +5077,7 @@ fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: M
         }
     }
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, nv));
+    if (cull == .scissored) tileClipUnscissor(enc);
 }
 const StrokeVec = @Vector(2, f64);
 
