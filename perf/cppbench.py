@@ -109,7 +109,7 @@ def run_bench(exe, riv, frames, dt, warmup, variant, env_extra):
     out = r.stdout
     res = {"raw_tail": out.strip().splitlines()[-8:]}
     # stats blocks appear in order: advance, draw, total
-    blocks = STAT_RE.findall(out)
+    blocks = STATS_RE.findall(out)
     labels = re.findall(r"^(advance|draw|total):", out, re.M)
     stats = {}
     for lab, b in zip(labels, blocks):
