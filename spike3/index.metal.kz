@@ -87,7 +87,8 @@ var OUT_BMP: [:0]const u8 = "/tmp/spike3-metal.bmp";
 // A native host consumes the resolved texture directly on the GPU.
 var texture_output: bool = false;
 var READBACK_FRAME: bool = false;
-// SPIKE3_WAIT=frame defers every per-op waitUntilCompleted to a single wait
+// SPIKE3_WAIT=draw restores per-op waitUntilCompleted; the default "frame"
+// defers every per-op wait to a single wait
 // on the last committed command buffer at frame.flush — same-queue FIFO
 // ordering drains all prior work. WAIT=frame implies deferred readback:
 // per-op getBytes without sync would read partially-rendered frames.
@@ -1011,7 +1012,10 @@ fn ensureFrame() void {
     }
     if (std.posix.getenv("SPIKE3_OUT_BMP")) |p| OUT_BMP = p;
     READBACK_FRAME = std.mem.eql(u8, std.posix.getenv("SPIKE3_READBACK") orelse "draw", "frame");
-    WAIT_FRAME = texture_output or std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "draw", "frame");
+    // Default ON: per-commit waitUntilCompleted serialization cost ~87% of
+    // echo's frame (369 commits/f x ~288us round-trip). SPIKE3_WAIT=draw is
+    // the kill switch for A/B measurement.
+    WAIT_FRAME = texture_output or !std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "", "draw");
     if (WAIT_FRAME) READBACK_FRAME = true;
     TESS_CACHE = !std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "1", "0");
     MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "4", "1")) @as(u64, 1) else @as(u64, 4);
