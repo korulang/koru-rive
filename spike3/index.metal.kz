@@ -1639,8 +1639,9 @@ fn allocateColorTarget() void {
     if (fb_tex == null) @panic("spike3 metal: texture allocation failed");
     {
         // Attachment 1: four RGBA8 clip-coverage channels for the tile stack.
-        // Skipped entirely under the R8 bit-pack — tile_r8_tex replaces both.
-        if (!tilePacked()) {
+        // Skipped entirely under the R8 bit-pack — tile_r8_tex replaces both —
+        // and under MSAA>1, where tileMode() keeps the stack off.
+        if (!tilePacked() and MSAA_SAMPLES == 1) {
             const adesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_RGBA8, FB_W, FB_H, false);
             mtlSend1(void, u64, adesc, mtlSel("setTextureType:"), if (MSAA_SAMPLES > 1) @as(u64, 4) else @as(u64, 2));
             mtlSend1(void, u64, adesc, mtlSel("setUsage:"), @as(u64, 4));
@@ -2804,7 +2805,12 @@ fn tilePacked() bool {
 }
 
 fn tileMode() bool {
-    return tileClipOn() != 0 and !source_active and Coverage.phase == null and !ReplayRegion.active();
+    // MSAA>1 disables the channel stack: cov frags do framebuffer-fetch RMW
+    // on multisampled coverage attachments, and under deep-clip stress the
+    // resolved channel state proved run-to-run nondeterministic (TILE_DEFERRED
+    // 10.8.3). MSAA1 keeps the packed/RGBA8 channel path — verified clean
+    // under identical stress. MSAA>1 frames fall back to texture masks.
+    return tileClipOn() != 0 and MSAA_SAMPLES == 1 and !source_active and Coverage.phase == null and !ReplayRegion.active();
 }
 // Every live clip level is channel-resident: stack entries hold the
 // clip_full_tex sentinel and no texture sits above them (a texture push
