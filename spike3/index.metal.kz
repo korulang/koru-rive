@@ -1916,6 +1916,13 @@ fn fusedInnerMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
     resetPath();
     const nv = tris.len;
     const vbuf = fillVerts(flat_pts.items, tris, 1, 1, 1, 1);
+    // The inverted bake writes parent coverage on every exterior sample, so
+    // its cover triangle must span the whole viewport. fillVerts' cover only
+    // reaches the silhouette bounds' lower-left half — exterior pixels past
+    // it would keep the clear value instead of parent coverage.
+    vbuf[nv] = .{ .x = -1, .y = -1, .r = 1, .g = 1, .b = 1, .a = 1 };
+    vbuf[nv + 1] = .{ .x = 3, .y = -1, .r = 1, .g = 1, .b = 1, .a = 1 };
+    vbuf[nv + 2] = .{ .x = -1, .y = 3, .r = 1, .g = 1, .b = 1, .a = 1 };
     return geometryMask(.{ .len = nv + 3, .bytes = vbuf }, false, parentTex, true);
 }
 
@@ -2469,11 +2476,13 @@ fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: boo
 fn featherSigma(strength: f32) f32 {
     return @max(@as(f32, 0.35), strength * 0.5);
 }
-var FUSED_FEATHER: bool = false;
+var FUSED_FEATHER: i64 = 0;
 var FUSED_FEATHER_CHECKED: bool = false;
-fn fusedFeather() bool {
+fn fusedFeather() i64 {
     if (!FUSED_FEATHER_CHECKED) {
-        FUSED_FEATHER = std.posix.getenv("SPIKE3_FUSED_FEATHER") != null;
+        // Default ON: the fused inverted bake removes a full mask pass per
+        // hard inner feather. =0 kills.
+        FUSED_FEATHER = std.fmt.parseInt(i64, std.posix.getenv("SPIKE3_FUSED_FEATHER") orelse "1", 10) catch 1;
         FUSED_FEATHER_CHECKED = true;
     }
     return FUSED_FEATHER;
@@ -2564,12 +2573,14 @@ fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f6
         if (static_inset.pair(verbs, pts, currentCtm(), usePts, FB_W, FB_H) and shifted.items.len == 0)
             overlap = .{ 0, @floatFromInt(FB_H) };
     }
-    // SPIKE3_FUSED_FEATHER: radius-0 inner feathers with no overlap band or
-    // inset channel compute (1-cov)*parent — bake it directly with an
-    // inverted stencil instead of silhouette rasterize + fullscreen blur.
+    // SPIKE3_FUSED_FEATHER: radius-0 inner feathers with no overlap band,
+    // inset channel or ready static-inset pair compute (1-cov)*parent —
+    // bake it directly with an inverted stencil instead of silhouette
+    // rasterize + fullscreen blur. static_inset.ready selects blur mode 5,
+    // which writes the ancestor channel — not expressible in one bake.
     var blurred: MTLId = null;
     var src: MTLId = null;
-    if (fusedFeather() and radius == 0 and overlap == null and !inset) {
+    if (fusedFeather() != 0 and radius == 0 and overlap == null and !inset and !static_inset.ready) {
         blurred = fusedInnerMask(verbs, usePts, parent);
     }
     if (blurred == null) {
