@@ -687,3 +687,24 @@ interleaved min-of-30 render_us old[4023/3286/3141] new[3103/3336/3180]
 /tmp/candidate-adaptive-msaa.diff applies clean on 79aff27,
 ReleaseFast compile + 500x500 render PASS, policy==forced4 verified
 in the sealed artifact.
+
+### 10.16 Self-contaminated gate run — benchmarking during the benchmark (2026-12-27)
+
+First gate attempt for arc-8935c24-r1 returned REVIEW 6 / ratios
+1.25-1.77 across fixtures including clip-free ones (jellyfish 1.73,
+off_road 1.78) — impossible for a clip-path-only change. Cause: I ran
+instrumented echo builds+runs CONCURRENTLY with bench.py; loadavg
+read ~6 while burst contention spiked during candidate measurement
+windows. Same disease as the ensureFrame phantom (10.13): the
+measurement environment was the bug, not the code.
+
+Discipline that caught it: per-run spread inspection — candidate p50s
+carried single-run outliers (off_road {719,1231,714}us) while mins sat
+at parity, and clip-free fixtures cannot be affected by clip-path code
+at all. Clean rerun on an idle machine produced GREEN 17/17.
+
+RULE: never run local builds/benchmarks while perf/bench.sh is live.
+The ledger records loadavg before/after per run but NOT intra-run
+bursts — a 5-min average cannot see a 30s spike. When ratios look
+impossible for the diff's blast radius, check what else was running
+before theorizing about the code.
