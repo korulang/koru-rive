@@ -417,15 +417,46 @@ struct StrokeVP {
 };
 
 // work blob (buffer 2), u32 words:
-//   [0]=ncontours [1]=total_edges [2]=pad [3]=pad
+//   [0]=ncontours [1]=total_edges [2]=ncurved [3]=pad
 //   contours: ncont * 4 u32 {pt_off, count, closed, end_off}
+//             pt_off is the flat_pts index (all contours packed) and also
+//             the global edge index base used for stroke_cubics matching
 //   edges:    E * 2 u32 {contour_idx, i}
+//   curved:   ncurved * 6 u32 {contour_idx, i, in.x, in.y, out.x, out.y}
+//             dirs are f32 bit patterns; tangent (or chord-fallback) unit
+//             vectors the CPU emit loop derives from stroke_cubics spans
 // Vertex layout v2 (join/cap are stroke-uniform, carried in vp.spare):
 //   join_kind 0=miter 1=round(disc) 2=bevel ; cap_kind 0=butt 1=round 2=square
 //   J = join slots per join = join_kind==1 ? steps*3 : 9
 //   edge stride = J + 6 (join region then quad)
 //   per contour end region: closed -> J (seam join) ; open -> cap_kind==1 ?
 //   steps*6 (two discs) : cap_kind==2 ? 12 (two quads) : 0
+
+struct CurvedHit {
+    bool found;
+    float2 in;
+    float2 out;
+};
+
+// Linear scan over the curved-edge table; ncurved is small (bounded by the
+// number of sampled cubic edges in the stroke).
+CurvedHit curvedLookup(device const uint* work, uint cbase, uint ncurved,
+                       uint cidx, uint i) {
+    CurvedHit h;
+    h.found = false;
+    h.in = float2(0.0f);
+    h.out = float2(0.0f);
+    for (uint r = 0; r < ncurved; r++) {
+        uint o = cbase + r * 6;
+        if (work[o] == cidx and work[o + 1] == i) {
+            h.found = true;
+            h.in = float2(as_type<float>(work[o + 2]), as_type<float>(work[o + 3]));
+            h.out = float2(as_type<float>(work[o + 4]), as_type<float>(work[o + 5]));
+            return h;
+        }
+    }
+    return h;
+}
 
 vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                           device const float4* pts [[buffer(1)]],
@@ -434,6 +465,8 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
     VOut o;
     uint ncont = work[0];
     uint E = work[1];
+    uint ncurved = work[2];
+    uint cbase = 4 + ncont * 4 + E * 2;
     uint join_kind = uint(vp->spare[0] + 0.5f);
     uint cap_kind = uint(vp->spare[1] + 0.5f);
     uint steps = uint(vp->spare[2] + 0.5f);
@@ -513,29 +546,41 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
         DS l2 = ds_add(ds_mul(dx,dx), ds_mul(dy,dy));
         DS len = ds_sqrt(l2);
         bool degenerate = ds_le(len, ds2(vp->c1e9[0], vp->c1e9[1]));
+        // Curved-span record: tangent dirs the CPU emit loop derives from
+        // stroke_cubics. in = dir at edge start, out = dir at edge end.
+        CurvedHit cd = curvedLookup(work, cbase, ncurved, cidx, i);
 
         if (slot >= J) {
-            // quad: 2 tris, corners (a+n, b+n, b-n) and (a+n, b-n, a-n)
+            // quad: 2 tris. Chord edges: (a+n, b+n, b-n),(a+n, b-n, a-n).
+            // Curved edges use tangent normals: a-side perp(incoming),
+            // b-side perp(outgoing) — CPU strokeTri pair, same corner order.
             if (degenerate) {
                 outp = a; valid = true;
             } else {
-                // dir = delta/len ; n = perp(dir)*half = (-dy/len*half, dx/len*half)
                 DS inv = ds_div(one, len);
-                // nx = -dy*inv*half ; ny = dx*inv*half
-                DS tx = ds_mul(ds_mul(dy, inv), halfW);
-                DS ty = ds_mul(ds_mul(dx, inv), halfW);
-                DS nx2 = ds_neg(tx);
-                DS ny2 = ty;
+                // chord normal fallback: n = perp(dir)*half
+                DS cx = ds_mul(ds_mul(dy, inv), halfW);
+                DS cy = ds_mul(ds_mul(dx, inv), halfW);
+                DS nax, nay, nbx, nby;
+                if (cd.found) {
+                    DS inx = ds2(cd.in.x, 0.0f);
+                    DS iny = ds2(cd.in.y, 0.0f);
+                    DS outx = ds2(cd.out.x, 0.0f);
+                    DS outy = ds2(cd.out.y, 0.0f);
+                    nax = ds_neg(ds_mul(iny, halfW)); nay = ds_mul(inx, halfW);
+                    nbx = ds_neg(ds_mul(outy, halfW)); nby = ds_mul(outx, halfW);
+                } else {
+                    nax = ds_neg(cx); nay = cy;
+                    nbx = nax; nby = nay;
+                }
                 // corner select: qs = slot-J in 0..5
+                // c0: a+na ; c1: b+nb ; c2: b-nb ; c3: a+na ; c4: b-nb ; c5: a-na
                 uint qs = slot - J;
-                // tri0: (a+n, b+n, b-n); tri1: (a+n, b-n, a-n)
-                // corner positions: pick sign pair per corner
-                // c0: a+n ; c1: b+n ; c2: b-n ; c3: a+n ; c4: b-n ; c5: a-n
-                Pt base; DS sx, sy; bool useB;
-                if (qs == 0 || qs == 3) { base = a; sx = nx2; sy = ny2; }
-                else if (qs == 1) { base = b; sx = nx2; sy = ny2; }
-                else if (qs == 2 || qs == 4) { base = b; sx = ds_neg(nx2); sy = ds_neg(ny2); }
-                else { base = a; sx = ds_neg(nx2); sy = ds_neg(ny2); }
+                Pt base; DS sx, sy;
+                if (qs == 0 || qs == 3) { base = a; sx = nax; sy = nay; }
+                else if (qs == 1) { base = b; sx = nbx; sy = nby; }
+                else if (qs == 2 || qs == 4) { base = b; sx = ds_neg(nbx); sy = ds_neg(nby); }
+                else { base = a; sx = ds_neg(nax); sy = ds_neg(nay); }
                 outp.x = ds_add(base.x, sx);
                 outp.y = ds_add(base.y, sy);
                 valid = true;
@@ -591,11 +636,23 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
             } else if (degenerate || pk < 0) {
                 outp = a; valid = true; // degenerate: collapse to a
             } else {
-                // next dir = current edge dir
-                DS inv2 = ds_div(one, len);
+                // next dir = current edge's incoming dir: tangent for curved
+                // edges, chord dir otherwise (CPU strokeJoin's `incoming`).
                 Pt ndir;
-                ndir.x = ds_mul(dx, inv2);
-                ndir.y = ds_mul(dy, inv2);
+                if (cd.found) {
+                    ndir.x = ds2(cd.in.x, 0.0f);
+                    ndir.y = ds2(cd.in.y, 0.0f);
+                } else {
+                    DS inv2 = ds_div(one, len);
+                    ndir.x = ds_mul(dx, inv2);
+                    ndir.y = ds_mul(dy, inv2);
+                }
+                // prev dir = previous edge's outgoing dir (tangent-aware).
+                CurvedHit pcd = curvedLookup(work, cbase, ncurved, cidx, uint(pk));
+                if (pcd.found) {
+                    pdir.x = ds2(pcd.out.x, 0.0f);
+                    pdir.y = ds2(pcd.out.y, 0.0f);
+                }
                 // turn = prev.x*next.y - prev.y*next.x ; dot = prev·next
                 DS turn = ds_sub(ds_mul(pdir.x, ndir.y), ds_mul(pdir.y, ndir.x));
                 DS dot = ds_add(ds_mul(pdir.x, ndir.x), ds_mul(pdir.y, ndir.y));
@@ -676,6 +733,23 @@ vertex VOut mtlStrokeVert(uint vid [[vertex_id]],
                 lastK = k;
                 lastDir.x = ds_div(ddx, ll); lastDir.y = ds_div(ddy, ll);
                 endPt = bb;
+            }
+        }
+        // Tangent-aware end dirs: CPU `first` is the first edge's incoming
+        // dir and `last` the last edge's outgoing dir — curved spans carry
+        // span.direction() values instead of chord dirs.
+        if (firstK >= 0) {
+            CurvedHit fcd = curvedLookup(work, cbase, ncurved, cidx, uint(firstK));
+            if (fcd.found) {
+                firstDir.x = ds2(fcd.in.x, 0.0f);
+                firstDir.y = ds2(fcd.in.y, 0.0f);
+            }
+        }
+        if (lastK >= 0) {
+            CurvedHit lcd = curvedLookup(work, cbase, ncurved, cidx, uint(lastK));
+            if (lcd.found) {
+                lastDir.x = ds2(lcd.out.x, 0.0f);
+                lastDir.y = ds2(lcd.out.y, 0.0f);
             }
         }
         if (closed != 0) {

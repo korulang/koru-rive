@@ -265,6 +265,7 @@ var st_match_checks: u64 = 0;
 var st_route: [8]u64 = @splat(0);
 var st_gpu: u64 = 0;
 var st_gpu_verts: u64 = 0;
+var st_gpu_dump: u64 = 0;
 var st_impl_ns: u64 = 0;
 var st_impl_n: u64 = 0;
 var st_stroke_ns: u64 = 0;
@@ -4089,9 +4090,11 @@ fn emitStrokeGpu(m: [6]f64, s: [6]f64, half: f64, cap: i64, join: i64,
     var points_total: usize = 0;
     for (flat_counts.items, 0..) |nc, ci| {
         const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
+        // Every contour's points are packed (even nc<2) so pt_off equals the
+        // flat_pts index the CPU emit loop uses for stroke_cubics matching.
+        points_total += nc;
         if (nc >= 2) {
             ncont += 1;
-            points_total += nc;
             edges_total += if (closed) nc else nc - 1;
         }
     }
@@ -4109,7 +4112,9 @@ fn emitStrokeGpu(m: [6]f64, s: [6]f64, half: f64, cap: i64, join: i64,
     const stride: usize = join_slots + 6;
     const cap_slots: usize = if (cap == 1) disc_steps * 6 else if (cap == 2) 12 else 0;
     const work_off: usize = (points_total * 16 + 255) & ~@as(usize, 255);
-    const work_words: usize = 4 + ncont * 4 + edges_total * 2;
+    // Curved-edge records are capped by edges_total; the shader reads the
+    // live count from wu[2] so the tail stays unused when fewer occur.
+    const work_words: usize = 4 + ncont * 4 + edges_total * 2 + edges_total * 6;
     const blob = gpuScratch(work_off + work_words * 4);
     const pf: [*]f32 = @ptrCast(@alignCast(blob.ptr));
     const wu: [*]u32 = @ptrCast(@alignCast(blob.ptr + work_off));
@@ -4121,42 +4126,84 @@ fn emitStrokeGpu(m: [6]f64, s: [6]f64, half: f64, cap: i64, join: i64,
     var pt_off: usize = 0;
     var end_off: u32 = 0;
     var eoff: usize = 4 + ncont * 4;
+    const curved_base = eoff + edges_total * 2;
+    var cwoff: usize = curved_base;
+    var ncurved: usize = 0;
+    // The CPU emit loop's span cursor: stroke_cubics are sorted by flat
+    // point index and consumed monotonically across all contours.
+    var cubic: usize = 0;
     var fb: usize = 0;
     var end_total: usize = 0;
     for (flat_counts.items, 0..) |nc, ci| {
         const closed = ci < flat_closed.items.len and flat_closed.items[ci] != 0;
-        if (nc >= 2) {
-            const edges = if (closed) nc else nc - 1;
-            const cr = 4 + @as(usize, ci2) * 4;
-            wu[cr] = @intCast(pt_off);
-            wu[cr + 1] = @intCast(nc);
-            wu[cr + 2] = if (closed) 1 else 0;
-            wu[cr + 3] = end_off;
-            for (0..nc) |k| {
-                const x = flat_pts.items[(fb + k) * 2];
-                const y = flat_pts.items[(fb + k) * 2 + 1];
-                const xh: f32 = @floatCast(x);
-                const xl: f32 = @floatCast(x - @as(f64, @floatCast(xh)));
-                const yh: f32 = @floatCast(y);
-                const yl: f32 = @floatCast(y - @as(f64, @floatCast(yh)));
-                const o = (pt_off + k) * 4;
-                pf[o] = xh;
-                pf[o + 1] = xl;
-                pf[o + 2] = yh;
-                pf[o + 3] = yl;
-            }
-            for (0..edges) |i| {
-                wu[eoff] = ci2;
-                wu[eoff + 1] = @intCast(i);
-                eoff += 2;
-            }
-            end_off += @intCast(if (closed) join_slots else cap_slots);
-            end_total += if (closed) join_slots else cap_slots;
-            ci2 += 1;
-            pt_off += nc;
+        const pbase = pt_off;
+        for (0..nc) |k| {
+            const x = flat_pts.items[(fb + k) * 2];
+            const y = flat_pts.items[(fb + k) * 2 + 1];
+            const xh: f32 = @floatCast(x);
+            const xl: f32 = @floatCast(x - @as(f64, @floatCast(xh)));
+            const yh: f32 = @floatCast(y);
+            const yl: f32 = @floatCast(y - @as(f64, @floatCast(yh)));
+            const o = (pbase + k) * 4;
+            pf[o] = xh;
+            pf[o + 1] = xl;
+            pf[o + 2] = yh;
+            pf[o + 3] = yl;
         }
+        pt_off += nc;
         fb += nc;
+        if (nc < 2) continue;
+        const edges = if (closed) nc else nc - 1;
+        const cr = 4 + @as(usize, ci2) * 4;
+        wu[cr] = @intCast(pbase);
+        wu[cr + 1] = @intCast(nc);
+        wu[cr + 2] = if (closed) 1 else 0;
+        wu[cr + 3] = end_off;
+        for (0..edges) |i| {
+            wu[eoff] = ci2;
+            wu[eoff + 1] = @intCast(i);
+            eoff += 2;
+            // Curved-edge record: mirrors the CPU emit loop's cubic cursor
+            // and span.direction() calls. incoming/outgoing are the tangent
+            // (or chord-fallback) unit dirs the CPU would feed strokeJoin
+            // and the tangent-normal quad; stored as f32 bit patterns.
+            const ge = pbase + i;
+            while (cubic < stroke_cubics.items.len and
+                ge >= stroke_cubics.items[cubic].first + stroke_cubics.items[cubic].steps) cubic += 1;
+            if (cubic < stroke_cubics.items.len and ge >= stroke_cubics.items[cubic].first) {
+                const span = stroke_cubics.items[cubic];
+                const j = (i + 1) % nc;
+                const lax = flat_pts.items[(pbase + i) * 2];
+                const lay = flat_pts.items[(pbase + i) * 2 + 1];
+                const lbx = flat_pts.items[(pbase + j) * 2];
+                const lby = flat_pts.items[(pbase + j) * 2 + 1];
+                const ax = m[0] * lax + m[2] * lay + m[4];
+                const ay = m[1] * lax + m[3] * lay + m[5];
+                const bx = m[0] * lbx + m[2] * lby + m[4];
+                const by = m[1] * lbx + m[3] * lby + m[5];
+                const ddx = bx - ax;
+                const ddy = by - ay;
+                const dlen = @sqrt(ddx * ddx + ddy * ddy);
+                if (dlen > 1e-9) {
+                    const dir = StrokeVec{ ddx / dlen, ddy / dlen };
+                    const inc = span.direction(ge - span.first, dir);
+                    const outd = span.direction(ge - span.first + 1, dir);
+                    wu[cwoff] = ci2;
+                    wu[cwoff + 1] = @intCast(i);
+                    wu[cwoff + 2] = @bitCast(@as(f32, @floatCast(inc[0])));
+                    wu[cwoff + 3] = @bitCast(@as(f32, @floatCast(inc[1])));
+                    wu[cwoff + 4] = @bitCast(@as(f32, @floatCast(outd[0])));
+                    wu[cwoff + 5] = @bitCast(@as(f32, @floatCast(outd[1])));
+                    cwoff += 6;
+                    ncurved += 1;
+                }
+            }
+        }
+        end_off += @intCast(if (closed) join_slots else cap_slots);
+        end_total += if (closed) join_slots else cap_slots;
+        ci2 += 1;
     }
+    wu[2] = @intCast(ncurved);
     var vp: StrokeVP = undefined;
     vp.mS = dsM(s);
     vp.mM = dsM(m);
@@ -4181,7 +4228,8 @@ fn emitStrokeGpu(m: [6]f64, s: [6]f64, half: f64, cap: i64, join: i64,
             std.debug.print("GEMIT join={d} cap={d} ncont={d} E={d} steps={d} count={d} label={s}\n", .{ join, cap, ncont, edges_total, disc_steps, count, @tagName(label) });
     }
     if (std.posix.getenv("SPIKE3_GPU_DUMP") != null) {
-        const path = std.fmt.allocPrint(std.heap.page_allocator, "/tmp/gpublob-{d}.bin", .{st_gpu}) catch return label;
+        st_gpu_dump += 1;
+        const path = std.fmt.allocPrint(std.heap.page_allocator, "/tmp/gpublob-{d}.bin", .{st_gpu_dump}) catch return label;
         defer std.heap.page_allocator.free(path);
         const f = std.fs.cwd().createFile(path, .{}) catch return label;
         defer f.close();
@@ -4297,14 +4345,13 @@ fn buildStrokeGeometryImpl(thickness: f64, join: i64, cap: i64, baked_trim: bool
         else if (mtl_fnSV == null) st_gpu_rej[7] += 1
         else if (join < 0 or join > gpuJoinMax()) st_gpu_rej[0] += 1
         else if (cap < 0 or cap > gpuCapMax()) st_gpu_rej[1] += 1
-        else if (stroke_cubics.items.len != 0) st_gpu_rej[2] += 1
         else if (style.outer_feather) st_gpu_rej[3] += 1
         else if (projection != null) st_gpu_rej[4] += 1
         else st_gpu_rej[5] += 1;
     }
     if (gpu_ctx_ok and gpuStroke() and mtl_fnSV != null and
         join >= 0 and join <= gpuJoinMax() and cap >= 0 and cap <= gpuCapMax() and
-        stroke_cubics.items.len == 0 and !style.outer_feather and
+        !style.outer_feather and
         projection == null) {
         if (emitStrokeGpu(m, strokeBase orelse currentCtm(), half, cap, join,
             wide_open, closed_miter, closed_hairline, wide, projected_trim)) |label| return label;

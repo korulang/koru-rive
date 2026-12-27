@@ -188,3 +188,38 @@ Scoped timers (interleaved, cumulative counters at f=60/f=120 dumps):
 stroke-prep arm delta grows with scene weight — window A ~34us/f,
 window B ~210us/f; impl-only ~18.5us/f -> ~127us/f. S2 was ~20us/f.
 Remaining rejection class on echo: cubics=600 (local_curve spans).
+
+## S4 addendum — cubics in-gate via CPU-resolved tangent dirs (2026-12-27)
+
+Gate widened past stroke_cubics: localStrokeSteps spans (mode=.local_curve,
+projection==null) now emit through the GPU path. Projection-emitCurve
+spans (steps=1 endpoint-derivative records) cannot occur — the gate
+requires projection==null.
+
+Design choice: direction() is NOT ported to Metal. emitStrokeGpu runs the
+CPU emit loop's cubic cursor + span.direction() per curved edge and
+stores resolved unit dirs {cidx, i, in, out} as f32 bit patterns in a
+curved table appended after the edge table (wu[2]=ncurved, 6 u32/record).
+CPU cost is bounded to curved edges only; f64->f32 dir rounding is
+~6e-8 rad -> sub-micro pixel, verified byte-exact.
+
+Decode sites (all tangent-aware, matching CPU emit loop exactly):
+- curved quad: a-side perp(incoming)*half, b-side perp(outgoing)*half,
+  corner order (a+n, b+q, b-q, a+n, b-q, a-n) — same slots as chord quad
+- joins: prev dir = prev ND edge's outgoing, next dir = current
+  incoming (tangent when curved, chord otherwise)
+- contour ends: firstDir = first ND edge's incoming, lastDir = last ND
+  edge's outgoing — feeds seam join, round-cap discs (unused), square
+  caps
+- first-seen edge stores incoming (not chord dir) like CPU `first`
+
+Layout note: ALL contour points are now packed (nc<2 included) so
+pt_off == flat_pts index == CPU emit loop's global edge base; this also
+fixes a latent pt_off skew for degenerate contours.
+
+Result: echo cubics rejections 600/frame -> 0; emits 3320 -> 4748/120f;
+GPU verts 2.59M -> 2.88M. Pixel gate 60/60 byte-exact; blob verifier
+40/40 sampled curved blobs missing=0 extra=0 (verifier extended to v3:
+curved table parse + tangent quad/dir decode in both ports).
+Remaining rejection class: proj=2188/120f (StrokeProjection routes —
+emitCurve/projected trims, needs sampledCubicStroke port or stays CPU).
