@@ -105,9 +105,13 @@ const CB_RING: usize = 32;
 var cb_ring: [CB_RING]MTLId = undefined;
 var cb_head: usize = 0;
 var cb_count: usize = 0;
-// SPIKE3_MSAA=4 restores 4x MSAA (default is 1: the edge oracle showed the
-// 4x tax buys noise-level quality — see TILE_DEFERRED.md §10.6).
-// Diagnostic lever for the run-to-run pixel noise floor.
+// Adaptive MSAA: framebuffers under MSAA_POLICY_MAX_PX keep 4x edge quality
+// (the pre-MSAA1 default — the edge oracle showed 1x loses the partial-
+// coverage ring on small frames); larger frames stay at 1 sample where the
+// 4x tax is real. SPIKE3_MSAA overrides the policy outright.
+// 512Ki px sits between the largest edge-regressed fixture (group_effect,
+// 449.5Kpx) and echo (905Kpx) — see TILE_DEFERRED.md §10.15.
+const MSAA_POLICY_MAX_PX: u64 = 512 * 1024;
 var MSAA_SAMPLES: u64 = 1;
 const PIX_FMT_BGRA: u64 = 80;
 const PIX_FMT_STENCIL: u64 = 253; // Stencil8. X32_Stencil8 is a view format.
@@ -582,6 +586,15 @@ fn envI64(comptime name: [:0]const u8, default: i64) i64 {
     return std.fmt.parseInt(i64, v, 10) catch default;
 }
 
+// Resolved once at device init: pipeline rasterSampleCount is baked at pipe
+// creation, so MSAA must not re-resolve on framebuffer resize.
+fn resolveMsaaSamples() u64 {
+    if (std.posix.getenv("SPIKE3_MSAA")) |v|
+        return if (std.mem.eql(u8, v, "1")) @as(u64, 1) else @as(u64, 4);
+    const sz = desiredSize();
+    return if (sz.w * sz.h < MSAA_POLICY_MAX_PX) @as(u64, 4) else @as(u64, 1);
+}
+
 const TraceSlot = struct { name: [:0]const u8 = "", value: usize = 0 };
 var trace_slots: [40]TraceSlot = @splat(.{});
 fn traceEnabled(comptime name: [:0]const u8) bool {
@@ -694,7 +707,7 @@ fn mtlEnsure() bool {
     defer objc_autoreleasePoolPop(pool);
     // Blend pipelines fetch the destination via [[color(0)]] which requires
     // rasterSampleCount == attachment samples, so resolve MSAA before pipes.
-    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "1", "1")) @as(u64, 1) else @as(u64, 4);
+    MSAA_SAMPLES = resolveMsaaSamples();
     batch_mask = MSAA_SAMPLES == 1 and !std.mem.eql(u8, std.posix.getenv("SPIKE3_BATCH") orelse "", "0");
     mtl_dev = MTLCreateSystemDefaultDevice();
     if (mtl_dev == null) return false;
@@ -1685,7 +1698,6 @@ fn ensureFrame() void {
     WAIT_FRAME = texture_output or !std.mem.eql(u8, std.posix.getenv("SPIKE3_WAIT") orelse "", "draw");
     if (WAIT_FRAME) READBACK_FRAME = true;
     TESS_CACHE = !std.mem.eql(u8, std.posix.getenv("SPIKE3_TESSCACHE") orelse "1", "0");
-    MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "1", "1")) @as(u64, 1) else @as(u64, 4);
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     allocateColorTarget();

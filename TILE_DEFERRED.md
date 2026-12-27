@@ -651,3 +651,39 @@ mode (18 waits -> 1) and a cleaner commit structure for any future
 CPU-bound frame. VERDICT: mechanism correct and shipped default-on
 (MSAA1), perf-neutral on echo — recorded as a measured dead end for the
 echo gap, same discipline as the batching-killed-for-GPU note.
+
+### 10.15 Adaptive MSAA by framebuffer size — edge-regression close (2026-12-27, t18h commission)
+
+The six MSAA1 BLOCK fixtures (all 500x500) lost dist=0.0 exactly at the
+bbda84e ship: binary raster drops the partial-coverage edge ring
+(frame_diff=0 everywhere; pure ink_mass_err, one-directional 174-805
+px/f). Same-binary A/B proved MSAA4 restores dist=0.0 on all six, and
+the coverage census showed MSAA4 coverage == oracle coverage to metric
+precision — the reference (Skia analytic) is matched by 4x sampling on
+this content.
+
+Policy: framebuffers under MSAA_POLICY_MAX_PX (512Ki px) render at
+MSAA4 — every edge-regressed fixture plus blend_test (340Kpx) and
+group_effect (449.5Kpx); echo (905Kpx), off_road (1.0Mpx) and all
+larger frames keep MSAA1 where the 4x tax is real. SPIKE3_MSAA still
+overrides outright (verified: policy output == forced-4 byte-exact,
+forced-1 reproduces the 339px edge ring on ball_test).
+
+Threshold crossover: largest sub-echo fixture is group_effect at
+449.5Kpx; echo is 905.2Kpx — 512Ki sits between with margin on both
+sides. off_road at exactly 1.0Mpx stays MSAA1 (its 0.00054 dist uptick
+is AUDIT-class, unchanged).
+
+Resolved once at device init (resolveMsaaSamples in mtlEnsure):
+pipeline rasterSampleCount is baked at pipe creation, so MSAA must not
+re-resolve on framebuffer resize — the second env read in ensureFrame's
+realloc path was removed for exactly that reason.
+
+RECEIPTS: six BLOCKs dist=0.0 restored (adapt_* gate runs, perfmeasure
+worktree); echo/hide_test/jellyfish_test renders BYTE-IDENTICAL to
+pre-change (maxdiff=0) with dist unmoved (echo 0.00321); echo perf
+interleaved min-of-30 render_us old[4023/3286/3141] new[3103/3336/3180]
+— no regression, MSAA1 path untouched. Fresh-worktree seal:
+/tmp/candidate-adaptive-msaa.diff applies clean on 79aff27,
+ReleaseFast compile + 500x500 render PASS, policy==forced4 verified
+in the sealed artifact.
