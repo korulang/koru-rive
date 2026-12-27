@@ -695,6 +695,7 @@ fn mtlEnsure() bool {
     // Blend pipelines fetch the destination via [[color(0)]] which requires
     // rasterSampleCount == attachment samples, so resolve MSAA before pipes.
     MSAA_SAMPLES = if (std.mem.eql(u8, std.posix.getenv("SPIKE3_MSAA") orelse "1", "1")) @as(u64, 1) else @as(u64, 4);
+    batch_mask = MSAA_SAMPLES == 1 and !std.mem.eql(u8, std.posix.getenv("SPIKE3_BATCH") orelse "", "0");
     mtl_dev = MTLCreateSystemDefaultDevice();
     if (mtl_dev == null) return false;
     mtl_queue = mtlSend(MTLId, mtl_dev, mtlSel("newCommandQueue"));
@@ -1204,6 +1205,16 @@ fn closePass(terminal: bool) void {
         if (late) mtlSend2(void, u64, u64, cur_enc, mtlSel("setColorStoreAction:atIndex:"), if (terminal) 2 else 3, 0);
         mtlSend(void, cur_enc, mtlSel("endEncoding"));
         if (AttachmentPolicy.enabled and !AttachmentPolicy.resolving) AttachmentPolicy.pending = !late;
+        mtlSend(void, cur_enc, mtlSel("release"));
+        cur_enc = null;
+        cur_enc_pipe = null;
+        cur_enc_ds = null;
+        cur_enc_clip = null;
+        cur_enc_stencil_ref = null;
+    }
+    // Batched mask passes leave cur_cb open with no live color encoder —
+    // the command buffer still owes a commit or the whole frame is lost.
+    if (cur_cb != null) {
         if (Discovery.discard) {
             Discovery.dropped = true;
         } else {
@@ -1215,15 +1226,64 @@ fn closePass(terminal: bool) void {
             submit(cur_cb);
             if (tessStats()) { st_cb_commit_ns += (std.time.Instant.now() catch unreachable).since(ct0); st_cb_commits += 1; st_cmt[0] += 1; }
         }
-        mtlSend(void, cur_enc, mtlSel("release"));
         mtlSend(void, cur_cb, mtlSel("release"));
-        cur_enc = null;
         cur_cb = null;
-        cur_enc_pipe = null;
-        cur_enc_ds = null;
-        cur_enc_clip = null;
-        cur_enc_stencil_ref = null;
     }
+}
+
+// Batched mask passes (MSAA1 only): mask/clip render passes encode as
+// extra encoders on the frame's main command buffer instead of committing
+// one command buffer per op. Metal orders encoders within a command
+// buffer, so pass-to-pass texture hazards (blur H->V, channel resolve ->
+// bake, spill -> blur) resolve exactly as they did across commits. The
+// commit count per frame collapses to ~1; GPU work is unchanged.
+var batch_mask: bool = false;
+
+// End the open color encoder WITHOUT committing cur_cb — the mask pass
+// (and the next color segment) encode later on the same command buffer.
+fn endEncSoft() void {
+    if (cur_enc == null) return;
+    const late = ReplayUploads.active and AttachmentPolicy.enabled and !AttachmentPolicy.resolving;
+    if (late) mtlSend2(void, u64, u64, cur_enc, mtlSel("setColorStoreAction:atIndex:"), @as(u64, 3), 0);
+    mtlSend(void, cur_enc, mtlSel("endEncoding"));
+    if (AttachmentPolicy.enabled and !AttachmentPolicy.resolving) AttachmentPolicy.pending = !late;
+    mtlSend(void, cur_enc, mtlSel("release"));
+    cur_enc = null;
+    cur_enc_pipe = null;
+    cur_enc_ds = null;
+    cur_enc_clip = null;
+    cur_enc_stencil_ref = null;
+}
+
+fn ensureCb() MTLId {
+    if (cur_cb == null) {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        cur_cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+        mtlSend(void, cur_cb, mtlSel("retain"));
+    }
+    return cur_cb;
+}
+
+// Mask-op prelude: finish the open color pass. Batched keeps the command
+// buffer open; legacy commits it so the mask op gets a fresh one.
+fn maskPrep() void {
+    if (batch_mask) endEncSoft() else closeColor();
+}
+
+fn maskCb() MTLId {
+    if (batch_mask) {
+        // A render encoder may still be open (e.g. the pin path skips
+        // maskPrep) — Metal allows only one per command buffer.
+        endEncSoft();
+        return ensureCb();
+    }
+    return mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+}
+
+fn maskCommit(cb: MTLId, retained: bool) void {
+    if (batch_mask) return; // rides cur_cb; committed at the frame boundary
+    Discovery.submitMask(cb, retained);
 }
 
 fn getFbEnc() MTLId {
@@ -1237,8 +1297,10 @@ fn getFbEnc() MTLId {
         // host has no outer pool. The command and encoder are retained below.
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
-        cur_cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
-        mtlSend(void, cur_cb, mtlSel("retain"));
+        if (cur_cb == null) {
+            cur_cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+            mtlSend(void, cur_cb, mtlSel("retain"));
+        }
         const load_act: u64 = if (!frame_cleared) 2 else 1;
         frame_cleared = true;
         if (!AttachmentPolicy.resolving and !Discovery.repainting and Coverage.phase == null and !source_active)
@@ -2409,7 +2471,7 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
             else => {},
         }
     }
-    closeColor();
+    maskPrep();
     flattenCurrentPath();
     const batch = collectTris();
     defer batch.deinit();
@@ -2453,7 +2515,7 @@ fn fusedInnerMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
             else => {},
         }
     }
-    closeColor();
+    maskPrep();
     flattenCurrentPath();
     const batch = collectTris();
     defer batch.deinit();
@@ -2477,7 +2539,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bo
     const pht0 = phEnter(4);
     defer phLeave(4, pht0);
     if (tessStats()) st_op[2] += 1;
-    closeColor();
+    maskPrep();
     // chanCov: the caller wants this mask's coverage to include the live
     // channel product. Resolve the channel attachments and let the frag fold
     // them in — equivalent to baking tileMaterialize() into parentTex first.
@@ -2490,7 +2552,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bo
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const rpd = renderPass(clip_msaa_tex, ctex, 2);
-    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const cb = maskCb();
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     geometry.bind(enc);
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parentTex, @as(u64, 0));
@@ -2516,7 +2578,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bo
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), if (stroke) 0 else nv, if (stroke) nv else 3);
     mtlSend(void, enc, mtlSel("endEncoding"));
     commit_site = 1;
-    Discovery.submitMask(cb, false);
+    maskCommit(cb, false);
     return ctex;
 }
 
@@ -3144,12 +3206,12 @@ fn tileResolveAtt1() void {
 // into an ordinary mask texture. endCurEnc forces the deferred MSAA resolve so
 // att1_tex holds current channel coverage before the materialize pass reads it.
 fn tileMaterializeDepth(n: usize) MTLId {
-    endCurEnc();
+    if (batch_mask) endEncSoft() else endCurEnc();
     tileResolveAtt1();
     const dst = clipNewMask() orelse @panic("spike3 metal: tile materialize allocation failed");
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const cb = maskCb();
     const rpd = blurPass(dst);
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     if (tilePacked()) {
@@ -3165,7 +3227,7 @@ fn tileMaterializeDepth(n: usize) MTLId {
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, 0), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     commit_site = 3;
-    Discovery.submitMask(cb, false);
+    maskCommit(cb, false);
     return dst;
 }
 fn tileMaterialize() MTLId {
@@ -3179,8 +3241,10 @@ fn tileChannelsResolve() void {
     // No epoch skip: under deep-clip stress the skip let bake passes sample
     // resolve targets whose content depended on commit order — a measured
     // run-to-run flake (~1/6 stress runs, edge-pixel diffs). Always flush
-    // and resolve; the cost is one encoder commit per bake.
-    endCurEnc();
+    // and resolve; the cost is one encoder commit per bake. At MSAA1 the
+    // resolve is a no-op and batched passes share the frame command buffer,
+    // so only the encoder boundary is needed.
+    if (batch_mask) endEncSoft() else endCurEnc();
     tileResolveAtt1();
 }
 
@@ -3292,7 +3356,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
             else => {},
         }
     }
-    if (!pin) closeColor();
+    if (!pin) maskPrep();
     var savedDepth: usize = 0;
     if (!useCtm) {
         savedDepth = ctm_depth;
@@ -3316,7 +3380,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
     const rpd = renderPass(clip_msaa_tex, ctex, 2);
-    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const cb = maskCb();
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
     bindVertices(enc, @ptrCast(vbuf.ptr), (nv + 3) * @sizeOf(MVtx));
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), parent, @as(u64, 0));
@@ -3332,7 +3396,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
     commit_site = 2;
-    Discovery.submitMask(cb, cacheable and static_count + PersistentLocalClips.count < static_limit);
+    maskCommit(cb, cacheable and static_count + PersistentLocalClips.count < static_limit);
     if (persistent_pin) PersistentLocalClips.remember(parent, ctex, evenOdd, verbs, pts, baked_bounds);
     if (pin) LocalClips.remember(parent, ctex, evenOdd, verbs, pts, baked_bounds);
     if (cacheable and static_count + PersistentLocalClips.count < static_limit) rememberClip(parent, ctex, evenOdd, majority, verbs, pts, baked_bounds);
@@ -3398,7 +3462,7 @@ fn clipPop() void {
     // The clip_full_tex sentinel marks a channel-resident level: popping it
     // is a depth decrement only — the channel simply stops participating.
     if (ReplayMasks.reading or clip_stack[clip_depth] == clip_full_tex or immutableClip(clip_stack[clip_depth]) or LocalClips.owns(clip_stack[clip_depth])) return;
-    closeColor();
+    maskPrep();
     if (clip_pool_n < clip_pool.len) {
         clip_pool[clip_pool_n] = clip_stack[clip_depth];
         clip_pool_n += 1;
@@ -3428,7 +3492,7 @@ fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32
     defer phLeave(9, pht0);
     if (tessStats()) st_op[3] += 1;
     ensureFrame();
-    closeColor();
+    maskPrep();
     // Sentinel parent under live channels means the ancestors are
     // channel-resident: resolve them for in-shader product instead of a
     // materialize pass.
@@ -3436,11 +3500,11 @@ fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32
     if (chan) tileChannelsResolve();
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+    const cb = maskCb();
     tile_blur_spill = null;
     encodeCoverageBlur(cb, src, dst, parentTex, .{ dx, dy, sigma, radius, applyParent, 0, 0, 0 }, sb, pb, chan);
     commit_site = 3;
-    Discovery.submitMask(cb, false);
+    maskCommit(cb, false);
     if (tile_blur_spill) |t| {
         tile_blur_spill = null;
         if (clip_pool_n < clip_pool.len) {
@@ -3462,9 +3526,10 @@ fn rectIntersect(a: HardClip.Rect, b: HardClip.Rect) HardClip.Rect {
 // Conservative device-pixel support of a blur pass's output. The blur
 // kernel reaches `radius` px past the source mask's bounds; inverted inner
 // modes (applyParent >= 2) cover the whole parent clip region instead.
+// ab = bounds of the mode-5 ancestor level (clip_stack[clip_depth-2]).
 // null = unknown support, caller must not scissor. A zero-area rect means
 // the output is provably all zero and the pass can be skipped entirely.
-fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) ?HardClip.Rect {
+fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect, ab: ?HardClip.Rect) ?HardClip.Rect {
     const mode: u64 = @intFromFloat(params[4]);
     const pad: u64 = @as(u64, @intFromFloat(@ceil(@as(f64, params[3])))) + 2;
     switch (mode) {
@@ -3502,7 +3567,16 @@ fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) ?Hard
             if (y1 <= y0) return .{ .x = 0, .y = 0, .width = 0, .height = 0 };
             return .{ .x = p.x, .y = y0, .width = @min(p.width, FB_W -| p.x), .height = y1 - y0 };
         },
-        // Inset modes 4/5 have special saturation semantics: keep fullscreen.
+        // Mode 5 (static inset): saturated pixels write red = ancestor
+        // coverage and alpha = parent product. Both supports sit inside the
+        // ancestor level's bounds — the parent product includes that level,
+        // and the spilled ancestor texture is the product of levels 0..d-2.
+        // depth < 2 leaves ancestor = clip_full_tex (red = 1.0 everywhere),
+        // and a null/unknown ancestor bound must stay fullscreen.
+        5 => return ab,
+        // Mode 4's saturated branch returns float4(1.0) on every channel:
+        // its support is genuinely the whole framebuffer exterior, and no
+        // consumer-gating proof exists for a tighter rect. Keep fullscreen.
         else => return null,
     }
 }
@@ -3512,8 +3586,21 @@ fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) ?Hard
 fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect, chan: bool) void {
     const pht0 = phEnter(8);
     defer phLeave(8, pht0);
-    const sc = blurScissorRect(params, sb, pb);
     const mode_i: usize = @intFromFloat(params[4]);
+    // Mode-5 support bound. Saturated pixels write red = ancestor coverage
+    // and alpha = parent product; edge pixels write (1-src)*parent. Channel
+    // products are monotone in depth, so every written channel's support
+    // sits inside the accumulated coverage through level d-3 — bounded by
+    // ClipGeom.bounds[d-3]. At depth 2 the ancestor is slot 0: a real mask
+    // bounds both channels by bounds[0], but a channel sentinel spills via
+    // materializeDepth(0) = all-ones, i.e. red = 1.0 everywhere.
+    const ab: ?HardClip.Rect = if (mode_i == 5 and clip_depth >= 2) blk: {
+        if (clip_depth == 2) {
+            break :blk if (clip_stack[0] == clip_full_tex) null else ClipGeom.bounds[0];
+        }
+        break :blk ClipGeom.bounds[clip_depth - 3];
+    } else null;
+    const sc = blurScissorRect(params, sb, pb, ab);
     if (tessStats()) {
         st_blur_n += 1;
         st_blur_mode[@min(mode_i, 7)] += 1;
@@ -3525,6 +3612,19 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
     }
     if (sc) |r| {
         if (r.width == 0 or r.height == 0) return;
+    }
+    // The parent includes the repeated boundary. Preserve everything
+    // below it even where the fill supplies that boundary on its own.
+    // Resolved BEFORE the encoder opens: a channel-resident ancestor spills
+    // through tileMaterializeDepth, which encodes its own pass — it must
+    // land on the command buffer ahead of this one, not nested inside it.
+    var ancestor = if (params[4] == 5 and clip_depth >= 2) clip_stack[clip_depth - 2] else clip_full_tex;
+    // Mode 5 samples the grandparent as a texture. Under live tile channels
+    // that level is channel-resident, so spill its product to a scratch mask
+    // for this pass; blurOnePass recycles it after the command buffer lands.
+    if (ancestor == clip_full_tex and params[4] == 5 and clip_depth >= 2 and tileChannelsLive()) {
+        ancestor = tileMaterializeDepth(clip_depth - 2);
+        tile_blur_spill = ancestor;
     }
     const rpd = blurPass(dst);
     const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
@@ -3556,16 +3656,6 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
         }
         const td: u32 = @intCast(@min(clip_depth, 8));
         mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&td), @sizeOf(u32), @as(u64, 1));
-    }
-    // The parent includes the repeated boundary. Preserve everything
-    // below it even where the fill supplies that boundary on its own.
-    var ancestor = if (params[4] == 5 and clip_depth >= 2) clip_stack[clip_depth - 2] else clip_full_tex;
-    // Mode 5 samples the grandparent as a texture. Under live tile channels
-    // that level is channel-resident, so spill its product to a scratch mask
-    // for this pass; blurOnePass recycles it after the command buffer lands.
-    if (ancestor == clip_full_tex and params[4] == 5 and clip_depth >= 2 and tileChannelsLive()) {
-        ancestor = tileMaterializeDepth(clip_depth - 2);
-        tile_blur_spill = ancestor;
     }
     mtlSend2(void, MTLId, u64, enc, mtlSel("setFragmentTexture:atIndex:"), ancestor, @as(u64, 2));
     mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setFragmentBytes:length:atIndex:"), @ptrCast(&params), @sizeOf(@TypeOf(params)), @as(u64, 0));
@@ -3646,7 +3736,7 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
     cover[2].y = 3;
     renderTriangles(.{ .len = 3, .bytes = &cover }, grad, blend, amt, mask, false);
     if (traceEnabled("SPIKE3_TRACE")) std.debug.print("feature outerFeather\n", .{});
-    closeColor();
+    maskPrep();
     for ([_]MTLId{src, mask}) |tex| {
         if (clip_pool_n < clip_pool.len) {
             clip_pool[clip_pool_n] = tex;

@@ -572,3 +572,82 @@ cov fetch 4x narrower — attacks BOTH tax terms; now the named close.
 everywhere (corner-test for convex singles) — hide_test's clips are
 animated-edge, likely not uniform. (c) conditional att1 arm/disarm:
 pass splits return commits — parked, likely net-negative.
+
+### 10.13 PASS/SUBMIT b1: mode-5 blur scissor — proven sound, measured neutral (2026-12-27, t18h arc)
+
+Commission: scissor mode-4/5 fullscreen blur passes to parent bounds
+("905Kpx x3.4/f, est 5-10%"), saturation-containment proof first.
+
+PROOF (frag-level, all three blur frag variants audited):
+- Mode 5 saturated branch writes red = ancestor coverage, alpha =
+  parent product; edge branch writes (1-src)*parent. Channel products
+  are monotone in depth, so every written channel's support sits inside
+  accumulated coverage through level d-3 -> ClipGeom.bounds[d-3].
+  Depth 2: ancestor = slot 0 — real mask bounds both channels by
+  bounds[0]; a channel sentinel spills via materializeDepth(0) =
+  all-ones (red = 1.0 everywhere) -> must stay fullscreen.
+  Depth 1: ancestor = clip_full_tex literal -> red = 1.0 -> fullscreen.
+- Mode 4 saturated branch returns float4(1.0) on ALL channels: support
+  is genuinely the whole-Framebuffer exterior. No consumer-gating proof
+  exists (inset draws read .r as coverage; non-inset draws read .a —
+  neither is provably dead outside parent bounds). Stays fullscreen.
+
+IMPLEMENTED: blurScissorRect mode 5 -> ancestor bound (new `ab` param);
+mode 4 documented fullscreen. SPIKE3_BLUR_SCISSOR=1 gates the rect.
+
+RECEIPTS: echo TESSBLUR 22 mode-5 passes/70f — all were fullscreen
+(19.9M px area); with scissor 14.5M px (-27%, the depth>=2 passes
+collapse to ~1-23K px). 70/70 frames BYTE-EXACT vs scissor-off.
+Perf interleaved x4: ON med 4151/3666/3819/3705 vs OFF 3700/3719/3726/3671
+us — NEUTRAL (±1% noise). The passes are rare (0.31/f, not the priced
+3.4/f) and each is a trivial single-tap frag; the fullscreen clear
+(loadAction) is unaffected by scissor, so fill savings don't move the
+frame. VERDICT: proof held, win doesn't materialize on echo — kept
+env-gated for clip-heavy scenes; b1 closed as measured-neutral.
+
+### 10.14 PASS/SUBMIT b2: mask-pass command-buffer batching — landed, measured neutral (2026-12-27, t18h arc)
+
+Commission: "~18 command-buffer submits + ~11 render passes/frame of
+mask/clip churn, CPU encode 2.7ms of 3.83ms — batch independent mask
+passes onto shared command buffers, 10-20%, ordering audit required."
+
+DESIGN: at MSAA1 (the shipped config; MSAA4 keeps the legacy path via
+`batch_mask = MSAA_SAMPLES == 1 and SPIKE3_BATCH != "0"`), the five mask
+pass families — geometryMask bake, clipPushImpl texture bake,
+blurOnePass/encodeCoverageBlur, tileMaterializeDepth spill,
+tileResolveAtt1 (MSAA4-only, dormant) — encode as extra render encoders
+on the frame's main command buffer (cur_cb) instead of committing one
+command buffer per op. Helpers: maskPrep (endEncSoft vs closeColor),
+maskCb (ensureCb + encoder-boundary), maskCommit (no-op vs submitMask).
+Special sites unchanged: coverage restore/capture, mesh mip, script
+passes keep own command buffers and their commit+wait semantics.
+
+ORDERING AUDIT + two real bugs found and fixed:
+1. closePass only committed when cur_enc != null. Batched mask encoders
+   are tracked locally, not in cur_enc — a frame ending on a mask op
+   left cur_cb uncommitted and the WHOLE frame's GPU work was dropped
+   (tile-off path: all 30 frames black). closePass restructured: end
+   encoder if live, commit cur_cb whenever non-null.
+2. encodeCoverageBlur created its encoder BEFORE resolving a
+   channel-resident mode-5 ancestor via tileMaterializeDepth — which
+   under batching encodes its own pass on the same cb -> "command
+   encoder already encoding" abort. Spill resolution moved before
+   encoder creation so the materialize pass lands ahead of the blur
+   pass in encode order.
+
+RECEIPTS: commits/frame 59/70f (~0.84) vs ~18 pre-batch; gpu_cbs_max=1
+— the whole frame is one command buffer. Byte-exact: 70/70 tile-on,
+30/30 tile-off (SPIKE3_TILE=0 exercises the texture-bake path heavily),
+15/15 stress-depth-5, 15/15 stress-depth-7. MSAA4 smoke clean both
+tile modes (batch gate inert). SPIKE3_WAIT=draw clean.
+Perf interleaved x3 on final binary: ON med 4140/3729/3704 vs OFF
+3747/4357/3746 us — NEUTRAL, same class as b1. Why the priced 10-20%
+didn't materialize: under WAIT_FRAME the ~18 commits were never on the
+critical path (commit() is ~us CPU-side, GPU was already saturated at
+~3.7ms busy vs ~2.7ms encode hidden beneath it). The real per-pass CPU
+cost is renderCommandEncoderWithDescriptor + pipeline/state setup —
+unchanged by sharing the cb. The win batching DOES buy: WAIT=draw debug
+mode (18 waits -> 1) and a cleaner commit structure for any future
+CPU-bound frame. VERDICT: mechanism correct and shipped default-on
+(MSAA1), perf-neutral on echo — recorded as a measured dead end for the
+echo gap, same discipline as the batching-killed-for-GPU note.
