@@ -52,3 +52,18 @@ fragment float4 mtlBlurFrag(BVOut in [[stage_in]], texture2d<float> src [[textur
     if (bp->applyParent > 0.5) cov *= bCov(parentTex, c);
     return float4(cov, cov, cov, cov);
 }
+
+// Tile-channel materialize: resolve attachment 1's four clip channels into
+// an ordinary coverage texture (the spill path when a consumer needs one).
+// td (buffer 0) is the live level count.
+fragment float4 mtlMatFrag(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant uint& td [[buffer(0)]]) {
+    int2 sz = int2(src.get_width(0), src.get_height(0));
+    int2 uv = int2(clamp(in.pos.xy, float2(0.0), float2(sz) - float2(1.0)));
+    float4 v = src.read(uint2(uv));
+    float c = 1.0;
+    if (td > 0) c *= v.x;
+    if (td > 1) c *= v.y;
+    if (td > 2) c *= v.z;
+    if (td > 3) c *= v.w;
+    return float4(c, c, c, c);
+}

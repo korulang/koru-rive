@@ -191,6 +191,47 @@ fragment float4 mtlMajorityGradBlend(VOut in [[stage_in]], uint sid [[sample_id]
     return gradientBlend(in, gp, stops, majorityCoverage(clipTex, in.pos.xy, sid), bp, dst);
 }
 
+// ---- tile-deferred clip stack (attachment 1) -----------------------------
+// RGBA8 MSAA attachment carrying four clip levels as coverage channels.
+// Channel k holds level k's per-sample coverage; td (buffer 7) is the live
+// level count, so stale deeper channels never enter the product.
+static inline float tileChannels(constant uint& td, float4 cov) {
+    float c = cov.x;
+    if (td > 1) c *= cov.y;
+    if (td > 2) c *= cov.z;
+    if (td > 3) c *= cov.w;
+    return c;
+}
+static inline float tileCoverage(constant uint& td, float4 cov, texture2d<float> clipTex, float2 p) {
+    return tileChannels(td, cov) * clipCoverage(clipTex, p);
+}
+fragment float4 mtlTileFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    return float4(in.col.rgb, in.col.a * tileCoverage(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant BlendParams* bp [[buffer(0)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    float base = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
+    float aS = in.col.a * tileChannels(td, cov) * base;
+    return blendCompose(*bp, in.col.rgb, aS, dst);
+}
+fragment float4 mtlTileGradFrag(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant uint& td [[buffer(7)]]) {
+    return gradient(in, gp, stops, tileCoverage(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileGradFragBlend(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, tileCoverage(td, cov, clipTex, in.pos.xy), bp, dst);
+}
+// Channel clear/write for clip pushes. tc = {channel, write}: write!=0 sets
+// the channel to 1 on stencil-gated samples, write==0 clears it to 0. Other
+// channels pass through untouched so sibling clip levels stay live.
+struct TileCovOut { float4 c [[color(1)]]; };
+fragment TileCovOut mtlTileCov(VOut in [[stage_in]], float4 d1 [[color(1)]], constant uint2& tc [[buffer(0)]]) {
+    float4 c = d1;
+    float v = tc.y == 0 ? 0.0 : 1.0;
+    if (tc.x == 0) c.x = v; else if (tc.x == 1) c.y = v; else if (tc.x == 2) c.z = v; else c.w = v;
+    TileCovOut o;
+    o.c = c;
+    return o;
+}
+
 
 // Keep the original entry points above unchanged. Even an untaken tile
 // guard changes ordinary gradient blend output on Metal (Echo ticks 3 and 8).
