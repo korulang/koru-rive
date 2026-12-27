@@ -262,6 +262,8 @@ noinline fn growList(list: anytype, count: usize) void {
 }
 
 inline fn recordOp(op: RecOp) void {
+    const pht0 = phEnter(31);
+    defer phLeave(31, pht0);
     if (rec_ops.items.len == rec_ops.capacity) growList(&rec_ops, 1);
     rec_ops.appendAssumeCapacity(op);
 }
@@ -372,6 +374,40 @@ fn tessStats() bool {
     }
     return TESS_STATS;
 }
+
+// Encode attribution: depth-guarded phase timers. st_ph_top charges the
+// outermost timed call's whole subtree (non-overlapping); st_ph_leaf charges
+// every timed fn (overlapping detail); st_ph_wait subtracts waitUntilCompleted
+// blocking inside each top bucket so CPU cost stays separable from GPU stalls.
+const PH_N: usize = 32;
+var st_ph_top: [PH_N]u64 = @splat(0);
+var st_ph_leaf: [PH_N]u64 = @splat(0);
+var st_ph_n: [PH_N]u64 = @splat(0);
+var st_ph_wait: [PH_N]u64 = @splat(0);
+var ph_depth: usize = 0;
+var ph_top_tag: usize = 0;
+
+fn phEnter(comptime tag: usize) ?std.time.Instant {
+    if (!tessStats()) return null;
+    const t = std.time.Instant.now() catch unreachable;
+    if (ph_depth == 0) ph_top_tag = tag;
+    ph_depth += 1;
+    return t;
+}
+
+fn phLeave(comptime tag: usize, t0: ?std.time.Instant) void {
+    const tt = t0 orelse return;
+    ph_depth -= 1;
+    const el = (std.time.Instant.now() catch unreachable).since(tt);
+    st_ph_leaf[tag] += el;
+    st_ph_n[tag] += 1;
+    if (ph_depth == 0) st_ph_top[tag] += el;
+}
+
+// Charge a blocking wait to the enclosing top-level phase, if any.
+fn phWait(ns: u64) void {
+    if (tessStats() and ph_depth > 0) st_ph_wait[ph_top_tag] += ns;
+}
 fn tessStatsDump() void {
     if (!tessStats()) return;
     std.debug.print("TESSSTATS f={d} prep={d} (fill={d} stroke={d}) cov={d} saved={d} grid={d} miss={d} matchchk={d} | flat={d} cubics={d} steps={d} pts={d} tris={d} earit={d} tricache={d}/{d} stroke(scripted={d} base={d} reuse={d}) fillreuse={d}\n", .{ st_frame, st_prep, st_fill_prep, st_stroke_prep, st_cov_hit, st_saved_hit, st_grid_hit, st_miss, st_match_checks, st_flat_calls, st_cubics, st_flat_steps, st_flat_pts, st_tris, st_ear_iters, st_tricache_hit, st_tricache_miss, st_stroke_scripted, st_stroke_base, st_stroke_reuse, st_fill_flatreuse });
@@ -385,7 +421,21 @@ fn tessStatsDump() void {
         std.debug.print("TESSGPUWS pass={d} geomask={d} clipbake={d} blur={d} maskcap={d} script={d} empty={d}\n", .{ st_gpu_site[0], st_gpu_site[1], st_gpu_site[2], st_gpu_site[3], st_gpu_site[4], st_gpu_site[5], st_gpu_site[7] });
         std.debug.print("TESSBLUR n={d} area={d} nfmask={d} fpi={d} modes={d},{d},{d},{d},{d},{d},{d},{d}\n", .{ st_blur_n, st_blur_area, st_nfmask, st_fpi, st_blur_mode[0], st_blur_mode[1], st_blur_mode[2], st_blur_mode[3], st_blur_mode[4], st_blur_mode[5], st_blur_mode[6], st_blur_mode[7] });
         std.debug.print("TESSREJ join={d} cap={d} cubics={d} feather={d} proj={d} ctx={d} fn={d} pass={d}\n", .{ st_gpu_rej[0], st_gpu_rej[1], st_gpu_rej[2], st_gpu_rej[3], st_gpu_rej[4], st_gpu_rej[6], st_gpu_rej[7], st_gpu_rej[5] });
+        var top_us: [PH_N]u64 = undefined;
+        var leaf_us: [PH_N]u64 = undefined;
+        var wait_us: [PH_N]u64 = undefined;
+        for (0..PH_N) |i| {
+            top_us[i] = st_ph_top[i] / 1000;
+            leaf_us[i] = st_ph_leaf[i] / 1000;
+            wait_us[i] = st_ph_wait[i] / 1000;
+        }
+        std.debug.print("TESSPH names={any}\n", .{PH_NAMES});
+        std.debug.print("TESSPH top_us={any}\n", .{top_us});
+        std.debug.print("TESSPH leaf_us={any}\n", .{leaf_us});
+        std.debug.print("TESSPH wait_us={any} n={any}\n", .{ wait_us, st_ph_n });
 }
+
+const PH_NAMES = [_][:0]const u8{ "pushSeg", "flattenPath", "earClip", "prepareGeometry", "geometryMask", "fusedInnerMask", "rasterizeMask", "blurTexture", "encodeCoverageBlur", "blurOnePass", "clipPushImpl", "clipPop", "featherPushInner", "drawOuterFeather", "drawSolidPath", "drawGradientPath", "drawStrokePath", "drawStrokeGradientPath", "renderTriangles", "closePass", "bindVertices", "fillVerts", "pushTransform", "popTransform", "getFbEnc", "submit", "renderPass", "pathMove", "pathLine", "pathCubic", "pathClose", "recordOp" };
 
 fn envU64(comptime name: [:0]const u8, default: u64) u64 {
     const v = std.posix.getenv(name) orelse return default;
@@ -706,6 +756,8 @@ const Discovery = struct {
 };
 
 fn renderPass(color_tex: MTLId, resolve_tex: MTLId, load_action: u64) MTLId {
+    const pht0 = phEnter(26);
+    defer phLeave(26, pht0);
     const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
     const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
     const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
@@ -769,6 +821,8 @@ fn closeColor() void {
 // Only a terminal replay encoder can discard its samples. Intermediate
 // closes must resolve too, and store samples for reload.
 fn closePass(terminal: bool) void {
+    const pht0 = phEnter(19);
+    defer phLeave(19, pht0);
     if (cur_enc != null) {
         const late = ReplayUploads.active and AttachmentPolicy.enabled and !AttachmentPolicy.resolving;
         if (late) mtlSend2(void, u64, u64, cur_enc, mtlSel("setColorStoreAction:atIndex:"), if (terminal) 2 else 3, 0);
@@ -797,6 +851,8 @@ fn closePass(terminal: bool) void {
 }
 
 fn getFbEnc() MTLId {
+    const pht0 = phEnter(24);
+    defer phLeave(24, pht0);
     if (cur_enc == null) {
         const et0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
         defer if (tessStats()) { st_enc_ns += (std.time.Instant.now() catch unreachable).since(et0); st_enc_n += 1; };
@@ -924,7 +980,14 @@ const ReplayUploads = struct {
     fn beforeWrite() void {
         if (!active or written) return;
         if (readers[index]) |prior| {
+            const vwt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
             mtlSend(void, prior, mtlSel("waitUntilCompleted"));
+            if (tessStats()) {
+                const wel = (std.time.Instant.now() catch unreachable).since(vwt0);
+                st_cb_wait_ns += wel;
+                st_cb_wait_n += 1;
+                phWait(wel);
+            }
             mtlSend(void, prior, mtlSel("release"));
             readers[index] = null;
         }
@@ -960,6 +1023,8 @@ fn ensureVring(needed: usize) void {
 }
 
 fn bindVertices(enc: MTLId, bytes: [*]const u8, len: usize) void {
+    const pht0 = phEnter(20);
+    defer phLeave(20, pht0);
     if (len <= 4096) {
         mtlSend3(void, [*]const u8, u64, u64, enc, mtlSel("setVertexBytes:length:atIndex:"), bytes, @as(u64, len), @as(u64, 0));
         return;
@@ -1181,6 +1246,8 @@ var cur_path = PathData{};
 var path_painted = false;
 
 fn pushSeg(verb: u8, pts: []const f64) void {
+    const pht0 = phEnter(0);
+    defer phLeave(0, pht0);
     var s = PathSeg{ .verb = verb, .pts = .{0} ** 6 };
     for (pts, 0..) |v, i| s.pts[i] = v;
     if (cur_path.segs.items.len == cur_path.segs.capacity) growList(&cur_path.segs, 1);
@@ -1383,6 +1450,8 @@ const StrokeProjection = struct {
 };
 
 fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
+    const pht0 = phEnter(1);
+    defer phLeave(1, pht0);
     const ts = tessStats();
     if (ts) st_flat_calls += 1;
     const ft0 = if (tessTime()) std.time.Instant.now() catch unreachable else undefined;
@@ -1474,6 +1543,8 @@ fn flattenPath(mode: FlattenMode, projection: ?StrokeProjection) void {
 }
 
 fn earClip(pts: []const f64, n: usize, vbase: u32, tris: *std.ArrayList(u32)) void {
+    const pht0 = phEnter(2);
+    defer phLeave(2, pht0);
     if (n < 3) return;
     const A = std.heap.page_allocator;
     var area: f64 = 0;
@@ -1614,14 +1685,18 @@ fn maybeReadback() void {
 }
 
 fn submit(cb: MTLId) void {
+    const pht0 = phEnter(25);
+    defer phLeave(25, pht0);
     const site = commit_site;
     // Replays have no per-draw readback. frame.flush bounds outstanding phases.
     if (!WAIT_FRAME and !repeatRender()) {
         const wt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
         mtlSend(void, cb, mtlSel("waitUntilCompleted"));
         if (tessStats()) {
-            st_cb_wait_ns += (std.time.Instant.now() catch unreachable).since(wt0);
+            const wel = (std.time.Instant.now() catch unreachable).since(wt0);
+            st_cb_wait_ns += wel;
             st_cb_wait_n += 1;
+            phWait(wel);
             const g0 = mtlSend(f64, cb, mtlSel("GPUStartTime"));
             const g1 = mtlSend(f64, cb, mtlSel("GPUEndTime"));
             if (g1 > g0) {
@@ -1641,8 +1716,10 @@ fn submit(cb: MTLId) void {
         const wt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
         mtlSend(void, old, mtlSel("waitUntilCompleted"));
         if (tessStats()) {
-            st_cb_wait_ns += (std.time.Instant.now() catch unreachable).since(wt0);
+            const wel = (std.time.Instant.now() catch unreachable).since(wt0);
+            st_cb_wait_ns += wel;
             st_cb_wait_n += 1;
+            phWait(wel);
             const g0 = mtlSend(f64, old, mtlSel("GPUStartTime"));
             const g1 = mtlSend(f64, old, mtlSel("GPUEndTime"));
             if (g1 > g0) {
@@ -1779,6 +1856,8 @@ fn fillGrid(x: f64) f64 {
 }
 
 fn fillVerts(pts: []const f64, tris: []const u32, r: f32, g: f32, b: f32, a: f32) []MVtx {
+    const pht0 = phEnter(21);
+    defer phLeave(21, pht0);
     const nv = tris.len;
     const np = pts.len / 2;
     const scratch = vertexScratch(nv + 3 + np);
@@ -1844,6 +1923,8 @@ fn clipNewMask() MTLId {
 // Shared by clip.push (parent = accumulated clip) and inner feathers (parent =
 // clip_full_tex for a pure silhouette that is then blurred).
 fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
+    const pht0 = phEnter(6);
+    defer phLeave(6, pht0);
     ensureFrame();
     resetPath();
     var pi: usize = 0;
@@ -1886,6 +1967,8 @@ fn rasterizeMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
 // exterior samples. Resolves to parent * (1 - coverage), the same value the
 // radius-0 mode-2 blur produces — in one pass instead of bake+blur.
 fn fusedInnerMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
+    const pht0 = phEnter(5);
+    defer phLeave(5, pht0);
     ensureFrame();
     resetPath();
     var pi: usize = 0;
@@ -1929,6 +2012,8 @@ fn fusedInnerMask(verbs: []f64, pts: []f64, parentTex: MTLId) MTLId {
 // Fill triangles use winding and a cover triangle. Stroke triangles already
 // describe the expanded outline. Write opaque coverage once even at joins.
 fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId, inverted: bool) MTLId {
+    const pht0 = phEnter(4);
+    defer phLeave(4, pht0);
     if (tessStats()) st_op[2] += 1;
     closeColor();
     const nv = if (stroke) geometry.len else geometry.len - 3;
@@ -2126,6 +2211,8 @@ const PersistentLocalClips = struct {
 };
 
 fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMajority: bool) void {
+    const pht0 = phEnter(10);
+    defer phLeave(10, pht0);
     if (tessStats()) st_op[0] += 1;
     ReplayKey.op(.clipPushImpl, .{verbs, pts, useCtm, evenOdd, requestMajority});
     if (clip_depth >= clip_stack.len) return;
@@ -2290,6 +2377,8 @@ fn clipPushLocal(verbs: []f64, pts: []f64) void {
 }
 
 fn clipPop() void {
+    const pht0 = phEnter(11);
+    defer phLeave(11, pht0);
     if (tessStats()) st_op[1] += 1;
     ReplayKey.op(.clipPop, .{});
     if (clip_depth == 1) majority_root = false;
@@ -2329,6 +2418,8 @@ fn blurPass(dst: MTLId) MTLId {
 // fragment also multiplies by parentTex coverage (used on the final pass so the
 // feathered mask still respects the accumulated clip).
 fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32, applyParent: f32, parentTex: MTLId, sb: ?HardClip.Rect, pb: ?HardClip.Rect) void {
+    const pht0 = phEnter(9);
+    defer phLeave(9, pht0);
     if (tessStats()) st_op[3] += 1;
     ensureFrame();
     closeColor();
@@ -2400,6 +2491,8 @@ fn blurScissorRect(params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) ?Hard
 // BlurParams in MSL. Clip masks clamp at the boundary. A drop shadow
 // expands into transparent padding, so out-of-bounds samples contribute zero.
 fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, params: [8]f32, sb: ?HardClip.Rect, pb: ?HardClip.Rect) void {
+    const pht0 = phEnter(8);
+    defer phLeave(8, pht0);
     const sc = blurScissorRect(params, sb, pb);
     const mode_i: usize = @intFromFloat(params[4]);
     if (tessStats()) {
@@ -2447,6 +2540,8 @@ fn encodeCoverageBlur(cb: MTLId, src: MTLId, dst: MTLId, parentTex: MTLId, param
 // Horizontal then vertical gaussian over a coverage texture; the vertical pass
 // folds in the parent clip so the result is blur(path) ∩ clipBound().
 fn blurTexture(src: MTLId, sigma: f32, radius: f32, parentTex: MTLId, inner: bool, overlap: ?[2]f32, inset: bool) MTLId {
+    const pht0 = phEnter(7);
+    defer phLeave(7, pht0);
     const dst = clipNewMask() orelse return src;
     const sb = mask_geom_bounds;
     const pb = ClipGeom.parent();
@@ -2497,6 +2592,8 @@ var outer_strength: f64 = 0;
 // Paint the blurred coverage outside as well as inside the original path.
 // Re-drawing the shape here would cut off the halo at its hard boundary.
 fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?GradDraw, blend: u8, amt: f64) void {
+    const pht0 = phEnter(13);
+    defer phLeave(13, pht0);
     if (tessStats()) st_op[6] += 1;
     // A shifted silhouette can influence pixels beyond its triangle edges.
     ReplayRegion.plan.valid = false;
@@ -2524,6 +2621,8 @@ fn drawOuterFeather(geometry: Geometry, stroke: bool, color: [4]f32, grad: ?Grad
 // Inner feather clips the blurred exterior to the original shape.
 // Complement the silhouette before intersecting it with the parent mask.
 fn featherPushInner(verbs: []f64, pts: []f64, strength: f32, offX: f64, offY: f64, spaceWorld: bool) void {
+    const pht0 = phEnter(12);
+    defer phLeave(12, pht0);
     st_fpi += 1;
     ReplayKey.op(.featherPushInner, .{verbs, pts, strength, offX, offY, spaceWorld});
     if (clip_depth >= clip_stack.len) return;
@@ -2855,7 +2954,14 @@ const ReplayKey = struct {
         copy(cb, texture, fb_tex);
         if (tessStats()) st_cmt[2] += 1;
         mtlSend(void, cb, mtlSel("commit"));
+        const rwt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
         mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+        if (tessStats()) {
+            const wel = (std.time.Instant.now() catch unreachable).since(rwt0);
+            st_cb_wait_ns += wel;
+            st_cb_wait_n += 1;
+            phWait(wel);
+        }
         if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage restore failed");
         return true;
     }
@@ -3484,7 +3590,14 @@ const Coverage = struct {
         // Committed command buffers retain their input buffers.
         if (n % 16 == 15) ReplayRegion.release();
         if (last) {
+            const cwt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
             mtlSend(void, cb, mtlSel("waitUntilCompleted"));
+            if (tessStats()) {
+                const wel = (std.time.Instant.now() catch unreachable).since(cwt0);
+                st_cb_wait_ns += wel;
+                st_cb_wait_n += 1;
+                phWait(wel);
+            }
             if (mtlSend(u64, cb, mtlSel("status")) != 4) @panic("coverage resolve failed");
             // Publish the buffer for reuse only after the GPU has finished.
             phase = null;
@@ -3497,6 +3610,8 @@ fn repeatRender() bool {
 }
 
 fn prepareGeometry(color: [4]f32, stroke: ?StrokeStyle) ?Geometry {
+    const pht0 = phEnter(3);
+    defer phLeave(3, pht0);
     path_painted = true;
     ensureFrame();
     const ts = tessStats();
@@ -3812,6 +3927,8 @@ fn drawFractionalBox(color: [4]f32, corners: [4][2]f64, blend: u8, amt: f64) boo
 }
 
 fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt: f64) void {
+    const pht0 = phEnter(14);
+    defer phLeave(14, pht0);
     ReplayKey.paint(.drawSolidPath, .{ even_odd, r, g, b, a, blend, amt });
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
     const vbuf = prepareGeometry(color, null) orelse return;
@@ -3855,6 +3972,8 @@ fn drawSolidPath(even_odd: bool, r: f64, g: f64, b: f64, a: f64, blend: u8, amt:
 }
 
 fn drawGradientPath(gd: GradDraw) void {
+    const pht0 = phEnter(15);
+    defer phLeave(15, pht0);
     ReplayKey.paint(.drawGradientPath, .{ gd });
     if (gd.stops.len < 5) return;
     const vbuf = prepareGeometry(.{ 1, 1, 1, 1 }, null) orelse return;
@@ -3897,6 +4016,8 @@ fn drawGradientPath(gd: GradDraw) void {
 
 // Shared static implementations for scene verbs and runtime vector paths.
 fn pathMove(f: i64, x: f64, y: f64) void {
+    const pht0 = phEnter(27);
+    defer phLeave(27, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 3, .a = x, .b = y });
@@ -3912,6 +4033,8 @@ fn pathMove(f: i64, x: f64, y: f64) void {
 }
 
 fn pathCubic(f: i64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) void {
+    const pht0 = phEnter(29);
+    defer phLeave(29, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 5, .a = c1x, .b = c1y, .c = c2x, .d = c2y, .e = x, .g = y });
@@ -4015,6 +4138,8 @@ fn strokeVertices(color: [4]f32, grid: bool, xy: []const f64) []MVtx {
 }
 
 fn renderTriangles(vbuf: Geometry, grad: ?GradDraw, blend: u8, amt: f64, mask: MTLId, union_stroke: bool) void {
+    const pht0 = phEnter(18);
+    defer phLeave(18, pht0);
     if (tessStats()) st_op[5] += 1;
     const nv: usize = if (vbuf.gpu) |g| g.count else vbuf.len;
     const enc = getFbEnc();
@@ -4848,6 +4973,8 @@ fn drawHorizontalCapsule(color: [4]f32, half: f64) bool {
 }
 
 fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: u8, amt: f64) void {
+    const pht0 = phEnter(16);
+    defer phLeave(16, pht0);
     ReplayKey.paint(.drawStrokePath, .{ r, g, b, a, thickness, join, cap, blend, amt });
     defer strokeBase = null;
     const color: [4]f32 = .{ @floatCast(r), @floatCast(g), @floatCast(b), @floatCast(a) };
@@ -4866,6 +4993,8 @@ fn drawStrokePath(r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap
     renderTriangles(geometry, null, blend, amt, clipBound(), a < 1 or blend != 3);
 }
 fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) void {
+    const pht0 = phEnter(17);
+    defer phLeave(17, pht0);
     ReplayKey.paint(.drawStrokeGradientPath, .{ gd, thickness, join, cap });
     defer strokeBase = null;
     if (gd.stops.len < 5) {
@@ -4883,6 +5012,8 @@ fn drawStrokeGradientPath(gd: GradDraw, thickness: f64, join: i64, cap: i64) voi
 }
 
 fn pushTransform(f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64) void {
+    const pht0 = phEnter(22);
+    defer phLeave(22, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 1, .a = a, .b = b, .c = c, .d = d, .e = e, .g = g });
@@ -4897,6 +5028,8 @@ fn pushTransform(f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64) void {
 ~proc transform.push|zig { pushTransform(f, a, b, c, d, e, g); }
 
 fn popTransform(f: i64) void {
+    const pht0 = phEnter(23);
+    defer phLeave(23, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 2 });
@@ -4911,6 +5044,8 @@ fn popTransform(f: i64) void {
 ~proc path.move|zig { pathMove(f, x, y); }
 
 fn pathLine(f: i64, x: f64, y: f64) void {
+    const pht0 = phEnter(28);
+    defer phLeave(28, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 4, .a = x, .b = y });
@@ -4926,6 +5061,8 @@ fn pathLine(f: i64, x: f64, y: f64) void {
 ~proc path.cubic|zig { pathCubic(f, c1x, c1y, c2x, c2y, x, y); }
 
 fn pathClose(f: i64) void {
+    const pht0 = phEnter(30);
+    defer phLeave(30, pht0);
     _ = f;
     if (checkCpuRecord()) {
         recordOp(.{ .kind = 6 });
