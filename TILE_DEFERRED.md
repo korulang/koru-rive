@@ -338,7 +338,7 @@ arming (cov1 frag set until a k>=4 push) landed clean at MSAA1; one
 stale-channel bug found and fixed; MSAA4 stress path retains an open
 cov-bake flake that does not touch the MSAA1 claim.
 
-### 10.4 Bit-packed R8 single-attachment — documented end-state
+### 10.4 Bit-packed R8 single-attachment — IMPLEMENTED (MSAA1, t18h commission)
 
 Current: att1+att2 RGBA8 = 8 channels, 2 MSAA attachments, 2 resolves.
 End-state design (implement only after the cheap 80% measures): pack
@@ -351,6 +351,46 @@ coverage. Benefit: halves attachment bandwidth + one resolve; enables
 the cov1-only frag set unconditionally. Gate: must re-run the §9 pixel
 diff census — expect the MSAA4 edge class to widen; acceptable only if
 the AA arc lands MSAA1 as the shipping config.
+
+Implementation (2026-12-27, arc-scratch, MSAA1 default): all eight clip
+levels live as bits in ONE R8Unorm attachment (`tile_r8_tex`,
+PIX_FMT_R8UNORM=10). Channel product collapses to a mask test —
+`((b & ((1<<td)-1)) == ((1<<td)-1))`. Surface:
+
+- path.metal: `mtlTileFrag{,Blend,GradFrag,GradFragBlend}R8` scene frags
+  (fetch `float4 cov [[color(1)]]`, decode `.r`), `mtlClipFragCovR8`
+  (spill bake), `mtlTileCovR8` (channel clear/write = read-modify-write
+  of the byte, `tc={channel 0-7, write}`).
+- texture.metal: `mtlTileFrag{T,Canvas,TBlend}R8` same decode.
+- blur.metal: `mtlBlurFragCovR8` (cov bake samples one byte texture),
+  `mtlMatFragR8` (spill materialize reads one texture).
+- Host: `tilePacked()` = env `SPIKE3_TILE_R8` (default 1) AND
+  MSAA_SAMPLES==1; `TilePipesR8` mirrors `TilePipes` with no depth-split
+  (Frag1 set dead — packed covers all 8); `makePipeMode` gained
+  `att1_fmt` so scene/cov pipes declare R8Unorm att1; renderPass binds
+  `tile_r8_tex` at att1 and never binds att2; spill/bake sites bind the
+  single texture; att2 arm bypassed (`k>=4` arm guarded by
+  `!tilePacked()` — packed byte is frame-cleared with att1, no stale-
+  channel hazard).
+- MSAA4 keeps RGBA8x2 untouched (per-sample fractional coverage cannot
+  bit-pack); `SPIKE3_TILE_R8=0` at MSAA1 forces the two-attachment path
+  for A/B.
+
+Receipts: echo 10/10 frames BYTE-EXACT vs RGBA8 path; stress-depth-7
+run diff is the pre-existing §10.8.3 spill flake — RGBA8-vs-RGBA8
+run-to-run shows the same moving single-pixel diffs, so R8 introduces
+no new nondeterminism. Kill criterion (t18h): packed-RMW cost vs
+bandwidth win — NOT triggered: interleaved medians echo ~4.5-4.7ms R8
+vs ~5.9-6.1ms RGBA8 (~25% faster, 6/7 clean rounds; one noise round
+during board compiles), hide_test ~1.62ms vs ~2.30ms (~30%, all
+rounds). Oracle board (MSAA1 default, 10-gate manifest subset): all
+dists IDENTICAL to the pre-R8 RGBA8 board — clip 0.0018, echo 0.0032,
+off_road 0.0031, hide_test 0.0002, all others match. MSAA4 path
+untouched (RGBA8x2, verified running). Kill switches verified:
+SPIKE3_TILE_R8=0, SPIKE3_TILE=0, SPIKE3_MSAA=4. Memory: att1+att2
+RGBA8 pair (32MB at 1024x884) not allocated under packed; tile_r8_tex
+= 8MB. Seal: /tmp/candidate-r8-bitpack.diff vs bbda84e (727 lines,
+5 files); fresh-worktree ReleaseFast compile + echo smoke PASS.
 
 ### 10.5 CPU encode is the predicted next wall
 

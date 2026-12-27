@@ -183,6 +183,38 @@ fragment float4 mtlTileFragTBlend1(VOut in [[stage_in]], uint sid [[sample_id]],
     return blendCompose(*bp, rgb, a, dst);
 }
 
+// R8 bit-packed channels (MSAA1 only): all eight levels are bits in one
+// attachment's .r; the product is a mask test over the live bits.
+static inline float tilePacked(constant uint& td, float4 cov) {
+    uint b = uint(cov.r * 255.0 + 0.5);
+    uint live = (1u << td) - 1u;
+    return ((b & live) == live) ? 1.0 : 0.0;
+}
+static inline float tilePackedCoverage(constant uint& td, float4 cov, texture2d<float> clipTex, float2 p) {
+    return tilePacked(td, cov) * clipCoverage(clipTex, p);
+}
+fragment float4 mtlTileFragTR8(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    return imageColor(tx.sample(smp, in.uv, bias(-0.5f)), *imgOp * tilePackedCoverage(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileFragCanvasR8(VOut in [[stage_in]], texture2d<float> tx [[texture(0)]],
+                              texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]],
+                              constant float& opacity [[buffer(0)]], constant float4& rect [[buffer(1)]],
+                              float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    float2 p = in.pos.xy;
+    float2 lo = max(p - 0.5, min(rect.xy, rect.zw));
+    float2 hi = min(p + 0.5, max(rect.xy, rect.zw));
+    float2 overlap = saturate(hi - lo);
+    float2 uv = (p - rect.xy) / (rect.zw - rect.xy);
+    float coverage = min(overlap.x, overlap.y);
+    return imageColor(tx.sample(smp, uv), opacity * coverage * tilePackedCoverage(td, cov, clipTex, p));
+}
+fragment float4 mtlTileFragTBlendR8(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> tx [[texture(0)]], texture2d<float> clipTex [[texture(1)]], sampler smp [[sampler(0)]], constant float* imgOp [[buffer(0)]], constant BlendParams* bp [[buffer(1)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    float4 t = tx.sample(smp, in.uv, bias(-0.5f));
+    float a = t.a * (*imgOp) * tilePackedCoverage(td, cov, clipTex, in.pos.xy);
+    float3 rgb = t.a > 0.0001 ? t.rgb / t.a : float3(0.0);
+    return blendCompose(*bp, rgb, a, dst);
+}
+
 // Keep the original entry points above unchanged. Even an untaken tile
 // guard changes ordinary gradient blend output on Metal (Echo ticks 3 and 8).
 static inline bool activeTile(device const uint* tiles, float2 position) {

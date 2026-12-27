@@ -113,6 +113,46 @@ fragment float4 mtlBlurFragCov(BVOut in [[stage_in]], texture2d<float> src [[tex
     return float4(cov, cov, cov, cov);
 }
 
+// R8 bit-packed variant (MSAA1): the eight levels arrive as one packed
+// byte texture; the product is a mask test over the live bits.
+static inline float tilePackedSampled2(constant uint& td, texture2d<float> t, float2 p) {
+    int2 sz = int2(t.get_width(0), t.get_height(0));
+    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    uint b = uint(t.read(uint2(uv)).r * 255.0 + 0.5);
+    uint live = (1u << td) - 1u;
+    return ((b & live) == live) ? 1.0 : 0.0;
+}
+fragment float4 mtlBlurFragCovR8(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float> parentTex [[texture(1)]], texture2d<float> ancestor [[texture(2)]], texture2d<float> cov8 [[texture(3)]], constant BlurParams* bp [[buffer(0)]], constant uint& td [[buffer(1)]]) {
+    int2 sz = int2(src.get_width(0), src.get_height(0));
+    float2 c = in.pos.xy - bp->origin;
+    float sigma = max(bp->sigma, 0.35);
+    int R = int(bp->radius + 0.5);
+    if (R == 0 && bp->applyParent == 3.0 &&
+        floor(c.y) >= bp->dir.x && floor(c.y) + 1.0 <= bp->dir.y)
+        return float4(0.0);
+    float cp = 0.0;
+    if (bp->applyParent > 0.5) cp = tilePackedSampled2(td, cov8, c);
+    float s2 = sigma * sigma;
+    float acc = 0.0;
+    float wsum = 0.0;
+    for (int i = -R; i <= R; i++) {
+        float2 o = bp->dir * float(i);
+        float2 uv = clamp(c + o, float2(0.0), float2(float(sz.x) - 1.0, float(sz.y) - 1.0));
+        int2 px = int2(uv);
+        float w = exp(-0.5 * float(i * i) / s2);
+        bool outside = any(c + o < 0.0) || any(c + o >= float2(sz));
+        if (bp->zeroBorder == 0.0 || !outside) acc += src.read(uint2(px)).a * w;
+        wsum += w;
+    }
+    float cov = wsum > 0.0 ? acc / wsum : 0.0;
+    if (bp->applyParent > 1.5) cov = 1.0 - cov;
+    if (bp->applyParent == 4.0 && cov == 1.0) return float4(1.0);
+    if (bp->applyParent == 5.0 && cov == 1.0)
+        return float4(bCov(ancestor, c), 0.0, 0.0, bCov(parentTex, c) * cp);
+    if (bp->applyParent > 0.5) cov *= bCov(parentTex, c) * cp;
+    return float4(cov, cov, cov, cov);
+}
+
 // Tile-channel materialize: resolve both clip attachments' eight channels
 // into an ordinary coverage texture (the spill path when a consumer needs
 // one). td (buffer 0) is the live level count.
@@ -130,5 +170,15 @@ fragment float4 mtlMatFrag(BVOut in [[stage_in]], texture2d<float> src [[texture
     if (td > 5) c *= v2.y;
     if (td > 6) c *= v2.z;
     if (td > 7) c *= v2.w;
+    return float4(c, c, c, c);
+}
+
+// Packed-byte materialize (MSAA1 R8): one texture carries all eight bits.
+fragment float4 mtlMatFragR8(BVOut in [[stage_in]], texture2d<float> src [[texture(0)]], constant uint& td [[buffer(0)]]) {
+    int2 sz = int2(src.get_width(0), src.get_height(0));
+    int2 uv = int2(clamp(in.pos.xy, float2(0.0), float2(sz) - float2(1.0)));
+    uint b = uint(src.read(uint2(uv)).r * 255.0 + 0.5);
+    uint live = (1u << td) - 1u;
+    float c = ((b & live) == live) ? 1.0 : 0.0;
     return float4(c, c, c, c);
 }

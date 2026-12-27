@@ -300,6 +300,52 @@ fragment TileCovOut2 mtlTileCov2(VOut in [[stage_in]], float4 d2 [[color(2)]], c
     return o;
 }
 
+// R8 bit-packed channels (MSAA1 only): all eight clip levels live as bits
+// in one R8 attachment's .r. Coverage is binary per level at one sample,
+// so the channel product collapses to a mask test — every live bit set.
+static inline float tilePacked(constant uint& td, float4 cov) {
+    uint b = uint(cov.r * 255.0 + 0.5);
+    uint live = (1u << td) - 1u;
+    return ((b & live) == live) ? 1.0 : 0.0;
+}
+static inline float tilePackedCoverage(constant uint& td, float4 cov, texture2d<float> clipTex, float2 p) {
+    return tilePacked(td, cov) * clipCoverage(clipTex, p);
+}
+static inline float tilePackedSampled(constant uint& td, texture2d<float> t, float2 p) {
+    int2 sz = int2(t.get_width(0), t.get_height(0));
+    int2 uv = int2(clamp(p, float2(0.0), float2(sz) - float2(1.0)));
+    return tilePacked(td, t.read(uint2(uv)));
+}
+fragment float4 mtlTileFragR8(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant uint& td [[buffer(7)]]) {
+    return float4(in.col.rgb, in.col.a * tilePackedCoverage(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileFragBlendR8(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant BlendParams* bp [[buffer(0)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    float base = bp->inset ? clipTex.read(uint2(in.pos.xy)).r : clipCoverage(clipTex, in.pos.xy);
+    float aS = in.col.a * tilePacked(td, cov) * base;
+    return blendCompose(*bp, in.col.rgb, aS, dst);
+}
+fragment float4 mtlTileGradFragR8(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant uint& td [[buffer(7)]]) {
+    return gradient(in, gp, stops, tilePackedCoverage(td, cov, clipTex, in.pos.xy));
+}
+fragment float4 mtlTileGradFragBlendR8(VOut in [[stage_in]], uint sid [[sample_id]], texture2d<float> clipTex [[texture(0)]], float4 cov [[color(1)]], constant GradParams* gp [[buffer(0)]], constant float* stops [[buffer(1)]], constant BlendParams* bp [[buffer(2)]], constant uint& td [[buffer(7)]], float4 dst [[color(0)]]) {
+    return gradientBlend(in, gp, stops, tilePackedCoverage(td, cov, clipTex, in.pos.xy), bp, dst);
+}
+fragment float4 mtlClipFragCovR8(VOut in [[stage_in]], texture2d<float> clipTex [[texture(0)]], texture2d<float> cov8 [[texture(1)]], constant uint& td [[buffer(0)]]) {
+    float c = clipCoverage(clipTex, in.pos.xy) * tilePackedSampled(td, cov8, in.pos.xy);
+    return float4(c, c, c, c);
+}
+// Channel clear/write on the packed byte: tc = {channel 0-7, write}.
+// Read-modify-write preserves the other seven levels' bits.
+struct TileCovR8Out { float4 c [[color(1)]]; };
+fragment TileCovR8Out mtlTileCovR8(VOut in [[stage_in]], float4 d [[color(1)]], constant uint2& tc [[buffer(0)]]) {
+    uint b = uint(d.r * 255.0 + 0.5);
+    const uint bit = 1u << tc.x;
+    b = tc.y == 0 ? (b & ~bit) : (b | bit);
+    TileCovR8Out o;
+    o.c = float4(float(b) / 255.0, 0.0, 0.0, 1.0);
+    return o;
+}
+
 
 // Keep the original entry points above unchanged. Even an untaken tile
 // guard changes ordinary gradient blend output on Metal (Echo ticks 3 and 8).
