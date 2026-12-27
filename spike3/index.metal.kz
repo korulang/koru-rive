@@ -295,6 +295,9 @@ var st_gpu_busy_ns: u64 = 0;
 var st_gpu_cbs_max: u64 = 0;
 var st_cmt: [8]u64 = @splat(0);
 var st_op: [8]u64 = @splat(0);
+var st_gpu_site: [8]u64 = @splat(0);
+var commit_site: u8 = 0;
+var cb_site_ring: [CB_RING]u8 = @splat(0);
 var st_gpu_rej: [8]u64 = @splat(0);
 var st_frame: u64 = 0;
 var TESS_TIME: bool = false;
@@ -323,6 +326,7 @@ fn tessStatsDump() void {
         std.debug.print("TESSBREAK prep_ns={d} head_ns={d} fillarm_ns={d} earclip_ns={d} fillverts_ns={d} tail_ns={d} flat_ns(fill/stroke/local)={d}/{d}/{d}\n", .{ st_prep_ns, st_head_ns, st_fillarm_ns, st_earclip_ns, st_fillverts_ns, st_tail_ns, st_flat_ns[0], st_flat_ns[1], st_flat_ns[2] });
         std.debug.print("TESSFRAME commits={d} commit_ns={d} wait_ns={d}({d}) enc_ns={d}({d}) drain_ns={d} gpu_busy_ns={d} gpu_cbs_max={d}\n", .{ st_cb_commits, st_cb_commit_ns, st_cb_wait_ns, st_cb_wait_n, st_enc_ns, st_enc_n, st_drain_ns, st_gpu_busy_ns, st_gpu_cbs_max });
         std.debug.print("TESSCAUSE cmt(pass/mask/covrestore/maskcap/covphase/mip/script)={d}/{d}/{d}/{d}/{d}/{d}/{d} op(clippush/clippop/geomask/blur/script/draw/feather/endenc)={d}/{d}/{d}/{d}/{d}/{d}/{d}/{d}\n", .{ st_cmt[0], st_cmt[1], st_cmt[2], st_cmt[3], st_cmt[4], st_cmt[5], st_cmt[6], st_op[0], st_op[1], st_op[2], st_op[3], st_op[4], st_op[5], st_op[6], st_op[7] });
+        std.debug.print("TESSGPUWS pass={d} geomask={d} clipbake={d} blur={d} maskcap={d} script={d} empty={d}\n", .{ st_gpu_site[0], st_gpu_site[1], st_gpu_site[2], st_gpu_site[3], st_gpu_site[4], st_gpu_site[5], st_gpu_site[7] });
         std.debug.print("TESSREJ join={d} cap={d} cubics={d} feather={d} proj={d} ctx={d} fn={d} pass={d}\n", .{ st_gpu_rej[0], st_gpu_rej[1], st_gpu_rej[2], st_gpu_rej[3], st_gpu_rej[4], st_gpu_rej[6], st_gpu_rej[7], st_gpu_rej[5] });
 }
 
@@ -706,6 +710,7 @@ fn closePass(terminal: bool) void {
             if (profile_frame) commit_start = std.time.Instant.now() catch unreachable;
             mtlSend(void, cur_cb, mtlSel("commit"));
             if (profile_frame) commit_end = std.time.Instant.now() catch unreachable;
+            commit_site = 0;
             submit(cur_cb);
             if (tessStats()) { st_cb_commit_ns += (std.time.Instant.now() catch unreachable).since(ct0); st_cb_commits += 1; st_cmt[0] += 1; }
         }
@@ -1538,6 +1543,7 @@ fn maybeReadback() void {
 }
 
 fn submit(cb: MTLId) void {
+    const site = commit_site;
     // Replays have no per-draw readback. frame.flush bounds outstanding phases.
     if (!WAIT_FRAME and !repeatRender()) {
         const wt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
@@ -1547,7 +1553,11 @@ fn submit(cb: MTLId) void {
             st_cb_wait_n += 1;
             const g0 = mtlSend(f64, cb, mtlSel("GPUStartTime"));
             const g1 = mtlSend(f64, cb, mtlSel("GPUEndTime"));
-            if (g1 > g0) st_gpu_busy_ns += @intFromFloat((g1 - g0) * 1e9);
+            if (g1 > g0) {
+                const ns: u64 = @intFromFloat((g1 - g0) * 1e9);
+                st_gpu_busy_ns += ns;
+                st_gpu_site[@min(site, 7)] += ns;
+            }
         }
         return;
     }
@@ -1556,14 +1566,26 @@ fn submit(cb: MTLId) void {
     last_cb = r;
     if (cb_count == CB_RING) {
         const old = cb_ring[cb_head];
+        const olds = cb_site_ring[cb_head];
         const wt0 = if (tessStats()) std.time.Instant.now() catch unreachable else undefined;
         mtlSend(void, old, mtlSel("waitUntilCompleted"));
-        if (tessStats()) { st_cb_wait_ns += (std.time.Instant.now() catch unreachable).since(wt0); st_cb_wait_n += 1; }
+        if (tessStats()) {
+            st_cb_wait_ns += (std.time.Instant.now() catch unreachable).since(wt0);
+            st_cb_wait_n += 1;
+            const g0 = mtlSend(f64, old, mtlSel("GPUStartTime"));
+            const g1 = mtlSend(f64, old, mtlSel("GPUEndTime"));
+            if (g1 > g0) {
+                const ns: u64 = @intFromFloat((g1 - g0) * 1e9);
+                st_gpu_busy_ns += ns;
+                st_gpu_site[@min(olds, 7)] += ns;
+            }
+        }
         mtlSend(void, old, mtlSel("release"));
         cb_head = (cb_head + 1) % CB_RING;
         cb_count -= 1;
     }
     cb_ring[(cb_head + cb_count) % CB_RING] = r;
+    cb_site_ring[(cb_head + cb_count) % CB_RING] = site;
     cb_count += 1;
 }
 
@@ -1814,6 +1836,7 @@ fn geometryMask(geometry: Geometry, stroke: bool, parentTex: MTLId) MTLId {
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), if (stroke) 0 else nv, if (stroke) nv else 3);
     mtlSend(void, enc, mtlSel("endEncoding"));
+    commit_site = 1;
     Discovery.submitMask(cb, false);
     return ctex;
 }
@@ -2093,6 +2116,7 @@ fn clipPushImpl(verbs: []f64, pts: []f64, useCtm: bool, evenOdd: bool, requestMa
     mtlSend1(void, u64, enc, mtlSel("setStencilReferenceValue:"), @as(u64, 0));
     mtlSend3(void, u64, u64, u64, enc, mtlSel("drawPrimitives:vertexStart:vertexCount:"), @as(u64, 3), @as(u64, nv), @as(u64, 3));
     mtlSend(void, enc, mtlSel("endEncoding"));
+    commit_site = 2;
     Discovery.submitMask(cb, cacheable and static_count + PersistentLocalClips.count < static_limit);
     if (persistent_pin) PersistentLocalClips.remember(parent, ctex, evenOdd, verbs, pts);
     if (pin) LocalClips.remember(parent, ctex, evenOdd, verbs, pts);
@@ -2175,6 +2199,7 @@ fn blurOnePass(src: MTLId, dst: MTLId, dx: f32, dy: f32, sigma: f32, radius: f32
     defer objc_autoreleasePoolPop(pool);
     const cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
     encodeCoverageBlur(cb, src, dst, parentTex, .{ dx, dy, sigma, radius, applyParent, 0, 0, 0 });
+    commit_site = 3;
     Discovery.submitMask(cb, false);
 }
 
@@ -2794,6 +2819,7 @@ const ReplayMasks = struct {
         mtlSend(void, enc, mtlSel("endEncoding"));
         if (tessStats()) st_cmt[3] += 1;
         mtlSend(void, cb, mtlSel("commit"));
+        commit_site = 4;
         submit(cb);
     }
 };
@@ -5327,6 +5353,7 @@ fn renderScriptCanvas(d: ScriptGpu.Draw, index: usize, opacity: f64, tick: f64) 
     mtlSend(void, enc, mtlSel("endEncoding"));
     if (tessStats()) st_cmt[6] += 1;
     mtlSend(void, cb, mtlSel("commit"));
+    commit_site = 5;
     submit(cb);
     if (traceEnabled("SPIKE3_TRACE")) std.debug.print("feature gpu {s} {d}x{d} vertices={d} count={d} opacity={d} tick={d}\n", .{ d.pipeline.shader.name, d.width, d.height, d.vertices, d.count, opacity * d.opacity, tick });
     if (tick == @as(f64, @floatFromInt(envU64("SPIKE3_GPU_CAPTURE_TICK", 0)))) {
@@ -5935,6 +5962,52 @@ fn setOuterFeather(f: i64, strength: f64) void {
     if (ReplayUploads.active) closePass(true);
     endCurEnc();
     LocalClips.retire();
+    // SPIKE3_EMPTY_PASSES=N: tile-deferred probe — commit one CB holding N
+    // draw-less render passes with the same attachment profile as a clip
+    // mask bake (clip_msaa_tex + resolve + stencil). GPUStart->GPUEnd / N
+    // is the pure fixed cost per pass; shading content excluded.
+    const empty_n = envU64("SPIKE3_EMPTY_PASSES", 0);
+    if (empty_n > 0) {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        const rdesc = mtlSend4(MTLId, u64, u64, u64, bool, mtlCls("MTLTextureDescriptor"), mtlSel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"), PIX_FMT_BGRA, FB_W, FB_H, false);
+        mtlSend1(void, u64, rdesc, mtlSel("setUsage:"), @as(u64, 4));
+        mtlSend1(void, u64, rdesc, mtlSel("setStorageMode:"), @as(u64, 0));
+        const rt = mtlSend1(MTLId, MTLId, mtl_dev, mtlSel("newTextureWithDescriptor:"), rdesc);
+        const simple = std.mem.eql(u8, std.posix.getenv("SPIKE3_EMPTY_SIMPLE") orelse "", "1");
+        const noop = std.mem.eql(u8, std.posix.getenv("SPIKE3_EMPTY_NOOP") orelse "", "1");
+        const percb = std.mem.eql(u8, std.posix.getenv("SPIKE3_EMPTY_PERCB") orelse "", "1");
+        var cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+        for (0..empty_n) |_| {
+            if (simple) {
+                const rpd = mtlSend(MTLId, mtlCls("MTLRenderPassDescriptor"), mtlSel("renderPassDescriptor"));
+                const ratts = mtlSend(MTLId, rpd, mtlSel("colorAttachments"));
+                const att0 = mtlSend1(MTLId, u64, ratts, mtlSel("objectAtIndexedSubscript:"), @as(u64, 0));
+                mtlSend1(void, MTLId, att0, mtlSel("setTexture:"), rt);
+                mtlSend1(void, ClearColor, att0, mtlSel("setClearColor:"), ClearColor{ .red = 0, .green = 0, .blue = 0, .alpha = 0 });
+                mtlSend1(void, u64, att0, mtlSel("setLoadAction:"), if (noop) @as(u64, 0) else @as(u64, 2));
+                mtlSend1(void, u64, att0, mtlSel("setStoreAction:"), @as(u64, 3));
+                const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+                mtlSend(void, enc, mtlSel("endEncoding"));
+            } else {
+                const rpd = renderPass(clip_msaa_tex, rt, 2);
+                const enc = mtlSend1(MTLId, MTLId, cb, mtlSel("renderCommandEncoderWithDescriptor:"), rpd);
+                mtlSend(void, enc, mtlSel("endEncoding"));
+            }
+            if (percb) {
+                mtlSend(void, cb, mtlSel("commit"));
+                commit_site = 7;
+                submit(cb);
+                cb = mtlSend(MTLId, mtl_queue, mtlSel("commandBuffer"));
+            }
+        }
+        if (!percb or empty_n == 0) {
+            mtlSend(void, cb, mtlSel("commit"));
+            commit_site = 7;
+            submit(cb);
+        }
+        mtlSend(void, rt, mtlSel("release"));
+    }
     // Drain the queue: command buffers on one queue complete in order, so
     // waiting on the last commit waits for every earlier draw/clip op.
     // Drain collectors, incomplete reads and the end of each 16-phase grid.
@@ -5956,14 +6029,16 @@ fn setOuterFeather(f: i64, strength: f64) void {
         if (tessStats()) {
             // GPU-busy attribution: sum per-CB GPUStart->GPUEnd across the
             // drained ring. FIFO queue => sum approximates total GPU time.
-            var busy: u64 = 0;
             for (0..cb_count) |k| {
                 const cbk = cb_ring[(cb_head + k) % CB_RING];
                 const g0 = mtlSend(f64, cbk, mtlSel("GPUStartTime"));
                 const g1 = mtlSend(f64, cbk, mtlSel("GPUEndTime"));
-                if (g1 > g0) busy += @intFromFloat((g1 - g0) * 1e9);
+                if (g1 > g0) {
+                    const ns: u64 = @intFromFloat((g1 - g0) * 1e9);
+                    st_gpu_busy_ns += ns;
+                    st_gpu_site[@min(cb_site_ring[(cb_head + k) % CB_RING], 7)] += ns;
+                }
             }
-            st_gpu_busy_ns += busy;
             if (cb_count > st_gpu_cbs_max) st_gpu_cbs_max = cb_count;
         }
         for (0..cb_count) |k| {
