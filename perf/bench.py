@@ -17,7 +17,7 @@ Scopes (what render_us bills):
 Configs are RUNTIME env deltas on one baked binary (levers verified runtime
 in spike3/index.metal.kz): default, gpu_stroke_off, fused_feather_off,
 wait_draw, msaa1, tesscache_off, clipcache_off, fillcache_off,
-strokecache_off, resident_off.
+strokecache_off, resident_off, tile_off (arc 4263060+).
 
 Compile-time env (bakes the scene into the binary): SPIKE3_RIV/SPIKE3_AB/
 SPIKE3_FB_W/SPIKE3_FB_H + row cenv + spec-derived NOVMC/VM_NAME/LIST_ROWS/
@@ -51,6 +51,9 @@ CONFIGS = {
     "fillcache_off": {"SPIKE3_FILLCACHE": "0"},
     "strokecache_off": {"SPIKE3_STROKECACHE": "0"},
     "resident_off": {"SPIKE3_RESIDENT": "0"},
+    # tile-deferred lever (arc 4263060+): SPIKE3_TILE=0 restores the
+    # eager clip/feather mask pipeline — the causal-isolation config.
+    "tile_off": {"SPIKE3_TILE": "0"},
 }
 
 FR_RE = __import__("re").compile(
@@ -152,6 +155,13 @@ def ensure_worktree(suite_wt, wt_path, commit):
        os.path.isfile(os.path.join(wt_path, ".git")):
         cur = sh(["git", "-C", wt_path, "rev-parse", "HEAD"]).stdout.strip()
         if cur != commit:
+            # koruc builds regenerate tracked doc artifacts (observed:
+            # spike3.svg is rewritten per build with the last scene's
+            # dimensions). Restore known-generated files, then refuse on
+            # anything else still dirty.
+            for gen in ("spike3.svg",):
+                sh(["git", "-C", wt_path, "checkout", "--", gen],
+                   check=False)
             dirty = sh(["git", "-C", wt_path, "status", "--porcelain",
                         "--untracked-files=no"]).stdout.strip()
             if dirty:
