@@ -164,8 +164,10 @@ const Geometry = struct {
     }
 
     fn line(g: *Geometry, a: Point, b: Point) void {
-        const p = fixed(a);
-        const q = fixed(b);
+        g.fixedLine(fixed(a), fixed(b));
+    }
+
+    fn fixedLine(g: *Geometry, p: Fixed, q: Fixed) void {
         if (p[1] == q[1]) return;
         const up = p[1] < q[1];
         g.edges.append(g.alloc, .{ .a = if (up) p else q, .b = if (up) q else p, .delta = if (up) 1 else -1 }) catch unreachable;
@@ -383,6 +385,137 @@ const Memo = struct {
     path: ?[]const Segment = null,
     placement: Placement = undefined,
     edges: []const Edge = &.{},
+
+    local: ?Local = null,
+    attempted: bool = false,
+
+    // Store local vertices, including horizontal segments. A new transform
+    // can change orientation, and quantization can create or remove edges.
+    const Vertex = struct { p: Point, move: bool, midpoint: bool };
+    const Local = struct {
+        alloc: Allocator,
+        vertices: std.ArrayList(Vertex) = .empty,
+        accepted: f64 = 0,
+        rejected: f64 = std.math.inf(f64),
+        bound: f64 = 0,
+
+        fn add(self: *Local, p: Point, move: bool, midpoint: bool) !void {
+            if (self.vertices.items.len >= space / @sizeOf(Vertex)) return error.Full;
+            try self.vertices.append(self.alloc, .{ .p = p, .move = move, .midpoint = midpoint });
+        }
+
+        fn distance(p: Point, a: Point, b: Point) f64 {
+            const d = b - a;
+            const len = @reduce(.Add, d * d);
+            const t = if (len == 0) 0 else std.math.clamp(@reduce(.Add, (p - a) * d) / len, 0, 1);
+            const err = p - (a + d * @as(Point, @splat(t)));
+            return @sqrt(@reduce(.Add, err * err));
+        }
+
+        fn subdivide(self: *Local, m: Matrix, a: Point, b: Point, c: Point, d: Point, mid: bool, depth: u8) !void {
+            const err = @max(distance(b, a, d), distance(c, a, d));
+            const x = map(m, a);
+            const y = map(m, d);
+            if (Geometry.nearChord(map(m, b), x, y) and Geometry.nearChord(map(m, c), x, y)) {
+                self.accepted = @max(self.accepted, err);
+                return self.add(d, false, mid);
+            }
+            if (depth == 24) return error.Deep;
+            self.rejected = @min(self.rejected, err);
+            const half: Point = @splat(0.5);
+            const ab = (a + b) * half;
+            const bc = (b + c) * half;
+            const cd = (c + d) * half;
+            const l = (ab + bc) * half;
+            const r = (bc + cd) * half;
+            const split = (l + r) * half;
+            try self.subdivide(m, a, ab, l, split, true, depth + 1);
+            try self.subdivide(m, split, r, cd, d, mid, depth + 1);
+        }
+
+        fn build(self: *Local, path: []const Segment, m: Matrix) !void {
+            var start: ?Point = null;
+            var cur: Point = undefined;
+            for (path) |seg| {
+                switch (seg) {
+                    .move => |p| {
+                        if (start) |s| try self.add(s, false, false);
+                        start = p;
+                        cur = p;
+                        try self.add(p, true, false);
+                    },
+                    .line => |p| {
+                        cur = p;
+                        try self.add(p, false, false);
+                    },
+                    .close => {
+                        cur = start.?;
+                        try self.add(cur, false, false);
+                    },
+                    .cubic => |p| {
+                        for (p) |q| self.bound = @max(self.bound, @reduce(.Max, @abs(q)));
+                        try self.subdivide(m, cur, p[0], p[1], p[2], false, 0);
+                        cur = p[2];
+                    },
+                }
+                self.bound = @max(self.bound, @reduce(.Max, @abs(cur)));
+            }
+            if (start) |s| try self.add(s, false, false);
+        }
+
+        fn squared(x: f64) f64 {
+            return x * x;
+        }
+
+        fn valid(self: *const Local, m: Matrix) bool {
+            // Singular values bound distances to finite chords, including
+            // projections past either endpoint. Require all leaves to pass
+            // AND every internal node to fail the 1/64 device-space test.
+            const a = @sqrt(squared(m[0] + m[3]) + squared(m[1] - m[2]));
+            const b = @sqrt(squared(m[0] - m[3]) + squared(m[1] + m[2]));
+            const hi = (a + b) * 0.5;
+            const lo = @abs(a - b) * 0.5;
+            // Keep a generous guard for binary64 arithmetic. At this bound
+            // one coordinate ulp is <= 2^-38, with <= 72 midpoint averages
+            // on any leaf. Reject large intermediates and ambiguous cases.
+            if (!(self.bound <= 16384 and hi <= 16 and self.bound * 2 * hi + @max(@abs(m[4]), @abs(m[5])) <= 16384)) return false;
+            return self.accepted * hi < 1.0 / 64.0 - 1e-7 and self.rejected * lo > 1.0 / 64.0 + 1e-7;
+        }
+
+        fn replay(self: *const Local, geo: *Geometry, m: Matrix) bool {
+            if (!self.valid(m)) return false;
+            geo.edges.ensureTotalCapacity(geo.alloc, self.vertices.items.len) catch unreachable;
+            var last: Fixed = undefined;
+            for (self.vertices.items) |v| {
+                const q = map(m, v.p);
+                const p = fixed(q);
+                // Device-first subdivision and mapping a local midpoint
+                // differ in rounding order. Never guess across a Q12 tie.
+                if (v.midpoint) {
+                    for (0..2) |axis| if (@abs(q[axis] * 4096 - @as(f64, @floatFromInt(p[axis]))) >= 0.5 - 1e-4) return false;
+                }
+                if (!v.move) geo.fixedLine(last, p);
+                last = p;
+            }
+            return true;
+        }
+    };
+
+    fn replay(self: *Memo, geo: *Geometry, m: Matrix) bool {
+        if (!self.attempted) {
+            self.attempted = true;
+            var local = Local{ .alloc = geo.alloc };
+            local.build(self.path.?, m) catch return false;
+            const bytes = std.mem.sliceAsBytes(local.vertices.items).len;
+            if (bytes > space) return false;
+            space -= bytes;
+            local.vertices = .fromOwnedSlice(store.allocator().dupe(Vertex, local.vertices.items) catch unreachable);
+            local.alloc = store.allocator();
+            self.local = local;
+        }
+        if (self.local) |*local| return local.replay(geo, m);
+        return false;
+    }
 
     fn matches(self: *const Memo, path: []const Segment) bool {
         const prior = self.path orelse return false;
@@ -709,14 +842,19 @@ pub const Frame = struct {
     fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, paints: anytype, subtract: bool) void {
         const placement = Placement{ .matrix = m };
         const memo = geometryMemo(f);
-        if (memo) |entry| {
-            if (entry.matches(path) and std.meta.eql(entry.placement, placement))
-                return f.plan.?.emit(entry.edges, odd, paints, subtract);
-        }
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
         const alloc = tmp.allocator();
         var geo = Geometry{ .alloc = alloc };
+        if (memo) |entry| {
+            if (entry.matches(path) and entry.placement.width == 0) {
+                if (std.meta.eql(entry.placement.matrix, m))
+                    return f.plan.?.emit(entry.edges, odd, paints, subtract);
+                var fast = Geometry{ .alloc = f.alloc };
+                if (entry.replay(&fast, m))
+                    return f.plan.?.emit(fast.edges.items, odd, paints, subtract);
+            }
+        }
         var start: ?Point = null;
         var cur: Point = undefined;
         for (path) |seg| switch (seg) {
@@ -1258,4 +1396,28 @@ test "resolved sources survive frame teardown and release independently" {
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, sources.images.get(2).?.pixels);
     sources.release(2);
     try std.testing.expectEqual(@as(usize, 0), sources.images.count());
+}
+
+test "cached cubic replay preserves device edges and rejects changed subdivisions and Q12 ties" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const prior = space;
+    defer space = prior;
+    space = 1024 * 1024;
+    const path = [_]Segment{ .{ .move = .{ 0, 0 } }, .{ .cubic = .{ .{ 0, 8 }, .{ 8, 8 }, .{ 8, 0 } } }, .close };
+    var local = Memo.Local{ .alloc = alloc };
+    try local.build(&path, identity);
+    for ([_]Matrix{ .{ 1, 0, 0, 1, 2, -4 }, .{ 0, 1, 1, 0, 4, 1 } }) |m| {
+        var actual = Geometry{ .alloc = alloc };
+        try std.testing.expect(local.replay(&actual, m));
+        var reference = Geometry{ .alloc = alloc };
+        reference.curve(map(m, .{ 0, 0 }), map(m, .{ 0, 8 }), map(m, .{ 8, 8 }), map(m, .{ 8, 0 }), 0);
+        reference.line(map(m, .{ 8, 0 }), map(m, .{ 0, 0 }));
+        try std.testing.expectEqualDeep(reference.edges.items, actual.edges.items);
+    }
+    try std.testing.expect(!local.valid(.{ 4, 0, 0, 4, 0, 0 }));
+    try std.testing.expect(!local.valid(.{ 0.25, 0, 0, 0.25, 0, 0 }));
+    var tied = Geometry{ .alloc = alloc };
+    try std.testing.expect(!local.replay(&tied, .{ 1, 0, 0, 1, 0.5 / 4096.0, 0 }));
 }
