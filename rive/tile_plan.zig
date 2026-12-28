@@ -56,8 +56,21 @@ const Key = struct { slot: u32, x: u32, y: u32 };
 var retained: std.AutoHashMapUnmanaged(Key, u32) = .empty;
 var capacity: u32 = 0;
 var owner: ?[*]const Slot = null;
-fn prepare(slots: []const Slot, tiles: usize) void {
-    if (owner == slots.ptr) return;
+// Tile-major for locality. A retained mask index fits in 16 bits and
+// zero is never a retained index. Keep the sparse map for large layouts.
+var direct: []u16 = &.{};
+var occupied: u32 = 0;
+var grid: [2]usize = .{ 0, 0 };
+fn prepare(slots: []const Slot, tiles: usize, cols: usize) void {
+    if (owner == slots.ptr and grid[0] == tiles and grid[1] == cols) return;
+    grid = .{ tiles, cols };
+    const len = if (slots.len * tiles <= 4 * 1024 * 1024) slots.len * tiles * 2 else 0;
+    if (direct.len != len) {
+        if (direct.len != 0) std.heap.page_allocator.free(direct);
+        direct = std.heap.page_allocator.alloc(u16, len) catch &.{};
+    }
+    @memset(direct, 0);
+    occupied = 0;
     owner = slots.ptr;
     retained.clearRetainingCapacity();
     capacity = u(@min(max_retained, slots.len * tiles));
@@ -278,7 +291,7 @@ pub const Plan = struct {
     }
 
     pub fn invalidateMemoMasks() void {
-        retained.clearRetainingCapacity();
+        owner = null;
         prefix.owner = null;
     }
 
@@ -353,7 +366,7 @@ pub const Plan = struct {
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
         const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
-        if (reuse) prepare(s.layout.?, n);
+        if (reuse) prepare(s.layout.?, n, cols);
         const frozen = if (reuse and w * h <= 1024 * 1024 and std.posix.getenv("SPIKE3_TILE_NO_PREFIX") == null) prefix.count(s) else 0;
         var binned = std.ArrayList(Edge).empty;
         var jobs = std.ArrayList(Job).empty;
@@ -412,6 +425,12 @@ pub const Plan = struct {
                 if (!s.layout.?[v.shape].constant) markLive(live, cols, v.lo, v.hi);
             }
         } else previous_layout = null;
+        // The compiler fixes painter order. Filter it once per active
+        // tile row and keep that order across strip boundaries.
+        const RowPaint = struct { paint: u32, shape: u32, left: i32, right: i32 };
+        const row = s.a.alloc(RowPaint, visible.items.len) catch unreachable;
+        var last_y: ?u32 = null;
+        var count: usize = 0;
         var t: usize = 0;
         var total: usize = 0;
         var refs: usize = 0;
@@ -433,8 +452,17 @@ pub const Plan = struct {
                 }
                 const x = u(t % cols * 16);
                 const y = u(t / cols * 16);
-                for (visible.items) |sh| {
-                    if (sh.hi[0] <= x * 4096 or sh.hi[1] <= y * 4096 or sh.lo[0] >= (x + 16) * 4096 or sh.lo[1] >= (y + 16) * 4096) continue;
+                if (last_y != y) {
+                    last_y = y;
+                    count = 0;
+                    for (visible.items) |v| {
+                        if (v.hi[1] <= y * 4096 or v.lo[1] >= (y + 16) * 4096) continue;
+                        row[count] = .{ .paint = u(v.paint), .shape = u(v.shape), .left = v.lo[0], .right = v.hi[0] };
+                        count += 1;
+                    }
+                }
+                for (row[0..count]) |sh| {
+                    if (sh.right <= x * 4096 or sh.left >= (x + 16) * 4096) continue;
                     const first = u(clips.items.len);
                     var next: ?usize = sh.shape;
                     var own: u32 = undefined;
@@ -445,8 +473,19 @@ pub const Plan = struct {
                             m.job = u(jobs.items.len);
                             var produce = true;
                             if (reuse and (s.layout.?[id].fixed or m.memo_hit)) {
-                                const key = Key{ .slot = 2 * u(id) + @as(u32, @intFromBool(m.odd)), .x = x, .y = y };
-                                if (retained.get(key)) |index| {
+                                const slot = 2 * u(id) + @as(u32, @intFromBool(m.odd));
+                                const key = Key{ .slot = slot, .x = x, .y = y };
+                                if (direct.len != 0) {
+                                    const cell = &direct[t * s.shapes.items.len * 2 + slot];
+                                    if (cell.* != 0) {
+                                        m.job = cell.*;
+                                        produce = false;
+                                    } else if (occupied < capacity) {
+                                        m.job = scratch + occupied;
+                                        occupied += 1;
+                                        cell.* = @intCast(m.job);
+                                    }
+                                } else if (retained.get(key)) |index| {
                                     m.job = index;
                                     produce = false;
                                 } else if (retained.count() < capacity) {
