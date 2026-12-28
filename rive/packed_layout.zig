@@ -293,3 +293,37 @@ pub fn fixedBox(props: anytype, style: anytype) ?[2]f32 {
     }
     return size;
 }
+
+fn pinned(st: anytype, i: u16) bool {
+    return num(st, 621 + i) != null or num(st, 516 + i) != null;
+}
+
+pub fn pinnedOrigin(props: anytype, st: anytype, w: f32, h: f32) [2]f32 {
+    var result: [2]f32 = undefined;
+    for (0..2) |i| {
+        const axis: u16 = @intCast(i);
+        const start = axis * 2;
+        result[i] = if (pinned(st, start)) num(st, 516 + start) orelse 0 else if (pinned(st, start + 1))
+            (if (i == 0) w else h) - (num(st, 517 + start) orelse 0) - (num(props, 7 + axis) orelse 0)
+        else
+            0;
+    }
+    return result;
+}
+
+pub fn pinnedRoot(st: anytype, parent: [2]f32) ?[4]f32 {
+    if ((num(st, 597) orelse 0) != 2) return null;
+    var r: [4]f32 = undefined;
+    for (0..2) |i| {
+        const axis: u16 = @intCast(i);
+        if ((num(st, 607 + axis) orelse 1) != 3) return null;
+        const start = 2 * axis;
+        if (!pinned(st, start) or !pinned(st, start + 1)) return null;
+        const lead = [2]f64{ num(st, 516 + start) orelse 0, num(st, 621 + start) orelse 1 };
+        const tail = [2]f64{ num(st, 517 + start) orelse 0, num(st, 622 + start) orelse 1 };
+        const a = absoluteAxis(0, parent[i], 0, 3, lead, tail);
+        r[i] = @floatCast(a[0]);
+        r[i + 2] = @floatCast(a[1]);
+    }
+    return r;
+}
