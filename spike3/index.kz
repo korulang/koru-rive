@@ -7711,13 +7711,13 @@ fn pathSkin(dec: *const core.Decoded, cidx: *const ChildIndex, path: usize, shap
             const tendon = dec.objects[ti];
             if (tendon.type_key != 44) continue;
             const id = propU(tendon.props, 95, 0);
-            const inv = matInverse(bindMatrix(tendon.props, 96)) orelse return null;
-            for (dec.objects, 0..) |bone, bi| {
-                if (bone.type_key != 40 and bone.type_key != 41) continue;
-                if (bone.slot != id or owningArtboard(dec, bi) != ab) continue;
-                bones.append(alloc, .{ .idx = bi, .inverse = inv }) catch unreachable;
-                break;
-            } else return null;
+            // Tendon::onAddedDirty retains the identity on singular binds.
+            // Resolve the artboard-local slot once, preserving tendon order.
+            const inv = matInverse(bindMatrix(tendon.props, 96)) orelse Mat2{ 1, 0, 0, 1, 0, 0 };
+            const bi = slotToIdx(dec, @intCast(ab), id) orelse return null;
+            const kind = dec.objects[bi].type_key;
+            if (kind != 40 and kind != 41) return null;
+            bones.append(alloc, .{ .idx = bi, .inverse = inv }) catch unreachable;
         }
         return .{ .bind = bindMatrix(skin.props, 104), .shape = shape,
             .bones = bones.toOwnedSlice(alloc) catch unreachable };
@@ -16186,14 +16186,14 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         vcode.appendSlice(allocator, "    for (verts[1..], 1..) |vertex, vi| {\n        if (vertex.cubic) {\n            const inP = vertex.ip;\n            const trans = vertex.pos;\n            if (np + 3 > pts.len) return np;\n            pts[np] = out;\n            pts[np + 1] = inP;\n            pts[np + 2] = trans;\n            np += 3;\n            prevIsCubic = true;\n            out = vertex.op;\n        } else {\n            const pos = vertex.pos;\n            const radius = vertex.rad;\n            if (radius != 0) {\n                const prev = verts[vi - 1];\n                var toPrev = if (prev.cubic) __vsub(prev.op, pos) else __vsub(prev.pos, pos);\n                const toPrevLen = __vnorm(&toPrev);\n                const next = verts[(vi + 1) % n];\n                var toNext = if (next.cubic) __vsub(next.ip, pos) else __vsub(next.pos, pos);\n                const toNextLen = __vnorm(&toNext);\n                const rr = @min(@min(toPrevLen / 2, toNextLen / 2), if (radius > 0) radius else -radius);\n                const ideal = __videal(toPrev, toNext, rr);\n                const translation = __vscaleAdd(pos, toPrev, rr);\n                if (prevIsCubic) {\n                    if (np + 3 > pts.len) return np;\n                    pts[np] = out;\n                    pts[np + 1] = translation;\n                    pts[np + 2] = translation;\n                    np += 3;\n                } else if (np == 0 or !__veq(pts[np - 1], translation) or (prev.rad != 0 and vertex.line_slot == np)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = translation;\n                    np += 1;\n                }\n                var outPoint = __vscaleAdd(pos, toPrev, rr - ideal);\n                var inPoint = __vscaleAdd(pos, toNext, rr - ideal);\n                out = __vscaleAdd(pos, toNext, rr);\n                if (radius < 0) __vrot(out, translation, pos, &outPoint, &inPoint);\n                if (np + 3 > pts.len) return np;\n                pts[np] = outPoint;\n                pts[np + 1] = inPoint;\n                pts[np + 2] = out;\n                np += 3;\n                prevIsCubic = false;\n            } else if (prevIsCubic) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = pos;\n                pts[np + 2] = pos;\n                np += 3;\n                prevIsCubic = false;\n                out = pos;\n            } else {\n                if (!__veq(pos, out)) {\n                    if (np >= pts.len) return np;\n                    pts[np] = pos;\n                    np += 1;\n                }\n                out = pos;\n            }\n        }\n    }\n") catch unreachable;
         vcode.appendSlice(allocator, "    if (closed) {\n        if (prevIsCubic or startIsCubic) {\n            const wrapDegenerate = __veq(verts[n - 1].pos, first.pos) and __veq(out, startIn) and __veq(startIn, start);\n            if (!wrapDegenerate) {\n                if (np + 3 > pts.len) return np;\n                pts[np] = out;\n                pts[np + 1] = startIn;\n                pts[np + 2] = start;\n                np += 3;\n            }\n        } else if (!__veq(start, out)) {\n            if (np >= pts.len) return np;\n            pts[np] = start;\n            np += 1;\n        }\n    }\n    return np;\n}\n") catch unreachable;
         vcode.appendSlice(allocator,
-            \\fn __skinPoint(p: [2]f64, bind: [6]f64, bones: []const [6]f64, indices: u32, weights: u32) [2]f64 {
+            \\fn __skinPoint(p: [2]f64, bind: [6]f64, bones: anytype, comptime indices: u32, comptime weights: u32) [2]f64 {
             \\    const x = bind[0]*p[0] + bind[2]*p[1] + bind[4];
             \\    const y = bind[1]*p[0] + bind[3]*p[1] + bind[5];
             \\    var result = [2]f64{0, 0};
             \\    inline for (0..4) |j| {
             \\        const idx = (indices >> (8*j)) & 255;
-            \\        const w = @as(f64, @floatFromInt((weights >> (8*j)) & 255)) / 255.0;
-            \\        if (w != 0 and idx < bones.len) {
+            \\        const w = comptime @as(f64, @floatFromInt((weights >> (8*j)) & 255)) / 255.0;
+            \\        if (comptime w != 0 and idx < bones.len) {
             \\            const m = bones[idx];
             \\            result[0] += w * (m[0]*x + m[2]*y + m[4]);
             \\            result[1] += w * (m[1]*x + m[3]*y + m[5]);
