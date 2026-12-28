@@ -1,4 +1,5 @@
 """Compare compiled inner and outer feather against a direct 2-D f64 sum."""
+import os
 from pathlib import Path
 import sys
 
@@ -35,6 +36,8 @@ def verify(path, strength):
 if __name__ == '__main__':
     root = Path(sys.argv[1]).resolve()
     root.mkdir()
+    # A cached compiler backend can predate edits to imported tile_lower.zig.
+    os.environ['ZIG_GLOBAL_CACHE'] = str(root)
     for strength in (4, 12):
         asset = root / f'step-{strength}.riv'
         asset.write_bytes(fixture(strength))
@@ -43,5 +46,8 @@ if __name__ == '__main__':
             work.mkdir()
             exe = build(work, fixture=asset, board='Probe', viewport=(256, 128),
                         target=target, profile='2.57.0')
+            code = (work/'output_emitted.zig').read_text()
+            if f'.kernel({strength})' not in code:
+                raise AssertionError('literal strength failed to specialize')
             run(exe, cwd=work)
             verify(work/'spike3.rgba', strength)
