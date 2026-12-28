@@ -67,6 +67,12 @@ def check_entry(work, name, board):
             if path.get("fill") != "rgb(191,0,0)" or round(float(path.get("fill-opacity")), 4) != 0.8:
                 raise ValueError(f"incorrect SVG paint {path.attrib}")
     elif name == "trim_path_linear":
+        root = svg.getroot()
+        if (root.get("width"), root.get("height"), root.get("viewBox")) != (
+                "384", "330", "0 0 384.3711 329.70312"):
+            raise ValueError("fractional artboard must fit the integer viewport")
+        if root.get("stroke-miterlimit") != "10":
+            raise ValueError("missing Canvas miter limit")
         # The full fill and the two open stroke contours share one transform.
         cut = max(i for i, op in enumerate(ops) if op["op"] == "draw.fill")
         stroke = [op for op in ops[cut + 1:] if op["op"] in ("path.move", "path.line")]
