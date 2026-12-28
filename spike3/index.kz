@@ -4591,7 +4591,7 @@ fn listenerSlot(dec: *const core.Decoded, board: usize, slot: u64) ?usize {
     return null;
 }
 
-const BakeSmInfo = struct { stateTimes: []f64, activeAnims: []i64, ok: bool };
+const BakeSmInfo = struct { stateTimes: []f64, activeAnims: []i64, mixing: []f64, ok: bool };
 
 // Emit immutable predicate lists. Each machine owns its input index space.
 fn emitClassic(out: *std.ArrayList(u8), alloc: std.mem.Allocator, pre: []const u8, graph: core.SmGraph, input_count: usize) void {
@@ -4616,7 +4616,7 @@ fn emitClassic(out: *std.ArrayList(u8), alloc: std.mem.Allocator, pre: []const u
 // every VM condition fails closed) and no input_events (no vm: pend marks),
 // so vmc/vmt-conditioned transitions can never fire. abc-conditioned SMs
 // are rejected outright — artboard w/h may itself be baked, circular.
-fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.SmInput, animDur: *const std.AutoHashMapUnmanaged(i64, f64), nticks: i64, inc: f64) BakeSmInfo {
+fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.SmInput, animDur: *const std.AutoHashMapUnmanaged(i64, f64), nticks: i64, inc: f64, vm: ?core.VmTable) BakeSmInfo {
     const nl = g.entry_slots.len;
     const stateTimes = alloc.alloc(f64, @max(nl, 1)) catch unreachable;
     const activeAnims = alloc.alloc(i64, @max(nl, 1)) catch unreachable;
@@ -4632,7 +4632,7 @@ fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.Sm
     }
     for (g.entry_slots, 0..) |es, i| states[i] = es;
     // abc-conditioned transitions can't be evaluated honestly pre-bake.
-    if (g.abc_ti.len > 0) return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .ok = false };
+    if (g.abc_ti.len > 0) return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .mixing = mixLeft[0..nl], .ok = false };
     var tick: i64 = 0;
     while (tick < nticks) : (tick += 1) {
         var li: usize = 0;
@@ -4660,8 +4660,15 @@ fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.Sm
                         if (g.t_to[i] == states[li]) continue;
                         const ti = @as(i64, @intCast(i));
                         var condOk = true;
-                        // vmc/vmt specs fail closed under the bake contract
-                        for (g.vmc_ti) |t| if (t == ti) { condOk = false; break; };
+                        // Match __vmcOk on the initial bound root values.
+                        for (g.vmc_ti, g.vmc_key, g.vmc_cmp, g.vmc_op) |t, key, rhs, op| {
+                            if (t != ti) continue;
+                            const table = vm orelse { condOk = false; break; };
+                            const vi = std.mem.indexOfScalar(u64, table.keys, key) orelse { condOk = false; break; };
+                            const lhs = table.vals[vi];
+                            condOk = switch (op) { 0 => lhs == rhs, 1 => lhs != rhs, 2 => lhs <= rhs, 3 => lhs >= rhs, 4 => lhs < rhs, else => lhs > rhs };
+                            if (!condOk) break;
+                        }
                         if (condOk) for (g.vmt_ti) |t| if (t == ti) { condOk = false; break; };
                         if ((g.t_flags[i] & 1) != 0) continue;
                         for (g.conditions(i)) |c| {
@@ -4706,9 +4713,10 @@ fn bakeSmInfo(alloc: std.mem.Allocator, g: core.SmGraph, inputs: []const core.Sm
     var li2: usize = 0;
     while (li2 < nl) : (li2 += 1) {
         activeAnims[li2] = if (states[li2] >= 0 and @as(usize, @intCast(states[li2])) < g.anims.len) g.anims[@intCast(states[li2])] else -1;
-        if (mixLeft[li2] > 0.0) ok = false;
+        // At entry a mixing layer cannot invalidate unrelated settled layers.
+        if (inc != 0 and mixLeft[li2] > 0.0) ok = false;
     }
-    return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .ok = ok };
+    return .{ .stateTimes = stateTimes[0..nl], .activeAnims = activeAnims[0..nl], .mixing = mixLeft[0..nl], .ok = ok };
 }
 
 // Per-row SM state-at-age for virtualized-list rows. Each realized row runs
@@ -9333,10 +9341,12 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             if ((animDur.get(aid2) orelse 0.0) < tr2.duration) animDur.put(allocator, aid2, tr2.duration) catch {};
         }
         simTicks = if (entryPose) 1 else @as(i64, @intFromFloat(bakeClock));
-        if (smGraph) |g| rootBake = bakeSmInfo(allocator, g, smInputs, &animDur, simTicks, bakeInc);
+        const bound = propU(dec.objects[ab].props, 583, ~@as(u64, 0)) != ~@as(u64, 0);
+        const entryVm = if (entryPose and bound and std.posix.getenv("SPIKE3_NOVMC") == null) vmTab else null;
+        if (smGraph) |g| rootBake = bakeSmInfo(allocator, g, smInputs, &animDur, simTicks, bakeInc, entryVm);
         if (childSms.items.len > 0) {
             childBakes = allocator.alloc(?BakeSmInfo, childSms.items.len) catch unreachable;
-            for (childSms.items, 0..) |cs, k| childBakes[k] = bakeSmInfo(allocator, cs.graph, cs.inputs, &animDur, simTicks, bakeInc);
+            for (childSms.items, 0..) |cs, k| childBakes[k] = bakeSmInfo(allocator, cs.graph, cs.inputs, &animDur, simTicks, bakeInc, null);
         }
     }
 
@@ -9517,6 +9527,10 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                         }
                         const bi = info orelse { bad = true; break; };
                         if (!bi.ok) { bad = true; break; }
+                        if (entryPose and te.smL >= 0 and te.smL < bi.mixing.len and bi.mixing[@intCast(te.smL)] > 0) {
+                            bad = true;
+                            break;
+                        }
                         if (clkIsClock) {
                             // Mask-gated but clock-timed: active iff any layer
                             // plays the anim; value clock is s.clock.
