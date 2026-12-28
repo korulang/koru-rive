@@ -3941,20 +3941,20 @@ fn lcPad4(dec: *const core.Decoded, cidx: *const ChildIndex, lc: usize) [4]f32 {
     return p;
 }
 
-// Flex-item predicate for the mounted-child layout-size pass: cpp
-// LayoutNodeProvider::from admits 409/452/559 directly and Shape/Image/Text
-// only through a LayoutParticipant(1066) child — isFlexItemSpike is that
-// port. Hidden items (prop 129 bit 0) are excluded by the caller.
+// The sole visible fill mount inherits its parent's content box. Only
+// recurse into a top-level owner with a unique placement. Nested and
+// repeated instances cannot be identified from the artboard alone.
+fn rootMountBox(dec: *const core.Decoded, cidx: *const ChildIndex, ab: usize, mount: usize, parent: usize) ?[4]f32 {
+    const root = artboardOfSpike(dec, mount);
+    if (root == ab) return null;
+    for (dec.objects, 0..) |mo, i| {
+        if (mo.type_key != 452 or i == mount) continue;
+        const target = resolveNestedArtboard(dec, i) orelse continue;
+        if (target == root or target == ab) return null;
+    }
+    return layoutWorldRect(dec, cidx, parent);
+}
 
-// Layout-resolved size of a NestedArtboardLayout(452)-mounted child artboard,
-// for TransitionArtboardCondition eval: cpp reads artboard->layoutWidth() /
-// layoutHeight() — the yoga-resolved box, not the authored width/height
-// props. The mount's instance scale types override the child's own style
-// (StyleOverrider): 667/668 = 0 fixed (instanceWidth 663 / instanceHeight
-// 664 in units 665/666; absent width = authored), 1 fill (parent LayoutComponent
-// content box), 2 hug (authored). Sole visible flex child only — a fill item
-// in a multi-child container takes a share this bounded pass does not split,
-// and non-452 mounts carry no instance overrides. null -> caller uses authored.
 fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abObj: usize) ?[2]f32 {
     const cw = propF(dec.objects[abObj].props, 7, 0);
     const ch = propF(dec.objects[abObj].props, 8, 0);
@@ -3973,10 +3973,11 @@ fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abO
         }
         if (nItems != 1) return null;
         const pad = lcPad4(dec, cidx, @intCast(lp));
-        const boxW = propF(lco.props, 7, 0) - pad[0] - pad[1];
-        const boxH = propF(lco.props, 8, 0) - pad[2] - pad[3];
         const sw = propU(mo.props, 667, 0);
         const sh = propU(mo.props, 668, 0);
+        const box = if (sw == 1 or sh == 1) rootMountBox(dec, cidx, abObj, mi, @intCast(lp)) else null;
+        const boxW = (if (box) |r| r[2] else propF(lco.props, 7, 0)) - pad[0] - pad[1];
+        const boxH = (if (box) |r| r[3] else propF(lco.props, 8, 0)) - pad[2] - pad[3];
         var measured = false;
         const fw = switch (sw) {
             1 => boxW,
