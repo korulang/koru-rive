@@ -1,5 +1,7 @@
 # Breadth census · Metal tiles
 
+[Follow-up fixes and seven-frame verification](breadth-fixes.md)
+
 **13 of 13 compiled, 12 rendered, 4 looked correct in the sampled poses.** Two more were close at entry and diverged in motion, six had visible errors at entry and one trapped before the first frame. No missing verb or compile rejection surfaced. None of the 12 was pixel-identical to either browser throughout.
 
 The strongest evidence for new decoder work is **car_widgets_v01**. For visible fidelity, **data_viz_demo** loses most of a dashboard, and **electrified_button_simple** isolates a severe geometry error on one artboard without nested boards or data binding. **bankcard** would be easy to misclassify from a still.
