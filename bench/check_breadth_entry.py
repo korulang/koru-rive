@@ -125,6 +125,25 @@ def wrists(frames):
     return np.array(positions)
 
 
+def fingers(frames):
+    # Look just inside each cuff. Counter-wound overlapping finger paths
+    # leave a red seam across this strip if painted without normalization.
+    pairs = []
+    for frame, (lx, ly, rx, ry) in zip(frames, wrists(frames)):
+        row = []
+        for x, y, side in [(lx + 164, ly + 302, 1), (rx + 275, ry + 302, -1)]:
+            start = round(x) + (6 if side == 1 else -13)
+            strip = frame[round(y) - 6:round(y) + 7, start:start + 8, 1]
+            row.append((strip > 165).sum())
+        pairs.append(row)
+    return np.array(pairs)
+
+
+def pie_center(frames):
+    # Sample the upper rim and the gradient across the doubly covered disk.
+    return frames[:, [364, 373, 388, 409], 296]
+
+
 def backdrop(frames):
     return frames[:, [15, 265], [250, 420]]
 
@@ -137,7 +156,8 @@ if __name__ == "__main__":
     for name, probe, limit in [("superbowl", table, 1), ("superbowl", markers, 300),
                                ("data_viz_demo", dashboard, 1), ("data_viz_demo", labels, 18),
                                ("spotify_kids_demo", cover, 1), ("spotify_kids_demo", wrists, 1),
-                               ("spotify_kids_demo", compound_ink, 25), ("data_viz_demo", chart, 1),
+                               ("spotify_kids_demo", compound_ink, 25), ("spotify_kids_demo", fingers, 4),
+                               ("data_viz_demo", chart, 1), ("data_viz_demo", pie_center, 2),
                                ("data_viz_demo", circle_strip, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
