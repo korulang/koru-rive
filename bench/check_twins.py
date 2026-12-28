@@ -37,12 +37,20 @@ def check(work, frames, rebuild=True):
     if rebuild:
         for side in ('a','b'):
             build(work, frames, '--solo',side)
+        build(work, frames, '--serial')
+        serial, _ = snap(work, 'twins')
         build(work, frames)
+        source = (work/'output_emitted.zig').read_text()
+        for name in ('first','second'):
+            if f'spawnWg(&__koru_par_wg_{name},' not in source:
+                raise ValueError('missing compiler parallel submission')
     uncached = dict(SPIKE3_TILE_NO_REUSE='1')
     refs = [snap(work,'twins'+s,**uncached)[0] for s in ('a','b')]
     direct,_ = snap(work,'twins',**uncached)
     retained,log = snap(work,'twins',SPIKE3_TILE_STATS='1')
     normal,_ = snap(work,'twins')
+    if rebuild and not np.array_equal(serial, normal):
+        raise ValueError('parallel and serial drawables differ')
     halves = np.split(normal,2,axis=1)
     if np.array_equal(*halves):
         raise ValueError('both clocks show the same pose')
@@ -60,15 +68,27 @@ def check(work, frames, rebuild=True):
     print('isolated and combined maxdiff 0, final prefix/kept/jobs',stats[-2:].tolist())
 
 
-def measure(work, frames, rebuild=True):
-    if rebuild:
-        build(work,frames,'--no-snap')
-    for options in ({},dict(SPIKE3_TILE_NO_REUSE='1')):
-        log = run(work,'twins',SPIKE3_DRAW_TIME='1',**options)
-        draws = np.array(re.findall(r'TILE_DRAW ms=([0-9.]+)',log),float).reshape(frames,2)[30:]
-        sums = draws.sum(axis=1)
-        print('reuse',not options,'draw median ms',np.median(draws,axis=0),
-              'pair p50/p95 ms',np.percentile(sums,[50,95]))
+def intervals(log, frames, parallel):
+    # A zero start is the end of a canvas present. Both preparations can
+    # finish in either order. Group by callback, never by worker identity.
+    samples = np.array(re.findall(r'TILE_INTERVAL ([0-9.]+) ([0-9.]+)', log),float)
+    samples = samples.reshape(frames, 4 if parallel else 2, 2)[30:]
+    starts = samples[:,:,0]
+    ends = samples[:,:,1]
+    if not np.all((starts > 0).sum(axis=1) == 2):
+        raise ValueError('missing preparation interval')
+    span = ends.max(axis=1) - np.where(starts > 0, starts, np.inf).min(axis=1)
+    overlap = np.where(starts > 0, ends, np.inf).min(axis=1) - starts.max(axis=1)
+    print('parallel', parallel, 'pair p50/p95 ms', np.percentile(span,[50,95]),
+          'overlapping callbacks', np.count_nonzero(overlap > 0), '/', len(span))
+    if parallel and not np.any(overlap > 0):
+        raise ValueError('no concurrent preparations observed')
+
+
+def measure(work, frames):
+    for parallel in (False, True):
+        build(work, frames, '--no-snap', *([] if parallel else ['--serial']))
+        intervals(run(work, 'twins', SPIKE3_INTERVAL='1'), frames, parallel)
 
 
 if __name__ == '__main__':
