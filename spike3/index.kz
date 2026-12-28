@@ -9049,6 +9049,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
 
     const TrkEntry = struct {
         scrubAxis: ?usize = null,
+        axisKey: ?u64 = null,
         autoplayTime: ?[]const u8,
         trackIdx: usize,
         gateId: i64,
@@ -9082,6 +9083,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             std.debug.print("\n", .{});
         }
     }
+    var joystickAxes = @import("rive/joystick_tracks.zig").collect(allocator, &dec, propU);
+    defer joystickAxes.deinit();
     emitTrack: for (tracks) |*tr| {
         // Resolve the keyed object to an index and include tracks from ALL
         // artboards (nested artboards animate their own content; the bind pose
@@ -9229,42 +9232,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         // ((joy+1)/2)*duration — per rive-cpp joystick.cpp apply(). The anim
         // bit is force-activated in advanceSm so the render eval path reads
         // them unchanged.
-        const joyAxis = blk2: {
-            // Scoped by owning artboard: joystick xId/yId are animation()
-            // indices within the joystick's OWN artboard (rive-cpp
-            // joystick.cpp:35-36), so a bare ordinal collides across the
-            // file's many artboards (echo: FacesIcons anims 3-5 inherited
-            // Main_Artboard/Kids joystick scrub and froze on joy-init).
-            var m = std.AutoHashMap(u64, u8).init(allocator);
-            const joyDbg = std.posix.getenv("SPIKE3_DEBUG_JOY") != null;
-            var joyAb: i64 = -1;
-            for (dec.objects, 0..) |*jo, jidx| {
-                if (jo.type_key == 1) joyAb = @intCast(jidx);
-                if (jo.type_key != 148) continue;
-                // Ordinal zero is the first animation. Match the axis
-                // initializer's sentinel for a missing binding.
-                const missing = std.math.maxInt(u64);
-                const xid = propU(jo.props, 301, missing);
-                const yid = propU(jo.props, 302, missing);
-                if (joyDbg) std.debug.print("JOY obj={d} ab={d} xid={d} yid={d}\n", .{ jidx, joyAb, xid, yid });
-                if (joyAb < 0) continue;
-                const jbase = @as(u64, @intCast(joyAb)) << 32;
-                if (xid != missing) m.put(jbase | xid, 'x') catch {};
-                if (yid != missing) m.put(jbase | yid, 'y') catch {};
-            }
-            if (joyDbg) {
-                var ab2: i64 = -1;
-                var ord2: i64 = 0;
-                for (dec.objects, 0..) |*ao, ai| {
-                    if (ao.type_key == 1) { ab2 = @intCast(ai); ord2 = 0; continue; }
-                    if (ao.type_key == 31 or ao.type_key == 61) {
-                        std.debug.print("ANIMLIST ab={d} ord={d} obj={d} tk={d}\n", .{ ab2, ord2, ai, ao.type_key });
-                        ord2 += 1;
-                    }
-                }
-            }
-            break :blk2 m;
-        };
+        var axisKey: ?u64 = null;
         var scrubAxis: ?usize = null;
         var joystickDriven = false;
         const timeExpr = blk: {
@@ -9274,11 +9242,12 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             if (tr.owner >= 0) {
                 if (animLink.ids.get(tr.owner)) |ord| {
                     if (ord >= 0 and tr.ab >= 0) {
-                        if (joyAxis.get((@as(u64, @intCast(tr.ab)) << 32) | @as(u64, @intCast(ord)))) |ax| {
-                            scrubAxis = if (ax == 'x') 0 else 1;
+                        axisKey = joystickAxes.get((@as(u64, @intCast(tr.ab)) << 32) | @as(u64, @intCast(ord)));
+                        if (axisKey) |key| {
+                            scrubAxis = (key & 65535) - 299;
                             joystickDriven = true;
-                            break :blk std.fmt.allocPrint(allocator, "(s.joy_{c} + 1.0) / 2.0 * __kf_{d}.duration", .{ ax, trackCount }) catch "s.clock";
                         }
+                        if (scrubAxis) |axis| break :blk std.fmt.allocPrint(allocator, "(s.joy_{c} + 1.0) / 2.0 * __kf_{d}.duration", .{ "xy"[axis], trackCount }) catch "s.clock";
                     }
                 }
             }
@@ -9385,7 +9354,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             drawTimeline = animObj;
             autoplayTime = std.fmt.allocPrint(allocator, "(@as(f64, s.draw_seconds * 30.0) / {s})", .{ff(allocator, tr.speed)}) catch unreachable;
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .scrubAxis = scrubAxis, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
+        g.?.append(allocator, .{ .trackIdx = trackCount, .scrubAxis = scrubAxis, .axisKey = axisKey, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         kfByIdx.append(allocator, tr) catch {};
         trackCount += 1;
     }
@@ -9491,6 +9460,30 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     if (memoEval) {
         const ecDecls = "var __ec_val: [2048]f64 = undefined;\nvar __ec_anim: [2048]u64 = @splat(0);\nvar __ec_id: [2048]u32 = @splat(0);\nvar __ec_stamp: [2048]u64 = @splat(0);\nvar __ec_ticks: [2048]u64 = @splat(0);\n";
         appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{ .code = ecDecls, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
+    }
+    // A keyed joystick samples its own property in the owning machine,
+    // even when the scrubbed animation has no active state. Resolve forward
+    // references in the same stable iteration order as evaluator emission.
+    if (anySm) {
+        var ids = propTracks.keyIterator();
+        var id: usize = 0;
+        while (ids.next()) |key| : (id += 1) {
+            const prop = key.* & 65535;
+            if (prop != 299 and prop != 300) continue;
+            const source = propTracks.get(key.*).?.items;
+            for (source) |t| {
+                if (t.scrubAxis != null) break;
+            } else {
+                var groups = propTracks.valueIterator();
+                while (groups.next()) |group| for (group.items) |*t| {
+                    if (t.axisKey != key.* or t.smK != -2 or group.items.len != 1) continue;
+                    const flags = propU(dec.objects[key.* >> 16].props, 312, 0);
+                    const sign = if (flags & (prop - 298) != 0) "-" else "";
+                    t.timeExpr = std.fmt.allocPrint(allocator, "({s}__eval_{d}(s, anim) + 1.0) / 2.0 * __kf_{d}.duration", .{ sign, id, t.trackIdx }) catch unreachable;
+                    t.gateId = -1;
+                };
+            }
+        }
     }
     var grpIt = propTracks.iterator();
     var grpIdx: usize = 0;
@@ -12958,7 +12951,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 expanded.append(allocator, dc) catch unreachable;
                 continue;
             }
-            const evalE = kfExpr(&trackEvals, allocator, r.rules, 121, clock, smAnimArg) orelse {
+            const evalE = kfExpr(&trackEvals, allocator, r.rules, 121, clock, dc.anim orelse smAnimArg) orelse {
                 if (std.posix.getenv("SPIKE3_DEBUG_DR2") != null) std.debug.print("DR2 rules={d} NOEVAL\n", .{r.rules});
                 expanded.append(allocator, dc) catch unreachable;
                 continue;
