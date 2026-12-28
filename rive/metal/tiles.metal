@@ -269,6 +269,8 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                     device const Pair *stops [[buffer(7)]],
                     device const uchar *data [[buffer(8)]],
                     device float4 *atlas [[buffer(9)]],
+                    device float4 *prefix [[buffer(10)]],
+                    constant uint &frozen [[buffer(11)]],
                     constant uint4 &info [[buffer(6)]],
                     uint i [[thread_position_in_grid]]) {
     uint tile = info.z+(i>>8), p=i&255;
@@ -277,6 +279,15 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
     uint k=offsets[i>>8], end=offsets[(i>>8)+1]&0x7fffffffu;
     if(k&0x80000000u) return; // previous output is still exact
     float4 base=0;
+    uint pixel=y*info.x+x;
+    uint split=k;
+    if(frozen) {
+        while(split<end && layers[split].paint<frozen) ++split;
+        if(split>k && prefix[pixel].a!=0) {
+            base=prefix[pixel];
+            k=split;
+        }
+    }
     if(k<end) {
         // Keep lanes with different first partial layers in one loop.
         // A paint has one source per pixel regardless of subpixel coverage.
@@ -289,6 +300,8 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
             uint n=1;
             float4 dst[4]={base,base,base,base};
             for(uint j=k;j<end;++j) {
+                // Only an unsplit pixel has one exact unrounded destination.
+                if(j==split && split>k && n==1 && sample==0) prefix[pixel]=dst[0];
                 Layer l=layers[j];
                 uint2 m=intersectMask(bits,clips,l,p);
                 if(!any(m!=0u)) continue;

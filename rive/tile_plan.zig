@@ -41,7 +41,7 @@ const Span = extern struct {
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 };
-extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [7]u32, version: u64, out: ?[*]u8, masks: ?[*]u64) void;
+extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [8]u32, version: u64, out: ?[*]u8, masks: ?[*]u64) void;
 const Edge = [5]i32;
 const Job = [6]u32;
 
@@ -192,6 +192,56 @@ fn append(a: Alloc, list: anytype, v: std.meta.Elem(@TypeOf(list.items))) void {
     list.append(a, v) catch unreachable;
 }
 pub const Slot = struct { constant: bool = false, fixed: bool = false, ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
+// Start after the geometry memo warms. Freeze a leading paint sequence,
+// shortening it permanently on the first changed input. Compare even
+// hidden paints so a newly visible one cannot slip underneath a hit.
+const Prefix = struct {
+    owner: ?[*]const Slot = null,
+    limit: ?u32 = null,
+    key: [65536]u8 = undefined,
+    used: usize = 0,
+
+    fn accept(p: *Prefix, bytes: []const u8) bool {
+        if (bytes.len > p.key.len - p.used) return false;
+        const dst = p.key[p.used..][0..bytes.len];
+        p.used += bytes.len;
+        if (p.limit == null) @memcpy(dst, bytes) else if (!std.mem.eql(u8, dst, bytes)) return false;
+        return true;
+    }
+
+    fn count(p: *Prefix, s: *Plan) u32 {
+        const slots = s.layout.?;
+        if (p.owner != slots.ptr) {
+            p.owner = slots.ptr;
+            p.limit = null;
+            return 0;
+        }
+        p.used = 0;
+        var n: u32 = 0;
+        outer: for (s.paints.items) |*paint| {
+            if (p.limit == n) break;
+            var next: ?usize = paint.shape;
+            while (next) |id| {
+                const m = s.shapes.items[id];
+                if (!slots[id].fixed and !m.memo_hit) break :outer;
+                if (!p.accept(std.mem.asBytes(&id)) or !p.accept(&.{@intFromBool(m.odd)})) break :outer;
+                next = m.parent;
+            }
+            const v = &paint.source;
+            if (!p.accept(std.mem.asBytes(v))) break;
+            if (v.kind == 3) {
+                if (s.borrowed == null or !p.accept(std.mem.asBytes(&image_version))) break;
+            } else if (v.kind >= 0) {
+                if (!p.accept(std.mem.sliceAsBytes(s.stops.items[v.offset..][0 .. 11 + 5 * v.count]))) break;
+            }
+            n += 1;
+        }
+        p.limit = n;
+        return n;
+    }
+};
+var prefix: Prefix = .{};
+
 pub const Plan = struct {
     layout: ?[]const Slot = null,
     a: Alloc,
@@ -229,6 +279,7 @@ pub const Plan = struct {
 
     pub fn invalidateMemoMasks() void {
         retained.clearRetainingCapacity();
+        prefix.owner = null;
     }
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
@@ -303,6 +354,7 @@ pub const Plan = struct {
         const n = cols * ((h + 15) / 16);
         const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
         if (reuse) prepare(s.layout.?, n);
+        const frozen = if (reuse and w * h <= 1024 * 1024 and std.posix.getenv("SPIKE3_TILE_NO_PREFIX") == null) prefix.count(s) else 0;
         var binned = std.ArrayList(Edge).empty;
         var jobs = std.ArrayList(Job).empty;
         var ids = std.ArrayList(usize).empty;
@@ -432,7 +484,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset) }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset), frozen }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

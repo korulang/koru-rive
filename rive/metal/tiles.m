@@ -27,7 +27,7 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc endEncoding];
 }
 static id<MTLCommandBuffer> pending[3], frame;
-static id<MTLBuffer> bits, rgba, paints, stops, texels, atlas;
+static id<MTLBuffer> bits, rgba, paints, stops, texels, atlas, prefix;
 static unsigned cursor;
 static BOOL profile;
 static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
@@ -95,6 +95,15 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
                 if (!atlas) abort();
                 memset(atlas.contents,0,size);
             }
+            static unsigned lastPrefix, lastWidth;
+            size_t length=info[7] ? pixels*4 : 16;
+            if (!prefix || lastPrefix!=info[7] || lastWidth!=info[0] || prefix.length!=length) {
+                prefix=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                if (!prefix) abort();
+                memset(prefix.contents,0,length);
+                lastPrefix=info[7];
+                lastWidth=info[0];
+            }
             paints=upload(data[4]);
             stops=upload(data[6]);
             // Only a complete, immutable decoded entry has a version.
@@ -143,6 +152,8 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
         [enc setBuffer:stops offset:0 atIndex:7];
         [enc setBuffer:texels offset:0 atIndex:8];
         [enc setBuffer:atlas offset:0 atIndex:9];
+        [enc setBuffer:prefix offset:0 atIndex:10];
+        [enc setBytes:info+7 length:4 atIndex:11];
         [enc setBytes:info length:16 atIndex:6];
         dispatch(enc,composite,tiles*256);
         if(profile) {
@@ -152,8 +163,8 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
                 frame=[queue commandBuffer];
                 if(!masks) return;
             }
-            fprintf(stderr,"TILE_STATS strips=%zu kept=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
-                    strips,kept,jobsTotal,edgeLists,payload,setupMs,encodeMs,submitMs,coverMs,compositeMs);
+            fprintf(stderr,"TILE_STATS prefix=%u strips=%zu kept=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
+                    info[7],strips,kept,jobsTotal,edgeLists,payload,setupMs,encodeMs,submitMs,coverMs,compositeMs);
         }
         // Tracked dependencies order each strip's mask writes and reads.
         if (!masks && info[2]+tiles < info[1]*((info[3]+15)/16)) return;

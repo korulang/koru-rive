@@ -68,6 +68,7 @@ pub fn main() !void {
     try checkRetention(a);
     try checkGradient(a);
     try checkImages(a);
+    try checkPrefix(a);
     std.debug.print("PASS masks and RGBA both orders\n", .{});
 }
 
@@ -137,5 +138,31 @@ fn checkImages(a: std.mem.Allocator) !void {
             f.image(right, 8, 8, -1, 0, 1, false, 3, 1);
         }
         try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(16, 8, @embedFile("tiles.metallib")));
+    }
+}
+
+// A hidden paint starts contributing below a moving layer. The fractional
+// boundary must retain separate sample colors even on a warm prefix hit.
+fn checkPrefix(a: std.mem.Allocator) !void {
+    const tiles = @import("tile_plan.zig");
+    const layout = [_]tiles.Slot{
+        .{ .ordinal = 0, .role = .paint, .parent = 0, .fixed = true },
+        .{ .ordinal = 1, .role = .paint, .parent = 0, .fixed = true },
+        .{ .ordinal = 2, .role = .paint, .parent = 0 },
+    };
+    for (0..6) |i| {
+        var host = sw.Frame.init(a, 16, 16);
+        var gpu = sw.Frame.init(a, 16, 16);
+        var plan = tiles.Plan{ .a = a, .layout = &layout };
+        gpu.plan = &plan;
+        for ([_]*sw.Frame{ &host, &gpu }) |f| {
+            rect(f, 0, 0, 10.625, 16);
+            f.fill(1, 0, 0, 0.75, false);
+            rect(f, 0, 0, 16, 16);
+            f.fill(0, 1, 0, if (i < 3) 0 else 0.5, false);
+            rect(f, @floatFromInt(i), 0, 12, 16);
+            f.fill(0, 0, 1, 0.25, false);
+        }
+        try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(16, 16, @embedFile("tiles.metallib")));
     }
 }
