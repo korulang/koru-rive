@@ -2687,15 +2687,10 @@ fn artboardContentBounds(dec: *const core.Decoded, abIdx: usize) ?[4]f32 {
     if (!found) return null;
     return .{ x0, y0, x1, y1 };
 }
-// Flex child rect {x,y,w,h} within a type-409 LayoutComponent or type-1
-// Artboard parent. Minimal Yoga slice: row/column by flexDirection(598,
-// 2/3=horizontal), gap(498/499), padding(512-515), fixed/fill/hug sizing via
-// the child's 420-style scaleTypes(655/656: 0=fixed,1=fill,2=hug) + declared
-// w/h(7/8), and 9-way alignment(632) distributing the packed group on the
-// main axis and each child on the cross axis. Style-less children with no
-// declared size default to fill (the ArtboardComponentList). Returns
-// {0,0,0,0} when the parent is not a layout container or the child is not a
-// flex-flow participant.
+// Main-axis fill shares use the component's fractional width or height.
+fn fillWeight(dec: *const core.Decoded, i: usize, horiz: bool) f32 {
+    return @max(0, propF(dec.objects[i].props, if (horiz) 706 else 707, 1));
+}
 fn flexChildRect(dec: *const core.Decoded, cidx: *const ChildIndex, child: usize, pidx: usize, parentW: f32, parentH: f32) [4]f32 {
     return flexChildRectMeasured(dec, cidx, child, pidx, parentW, parentH, null);
 }
@@ -3114,7 +3109,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         mUnit.append(std.heap.page_allocator, mu) catch {};
         cUnit.append(std.heap.page_allocator, cu) catch {};
         if (ms == 1) {
-            nFill += 1;
+            nFill += fillWeight(dec, ki, horiz);
         } else {
             // Non-fill main size: percent units resolve against the parent's
             // content main extent (availMain); point/auto use the raw value.
@@ -3168,7 +3163,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
             var nF: f32 = 0;
             for (kCur..kCur + cnt) |kk| {
                 if (mScale.items[kk] == 1) {
-                    nF += 1;
+                    nF += fillWeight(dec, kids.items[kk], horiz);
                 } else {
                     fixedSum += if (mUnit.items[kk] == 2) mDecl.items[kk] * availMain / 100 else mDecl.items[kk];
                 }
@@ -3178,7 +3173,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
             var lineMain = gap * @as(f32, @floatFromInt(cnt - 1));
             for (kCur..kCur + cnt) |kk| {
                 const mss = mScale.items[kk];
-                lineMain += if (mss == 1) fillL else if (mUnit.items[kk] == 2) mDecl.items[kk] * availMain / 100 else mDecl.items[kk];
+                lineMain += if (mss == 1) fillL * fillWeight(dec, kids.items[kk], horiz) else if (mUnit.items[kk] == 2) mDecl.items[kk] * availMain / 100 else mDecl.items[kk];
             }
             const mainShiftL = switch (mainAl) {
                 1 => (availMain - lineMain) / 2,
@@ -3191,7 +3186,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
                 const ki = kids.items[kk];
                 const mss = mScale.items[kk];
                 const css = cScale.items[kk];
-                const mainSz = if (mss == 1) fillL else if (mUnit.items[kk] == 2) mDecl.items[kk] * availMain / 100 else mDecl.items[kk];
+                const mainSz = if (mss == 1) fillL * fillWeight(dec, kids.items[kk], horiz) else if (mUnit.items[kk] == 2) mDecl.items[kk] * availMain / 100 else mDecl.items[kk];
                 const crossSz = if (css == 1) lc else if (cUnit.items[kk] == 2) cDecl.items[kk] * crossExtent / 100 else cDecl.items[kk];
                 const crossShift = switch (crossAl) {
                     1 => (lc - crossSz) / 2,
@@ -3216,7 +3211,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     // the group typically spans availMain and center/end shifts vanish).
     var groupMain = gapsTotal;
     for (mScale.items, 0..) |ms, k| {
-        groupMain += if (ms == 1) fillShare + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+        groupMain += if (ms == 1) fillShare * fillWeight(dec, kids.items[k], horiz) + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
     }
     const mainShift = switch (mainAl) {
         1 => (availMain - groupMain) / 2,
@@ -3231,7 +3226,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     for (kids.items, 0..) |ki, k| {
         const ms = mScale.items[k];
         const cs = cScale.items[k];
-        const mainSz = if (ms == 1) fillShare + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+        const mainSz = if (ms == 1) fillShare * fillWeight(dec, kids.items[k], horiz) + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
         const crossSz = if (cs == 1) crossExtent else if (cUnit.items[k] == 2) cDecl.items[k] * crossExtent / 100 else cDecl.items[k];
         if (ki == child) {
             const crossShift = switch (crossAl) {
@@ -5375,7 +5370,7 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
         const display = for (cidx.get(@intCast(ki))) |si| {
             if (lrtHas(lrt, si, 596)) break lrtPropSlot(lrt, alloc, evals, dec, si, 596, 0);
         } else std.math.maxInt(u32);
-        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d}, .display = {d}, .margin = {d} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS, display, margin }) catch unreachable) catch unreachable;
+        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d}, .display = {d}, .margin = {d}, .fx = {s}, .fy = {s} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS, display, margin, ff(alloc, fillWeight(dec, ki, true)), ff(alloc, fillWeight(dec, ki, false)) }) catch unreachable) catch unreachable;
     }
     out.appendSlice(alloc, " };\n") catch unreachable;
     // __flex_<p>: packed (non-wrap) flexChildRect port — inputs via __lval.

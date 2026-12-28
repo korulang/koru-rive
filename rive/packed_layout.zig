@@ -2,7 +2,7 @@
 // are sampled under its animation mask, including discrete style changes.
 const std = @import("std");
 pub const Container = struct { dir: u32, gapHS: u32, gapVS: u32, padLS: u32, padRS: u32, padTS: u32, padBS: u32, algn: u32 };
-pub const Kid = struct { idx: u32, sw: f64, sh: f64, wu: f64, hu: f64, hasStyle: f64, wS: u32, hS: u32, display: u32, margin: u32 };
+pub const Kid = struct { idx: u32, sw: f64, sh: f64, wu: f64, hu: f64, hasStyle: f64, wS: u32, hS: u32, display: u32, margin: u32, fx: f64 = 1, fy: f64 = 1 };
 
 pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim: u64, pw: f64, ph: f64, child: u32, comptime read: anytype) [4]f64 {
     const dir = read(ct.dir, s, anim);
@@ -55,7 +55,7 @@ pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim
         const mu = if (horiz) kd.wu else kd.hu;
         if (horiz) margins += read(kd.margin, s, anim);
         if (msA[k] == 1) {
-            nFill += 1;
+            nFill += if (horiz) kd.fx else kd.fy;
         } else {
             totalFixedMain += if (mu == 2) mdA[k] * availMain / 100 else mdA[k];
         }
@@ -83,7 +83,7 @@ pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim
         if (!visible[k]) continue;
         const kd = kids[k];
         const mu = if (horiz) kd.wu else kd.hu;
-        groupMain += if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];
+        groupMain += if (msA[k] == 1) fillShare * (if (horiz) kd.fx else kd.fy) else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];
     }
     const mainShift = switch (mainAl) {
         1 => (availMain - groupMain) / 2,
@@ -95,7 +95,7 @@ pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim
         if (!visible[k]) continue;
         const mu = if (horiz) kd.wu else kd.hu;
         const cu = if (horiz) kd.hu else kd.wu;
-        const mainSz = if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];
+        const mainSz = if (msA[k] == 1) fillShare * (if (horiz) kd.fx else kd.fy) else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];
         const left = read(kd.margin, s, anim);
         const crossAvail = if (horiz) crossExtent else crossExtent - left;
         const crossSz = if (csA[k] == 1) crossAvail else if (cu == 2) cdA[k] * crossExtent / 100 else cdA[k];
@@ -260,4 +260,24 @@ test "bottom-pinned zero-height overlay keeps its overflowing leaf centered" {
     try std.testing.expectApproxEqAbs(0.67416015, m[0], 1e-6);
     try std.testing.expectApproxEqAbs(54, m[4] + 100 * m[0], 1e-6);
     try std.testing.expectApproxEqAbs(55.583985, m[5] + 100 * m[3], 1e-6);
+}
+
+test "fractional fills share the row in proportion to their weights" {
+    const Slots = struct {
+        fn read(i: u32, _: void, _: u64) f64 {
+            return if (i == 1) 2 else 0;
+        }
+    };
+    const row = Container{ .dir = 1, .algn = 0, .gapHS = 0, .gapVS = 0, .padLS = 0, .padRS = 0, .padTS = 0, .padBS = 0 };
+    const cell = Kid{ .idx = 1, .sw = 1, .sh = 1, .wu = 3, .hu = 3, .hasStyle = 1, .wS = 0, .hS = 0, .display = 0, .margin = 0 };
+    const first = comptime blk: {
+        var kid = cell;
+        kid.idx = 0;
+        kid.fx = 2;
+        break :blk kid;
+    };
+    const cells = [_]Kid{ first, cell, cell, cell, cell, cell };
+    const r = rect(row, &cells, {}, 0, 405, 31, 1, Slots.read);
+    try std.testing.expectApproxEqAbs(810.0 / 7.0, r[0], 1e-6);
+    try std.testing.expectApproxEqAbs(405.0 / 7.0, r[2], 1e-6);
 }
