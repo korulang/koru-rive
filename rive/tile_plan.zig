@@ -2,6 +2,32 @@
 const std = @import("std");
 const sw = @import("sw_raster.zig");
 const Alloc = std.mem.Allocator;
+const Image = @import("sw_image.zig");
+
+// Single-entry cache owned by the process-wide tiles backend. Compare the
+// complete URI, including for callers that reuse a mutable byte buffer.
+// emit copies pixels into the frame payload before another image can evict.
+const CachedImage = struct { uri: []const u8, image: Image };
+var cached: ?CachedImage = null;
+
+pub fn tileImage(tmp: Alloc, uri: []const u8) !Image {
+    if (cached) |entry| if (std.mem.eql(u8, entry.uri, uri)) return entry.image;
+    var image = try Image.decode(tmp, uri);
+    if (uri.len + image.pixels.len > 16 * 1024 * 1024) return image;
+    const a = std.heap.page_allocator;
+    const key = a.dupe(u8, uri) catch return image;
+    image.pixels = a.dupe(u8, image.pixels) catch {
+        a.free(key);
+        return image;
+    };
+    if (cached) |old| {
+        a.free(old.uri);
+        a.free(old.image.pixels);
+    }
+    cached = .{ .uri = key, .image = image };
+    return image;
+}
+
 const Span = extern struct {
     ptr: [*]const u8,
     len: usize,
