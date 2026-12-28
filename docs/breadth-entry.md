@@ -19,7 +19,9 @@ The score marker (3335) measures 24 × 20 with 12-unit corner radii. [Live backg
 * A [unique fill mount](../spike3/index.kz#L3947) in a top-level owner now uses its solved parent content box. The previous pass treated the parent width of 50 percent as 50 points. The visible vertical bars span x 84–240 against 83–240 in both browsers. The horizontal bar strip spans x 111–388 in all three renders.
 * A second root paint (380) carries a zero-offset inner feather. Under the sampled 2.37.0 unblurred behavior, clipping the inverse path to the same bounds leaves no area. [The solid background path](../spike3/index.kz#L12412) now skips this empty fill. The backdrop at (250,15) reads RGB (25,14,37) in all three renders. The intermediate render gave (17,17,27).
 
-### Where work stopped
+### Where the entry pass stopped
+
+The [skeletal follow-up](breadth-rig.md) resolves the target collapse and tests both charts.
 
 The line chart is missing and the overlapping circles collapse into the corner of a black strip. The title, labels, number overlays and pie also retain differences. The next general change would need to pass solved layout bounds and target origins through [constraint evaluation](../spike3/index.kz#L7216) into [skinned paths](../spike3/index.kz#L7681). The two chart boards contain 46 transform constraints, 34 root bones, 22 skins and 64 tendons.
 
