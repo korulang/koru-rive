@@ -121,6 +121,26 @@ def check_entry(work, name, board):
             actual = float(path.get("opacity", path.get(kind + "-opacity", "1")))
             if abs(actual - alpha) > 0.000051:
                 raise ValueError(f"expected {alpha} opacity, got {actual}")
+        gradients = [op for op in ops if "Gradient" in op["op"] and op["opacity"] > 0]
+        refs = [path.get("stroke", path.get("fill")) for path in paths]
+        for ref, draw in zip((v for v in refs if v.startswith("url(")), gradients):
+            node = svg.find(f".//*[@id='{ref[5:-1]}']")
+            if node is None:
+                raise ValueError(f"missing gradient {ref}")
+            if draw["kind"] == 1:
+                xy = [float(node.get(k)) for k in ("cx", "cy")]
+                radius = np.linalg.norm(np.subtract(draw["e"], draw["s"]))
+                np.testing.assert_allclose(float(node.get("r")), radius, atol=0.0002, rtol=0)
+            else:
+                xy = [float(node.get(k)) for k in ("x1", "y1")]
+                end = [float(node.get(k)) for k in ("x2", "y2")]
+                np.testing.assert_allclose(end, draw["e"], atol=0.0001, rtol=0)
+            np.testing.assert_allclose(xy, draw["s"], atol=0.0001, rtol=0)
+            values = []
+            for stop in node:
+                values.extend(int(c) / 255 for c in stop.get("stop-color")[4:-1].split(","))
+                values.extend([float(stop.get("stop-opacity")), float(stop.get("offset")[:-1]) / 100])
+            np.testing.assert_allclose(values, draw["stops"], atol=0.00006, rtol=0)
     elif name == "click_event":
         # sm-1 enters red. The inactive static color is grey.
         fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]

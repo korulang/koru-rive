@@ -59,6 +59,23 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             }
             return ff(alloc, product);
         }
+        pub fn gradient(alloc: std.mem.Allocator, defs: *std.ArrayList(u8), id: usize, radial: bool, coords: [4]f64, stops: []const f64) void {
+            const out = defs.writer(alloc);
+            const x, const y, const ex, const ey = coords;
+            if (radial) {
+                const r = @sqrt((ex - x) * (ex - x) + (ey - y) * (ey - y));
+                out.print("<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{d}\" cy=\"{d}\" r=\"{d}\">", .{ id, x, y, r }) catch unreachable;
+            } else {
+                out.print("<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{d}\" y1=\"{d}\" x2=\"{d}\" y2=\"{d}\">", .{ id, x, y, ex, ey }) catch unreachable;
+            }
+            var it = std.mem.window(f64, stops, 5, 5);
+            while (it.next()) |s| {
+                var rgb: [3]u8 = undefined;
+                for (&rgb, s[0..3]) |*channel, v| channel.* = @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+                out.print("<stop offset=\"{d}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{d}\"/>", .{ s[4] * 100, rgb[0], rgb[1], rgb[2], s[3] }) catch unreachable;
+            }
+            out.writeAll(if (radial) "</radialGradient>" else "</linearGradient>") catch unreachable;
+        }
         pub fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
             // Contain the fractional artboard in the integer pixel viewport.

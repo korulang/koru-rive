@@ -14529,6 +14529,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                             } else emitPath.f(&invs, home, frame, allocator, gv.items, gp.items, &.{}, "", null);
                             if (gradientOf(&dec, paintIdx)) |gi| {
                                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
+                                var textStops = std.ArrayList(f64).empty;
+                                defer textStops.deinit(allocator);
                                 var gcode = std.ArrayList(u8).empty;
                                 gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "var __grad_{d}_stops = [_]f64{{", .{gradCount}) catch unreachable) catch unreachable;
                                 for (stops) |s| {
@@ -14536,6 +14538,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                     const g = @as(f64, @floatFromInt((s.color >> 8) & 0xFF)) / 255.0;
                                     const b = @as(f64, @floatFromInt(s.color & 0xFF)) / 255.0;
                                     const a = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
+                                    textStops.appendSlice(allocator, &.{ r, g, b, a, s.pos }) catch unreachable;
                                     gcode.appendSlice(allocator, std.fmt.allocPrint(allocator, " {s}, {s}, {s}, {s}, {s},", .{ ff(allocator, r), ff(allocator, g), ff(allocator, b), ff(allocator, a), ff(allocator, s.pos) }) catch unreachable) catch unreachable;
                                 }
                                 gcode.appendSlice(allocator, " };\n") catch unreachable;
@@ -14552,6 +14555,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 args[5] = mkArg.f(allocator, "ex", ff(allocator, gi.ex));
                                 args[6] = mkArg.f(allocator, "ey", ff(allocator, gi.ey));
                                 args[7] = mkArg.f(allocator, "stops", std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable);
+                                svg.gradient(allocator, &gradDefs, gradCount, gi.kind == 17, .{ gi.sx, gi.sy, gi.ex, gi.ey }, textStops.items);
                                 gradCount += 1;
                                 invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
                             } else {
@@ -15291,27 +15295,21 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 else
                     std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable;
 
-                // SVG gradient def for this gradient (local-space coords,
-                // gradientUnits=userSpaceOnUse so it tracks the shape's <g
-                // transform>). id g{N} — the Nth gradient verb references gN.
-                if (gi.kind == 22) {
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<linearGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" x1=\"{s}\" y1=\"{s}\" x2=\"{s}\" y2=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gi.ex), ff(allocator, gi.ey) }) catch unreachable) catch unreachable;
-                } else if (gi.kind == 17) {
-                    const gdx = gi.ex - gi.sx;
-                    const gdy = gi.ey - gi.sy;
-                    const gradR = @sqrt(gdx * gdx + gdy * gdy);
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<radialGradient id=\"g{d}\" gradientUnits=\"userSpaceOnUse\" cx=\"{s}\" cy=\"{s}\" r=\"{s}\" fx=\"{s}\" fy=\"{s}\">", .{ gradCount, ff(allocator, gi.sx), ff(allocator, gi.sy), ff(allocator, gradR), ff(allocator, gi.sx), ff(allocator, gi.sy) }) catch unreachable) catch unreachable;
-                }
-                for (stops) |s| {
-                    if (gi.kind == 1089) break;
-                    const sr = (s.color >> 16) & 0xFF;
-                    const sg = (s.color >> 8) & 0xFF;
-                    const sb = s.color & 0xFF;
-                    const sa = @as(f64, @floatFromInt((s.color >> 24) & 0xFF)) / 255.0;
-                    gradDefs.appendSlice(allocator, std.fmt.allocPrint(allocator, "<stop offset=\"{s}%\" stop-color=\"rgb({d},{d},{d})\" stop-opacity=\"{s}\"/>", .{ ff(allocator, s.pos * 100.0), sr, sg, sb, ff(allocator, sa) }) catch unreachable) catch unreachable;
-                }
+                // Use the same keyed geometry and stop channels as the draw
+                // verb. Inside __gstop the parameter "anim" is the mount mask.
                 if (gi.kind == 22 or gi.kind == 17) {
-                    gradDefs.appendSlice(allocator, if (gi.kind == 22) "</linearGradient>" else "</radialGradient>") catch unreachable;
+                    var coords: [4]f64 = undefined;
+                    for (&coords, [_][]const u8{ sxE, syE, exE, eyE }) |*v, expr| {
+                        v.* = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, expr)) catch unreachable;
+                    }
+                    const channels = allocator.alloc(f64, gexprs.items.len) catch unreachable;
+                    defer allocator.free(channels);
+                    const svgStopKeys = [_]u16{ 0x8026, 0x9026, 0xA026, 0xB026, 39 };
+                    for (channels, gexprs.items, 0..) |*v, expr, n| {
+                        const call = kfExpr(&trackEvals, allocator, stops[n / 5].vobj, svgStopKeys[n % 5], "s", gAnimE) orelse expr;
+                        v.* = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, call)) catch unreachable;
+                    }
+                    svg.gradient(allocator, &gradDefs, gradCount, gi.kind == 17, coords, channels);
                 }
                 gradCount += 1;
 
