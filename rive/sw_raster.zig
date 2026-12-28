@@ -295,7 +295,7 @@ pub const Frame = struct {
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
         const a = rgba[3];
-        f.cover(&geo, false, .{ @floatCast(rgba[0] * a), @floatCast(rgba[1] * a), @floatCast(rgba[2] * a), @floatCast(a) });
+        f.cover(&geo, false, [1]Color{.{ @floatCast(rgba[0] * a), @floatCast(rgba[1] * a), @floatCast(rgba[2] * a), @floatCast(a) }});
     }
 
     pub fn init(alloc: Allocator, w: usize, h: usize) Frame {
@@ -337,7 +337,7 @@ pub const Frame = struct {
             k += n;
         }
         if (k != pts.len) @panic("sw: extra clip coordinates");
-        f.raster(f.path.items, if (local) f.ctm() else identity, odd, null);
+        f.raster(f.path.items, if (local) f.ctm() else identity, odd, [0]Color{});
         f.path.clearRetainingCapacity();
     }
     pub fn unclip(f: *Frame) void {
@@ -348,11 +348,23 @@ pub const Frame = struct {
         f.path.append(f.alloc, .close) catch unreachable;
     }
     pub fn fill(f: *Frame, r: f64, g: f64, b: f64, a: f64, odd: bool) void {
-        f.raster(f.path.items, f.ctm(), odd, .{ @floatCast(r * a), @floatCast(g * a), @floatCast(b * a), @floatCast(a) });
+        f.fillGroup(1, .{.{ r, g, b, a }}, odd);
+    }
+
+    // One path version, transform, clip and fill rule. The group length is
+    // static, so each sample receives straight-line ordered source-over.
+    pub fn fillGroup(f: *Frame, comptime count: usize, colors: [count][4]f64, odd: bool) void {
+        if (count == 0) @compileError("empty fill group");
+        var paints: [count]Color = undefined;
+        inline for (colors, 0..) |c, i| {
+            const a = c[3];
+            paints[i] = .{ @floatCast(c[0] * a), @floatCast(c[1] * a), @floatCast(c[2] * a), @floatCast(a) };
+        }
+        f.raster(f.path.items, f.ctm(), odd, paints);
         f.painted = true;
     }
 
-    fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, src: ?Color) void {
+    fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, paints: anytype) void {
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
         const alloc = tmp.allocator();
@@ -384,17 +396,17 @@ pub const Frame = struct {
             },
         };
         if (start) |s| geo.line(cur, s);
-        f.cover(&geo, odd, src);
+        f.cover(&geo, odd, paints);
     }
 
-    fn cover(f: *Frame, geo: *Geometry, odd: bool, src: ?Color) void {
+    fn cover(f: *Frame, geo: *Geometry, odd: bool, paints: anytype) void {
         const alloc = geo.alloc;
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
         const strip = alloc.alloc(u64, f.width * tile) catch unreachable;
         const cols = (f.width + tile - 1) / tile;
         const rows = (f.height + tile - 1) / tile;
         const parent = f.clips.getLastOrNull();
-        const next = if (src == null) f.alloc.alloc(ClipTile, cols * rows) catch unreachable else null;
+        const next: ?[]ClipTile = if (paints.len == 0) f.alloc.alloc(ClipTile, cols * rows) catch unreachable else null;
         for (0..rows) |ty| {
             const y0 = ty * tile;
             const h = @min(tile, f.height - y0);
@@ -414,7 +426,9 @@ pub const Frame = struct {
                             .empty => @as(u64, 0),
                             .mixed => |v| v[k],
                         };
-                        if (src) |color| f.pixels[y0 * f.width + i].paint(bits, color, f.alloc) else {
+                        if (paints.len != 0) {
+                            inline for (paints) |color| f.pixels[y0 * f.width + i].paint(bits, color, f.alloc);
+                        } else {
                             mask[k] = bits;
                             any |= bits;
                             all &= bits;
@@ -666,4 +680,26 @@ test "acute miter falls back to bevel" {
         frames[i] = f.resolve();
     }
     try std.testing.expectEqualSlices(u8, frames[0], frames[1]);
+}
+
+test "shared coverage preserves serial order through translucent clipped paints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const colors = [_][4]f64{ .{ 1, 0, 0, 0.5 }, .{ 0, 1, 0, 0.75 }, .{ 0, 0, 1, 0.25 } };
+    var results: [3][]u8 = undefined;
+    for (0..3) |mode| {
+        var f = Frame.init(arena.allocator(), 37, 21);
+        f.clip(&.{ 0, 1, 1, 5 }, &.{ 0, 0, 37, 0, 17, 21 }, false, false);
+        rect(&f, 1.25, 0.5, 34, 18);
+        rect(&f, 15, 2, 6, 4);
+        switch (mode) {
+            0 => for (colors) |c| f.fill(c[0], c[1], c[2], c[3], true),
+            1 => f.fillGroup(3, colors, true),
+            else => f.fillGroup(3, .{ colors[2], colors[1], colors[0] }, true),
+        }
+        f.unclip();
+        results[mode] = f.resolve();
+    }
+    try std.testing.expectEqualSlices(u8, results[0], results[1]);
+    try std.testing.expect(!std.mem.eql(u8, results[0], results[2]));
 }
