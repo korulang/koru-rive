@@ -10228,6 +10228,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             rowValues.append(allocator, value) catch unreachable;
         }
     }
+    var entryAxes = [2]?f64{ null, null };
     {
         var sc = std.ArrayList(u8).empty;
         const nLayers = if (smGraph) |g| @as(usize, @intCast(g.layers)) else 1;
@@ -10608,6 +10609,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             if (xid0 != std.math.maxInt(u64)) joyInitX = jx;
             if (yid0 != std.math.maxInt(u64)) joyInitY = jy;
         }
+        entryAxes = .{ joyInitX, joyInitY };
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", ptr_x: f64 = -1.0, ptr_y: f64 = -1.0, ptr_tick: i64 = -1, pointers: __core.PointerState(__pointerGroups.len) = .{{}}, pointer_order: [__pointerGroups.len]usize = __pointerOrderInitial, pointer_scope_storage: [__pointerGroups.len * __pointerGroups.len]usize = undefined, pointer_blocker_storage: [__pointerGroups.len * __pointerGroups.len]usize = undefined, listener_events:u64=0, listener_pending:[__pointerGroups.len]u32=@splat(0), last_listener_event:?__core.PointerEvent=null, on_listener_event:?*const fn(__core.PointerEvent)void=null, joy_x: f64 = {s}, joy_y: f64 = {s}", .{ ff(allocator, joyInitX), ff(allocator, joyInitY) }) catch unreachable) catch unreachable;
         for (smInputs) |inp| {
             const nm = sanitize.f(allocator, inp.name);
@@ -11399,7 +11401,6 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         var joyNorm = std.ArrayList(u8).empty;
         var joyAnim = std.ArrayList(u8).empty;
         var joyCount: usize = 0;
-        var entryAxes = [2]?f64{ null, null };
         for (dec.objects, 0..) |*o, ji| {
             if (o.type_key != 148) continue;
             if (rootTimeline != null and owningArtboard(&dec, ji) != ab) continue;
@@ -11428,7 +11429,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         // An unbound NestedRemapAnimation replaces the child clock after
         // its machine tick. Keep samples keyed by the full mount call, as
         // siblings can use the same evaluator at different times.
-        if (entryPose and smGraph != null) for (childNests.items, 0..) |slots, k| {
+        if (entryPose) for (childNests.items, 0..) |slots, k| {
             if (childBound.items[k] or slots.items.len != 1) continue;
             const ns = slots.items[0];
             if (ns.otype != 98 or owningArtboard(&dec, ns.srcIdx) != ab) continue;
@@ -11441,7 +11442,9 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 };
                 for (tracksForDriver.items) |te| {
                     // Joystick animations have forced root mask bits.
-                    if (te.gateId <= 0) continue;
+                    if (rootTimeline != null) {
+                        if (te.autoplayTime == null) continue;
+                    } else if (te.gateId <= 0) continue;
                     const normalized = ((entryAxes[te.scrubAxis orelse continue] orelse continue) + 1) / 2;
                     const track = kfByIdx.items[te.trackIdx];
                     driver[axis] = core.evalKf(track, normalized * track.duration);

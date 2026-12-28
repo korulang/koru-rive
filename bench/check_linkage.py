@@ -26,21 +26,23 @@ def setup(work):
     (work / "rive").symlink_to(ROOT / "rive", target_is_directory=True)
 
 
-def compile_scene(work, fixture, artboard, driver):
+def compile_scene(work, fixture, artboard, driver, autoplay=False):
     (work / "linkage.kz").write_text(driver)
     (work / "spike3.svg").unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SPIKE3_") and k != "RIVE_INPUTS"}
     env.update(SPIKE3_RIV=str(fixture), SPIKE3_AB=artboard, SPIKE3_FRAME_DIR=str(work))
+    if autoplay:
+        env["SPIKE3_ROOT_PLAYBACK"] = "autoplay"
     exe = work / "record"
     subprocess.run(["koruc", "build", "linkage.kz", "--build=recorder",
                     "-O", "ReleaseFast", "-o", exe], env=env, cwd=work, check=True)
     return exe, env, ElementTree.parse(work / "spike3.svg")
 
 
-def check_entry(work, name, board):
+def check_entry(work, name, board, autoplay=False):
     fixture = ROOT / "fixtures/gradients/gradients.riv" if name == "gradients" else BALL.with_name(name + ".riv")
     exe, env, svg = compile_scene(work, fixture, board,
-                                  (ROOT / "bench-gate.kz").read_text())
+                                  (ROOT / "bench-gate.kz").read_text(), autoplay)
     out = work / (name + ".jsonl")
     subprocess.run([exe], cwd=work, env=dict(env, SPIKE3_OUT_REC=str(out)), check=True)
     ops = [json.loads(line) for line in out.read_text().splitlines()]
@@ -182,7 +184,7 @@ def check_entry(work, name, board):
         matrix = [op["m"] for op in ops if op["op"] == "transform.push"][-1]
         if matrix != [1, 0, 0, 1, 239.6667, 316.9970]:
             raise ValueError(f"incorrect recorder entry transform {matrix}")
-    print(f"{name} entry checked")
+    print(f"{name} entry checked" + (" (autoplay)" if autoplay else ""))
 
 
 def compile_frames(work):
@@ -236,6 +238,7 @@ if __name__ == "__main__":
         check_entry(work, "gradients", "Gradients")
         check_entry(work, "trim_path_linear", "New Artboard")
         check_entry(work, "echo_show_demo", "Main_Artboard")
+        check_entry(work, "echo_show_demo", "Main_Artboard", autoplay=True)
         check_entry(work, "click_event", "art-2")
         check_entry(work, "ball_test", "Artboard")
         actual = compile_frames(work)
