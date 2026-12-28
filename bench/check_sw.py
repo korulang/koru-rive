@@ -22,7 +22,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, autoplay=False):
+def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, autoplay=False, target="sw"):
     setup(work)
     if motion:
         # Save the dt=0 render before frames() advances the same scene.
@@ -43,7 +43,7 @@ def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, 
         env.update(SPIKE3_FB_W=str(viewport[0]), SPIKE3_FB_H=str(viewport[1]))
     if not motion or autoplay:
         env["SPIKE3_ROOT_PLAYBACK"] = "autoplay"
-    run("koruc", "build", "bench-gate.kz", "--build=sw", "-O", "ReleaseFast",
+    run("koruc", "build", "bench-gate.kz", f"--build={target}", "-O", "ReleaseFast",
         "-o", exe, cwd=work, env=env)
     asset.unlink()
     return exe

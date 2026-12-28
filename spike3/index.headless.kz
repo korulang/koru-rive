@@ -1,0 +1,294 @@
+const SwFrame = @import("rive/sw_raster.zig").Frame;
+var sw_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var sw_sources = @import("rive/sw_raster.zig").Sources{.alloc=std.heap.page_allocator};
+var sw_target: ?SwFrame = null;
+
+// Only the most recent successful flush can supply a frame.save.
+var sw_flushed = false;
+fn swOutput() []const u8 {
+    return std.posix.getenv("SPIKE3_OUT_RGBA") orelse "spike3.rgba";
+}
+
+fn swFrame() *SwFrame {
+    return if (sw_target) |*frame| frame else @panic("sw: no active frame");
+}
+fn repeatRender() bool { return false; }
+fn finishScriptPath() void { @panic("sw: unsupported script path"); }
+
+~pub tor frame.begin { f: i64, width: f64, height: f64 }
+~proc frame.begin|zig {
+    _ = f;
+    if (sw_target != null) @panic("sw: nested frame");
+    sw_flushed = false;
+    beginHeadless(@intFromFloat(@round(width)), @intFromFloat(@round(height)));
+}
+
+~pub tor frame.flush { f: i64 }
+~proc frame.flush|zig {
+    _ = f;
+    if (sw_sources.active != null) @panic("sw: unclosed source");
+    const rgba = resolveHeadless();
+    const path = swOutput();
+    std.fs.cwd().writeFile(.{ .sub_path = path, .data = rgba }) catch @panic("sw: failed to write RGBA");
+    sw_flushed = true;
+    sw_target = null;
+    _ = sw_arena.reset(.free_all);
+}
+
+~pub tor transform.push { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
+~proc transform.push|zig {
+    _ = f;
+    swFrame().push(.{ a,b,c,d,e,g });
+}
+
+~pub tor transform.pop { f: i64 }
+~proc transform.pop|zig {
+    _ = f;
+    swFrame().pop();
+}
+
+~pub tor path.move { f: i64, x: f64, y: f64 }
+~proc path.move|zig {
+    _ = f;
+    swFrame().move(x,y);
+}
+
+~pub tor path.line { f: i64, x: f64, y: f64 }
+~proc path.line|zig {
+    _ = f;
+    swFrame().line(x,y);
+}
+
+~pub tor path.cubic { f: i64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+~proc path.cubic|zig {
+    _ = f;
+    swFrame().cubic(c1x,c1y,c2x,c2y,x,y);
+}
+
+~pub tor path.close { f: i64 }
+~proc path.close|zig {
+    _ = f;
+    swFrame().close();
+}
+
+~pub tor draw.fill { f: i64, r: f64, g: f64, b: f64, a: f64 }
+~proc draw.fill|zig {
+    _ = f;
+    swFrame().fill(r,g,b,a,false);
+}
+
+~pub tor clip.pushLocal { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushLocal|zig {
+    _ = f;
+    swFrame().clip(verbs,pts,true,false);
+}
+
+~pub tor clip.pop { f: i64 }
+~proc clip.pop|zig {
+    _ = f;
+    swFrame().unclip();
+}
+
+~pub tor script.releaseCanvas { id: usize }
+~proc script.releaseCanvas|zig {
+    sw_sources.release(id);
+}
+
+~pub tor clip.pushLocalEvenOdd { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushLocalEvenOdd|zig {
+    _ = f;
+    swFrame().clip(verbs,pts,true,true);
+}
+
+~pub tor path.worldStroke { f: i64, a: f64, b: f64, c: f64, d: f64, e: f64, g: f64 }
+~proc path.worldStroke|zig {
+    _ = f;
+    swFrame().worldStroke(.{a,b,c,d,e,g});
+}
+
+~pub tor draw.stroke { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, rootBorder: bool = false }
+~proc draw.stroke|zig {
+    _ = f;
+    _ = rootBorder; // Optimization hint. Rasterize the actual contour.
+    swFrame().stroke(.{r,g,b,a},thickness,join,cap);
+}
+
+~pub tor clip.push { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.push|zig {
+    _ = f;
+    swFrame().clip(verbs,pts,false,false);
+}
+
+~pub tor clip.pushEvenOdd { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushEvenOdd|zig {
+    _ = f;
+    swFrame().clip(verbs,pts,false,true);
+}
+
+~pub tor script.beginSource { id: usize, w: u32, h: u32 }
+~proc script.beginSource|zig {
+    if(swFrame().plan != null) @panic("tiles: offscreen sources unsupported");
+    sw_sources.begin(swFrame(),id,w,h);
+}
+
+~pub tor script.endSource { id: usize }
+~proc script.endSource|zig {
+    sw_sources.end(swFrame(),id);
+}
+
+~pub tor script.renderCanvas { draw: ScriptGpu.Draw, id: usize, opacity: f64, tick: f64 }
+~proc script.renderCanvas|zig {
+    _ = draw; _ = id; _ = opacity; _ = tick;
+    @panic("sw: unsupported script.renderCanvas");
+}
+
+~pub tor frame.save { dir: string, index: usize }
+~proc frame.save|zig {
+    if (!sw_flushed) @panic("sw: frame.save without flush");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.rgba", .{dir, index}) catch @panic("sw: frame path too long");
+    const cwd = std.fs.cwd();
+    cwd.copyFile(swOutput(), cwd, name, .{}) catch @panic("sw: failed to save frame");
+    sw_flushed = false;
+}
+
+~pub tor feather.outer { f: i64, strength: f64 }
+~proc feather.outer|zig {
+    _ = f; _ = strength;
+    @panic("sw: unsupported feather.outer");
+}
+
+~pub tor draw.fillGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []const f64 }
+~proc draw.fillGradient|zig {
+    _ = f;
+    swFrame().fillPaint(.{.opacity=opacity,.stops=stops,.kind=kind,.start=.{sx,sy},.end=.{ex,ey}},false);
+}
+
+~pub tor draw.strokeGradient { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []const f64 }
+~proc draw.strokeGradient|zig {
+    _ = f;
+    swFrame().strokePaint(.{.opacity=opacity,.stops=stops,.kind=kind,.start=.{sx,sy},.end=.{ex,ey}},thickness,join,cap);
+}
+
+~pub tor draw.fillAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64 }
+~proc draw.fillAngularGradient|zig {
+    _ = f;
+    swFrame().fillPaint(.{.opacity=opacity,.stops=stops,.kind=2,.start=.{tx,ty},.end=.{scx,scy},.rotation=rot},false);
+}
+
+~pub tor draw.strokeAngularGradient { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64 }
+~proc draw.strokeAngularGradient|zig {
+    _ = f;
+    swFrame().strokePaint(.{.opacity=opacity,.stops=stops,.kind=2,.start=.{tx,ty},.end=.{scx,scy},.rotation=rot},thickness,join,cap);
+}
+
+pub const BoundNumberRun = @import("rive/binding.zig").Run;
+~pub tor path.numberRun { f: i64, run: BoundNumberRun }
+~proc path.numberRun|zig {
+    _ = f;
+    swFrame().numberRun(run);
+}
+
+~pub tor path.bakedTrim { f: i64 }
+~proc path.bakedTrim|zig {
+    _ = f;
+    // Input is already cut. No tessellation cache to invalidate here.
+}
+
+~pub tor path.dash { f: i64, off: f64, offPct: i64, spec: []f64 }
+~proc path.dash|zig {
+    _ = f;
+    swFrame().effect(koru_kr.koru_trim,.{.dash=spec,.offset=off,.percent=offPct!=0});
+}
+
+~pub tor path.trim { f: i64, s: f64, e: f64, off: f64, m: f64, fill: bool = false }
+~proc path.trim|zig {
+    _ = f;
+    swFrame().effect(koru_kr.koru_trim,.{.start=s,.end=e,.offset=off,.mode=m,.fill=fill});
+}
+
+~pub tor draw.fillBlend { f: i64, r: f64, g: f64, b: f64, a: f64, blend: i64, amt: f64 }
+~proc draw.fillBlend|zig {
+    _ = f;
+    swFrame().fillPaint(.{.rgba=.{r,g,b,a},.mode=blend,.amount=amt},false);
+}
+
+~pub tor draw.fillEvenOdd { f: i64, r: f64, g: f64, b: f64, a: f64, blend: i64, amt: f64 }
+~proc draw.fillEvenOdd|zig {
+    _ = f;
+    swFrame().fillPaint(.{.rgba=.{r,g,b,a},.mode=blend,.amount=amt},true);
+}
+
+~pub tor draw.strokeBlend { f: i64, r: f64, g: f64, b: f64, a: f64, thickness: f64, join: i64, cap: i64, blend: i64, amt: f64 }
+~proc draw.strokeBlend|zig {
+    _ = f;
+    swFrame().strokePaint(.{.rgba=.{r,g,b,a},.mode=blend,.amount=amt},thickness,join,cap);
+}
+
+~pub tor draw.fillGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, stops: []f64, blend: i64, amt: f64 }
+~proc draw.fillGradientBlend|zig {
+    _ = f;
+    swFrame().fillPaint(.{.opacity=opacity,.stops=stops,.kind=kind,.start=.{sx,sy},.end=.{ex,ey},.mode=blend,.amount=amt},false);
+}
+
+~pub tor draw.strokeGradientBlend { f: i64, kind: i64, opacity: f64, sx: f64, sy: f64, ex: f64, ey: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
+~proc draw.strokeGradientBlend|zig {
+    _ = f;
+    swFrame().strokePaint(.{.opacity=opacity,.stops=stops,.kind=kind,.start=.{sx,sy},.end=.{ex,ey},.mode=blend,.amount=amt},thickness,join,cap);
+}
+
+~pub tor draw.fillAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, stops: []f64, blend: i64, amt: f64 }
+~proc draw.fillAngularGradientBlend|zig {
+    _ = f;
+    swFrame().fillPaint(.{.opacity=opacity,.stops=stops,.kind=2,.start=.{tx,ty},.end=.{scx,scy},.rotation=rot,.mode=blend,.amount=amt},false);
+}
+
+~pub tor draw.strokeAngularGradientBlend { f: i64, opacity: f64, tx: f64, ty: f64, rot: f64, scx: f64, scy: f64, thickness: f64, join: i64, cap: i64, stops: []f64, blend: i64, amt: f64 }
+~proc draw.strokeAngularGradientBlend|zig {
+    _ = f;
+    swFrame().strokePaint(.{.opacity=opacity,.stops=stops,.kind=2,.start=.{tx,ty},.end=.{scx,scy},.rotation=rot,.mode=blend,.amount=amt},thickness,join,cap);
+}
+
+~pub tor feather.pushInner { f: i64, verbs: []f64, pts: []f64, strength: f64, offX: f64, offY: f64, spaceWorld: i64 }
+~proc feather.pushInner|zig {
+    _ = f;
+    if (strength != 0) @panic("sw: unsupported inner blur");
+    swFrame().inner(verbs,pts,.{offX,offY},spaceWorld != 0);
+}
+
+~pub tor feather.pop { f: i64 }
+~proc feather.pop|zig {
+    _ = f;
+    swFrame().unclip();
+}
+
+~pub tor clip.pushMajority { f: i64, verbs: []f64, pts: []f64 }
+~proc clip.pushMajority|zig {
+    _ = f;
+    // Software reference profile intersects true sample masks.
+    swFrame().clip(verbs,pts,false,false);
+}
+
+~pub tor draw.image { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64, fitted: bool = false }
+~proc draw.image|zig {
+    _ = f;
+    swFrame().image(bytes,w,h,ox,oy,o,fitted,3,0);
+}
+
+~pub tor draw.imageBlend { f: i64, bytes: string, w: f64, h: f64, ox: f64, oy: f64, o: f64, blend: i64, amt: f64 }
+~proc draw.imageBlend|zig {
+    _ = f;
+    swFrame().image(bytes,w,h,ox,oy,o,false,blend,amt);
+}
+
+~pub tor draw.skinnedMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64 }
+~proc draw.skinnedMesh|zig {
+    _ = f;
+    swFrame().skinnedMesh(.{.bones=boneMats,.verts=verts,.indices=widx,.weights=wval,.triangles=tris});
+}
+
+~pub tor draw.sourceMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, id: usize }
+~proc draw.sourceMesh|zig {
+    _ = f;
+    sw_sources.draw(swFrame(),id,.{.bones=boneMats,.verts=verts,.indices=widx,.weights=wval,.triangles=tris},uvs);
+}
