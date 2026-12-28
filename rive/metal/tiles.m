@@ -27,7 +27,7 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc endEncoding];
 }
 static id<MTLCommandBuffer> pending[3], frame;
-static id<MTLBuffer> bits, rgba, paints, stops, texels;
+static id<MTLBuffer> bits, rgba, paints, stops, texels, atlas;
 static unsigned cursor;
 static BOOL profile;
 static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
@@ -85,6 +85,16 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             size_t pixels=(size_t)info[0]*info[3]*4;
             if (!rgba || rgba.length!=pixels)
                 rgba = [device newBufferWithLength:pixels options:0];
+            // New layouts and growth start cold. Older in-flight commands
+            // retain their buffers. A zero alpha marks an unfilled pixel.
+            size_t need=MAX(1,info[5])*16;
+            if (info[6] || !atlas || atlas.length<need) {
+                size_t size=16;
+                while(size<need) size*=2;
+                atlas=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                if (!atlas) abort();
+                memset(atlas.contents,0,size);
+            }
             paints=upload(data[4]);
             stops=upload(data[6]);
             texels=upload(data[7]);
@@ -125,6 +135,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         [enc setBuffer:rgba offset:0 atIndex:5];
         [enc setBuffer:stops offset:0 atIndex:7];
         [enc setBuffer:texels offset:0 atIndex:8];
+        [enc setBuffer:atlas offset:0 atIndex:9];
         [enc setBytes:info length:16 atIndex:6];
         dispatch(enc,composite,tiles*256);
         if(profile) {

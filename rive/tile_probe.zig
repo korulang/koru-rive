@@ -66,6 +66,7 @@ pub fn main() !void {
         previous = actual;
     }
     try checkRetention(a);
+    try checkGradient(a);
     std.debug.print("PASS masks and RGBA both orders\n", .{});
 }
 
@@ -91,5 +92,32 @@ fn checkRetention(a: std.mem.Allocator) !void {
         overlay(&host, x, alpha);
         overlay(&gpu, x, alpha);
         try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(48, 16, @embedFile("tiles.metallib")));
+    }
+}
+
+// Warm one ordinal, reveal new pixels, change individual shade inputs,
+// then return to the original descriptor. A slot-only key goes stale.
+fn checkGradient(a: std.mem.Allocator) !void {
+    const tiles = @import("tile_plan.zig");
+    const layout = [_]tiles.Slot{.{ .ordinal = 0, .role = .paint, .parent = 0 }};
+    for (0..9) |i| {
+        var host = sw.Frame.init(a, 32, 16);
+        var gpu = sw.Frame.init(a, 32, 16);
+        var plan = tiles.Plan{ .a = a, .layout = &layout };
+        gpu.plan = &plan;
+        const stops = [_]f64{ 1, 0, 0, 1, 0, 0, if (i == 4) 1 else 0, 1, 1, 1 };
+        for ([_]*sw.Frame{ &host, &gpu }) |f| {
+            if (i == 5) f.push(.{ 1, 0, 0, 1, 4, 0 });
+            rect(f, 0, 0, if (i < 3) 16 else 32, 16);
+            f.fillPaint(.{
+                .kind = if (i == 6) 1 else 0,
+                .mode = if (i == 7) 14 else 3,
+                .opacity = if (i == 3) 1 else 0.5,
+                .end = .{ 32, 0 },
+                .stops = &stops,
+            }, false);
+            if (i == 5) f.pop();
+        }
+        try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(32, 16, @embedFile("tiles.metallib")));
     }
 }

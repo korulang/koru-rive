@@ -36,7 +36,7 @@ const Span = extern struct {
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 };
-extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [5]u32, out: ?[*]u8, masks: ?[*]u64) void;
+extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [7]u32, out: ?[*]u8, masks: ?[*]u64) void;
 const Edge = [5]i32;
 const Job = [6]u32;
 
@@ -125,7 +125,7 @@ const Source = extern struct {
     rgba: [4]f32,
     straight: [4]f32,
     inv: [6]f32,
-    axis: [4]f32,
+    atlas: [4]u32 = @splat(0),
     kind: i32,
     mode: u32,
     amount: f32,
@@ -137,6 +137,47 @@ const Source = extern struct {
 };
 comptime {
     if (@sizeOf(Source) != 104) @compileError("Metal paint layout");
+}
+
+// Each compiled paint ordinal can retain one exact gradient. Coverage,
+// clip stack and destination are independent of the source at pixel center.
+// Keep a bounded first rectangle. A move beyond it shades normally.
+const Gradient = struct {
+    key: []const u8,
+    kind: i32,
+    mode: u32,
+    rect: [4]u32 = @splat(0),
+    height: u32 = 0,
+};
+var gradients: []?Gradient = &.{};
+var gradient_store = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var gradient_pixels: u32 = 0;
+var gradient_owner: ?[*]const Slot = null;
+
+fn cacheGradient(i: usize, p: *Source, stops: []const [2]f32, lo: [2]i32, hi: [2]i32, w: usize, h: usize) void {
+    if (p.kind < 0 or p.kind > 2 or p.count == 0 or p.count > 64) return;
+    // Includes all high and low words of inverse, axis, opacity and stops.
+    const key = std.mem.sliceAsBytes(stops[p.offset..][0 .. 11 + 5 * p.count]);
+    const entry = &gradients[i];
+    if (entry.* == null) {
+        entry.* = .{ .key = gradient_store.allocator().dupe(u8, key) catch unreachable, .kind = p.kind, .mode = p.mode };
+        return;
+    }
+    const g = &entry.*.?;
+    if (g.kind != p.kind or g.mode != p.mode or !std.mem.eql(u8, key, g.key)) return;
+    if (g.height == 0) {
+        const x = u(@min(w, @as(usize, @intCast(@max(0, lo[0]))) >> 12));
+        const y = u(@min(h, @as(usize, @intCast(@max(0, lo[1]))) >> 12));
+        const width = u(@min(w, (@as(usize, @intCast(@max(0, hi[0]))) + 4095) >> 12)) - x;
+        const height = u(@min(h, (@as(usize, @intCast(@max(0, hi[1]))) + 4095) >> 12)) - y;
+        const pixels = width * height;
+        if (pixels == 0 or pixels > 4 * 1024 * 1024 - gradient_pixels) return;
+        g.rect = .{ x, y, width, gradient_pixels };
+        g.height = height;
+        gradient_pixels += pixels;
+    }
+    p.atlas = g.rect;
+    p.height = g.height;
 }
 
 fn u(n: usize) u32 {
@@ -201,7 +242,6 @@ pub const Plan = struct {
                 .rgba = .{ @floatCast(c[0] * c[3]), @floatCast(c[1] * c[3]), @floatCast(c[2] * c[3]), @floatCast(c[3]) },
                 .straight = undefined,
                 .inv = undefined,
-                .axis = .{ @floatCast(p.start[0]), @floatCast(p.start[1]), @floatCast(p.end[0]), @floatCast(p.end[1]) },
                 .kind = @intCast(p.kind),
                 .mode = @intCast(p.mode),
                 .amount = @floatCast(p.amount),
@@ -254,6 +294,15 @@ pub const Plan = struct {
         // Preserve painter order and slot identities. A positive clip can
         // only shrink a paint's bounds. A subtractive clip cannot bound it.
         const Candidate = struct { paint: usize, shape: usize, lo: [2]i32, hi: [2]i32 };
+        const shade_cache = reuse and std.posix.getenv("SPIKE3_TILE_NO_ATLAS") == null;
+        const reset = shade_cache and (gradient_owner != s.layout.?.ptr or gradients.len != sources.len);
+        if (reset) {
+            _ = gradient_store.reset(.free_all);
+            gradients = gradient_store.allocator().alloc(?Gradient, sources.len) catch unreachable;
+            @memset(gradients, null);
+            gradient_pixels = 0;
+            gradient_owner = s.layout.?.ptr;
+        }
         var visible = std.ArrayList(Candidate).empty;
         for (s.paints.items, sources, 0..) |p, *v, i| {
             v.* = p.source;
@@ -272,7 +321,10 @@ pub const Plan = struct {
                 }
                 next = clip.parent;
             }
-            if (bound.lo[0] < bound.hi[0] and bound.lo[1] < bound.hi[1]) append(s.a, &visible, bound);
+            if (bound.lo[0] < bound.hi[0] and bound.lo[1] < bound.hi[1]) {
+                if (shade_cache) cacheGradient(i, v, s.stops.items, bound.lo, bound.hi, w, h);
+                append(s.a, &visible, bound);
+            }
         }
         const colors = reuse and std.posix.getenv("SPIKE3_TILE_NO_COLOR") == null;
         const live: []bool = if (colors) s.a.alloc(bool, n) catch unreachable else &[_]bool{};
@@ -361,7 +413,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

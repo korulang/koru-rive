@@ -56,7 +56,7 @@ struct Layer { uint shape, first, count, paint; };
 struct Paint {
     packed_float4 rgba,straight;
     float inv[6];
-    packed_float4 axis;
+    packed_uint4 atlas;
     int kind;
     uint mode;
     float amount,opacity;
@@ -129,7 +129,7 @@ inline float4 gradientColor(Paint p,float2 xy,device const Pair *a) {
         for(int i=0;i<3;i++) c[i]=product(c[i],c[3]);
     return float4(c[0].x,c[1].x,c[2].x,c[3].x);
 }
-inline float4 shade(Paint p,float2 xy,device const Pair *stops,device const uchar *data) {
+inline float4 shade(Paint p,float2 xy,device const Pair *stops,device const uchar *data,device float4 *atlas) {
     if(p.kind<0) return float4(p.straight);
     float2 q=float2(p.inv[0],p.inv[1])*xy.x+float2(p.inv[2],p.inv[3])*xy.y+float2(p.inv[4],p.inv[5]);
     if(p.kind==3) {
@@ -140,6 +140,20 @@ inline float4 shade(Paint p,float2 xy,device const Pair *stops,device const ucha
         float4 v=mix(mix(fetch(p,data,a),fetch(p,data,uint2(b.x,a.y)),t.x),
                      mix(fetch(p,data,uint2(a.x,b.y)),fetch(p,data,b),t.x),t.y);
         return v.a==0 ? float4(0) : float4(v.rgb/v.a,v.a*p.opacity);
+    }
+    // Only this pixel's thread accesses its entry, including on replay.
+    // Ordered command buffers publish fills to subsequent frames.
+    if(p.height) {
+        uint4 r=p.atlas;
+        uint2 d=uint2(xy)-r.xy;
+        if(d.x<r.z && d.y<p.height) {
+            uint index=r.w+d.y*r.z+d.x;
+            float4 c=atlas[index];
+            if(c.a!=0) return c;
+            c=gradientColor(p,xy,stops+p.offset);
+            atlas[index]=c;
+            return c;
+        }
     }
     return gradientColor(p,xy,stops+p.offset);
 }
@@ -254,6 +268,7 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                     device uchar4 *out [[buffer(5)]],
                     device const Pair *stops [[buffer(7)]],
                     device const uchar *data [[buffer(8)]],
+                    device float4 *atlas [[buffer(9)]],
                     constant uint4 &info [[buffer(6)]],
                     uint i [[thread_position_in_grid]]) {
     uint tile = info.z+(i>>8), p=i&255;
@@ -278,7 +293,7 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                 uint2 m=intersectMask(bits,clips,l,p);
                 if(!any(m!=0u)) continue;
                 Paint paint=paints[l.paint];
-                float4 s=shade(paint,float2(x,y)+0.5f,stops,data);
+                float4 s=shade(paint,float2(x,y)+0.5f,stops,data,atlas);
                 if(s.a==0) continue;
                 if(n==1 && all(m==~uint2(0))){
                     dst[0]=compose(paint,s,dst[0]);
