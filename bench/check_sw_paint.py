@@ -37,6 +37,12 @@ def check(name, work):
     work.mkdir()
     asset, board, size = CASES[name]
     exe = build(work, fixture=asset, board=board, viewport=size)
+    if name == "trim_path_linear":
+        probe = work / "probe.zig"
+        probe.write_bytes((work / "output_emitted.zig").read_bytes() + b"\n" +
+                          (ROOT / "bench/sw_effects.zig").read_bytes())
+        subprocess.run(["zig", "test", probe, "-lc", "--test-filter", "sw_probe"],
+                       cwd=work, check=True)
     ours = render(work, exe, asset, size)
     svg, canvas, webgl = references(work, asset, board, size)
     grade(canvas, webgl)

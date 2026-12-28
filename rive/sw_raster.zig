@@ -1,6 +1,7 @@
 //! Headless coverage for direct spike3 calls. Geometry stays local until paint.
 //! All allocations belong to one frame arena.
 const std = @import("std");
+const vector = @import("vector_script.zig");
 const Allocator = std.mem.Allocator;
 const Color = [4]f32;
 const clear: Color = @splat(0);
@@ -328,6 +329,56 @@ pub const Frame = struct {
     clips: std.ArrayList([]ClipTile) = .empty,
     path: std.ArrayList(Segment) = .empty,
     painted: bool = false,
+
+    // Keep cubic commands through contour measurement. The world width
+    // basis is consumed later by strokePaint, even across chained cuts.
+    pub fn effect(f: *Frame, comptime trim: type, cut: vector.Cut) void {
+        const measure = if (f.stroke_base) |base| compose(inverse(base) orelse return, f.ctm()) else identity;
+        const back = inverse(measure) orelse return;
+        const input = f.alloc.alloc(vector.Command, f.path.items.len) catch unreachable;
+        for (input, f.path.items) |*cmd, seg| cmd.* = switch (seg) {
+            .move => |p| .{ .move = map(measure, p) },
+            .line => |p| .{ .line = map(measure, p) },
+            .cubic => |p| .{ .cubic = .{ map(measure, p[0]), map(measure, p[1]), map(measure, p[2]) } },
+            .close => .close,
+        };
+        const output = vector.cutPath(trim, f.alloc, input, cut) catch @panic("sw: path effect allocation");
+        f.painted = false;
+        f.path.clearRetainingCapacity();
+        for (output) |cmd| f.path.append(f.alloc, switch (cmd) {
+            .move => |p| .{ .move = map(back, p) },
+            .line => |p| .{ .line = map(back, p) },
+            .cubic => |p| .{ .cubic = .{ map(back, p[0]), map(back, p[1]), map(back, p[2]) } },
+            .close => .close,
+        }) catch unreachable;
+    }
+
+    pub fn numberRun(f: *Frame, run: @import("binding.zig").Run) void {
+        var x = run.x;
+        for (run.bytes, 0..) |_, i| {
+            const glyph = run.glyph(i) orelse continue;
+            var k: usize = 0;
+            for (glyph.verbs) |v| {
+                const n: usize = switch (v) {
+                    0, 1 => 2,
+                    4 => 6,
+                    5 => 0,
+                    else => @panic("sw: unknown glyph verb"),
+                };
+                if (k + n > glyph.coords.len) @panic("sw: missing glyph points");
+                const p = glyph.coords[k..];
+                switch (v) {
+                    0 => f.move(x + p[0], p[1]),
+                    1 => f.line(x + p[0], p[1]),
+                    4 => f.cubic(x + p[0], p[1], x + p[2], p[3], x + p[4], p[5]),
+                    else => f.close(),
+                }
+                k += n;
+            }
+            if (k != glyph.coords.len) @panic("sw: unused glyph points");
+            x += run.step(glyph, i);
+        }
+    }
 
     pub fn worldStroke(f: *Frame, base: Matrix) void {
         const stack = f.transforms.items;
