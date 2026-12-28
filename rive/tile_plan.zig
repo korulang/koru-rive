@@ -87,7 +87,11 @@ const Shape = struct {
     hi: [2]i32,
     tile: ?usize = null,
     job: u32 = 0,
-    bands: []Band = &.{},
+    // Tiles are visited in row order. A producer needs only its last
+    // materialized band within the current upload strip.
+    band_row: ?u32 = null,
+    band_strip: usize = 0,
+    band: Band = undefined,
     memo_hit: bool = false,
 };
 const Paint = struct { shape: usize, source: Source };
@@ -220,24 +224,7 @@ pub const Plan = struct {
         const n = cols * ((h + 15) / 16);
         const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
         if (reuse) prepare(s.layout.?, n);
-        // An edge can contribute winding anywhere to its right, but only
-        // within [ay,by). Share that exact conservative list across a row.
-        const rows = (h + 15) / 16;
         var binned = std.ArrayList(Edge).empty;
-        for (s.shapes.items) |*sh| {
-            sh.bands = s.a.alloc(Band, rows) catch unreachable;
-            for (sh.bands, 0..) |*band, row| {
-                const top = u(row) << 16; // 16 pixels in Q12
-                const bottom = top + 65536;
-                const first = u(binned.items.len);
-                if (sh.hi[1] > top and sh.lo[1] < bottom) {
-                    for (s.edges.items[sh.first..][0..sh.count]) |e| {
-                        if (e[1] < bottom and e[3] > top) append(s.a, &binned, e);
-                    }
-                }
-                band.* = .{ .first = first, .count = u(binned.items.len) - first };
-            }
-        }
         var jobs = std.ArrayList(Job).empty;
         var ids = std.ArrayList(usize).empty;
         var clips = std.ArrayList(u32).empty;
@@ -287,6 +274,7 @@ pub const Plan = struct {
         var refs: usize = 0;
         while (t < n) {
             const start = t;
+            binned.clearRetainingCapacity();
             jobs.clearRetainingCapacity();
             ids.clearRetainingCapacity();
             clips.clearRetainingCapacity();
@@ -324,7 +312,23 @@ pub const Plan = struct {
                                 }
                             }
                             if (produce) {
-                                const band = m.bands[y / 16];
+                                // A retained mask needs no edges at all. On
+                                // misses include all crossings to the left,
+                                // restricting only the half-open y range.
+                                if (m.band_row != y or m.band_strip != start) {
+                                    const top = y * 4096;
+                                    const bottom = top + 65536;
+                                    const first_edge = u(binned.items.len);
+                                    if (m.hi[1] > top and m.lo[1] < bottom) {
+                                        for (s.edges.items[m.first..][0..m.count]) |e| {
+                                            if (e[1] < bottom and e[3] > top) append(s.a, &binned, e);
+                                        }
+                                    }
+                                    m.band_row = y;
+                                    m.band_strip = start;
+                                    m.band = .{ .first = first_edge, .count = u(binned.items.len) - first_edge };
+                                }
+                                const band = m.band;
                                 append(s.a, &jobs, .{ x, y, band.first, band.count, @intFromBool(m.odd), m.job });
                                 if (s.verify) append(s.a, &ids, id);
                             }

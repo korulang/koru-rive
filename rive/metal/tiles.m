@@ -27,7 +27,7 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc endEncoding];
 }
 static id<MTLCommandBuffer> pending[3], frame;
-static id<MTLBuffer> bits, rgba, edges, paints, stops, texels;
+static id<MTLBuffer> bits, rgba, paints, stops, texels;
 static unsigned cursor;
 static BOOL profile;
 static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
@@ -85,7 +85,6 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             size_t pixels=(size_t)info[0]*info[3]*4;
             if (!rgba || rgba.length!=pixels)
                 rgba = [device newBufferWithLength:pixels options:0];
-            edges=upload(data[0]);
             paints=upload(data[4]);
             stops=upload(data[6]);
             texels=upload(data[7]);
@@ -103,13 +102,13 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             for(size_t i=0;i<tiles;i++) kept+=((const unsigned*)data[5].ptr)[i]>>31;
             jobsTotal+=jobs;
             for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[6*i+3];
-            payload+=data[1].len+data[2].len+data[3].len+data[5].len;
-            if(!info[2]) payload+=data[0].len+data[4].len+data[6].len+data[7].len;
+            payload+=data[0].len+data[1].len+data[2].len+data[3].len+data[5].len;
+            if(!info[2]) payload+=data[4].len+data[6].len+data[7].len;
             t=nowMs();
         }
         if (jobs) {
             id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
-            [enc setBuffer:edges offset:0 atIndex:0];
+            [enc setBuffer:upload(data[0]) offset:0 atIndex:0];
             [enc setBuffer:upload(data[1]) offset:0 atIndex:1];
             [enc setBuffer:bits offset:0 atIndex:2];
             dispatch(enc,coverage,jobs*256);
