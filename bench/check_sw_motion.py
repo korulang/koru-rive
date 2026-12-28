@@ -27,7 +27,12 @@ def series(dest, exe):
                  env=dict(SPIKE3_FRAME_COUNT=str(COUNT - 1), SPIKE3_FRAME_DIR=str(steps),
                           SPIKE3_TRACE="1", SPIKE3_FRAME_DT=str(1 / 30)))
     (dest / "clock.log").write_text(result.stderr)
-    clocks = re.findall(r"^frame (\d+) .* clock=([\d.]+)$", result.stderr, re.M)
+    return validate_series(dest)
+
+
+def validate_series(dest):
+    steps = dest / "steps"
+    clocks = re.findall(r"^frame (\d+) .* clock=([\d.]+)$", (dest / "clock.log").read_text(), re.M)
     if [(int(i), float(t)) for i, t in clocks] != [(i, i + 1) for i in range(COUNT - 1)]:
         raise ValueError(f"incorrect software clock {clocks}")
     files = [steps / f"spike3-frame-{i}.rgba" for i in range(COUNT - 1)]
@@ -36,20 +41,26 @@ def series(dest, exe):
     return [dest / "spike3-frame-0.rgba", *files]
 
 
-def capture(work, backend):
+def capture(work, backend, fixture=BALL, size="500", board="Artboard", machine="State Machine 1"):
     dest = work / backend
     dest.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIVE_")}
-    env.update(RIVE_FIXTURE=str(BALL), RIVE_BROWSER_SERIES=str(dest), RIVE_TRACE_CLOCK="1")
+    env.update(RIVE_FIXTURE=str(fixture), RIVE_BROWSER_SERIES=str(dest), RIVE_TRACE_CLOCK="1")
     result = run("node", ROOT / "oracle/render_browser.mjs", backend, str(COUNT),
-                 dest / "last.png", "500", "Artboard", "State Machine 1",
+                 dest / "last.png", size, board, *([machine] if machine else []),
                  env=env, capture_output=True, text=True)
     (dest / "clock.log").write_text(result.stderr + result.stdout)
-    meta = json.loads(result.stdout.splitlines()[-1])
-    if meta["cbCounts"] != [1] * COUNT or meta["errors"] or meta["sm"] != "State Machine 1":
+    validate_capture(dest, backend, machine)
+
+
+def validate_capture(dest, backend, machine):
+    lines = (dest / "clock.log").read_text().splitlines()
+    meta = json.loads(lines[-1])
+    if meta["cbCounts"] != [1] * COUNT or meta["errors"] or meta.get("sm") != machine:
         raise ValueError(f"invalid {backend} capture {meta}")
-    clock, = [json.loads(line[6:]) for line in result.stderr.splitlines() if line.startswith("CLOCK ")]
-    if any(step["method"] != "advanceAndApply" for step in clock):
+    clock, = [json.loads(line[6:]) for line in lines if line.startswith("CLOCK ")]
+    method = "advanceAndApply" if machine else "advance"
+    if any(step["method"] != method or step["index"] != 0 for step in clock):
         raise ValueError("wrong playback driver")
     np.testing.assert_allclose([step["dt"] for step in clock], [0] + [1/30] * (COUNT-1),
                                atol=1e-12, rtol=0)
