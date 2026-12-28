@@ -11,7 +11,7 @@
 var tilePlan: @import("rive/tile_plan.zig").Plan = undefined;
 fn beginHeadless(w: usize, h: usize) void {
     const a = sw_arena.allocator();
-    tilePlan = .{ .a = a, .layout = &@field(@This(), "__tileLayout") };
+    tilePlan = .{ .capture = !tileBench, .a = a, .layout = &@field(@This(), "__tileLayout") };
     sw_target = .{ .width=w, .height=h, .alloc=a, .pixels=&.{}, .plan=&tilePlan };
 }
 fn resolveHeadless() []u8 {
@@ -31,4 +31,29 @@ pub const TileRun = []const TileSegment;
     if (target.painted) target.path.clearRetainingCapacity();
     target.painted = false;
     target.path.appendSlice(target.alloc, segments) catch unreachable;
+}
+
+// Only the dedicated benchmark driver can suppress frame capture.
+var tileBench = false;
+extern fn drainTiles() void;
+~pub tor measureTiles { s: *Scene<instance> }
+~proc measureTiles|zig {
+    const n = std.fmt.parseInt(usize, std.posix.getenv("SPIKE3_FRAME_COUNT") orelse "320", 10) catch unreachable;
+    const warm = std.fmt.parseInt(usize, std.posix.getenv("SPIKE3_WARMUP") orelse "10", 10) catch unreachable;
+    if (warm >= n) @panic("empty measurement");
+    tileBench = true;
+    defer tileBench = false;
+    var timer = std.time.Timer.start() catch unreachable;
+    for (0..n) |i| {
+        if (i == warm) {
+            drainTiles();
+            timer.reset();
+        }
+        _ = advance_event.handler(&.{ .s = s, .dt = 1.0/30.0 });
+        __applyScheduledInputs(s, @intCast(i+1));
+        _ = render_event.handler(&.{ .s = s });
+    }
+    drainTiles();
+    const ns = timer.read();
+    std.debug.print("tiles warm={d} frames={d} drained_ns={d} ns_per_frame={d}\n", .{warm,n-warm,ns,ns/(n-warm)});
 }

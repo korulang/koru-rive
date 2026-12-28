@@ -10,7 +10,7 @@ const Span = extern struct {
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 };
-extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [4]u32, out: [*]u8, masks: ?[*]u64) void;
+extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [4]u32, out: ?[*]u8, masks: ?[*]u64) void;
 const Edge = [5]i32;
 const Job = [5]u32;
 const Layer = [4]u32;
@@ -60,6 +60,7 @@ pub const Plan = struct {
     stack: std.ArrayList(usize) = .empty,
     stops: std.ArrayList([2]f32) = .empty,
     texels: std.ArrayList(u8) = .empty,
+    capture: bool = true,
     verify: bool = false,
     reference: std.ArrayList([]sw.Edge) = .empty,
 
@@ -137,7 +138,7 @@ pub const Plan = struct {
     pub fn resolve(s: *Plan, w: usize, h: usize, library: []const u8) []u8 {
         if (s.layout) |slots| if (slots.len != s.shapes.items.len) @panic("tiles: incomplete coverage plan");
         if (s.stack.items.len != 0) @panic("unbalanced tile clips");
-        const out = s.a.alloc(u8, w * h * 4) catch unreachable;
+        const out: []u8 = if (s.capture) s.a.alloc(u8, w * h * 4) catch unreachable else &[_]u8{};
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
         var jobs = std.ArrayList(Job).empty;
@@ -174,7 +175,7 @@ pub const Plan = struct {
                             m.tile = t;
                             m.job = u(jobs.items.len);
                             append(s.a, &jobs, .{ x, y, m.first, m.count, @intFromBool(m.odd) });
-                            append(s.a, &ids, id);
+                            if (s.verify) append(s.a, &ids, id);
                         }
                         if (id == p.shape) own = m.job else append(s.a, &clips, m.job | (if (m.subtract) @as(u32, 1 << 31) else 0));
                         next = m.parent;
@@ -184,14 +185,14 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(s.edges.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, out.ptr, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(s.edges.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };
             total += jobs.items.len;
             refs += layers.items.len;
         }
-        std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edges.items.len, total, refs });
+        if (s.capture) std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edges.items.len, total, refs });
         return out;
     }
 };

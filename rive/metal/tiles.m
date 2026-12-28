@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 
-// Synchronous verification path. Keep device objects alive across frames.
+// One queue and at most three frames outstanding. Command buffers retain
+// uploaded copies independently of the host frame arena.
 typedef struct { const void *ptr; size_t len; } Span;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -25,10 +26,39 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc endEncoding];
 }
+static id<MTLCommandBuffer> pending[3], frame;
+static id<MTLBuffer> bits, rgba, edges, paints, stops, texels;
+static unsigned cursor;
+static BOOL profile;
+static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
+static size_t strips, jobsTotal, edgeLists, payload;
+static double nowMs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-6;
+}
+// Diagnostic only. Split stages to obtain independent GPU timestamps.
+static void sample(id<MTLCommandBuffer> cb, double *metric) {
+    double t=nowMs();
+    [cb commit];
+    submitMs+=nowMs()-t;
+    [cb waitUntilCompleted];
+    if (cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); abort(); }
+    *metric += (cb.GPUEndTime-cb.GPUStartTime)*1000;
+}
+static void retire(unsigned i) {
+    id<MTLCommandBuffer> cb = pending[i];
+    if (!cb) return;
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); abort(); }
+    pending[i] = nil;
+}
+void drainTiles(void) {
+    for (unsigned i=0;i<3;i++) retire(i);
+}
 void renderTiles(Span library, const Span *data, const unsigned *info,
                  void *output, void *masks) {
     @autoreleasepool {
         if (!queue) {
+            profile = getenv("SPIKE3_TILE_STATS")!=NULL;
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueue];
             if (!queue) abort();
@@ -40,36 +70,73 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             composite = pipeline(lib,@"ordered");
             fprintf(stderr,"Metal device %s\n", device.name.UTF8String);
         }
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
         size_t jobs=data[1].len/20, tiles=data[5].len/4-1;
-        id<MTLBuffer> bits=[device newBufferWithLength:MAX(16,jobs*2048) options:0];
-        id<MTLBuffer> rgba=[device newBufferWithLength:info[0]*info[3]*4 options:0];
+        double t=profile ? nowMs() : 0;
+        if (!info[2] || masks) {
+            coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
+            strips=jobsTotal=edgeLists=payload=0;
+            retire(cursor);
+            frame = [queue commandBuffer];
+            rgba = [device newBufferWithLength:info[0]*info[3]*4 options:0];
+            edges=upload(data[0]);
+            paints=upload(data[4]);
+            stops=upload(data[6]);
+            texels=upload(data[7]);
+        }
+        id<MTLCommandBuffer> cb=frame;
+        if (!bits || bits.length < jobs*2048)
+            bits=[device newBufferWithLength:MAX(16,jobs*2048) options:MTLResourceStorageModeShared];
         if (!bits || !rgba || !cb) abort();
+        if(profile) {
+            setupMs+=nowMs()-t;
+            ++strips;
+            jobsTotal+=jobs;
+            for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[5*i+3];
+            payload+=data[1].len+data[2].len+data[3].len+data[5].len;
+            if(!info[2]) payload+=data[0].len+data[4].len+data[6].len+data[7].len;
+            t=nowMs();
+        }
         if (jobs) {
             id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
-            [enc setBuffer:upload(data[0]) offset:0 atIndex:0];
+            [enc setBuffer:edges offset:0 atIndex:0];
             [enc setBuffer:upload(data[1]) offset:0 atIndex:1];
             [enc setBuffer:bits offset:0 atIndex:2];
             dispatch(enc,coverage,jobs*256);
+            if(profile) {
+                encodeMs+=nowMs()-t;
+                sample(cb,&coverMs);
+                t=nowMs();
+                cb=frame=[queue commandBuffer];
+            }
         }
         id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
         [enc setBuffer:bits offset:0 atIndex:0];
-        for(int i=1;i<=4;i++) [enc setBuffer:upload(data[i+1]) offset:0 atIndex:i];
+        for(int i=1;i<=4;i++) [enc setBuffer:(i==3 ? paints : upload(data[i+1])) offset:0 atIndex:i];
         [enc setBuffer:rgba offset:0 atIndex:5];
-        [enc setBuffer:upload(data[6]) offset:0 atIndex:7];
-        [enc setBuffer:upload(data[7]) offset:0 atIndex:8];
+        [enc setBuffer:stops offset:0 atIndex:7];
+        [enc setBuffer:texels offset:0 atIndex:8];
         [enc setBytes:info length:16 atIndex:6];
         dispatch(enc,composite,tiles*256);
-        [cb commit];
-        [cb waitUntilCompleted];
-        if(cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); abort(); }
-        if(masks && jobs) memcpy(masks,bits.contents,jobs*2048);
-        for(size_t i=info[2];i<info[2]+tiles;i++) {
-            size_t x=i%info[1]*16, y=i/info[1]*16;
-            for(size_t row=y;row<MIN(y+16,info[3]);row++) {
-                size_t off=(row*info[0]+x)*4;
-                memcpy((char*)output+off,(char*)rgba.contents+off,MIN(16,info[0]-x)*4);
+        if(profile) {
+            encodeMs+=nowMs()-t;
+            sample(cb,&compositeMs);
+            if(info[2]+tiles < info[1]*((info[3]+15)/16)) {
+                frame=[queue commandBuffer];
+                if(!masks) return;
             }
+            fprintf(stderr,"TILE_STATS strips=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
+                    strips,jobsTotal,edgeLists,payload,setupMs,encodeMs,submitMs,coverMs,compositeMs);
         }
+        // Tracked dependencies order each strip's mask writes and reads.
+        if (!masks && info[2]+tiles < info[1]*((info[3]+15)/16)) return;
+        if(!profile) [cb commit];
+        pending[cursor]=cb;
+        frame=nil;
+        if (output || masks) {
+            retire(cursor);
+            if(masks && jobs) memcpy(masks,bits.contents,jobs*2048);
+            if(output) memcpy(output,rgba.contents,rgba.length);
+        }
+        cursor=(cursor+1)%3;
     }
 }
