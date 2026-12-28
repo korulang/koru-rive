@@ -14819,7 +14819,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 for (argNames, 0..) |an, j| {
                     args[1 + j] = mkArg.f(allocator, an, std.fmt.allocPrint(allocator, "{s}[{d}]", .{ lcall, j }) catch unreachable);
                 }
-            } else if (chainXformAnim(&trackEvals, &dec, i) or spineAnim or chainCw or dc.followBase != null) {
+            } else if (chainXformAnim(&trackEvals, &dec, i) or spineAnim or chainCw or dc.followBase != null or
+                (nodeXformAnimB(&dec, &trackEvals, i) and matInverse(localMat(o)) == null)) {
                 // Ancestor-chain keyframes (within artboard OR across type-92
                 // spine): emit __dmat_<id>(clock, anim0..animK) composing
                 // self+ancestors+instance spine at runtime (generated post-loop).
@@ -14863,14 +14864,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const kr = kfExpr(&trackEvals, allocator, i, 15, "s", dAnim);
             const ksx = kfExpr(&trackEvals, allocator, i, 16, "s", dAnim);
             const ksy = kfExpr(&trackEvals, allocator, i, 17, "s", dAnim);
-            const linKeys = kr != null or ksx != null or ksy != null;
-            const locInv = if (linKeys) matInverse(localMat(o)) else null;
-            if (linKeys and locInv != null) {
-                // rotation/scale keyframes: push = pre x localRuntime, where
-                // pre = wm x localStatic^-1 bakes base+ancestors and
-                // localRuntime rebuilds [c*sx, s*sx, -s*sy, c*sy, x, y] with
-                // per-prop __eval_N(s.clock) overrides (exact for any ancestor
-                // transform, unlike the translation-only e/g path below).
+            const keyed = kx != null or ky != null or kr != null or ksx != null or ksy != null;
+            const locInv = if (keyed) matInverse(localMat(o)) else null;
+            if (locInv != null) {
+                // Translation keys are local too. Preserve the entire parent
+                // basis (including viewport scale and cross-axis terms).
                 const pre = matMul(wm, locInv.?);
                 const rot = propF(o.props, 15, 0);
                 const sx = propF(o.props, 16, 1);
@@ -14920,15 +14918,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 args[2] = mkArg.f(allocator, "b", ff(allocator, wm[1]));
                 args[3] = mkArg.f(allocator, "c", ff(allocator, wm[2]));
                 args[4] = mkArg.f(allocator, "d", ff(allocator, wm[3]));
-                // Keyframed x/y are LOCAL (Node.x/y, props 13/14); the world
-                // translation is parentOffset + local. Emit that as a runtime
-                // expression (translation-only composition — the common case).
-                const lx = propF(o.props, 13, 0);
-                const ly = propF(o.props, 14, 0);
-                const ex = if (kx) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[4] - lx), v }) catch unreachable else ff(allocator, wm[4]);
-                const gy = if (ky) |v| std.fmt.allocPrint(allocator, "{s} + {s}", .{ ff(allocator, wm[5] - ly), v }) catch unreachable else ff(allocator, wm[5]);
-                args[5] = mkArg.f(allocator, "e", ex);
-                args[6] = mkArg.f(allocator, "g", gy);
+                args[5] = mkArg.f(allocator, "e", ff(allocator, wm[4]));
+                args[6] = mkArg.f(allocator, "g", ff(allocator, wm[5]));
             }
             }
             invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
