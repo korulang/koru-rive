@@ -388,6 +388,7 @@ const Memo = struct {
 
     local: ?Local = null,
     attempted: bool = false,
+    translated: bool = false,
 
     // Store local vertices, including horizontal segments. A new transform
     // can change orientation, and quantization can create or remove edges.
@@ -502,10 +503,29 @@ const Memo = struct {
     };
 
     fn replay(self: *Memo, geo: *Geometry, m: Matrix) bool {
+        // A stable linear part can be folded into the cached path. In
+        // that coordinate system translation has unit singular values,
+        // even when the original placement was strongly anisotropic.
+        const same_linear = std.mem.eql(f64, self.placement.matrix[0..4], m[0..4]);
+        if (!self.attempted) self.translated = same_linear;
+        if (self.translated and !same_linear) return false;
+        const placement = if (self.translated) Matrix{ 1, 0, 0, 1, m[4], m[5] } else m;
         if (!self.attempted) {
             self.attempted = true;
             var local = Local{ .alloc = geo.alloc };
-            local.build(self.path.?, m) catch return false;
+            var path = self.path.?;
+            if (self.translated) {
+                const linear = Matrix{ m[0], m[1], m[2], m[3], 0, 0 };
+                const mapped = geo.alloc.alloc(Segment, path.len) catch unreachable;
+                for (path, mapped) |seg, *out| out.* = switch (seg) {
+                    .move => |p| .{ .move = map(linear, p) },
+                    .line => |p| .{ .line = map(linear, p) },
+                    .cubic => |p| .{ .cubic = .{ map(linear, p[0]), map(linear, p[1]), map(linear, p[2]) } },
+                    .close => .close,
+                };
+                path = mapped;
+            }
+            local.build(path, placement) catch return false;
             const bytes = std.mem.sliceAsBytes(local.vertices.items).len;
             if (bytes > space) return false;
             space -= bytes;
@@ -513,7 +533,7 @@ const Memo = struct {
             local.alloc = store.allocator();
             self.local = local;
         }
-        if (self.local) |*local| return local.replay(geo, m);
+        if (self.local) |*local| return local.replay(geo, placement);
         return false;
     }
 
