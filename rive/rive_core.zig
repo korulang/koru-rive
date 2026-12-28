@@ -1532,7 +1532,7 @@ fn buildObjectClaims(allocator: std.mem.Allocator, dec: *const Decoded) ObjectCl
 
 // Ease params for an interpolator object; null for types we don't evaluate
 // (caller decides how loudly to surface that).
-fn easeFromInterpolatorObj(io: *const RivObj) ?Ease {
+pub fn easeFromInterpolatorObj(io: *const RivObj) ?Ease {
     return switch (io.type_key) {
         28, 138 => .{ .x1 = propFK(io.props, 63, 0.42), .y1 = propFK(io.props, 64, 0.0), .x2 = propFK(io.props, 65, 0.58), .y2 = propFK(io.props, 66, 1.0), .itype = @intCast(io.type_key) },
         174 => blk: {

@@ -1,5 +1,6 @@
 // The compiler owns the immutable plan. Mutable values, pending writes and
 // interpolation histories are ordinary scene fields, never shared pointers.
+const core = @import("rive_core.zig");
 const std = @import("std");
 pub const Kind = enum { number, boolean, color, trigger, string, index, list, asset, artboard };
 pub const Value = struct {
@@ -70,11 +71,14 @@ pub const Token = struct {
     source: ?usize = null,
     name: []const u8 = "",
 };
-pub const Op = struct { pattern: []const u8 = "", tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
+pub const Op = struct { cubic: ?core.Ease = null, pattern: []const u8 = "", tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
 pub const Plan = struct { sources: []const Source = &.{}, edges: []const Edge = &.{}, ops: []const Op = &.{}, animations: usize = 0 };
-pub const Transformer = struct {
-    ctx: *anyopaque,
-    apply: *const fn (ctx: *anyopaque, factor: f32) f32,
+pub const Transformer = union(enum) {
+    cubic: core.Ease,
+    script: struct {
+        ctx: *anyopaque,
+        apply: *const fn (ctx: *anyopaque, factor: f32) f32,
+    },
 };
 const Segment = struct {
     from: f64 = 0,
@@ -83,7 +87,10 @@ const Segment = struct {
     t: f32 = 0,
     fn sample(self: Segment, duration: f32, transform: ?Transformer) f64 {
         var f = if (duration <= 0) @as(f32, 1) else @min(1, self.t / duration);
-        if (transform) |tr| f = tr.apply(tr.ctx, f);
+        if (transform) |tr| f = switch (tr) {
+            .script => |hook| hook.apply(hook.ctx, f),
+            .cubic => |ease| @floatCast(core.easeTransformFactor(f, ease)),
+        };
         if (self.color) {
             const a: u32 = @intFromFloat(self.from);
             const b: u32 = @intFromFloat(self.to);
@@ -267,9 +274,11 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
         534 => {
             if (input.kind != .number and input.kind != .color) return null;
             var transform: ?Transformer = null;
-            if (op.flag != std.math.maxInt(u32) and op.flag < hooks.len) {
+            if (op.cubic) |ease| {
+                transform = .{ .cubic = ease };
+            } else if (op.flag != std.math.maxInt(u32) and op.flag < hooks.len) {
                 const hook = hooks[op.flag];
-                if (hook.transform) |apply| transform = .{ .ctx = hook.ctx, .apply = apply };
+                if (hook.transform) |apply| transform = .{ .script = .{ .ctx = hook.ctx, .apply = apply } };
             }
             return .{ .kind = input.kind, .n = motions[op.anim].update(input.n, dt, y, first, input.kind == .color, transform) };
         },
@@ -528,7 +537,7 @@ pub const Graph = struct {
             if (e.forward() and (!t.done or t.seen != s.version or animated)) {
                 if (e.initial.kind == .trigger) {
                     if (t.done and t.seen != s.version) t.value.n += 1;
-                    } else if (g.chain(e, s.value, false, dt)) |v| {
+                } else if (g.chain(e, s.value, false, dt)) |v| {
                     var updated = true;
                     if (e.key == 296 and e.options.len > 0 and (v.kind == .number or v.kind == .index)) {
                         const k = @round(v.n);

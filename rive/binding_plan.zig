@@ -516,10 +516,20 @@ pub const Builder = struct {
                 if (iid != none) {
                     if (iid >= b.interpolators.items.len) return false;
                     const interp_ix = b.interpolators.items[@intCast(iid)];
-                    if (b.d.objects[interp_ix].type_key != 972) return false;
-                    const ord = (try b.scriptInterpolator(interp_ix)) orelse return false;
-                    if (!try b.inputBinds(ctx, ord, interp_ix)) return false;
-                    op.flag = @intCast(ord);
+                    const interp = &b.d.objects[interp_ix];
+                    switch (interp.type_key) {
+                        28 => {
+                            const e = core.easeFromInterpolatorObj(interp).?;
+                            for ([_]f32{ e.x1, e.y1, e.x2, e.y2 }) |v| if (!std.math.isFinite(v)) return false;
+                            op.cubic = e;
+                        },
+                        972 => {
+                            const ord = (try b.scriptInterpolator(interp_ix)) orelse return false;
+                            if (!try b.inputBinds(ctx, ord, interp_ix)) return false;
+                            op.flag = @intCast(ord);
+                        },
+                        else => return false,
+                    }
                 }
                 op.args[0] = f(o, 756, 1);
                 op.anim = b.animations;
@@ -746,6 +756,7 @@ pub fn emit(w: anytype, p: live.Plan) !void {
         try w.print(".{{.id={d},.flag={d},.anim={d},.args=.{{", .{ o.id, o.flag, o.anim });
         for (o.args) |x| try w.print("{d},", .{x});
         try w.writeAll("},");
+        if (o.cubic) |e| try w.print(".cubic=.{{.itype=28,.x1={d},.y1={d},.x2={d},.y2={d}}},", .{ e.x1, e.y1, e.x2, e.y2 });
         if (o.pattern.len != 0) try w.print(".pattern=\"{f}\",", .{std.zig.fmtString(o.pattern)});
         try w.writeAll(".tokens=&.{");
         for (o.tokens) |t| try w.print(".{{.id={d},.code={d},.n={d},.argc={d},.source={?d},.name=\"{f}\"}},", .{ t.id, t.code, t.n, t.argc, t.source, std.zig.fmtString(t.name) });
@@ -874,4 +885,44 @@ test "number-to-list rows remain independent cells" {
     try std.testing.expect(plan.sources[2].initial.text().len != 0);
     try std.testing.expectEqualStrings("ROW", plan.sources[2].initial.text());
     try std.testing.expectEqualStrings("ROW", plan.sources[4].initial.text());
+}
+
+test "scoreboard and dashboard cubic converters ease at a quarter duration" {
+    for ([_][]const u8{ "superbowl", "data_viz_demo" }, [_]f32{ 0.25, 0.8 }, [_]usize{ 4, 6 }) |name, duration, expected| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "rive-cpp/tests/unit_tests/assets/{s}.riv", .{name});
+        const data = std.fs.cwd().readFileAlloc(a, path, 16 << 20) catch |err| switch (err) {
+            error.FileNotFound => return error.SkipZigTest,
+            else => return err,
+        };
+        const d = core.decode(a, data).?;
+        var b = try Builder.init(a, &d);
+        const p = try b.compile(d.artboards[0], 0);
+        var count: usize = 0;
+        for (p.ops) |op| {
+            if (op.id != 534 or op.cubic == null) continue;
+            count += 1;
+            try std.testing.expectEqual(duration, op.args[0]);
+            var isolated = op;
+            isolated.anim = 0;
+            var store = live.Storage(1, 1, 1){};
+            const g = store.open(.{
+                .sources = &.{.{ .path = "x", .initial = .{} }},
+                .edges = &.{.{ .source = 0, .object = 1, .key = 13, .count = 1 }},
+                .ops = &.{isolated},
+                .animations = 1,
+            });
+            g.advance(0.01);
+            g.advance(0.01);
+            try std.testing.expect(g.set("x", live.Value.number(1)));
+            g.advance(0);
+            g.advance(duration / 4);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.129162), g.targets[0].value.n, 0.00001);
+            g.advance(duration * 0.75);
+            try std.testing.expectApproxEqAbs(@as(f64, 1), g.targets[0].value.n, 0.00001);
+        }
+        try std.testing.expectEqual(expected, count);
+    }
 }
