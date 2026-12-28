@@ -37,3 +37,16 @@ test "paint parameters do not move masks and world offsets do not freeze local p
         try std.testing.expect(std.mem.indexOf(u8, lines.next().?, if (fixed) ".fixed=true," else ".fixed=false,") != null);
     }
 }
+
+test "an image can have fixed geometry with live opacity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const code = @import("tile_lower.zig").layout(arena.allocator(), &[_]Call{
+        comptime call("draw", "image", &.{.{ .name = "o", .value = "live(s)" }}),
+        comptime call("draw", "image", &.{.{ .name = "o", .value = "1.0" }}),
+    });
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    _ = lines.next();
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, ".fixed=true,.constant=false,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.next().?, ".fixed=true,.constant=true,") != null);
+}

@@ -58,6 +58,23 @@ fn prepare(slots: []const Slot, tiles: usize) void {
     capacity = u(@min(max_retained, fixed * tiles));
 }
 
+// The ordered queue owns one persistent output. Only tiles free of live
+// paints on BOTH frames may keep their bytes. A departing overlay must
+// redraw its old bounds even when the current stack is empty.
+var previous: []bool = &.{};
+var previous_layout: ?[*]const Slot = null;
+var previous_size: [2]usize = .{ 0, 0 };
+const keep: u32 = 1 << 31;
+
+fn markLive(live: []bool, cols: usize, lo: [2]i32, hi: [2]i32) void {
+    const x0 = @min(cols, @as(usize, @intCast(@max(lo[0], 0))) >> 16);
+    const x1 = @min(cols, (@as(usize, @intCast(@max(hi[0], 0))) + 65535) >> 16);
+    const rows = live.len / cols;
+    const y0 = @min(rows, @as(usize, @intCast(@max(lo[1], 0))) >> 16);
+    const y1 = @min(rows, (@as(usize, @intCast(@max(hi[1], 0))) + 65535) >> 16);
+    for (y0..y1) |y| @memset(live[y * cols + x0 .. y * cols + x1], true);
+}
+
 const Layer = [4]u32;
 const Band = struct { first: u32, count: u32 };
 const Shape = struct {
@@ -97,7 +114,7 @@ fn u(n: usize) u32 {
 fn append(a: Alloc, list: anytype, v: std.meta.Elem(@TypeOf(list.items))) void {
     list.append(a, v) catch unreachable;
 }
-pub const Slot = struct { fixed: bool = false, ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
+pub const Slot = struct { constant: bool = false, fixed: bool = false, ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
 pub const Plan = struct {
     layout: ?[]const Slot = null,
     a: Alloc,
@@ -238,6 +255,21 @@ pub const Plan = struct {
             }
             if (bound.lo[0] < bound.hi[0] and bound.lo[1] < bound.hi[1]) append(s.a, &visible, bound);
         }
+        const colors = reuse and std.posix.getenv("SPIKE3_TILE_NO_COLOR") == null;
+        const live: []bool = if (colors) s.a.alloc(bool, n) catch unreachable else &[_]bool{};
+        if (colors) {
+            if (previous_layout != s.layout.?.ptr or previous_size[0] != w or previous_size[1] != h) {
+                if (previous.len != 0) std.heap.page_allocator.free(previous);
+                previous = std.heap.page_allocator.alloc(bool, n) catch unreachable;
+                @memset(previous, true);
+                previous_size = .{ w, h };
+                previous_layout = s.layout.?.ptr;
+            }
+            @memset(live, false);
+            for (visible.items) |v| {
+                if (!s.layout.?[v.shape].constant) markLive(live, cols, v.lo, v.hi);
+            }
+        } else previous_layout = null;
         var t: usize = 0;
         var total: usize = 0;
         var refs: usize = 0;
@@ -251,6 +283,11 @@ pub const Plan = struct {
             append(s.a, &offsets, 0);
             if (s.strip_limit > 16384 or s.shapes.items.len > s.strip_limit) @panic("single tile budget");
             while (t < n and jobs.items.len + s.shapes.items.len <= s.strip_limit) : (t += 1) {
+                if (colors and !live[t] and !previous[t]) {
+                    offsets.items[offsets.items.len - 1] |= keep;
+                    append(s.a, &offsets, u(layers.items.len));
+                    continue;
+                }
                 const x = u(t % cols * 16);
                 const y = u(t / cols * 16);
                 for (visible.items) |sh| {
@@ -295,6 +332,7 @@ pub const Plan = struct {
             total += jobs.items.len;
             refs += layers.items.len;
         }
+        if (colors) @memcpy(previous, live);
         if (s.capture) std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edges.items.len, total, refs });
         return out;
     }

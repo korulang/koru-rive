@@ -93,6 +93,7 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
             // Unknown expressions (including animation bindings) stay live.
             const placed = transforms.getLastOrNull() orelse true;
             var literal = true;
+            var opacity_fixed = true;
             var arrays = true;
             var shifted = true;
             for (call.args) |arg| {
@@ -102,7 +103,14 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
                         std.mem.indexOfAny(u8, arg.value, " .[()+-*/") == null;
                 }
                 if (is(u8, arg.name, "bytes") and std.mem.startsWith(u8, arg.value, "\"data:image/")) continue;
-                if (is(u8, arg.name, "o") or is(u8, arg.value, "false") or is(u8, arg.value, "true")) continue;
+                if (is(u8, arg.name, "o")) {
+                    _ = std.fmt.parseFloat(f64, arg.value) catch {
+                        opacity_fixed = false;
+                        continue;
+                    };
+                    continue;
+                }
+                if (is(u8, arg.value, "false") or is(u8, arg.value, "true")) continue;
                 _ = std.fmt.parseFloat(f64, arg.value) catch {
                     if (is(u8, arg.name, "offX") or is(u8, arg.name, "offY")) shifted = false;
                     literal = false;
@@ -146,7 +154,10 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
                     arrays and placed and (i == 0 or shifted)
                 else
                     placed and (outline or (path_fixed and std.mem.startsWith(u8, seg[1], "fill")) or (literal and is(u8, seg[1], "image")));
-                out.print(".{{.ordinal={d},.parent={d},.fixed={},.role=.{s}}},\n", .{ ordinal, parent, fixed, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
+                // A literal unclipped paint has invariant device bounds,
+                // membership and color. Clip stacks stay conservative.
+                const constant = paint and parent == 0 and fixed and literal and opacity_fixed;
+                out.print(".{{.ordinal={d},.parent={d},.fixed={},.constant={},.role=.{s}}},\n", .{ ordinal, parent, fixed, constant, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
                 count += 1;
                 parent = count;
             }

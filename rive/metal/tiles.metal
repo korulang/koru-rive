@@ -253,7 +253,8 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
     uint tile = info.z+(i>>8), p=i&255;
     uint x=(tile%info.y)*16+(p&15), y=(tile/info.y)*16+(p>>4);
     if(x>=info.x || y>=info.w) return;
-    uint k=offsets[i>>8], end=offsets[(i>>8)+1];
+    uint k=offsets[i>>8], end=offsets[(i>>8)+1]&0x7fffffffu;
+    if(k&0x80000000u) return; // previous output is still exact
     float4 base=0;
     for(; k<end; ++k) {
         Layer l=layers[k];

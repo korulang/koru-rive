@@ -60,5 +60,31 @@ pub fn main() !void {
         if (previous) |p| try std.testing.expect(!std.mem.eql(u8, p, actual));
         previous = actual;
     }
+    try checkRetention(a);
     std.debug.print("PASS masks and RGBA both orders\n", .{});
+}
+
+fn overlay(f: *sw.Frame, x: f64, alpha: f64) void {
+    rect(f, 0, 0, 32, 16);
+    f.fill(0.2, 0.7, 0.4, 1, false);
+    rect(f, x, 0, 8, 16);
+    f.fill(1, 0, 0, alpha, false);
+}
+
+fn checkRetention(a: std.mem.Allocator) !void {
+    const tiles = @import("tile_plan.zig");
+    const layout = [_]tiles.Slot{
+        .{ .ordinal = 0, .role = .paint, .parent = 0, .fixed = true, .constant = true },
+        .{ .ordinal = 1, .role = .paint, .parent = 0 },
+    };
+    // Leave both an opaque background and a transparent tile, then hide.
+    for ([_]f64{ 0, 0, 32, 32, 16, 16 }, [_]f64{ 1, 0.5, 1, 0, 1, 0 }) |x, alpha| {
+        var host = sw.Frame.init(a, 48, 16);
+        var gpu = sw.Frame.init(a, 48, 16);
+        var plan = tiles.Plan{ .a = a, .layout = &layout };
+        gpu.plan = &plan;
+        overlay(&host, x, alpha);
+        overlay(&gpu, x, alpha);
+        try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(48, 16, @embedFile("tiles.metallib")));
+    }
 }

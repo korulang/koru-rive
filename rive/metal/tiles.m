@@ -31,7 +31,7 @@ static id<MTLBuffer> bits, rgba, edges, paints, stops, texels;
 static unsigned cursor;
 static BOOL profile;
 static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
-static size_t strips, jobsTotal, edgeLists, payload;
+static size_t strips, jobsTotal, edgeLists, payload, kept;
 static double nowMs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-6;
 }
@@ -80,8 +80,11 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         // and the shared inputs across those command-buffer boundaries.
         if (!info[2]) {
             coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
-            strips=jobsTotal=edgeLists=payload=0;
-            rgba = [device newBufferWithLength:info[0]*info[3]*4 options:0];
+            strips=jobsTotal=edgeLists=payload=kept=0;
+            // Tracked writes on one queue preserve unchanged final tiles.
+            size_t pixels=(size_t)info[0]*info[3]*4;
+            if (!rgba || rgba.length!=pixels)
+                rgba = [device newBufferWithLength:pixels options:0];
             edges=upload(data[0]);
             paints=upload(data[4]);
             stops=upload(data[6]);
@@ -97,6 +100,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         if(profile) {
             setupMs+=nowMs()-t;
             ++strips;
+            for(size_t i=0;i<tiles;i++) kept+=((const unsigned*)data[5].ptr)[i]>>31;
             jobsTotal+=jobs;
             for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[6*i+3];
             payload+=data[1].len+data[2].len+data[3].len+data[5].len;
@@ -131,8 +135,8 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
                 frame=[queue commandBuffer];
                 if(!masks) return;
             }
-            fprintf(stderr,"TILE_STATS strips=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
-                    strips,jobsTotal,edgeLists,payload,setupMs,encodeMs,submitMs,coverMs,compositeMs);
+            fprintf(stderr,"TILE_STATS strips=%zu kept=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
+                    strips,kept,jobsTotal,edgeLists,payload,setupMs,encodeMs,submitMs,coverMs,compositeMs);
         }
         // Tracked dependencies order each strip's mask writes and reads.
         if (!masks && info[2]+tiles < info[1]*((info[3]+15)/16)) return;
