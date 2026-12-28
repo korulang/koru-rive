@@ -38,7 +38,10 @@ def run(cmd, cwd=ROOT, env=None):
 
 
 def compile_fixture(riv, ab):
-    env = dict(os.environ, SPIKE3_RIV=os.path.join(ROOT, riv), SPIKE3_AB=ab)
+    # Match render_browser.mjs without an explicit machine. Autoplay
+    # selects the first timeline when present, otherwise the machine.
+    env = dict(os.environ, SPIKE3_RIV=os.path.join(ROOT, riv), SPIKE3_AB=ab,
+               SPIKE3_ROOT_PLAYBACK="autoplay")
     t0 = time.monotonic()
     r = run([KORUC, "build", "bench-gate.kz", "--build=metal", "-O", "ReleaseFast",
              "-o", "/tmp/bench-gate"], env=env)
