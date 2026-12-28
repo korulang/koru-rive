@@ -566,6 +566,7 @@ pub const GeometryStore = struct {
 };
 
 fn geometryMemo(f: *Frame) ?*Memo {
+    if (f.outer > 0 or f.exclusion) return null;
     const plan = f.plan orelse return null;
     const slots = plan.layout orelse return null;
     const pool = &plan.history.geometry;
@@ -580,7 +581,14 @@ fn geometryMemo(f: *Frame) ?*Memo {
     return &pool.entries[plan.shapes.items.len];
 }
 
+const gaussian = @import("gaussian.zig");
 pub const Frame = struct {
+    kernels: []const gaussian.Entry = &.{},
+    outer: f64 = 0,
+    inner_strength: f64 = 0,
+    exclusion: bool = false,
+    soft: std.ArrayList(struct { depth: usize, mask: []const f64 }) = .empty,
+
     plan: ?*@import("tile_plan.zig").Plan = null,
     stroke_base: ?Matrix = null,
     alloc: Allocator,
@@ -591,6 +599,37 @@ pub const Frame = struct {
     clips: std.ArrayList([]ClipTile) = .empty,
     path: std.ArrayList(Segment) = .empty,
     painted: bool = false,
+
+    fn blurred(f: *Frame, geo: *Geometry, odd: bool, amount: f64) []f64 {
+        const m = f.stroke_base orelse f.ctm();
+        const strength = amount * @sqrt(@max(m[0] * m[0] + m[1] * m[1], m[2] * m[2] + m[3] * m[3]));
+        const k = for (f.kernels) |entry| {
+            if (entry.strength == strength) break entry.weights;
+        } else gaussian.live(geo.alloc, strength);
+        const r = k.len / 2;
+        const stride = f.width + 2 * r;
+        const rows = f.height + 2 * r;
+        const input = geo.alloc.alloc(f64, stride * rows) catch unreachable;
+        const scanline = geo.alloc.alloc(u64, stride) catch unreachable;
+        const events = geo.alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
+        // Include off-screen geometry in the halo before viewport cropping.
+        const pad: i64 = @intCast(r * 4096);
+        for (geo.edges.items) |*e| {
+            for (0..2) |i| {
+                e.a[i] += pad;
+                e.b[i] += pad;
+            }
+        }
+        for (0..rows) |y| {
+            geo.scan(scanline, y, odd, events);
+            for (input[y * stride ..][0..stride], scanline) |*d, b| d.* = @as(f64, @floatFromInt(@popCount(b))) / 64;
+        }
+        const blur_mask = gaussian.filter(true, f.alloc, input, f.width, f.height, k);
+        if (f.exclusion) {
+            for (blur_mask) |*v| v.* = 1 - v.*;
+        }
+        return blur_mask;
+    }
 
     // Keep cubic commands through contour measurement. The world width
     // basis is consumed later by strokePaint, even across chained cuts.
@@ -810,7 +849,10 @@ pub const Frame = struct {
         shifted[4] += delta[0];
         shifted[5] += delta[1];
         f.mask(verbs, pts, m, false, false);
-        f.mask(verbs, pts, shifted, false, true);
+        f.exclusion = f.inner_strength > 0;
+        f.mask(verbs, pts, shifted, false, !f.exclusion);
+        f.exclusion = false;
+        f.inner_strength = 0;
         if (f.plan) |p| {
             const last = p.stack.pop().?;
             p.stack.items[p.stack.items.len - 1] = last;
@@ -865,6 +907,9 @@ pub const Frame = struct {
         if (f.plan) |p| {
             _ = p.stack.pop() orelse @panic("tile clip underflow");
             return;
+        }
+        if (f.soft.getLastOrNull()) |v| {
+            if (v.depth == f.clips.items.len) _ = f.soft.pop();
         }
         _ = f.clips.pop() orelse @panic("sw: clip.pop underflow");
     }
@@ -939,7 +984,17 @@ pub const Frame = struct {
     }
 
     fn cover(f: *Frame, geo: *Geometry, odd: bool, paints: anytype, subtract: bool) void {
-        if (f.plan) |p| return p.emit(geo.edges.items, odd, paints, subtract);
+        const amount = if (f.exclusion) f.inner_strength else if (paints.len > 0) f.outer else 0;
+        const blur_mask = if (amount > 0) f.blurred(geo, odd, amount) else null;
+        if (f.plan) |p| {
+            if (blur_mask) |values| return p.emitSoft(values, paints);
+            return p.emit(geo.edges.items, odd, paints, subtract);
+        }
+        if (f.exclusion) {
+            f.soft.append(f.alloc, .{ .depth = f.clips.items.len, .mask = blur_mask.? }) catch unreachable;
+            f.clips.append(f.alloc, f.clips.getLast()) catch unreachable;
+            return;
+        }
         const alloc = geo.alloc;
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
         const strip = alloc.alloc(u64, f.width * tile) catch unreachable;
@@ -950,7 +1005,7 @@ pub const Frame = struct {
         for (0..rows) |ty| {
             const y0 = ty * tile;
             const h = @min(tile, f.height - y0);
-            for (0..h) |y| geo.scan(strip[y * f.width ..][0..f.width], y0 + y, odd, crossings);
+            if (blur_mask != null) @memset(strip, full) else for (0..h) |y| geo.scan(strip[y * f.width ..][0..f.width], y0 + y, odd, crossings);
             for (0..cols) |tx| {
                 const index = ty * cols + tx;
                 const parent_tile = if (parent) |tiles| tiles[index] else ClipTile.solid;
@@ -970,7 +1025,10 @@ pub const Frame = struct {
                             if (bits == 0) continue;
                             const center: Point = .{ @as(f64, @floatFromInt(tx * tile + x)) + 0.5, @as(f64, @floatFromInt(y0 + y)) + 0.5 };
                             inline for (paints) |paint| {
-                                const c = paint.sample(center);
+                                var c = paint.sample(center);
+                                const index_px = y0 * f.width + i;
+                                if (blur_mask) |values| c[3] *= values[index_px];
+                                for (f.soft.items) |clip_mask| c[3] *= clip_mask.mask[index_px];
                                 f.pixels[y0 * f.width + i].paint(bits, c, paint.mode, paint.amount, f.alloc);
                             }
                         } else {
@@ -1485,4 +1543,22 @@ test "inner inverse preserves double-wound overlap under world translation" {
     const pixels = f.resolve();
     for ([_]u8{ 255, 0, 255, 255, 0, 0 }, 0..) |a, i|
         try std.testing.expectEqual(a, pixels[4 * i + 3]);
+}
+
+test "blur samples outside the viewport before hard clipping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 8, 8);
+    f.clip(&.{ 0, 1, 1, 1, 5 }, &.{ 0, 0, 1, 0, 1, 8, 0, 8 }, true, false);
+    f.outer = 2;
+    rect(&f, -6, -5, 6, 18);
+    f.fill(1, 0, 0, 1, false);
+    f.outer = 0;
+    f.unclip();
+    const bytes = f.resolve();
+    // sigma=1, x=0 receives the negative half of the kernel (0.30047).
+    for (0..8) |y| {
+        try std.testing.expectEqual(@as(u8, 77), bytes[32 * y + 3]);
+        try std.testing.expectEqual(@as(u8, 0), bytes[32 * y + 7]);
+    }
 }

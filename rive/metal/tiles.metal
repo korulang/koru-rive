@@ -240,10 +240,15 @@ inline float4 compose(Paint p,float4 c,float4 dst) {
 }
 
 inline uint2 intersectMask(device const uint2 *bits, device const uint *clips,
-                            Layer layer, uint p) {
-    uint2 m = bits[layer.shape*256+p];
+                            Layer layer, uint p, device const Pair *stops, uint pixel,
+                            thread float &opacity) {
+    constexpr uint soft = 1u<<30;
+    uint2 m = ~uint2(0);
+    if (layer.shape & soft) opacity *= stops[(layer.shape ^ soft)+pixel].x;
+    else m = bits[layer.shape*256+p];
     for(uint j=0;j<layer.count;++j) {
         uint id = clips[layer.first+j];
+        if (id & soft) { opacity *= stops[(id ^ soft)+pixel].x; continue; }
         uint2 c = bits[(id&0x7fffffffu)*256+p];
         m &= (id>>31) ? ~c : c;
     }
@@ -303,10 +308,16 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                 // Only an unsplit pixel has one exact unrounded destination.
                 if(j==split && split>k && n==1 && sample==0) prefix[pixel]=dst[0];
                 Layer l=layers[j];
-                uint2 m=intersectMask(bits,clips,l,p);
+                float opacity=1;
+                uint2 m=intersectMask(bits,clips,l,p,stops,pixel,opacity);
                 if(!any(m!=0u)) continue;
                 Paint paint=paints[l.paint];
                 float4 s=shade(paint,float2(x,y)+0.5f,stops,data,atlas);
+                if(opacity!=1) {
+                    if(paint.kind<0) paint.rgba=float4(paint.rgba)*opacity;
+                    if(paint.kind>=0 && paint.kind!=3 && (paint.mode==3 || paint.mode==12)) s*=opacity;
+                    else s.a*=opacity;
+                }
                 if(s.a==0) continue;
                 if(n==1 && all(m==~uint2(0))){
                     dst[0]=compose(paint,s,dst[0]);

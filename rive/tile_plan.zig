@@ -114,6 +114,7 @@ pub const PackedEdges = struct {
 };
 
 const Shape = struct {
+    soft: ?u32 = null,
     edges: []const Edge,
     odd: bool,
     subtract: bool,
@@ -292,6 +293,7 @@ pub const Plan = struct {
     stops: std.ArrayList([2]f32) = .empty,
     texels: std.ArrayList(u8) = .empty,
     borrowed: ?[]const u8 = null,
+    has_soft: bool = false,
     capture: bool = true,
     verify: bool = false,
     strip_limit: usize = 16384,
@@ -325,6 +327,19 @@ pub const Plan = struct {
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
         s.emitPacked(PackedEdges.init(s.a, edges), edges, odd, paints, subtract);
+    }
+
+    // Soft coverage lives in the same read-only float-pair upload as stops.
+    // Its tag is disjoint from mask indices and the clip complement bit.
+    pub fn emitSoft(s: *Plan, mask: []const f64, paints: anytype) void {
+        s.has_soft = true;
+        s.emit(&.{}, false, paints, false);
+        const sh = &s.shapes.items[s.shapes.items.len - 1];
+        sh.lo = @splat(0);
+        sh.hi = @splat(1 << 29);
+        if (s.stops.items.len + mask.len >= 1 << 30) @panic("soft mask upload too large");
+        sh.soft = u(s.stops.items.len) | (1 << 30);
+        for (mask) |v| s.pair(v);
     }
 
     fn emitPacked(s: *Plan, geometry: PackedEdges, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
@@ -394,7 +409,7 @@ pub const Plan = struct {
         const out: []u8 = if (s.capture) s.a.alloc(u8, w * h * 4) catch unreachable else &[_]u8{};
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
-        const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
+        const reuse = !s.has_soft and !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
         if (reuse) prepare(history, s.layout.?, n, cols);
         const frozen = if (reuse and w * h <= 1024 * 1024 and std.posix.getenv("SPIKE3_TILE_NO_PREFIX") == null) history.prefix.count(s) else 0;
         var binned = std.ArrayList(Edge).empty;
@@ -497,7 +512,9 @@ pub const Plan = struct {
                     var own: u32 = undefined;
                     while (next) |id| {
                         const m = &s.shapes.items[id];
-                        if (m.tile != t) {
+                        if (m.soft) |offset| {
+                            m.job = offset;
+                        } else if (m.tile != t) {
                             m.tile = t;
                             m.job = u(jobs.items.len);
                             var produce = true;
