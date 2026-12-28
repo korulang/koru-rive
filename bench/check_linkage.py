@@ -46,7 +46,7 @@ def check_entry(work, name, board, autoplay=False):
     out = work / (name + ".jsonl")
     subprocess.run([exe], cwd=work, env=dict(env, SPIKE3_OUT_REC=str(out)), check=True)
     ops = [json.loads(line) for line in out.read_text().splitlines()]
-    paths = svg.findall(".//{*}path")
+    paths = [path for group in svg.findall(".//{*}g") for path in group.findall("{*}path")]
     if name == "gradients":
         draws = [op["op"] for op in ops if op["op"].startswith("draw.")]
         if draws != ["draw.strokeGradient", "draw.fillAngularGradient",
@@ -61,6 +61,15 @@ def check_entry(work, name, board, autoplay=False):
         if refs != ["url(#g0)", "url(#g2)", "url(#g3)"]:
             raise ValueError(f"incorrect gradient references {refs}")
     elif name == "echo_show_demo":
+        # The first screen clip is in world coordinates, outside the
+        # transformed group. It ends at the top of the speaker grille.
+        screen = svg.find("{*}g[@clip-path]")
+        if screen is None:
+            raise ValueError("missing screen clip")
+        ref = screen.get("clip-path")
+        contour = svg.find(f".//{{*}}clipPath[@id='{ref[5:-1]}']/{{*}}path")
+        if contour is None or not contour.get("d").startswith("M 842.194 452.73206"):
+            raise ValueError("incorrect world-space screen clip")
         image, = svg.findall(".//{*}image")
         draw, = [op for op in ops if op["op"] == "draw.image"]
         placement = tuple(float(image.get(k, "0")) for k in ("x", "y", "width", "height", "opacity"))
@@ -73,7 +82,7 @@ def check_entry(work, name, board, autoplay=False):
         first = next(i for i, op in enumerate(ops)
                      if op["op"] == "path.move" and (op["x"], op["y"]) == (1.635, 2.66))
         pushes = [op["m"] for op in ops[first:] if op["op"] == "transform.push"][:2]
-        groups = [g for g in svg.findall("{*}g") if g.find("{*}path") is not None
+        groups = [g for g in svg.findall(".//{*}g") if g.find("{*}path") is not None
                   and g.find("{*}path").get("d").startswith("M 1.635 ")]
         shadow, paint = groups[:2]
         if shadow.find("{*}path").get("d") != paint.find("{*}path").get("d"):
@@ -92,7 +101,7 @@ def check_entry(work, name, board, autoplay=False):
                 recorded_runs[op["x"], op["y"]] = matrix
         if recorded_runs.keys() != starts:
             raise ValueError("missing mounted text in recorder")
-        for group in svg.findall("{*}g"):
+        for group in svg.findall(".//{*}g"):
             path = group.find("{*}path")
             if path is None:
                 continue
@@ -200,7 +209,7 @@ def compile_frames(work):
 ~import kr/spike3
 ~kr/spike3:create(): s |> kr/spike3:advance(s, dt: 0.0) |> kr/spike3:frames(s) |> kr/spike3:free(s)
 """)
-    ball, = [g for g in svg.findall("{*}g")
+    ball, = [g for g in svg.findall(".//{*}g")
              if g.find("{*}path[@fill='rgb(38,84,255)']") is not None]
     matrix = ball.attrib["transform"].removeprefix("matrix(").removesuffix(")")
     entry = list(map(float, matrix.split()))

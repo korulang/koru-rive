@@ -99,6 +99,26 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                 else => "",
             };
         }
+        pub fn worldClip(alloc: std.mem.Allocator, defs: *std.ArrayList(u8), id: usize, verbs: []const u8, points: anytype, odd: bool) void {
+            const out = defs.writer(alloc);
+            out.print("<clipPath id=\"c{d}\" clipPathUnits=\"userSpaceOnUse\"><path clip-rule=\"{s}\" d=\"", .{ id, if (odd) "evenodd" else "nonzero" }) catch unreachable;
+            var i: usize = 0;
+            for (verbs) |verb| {
+                const cmd: u8 = switch (verb) {
+                    0 => 'M',
+                    1 => 'L',
+                    4 => 'C',
+                    5 => 'Z',
+                    else => unreachable,
+                };
+                out.writeByte(cmd) catch unreachable;
+                if (verb == 5) continue;
+                const count: usize = if (verb == 4) 3 else 1;
+                for (points[i..][0..count]) |pt| out.print(" {d} {d}", .{ pt.x, pt.y }) catch unreachable;
+                i += count;
+            }
+            out.writeAll("\"/></clipPath>") catch unreachable;
+        }
         pub fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
             // Contain the fractional artboard in the integer pixel viewport.
@@ -121,9 +141,23 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             var groupBody: usize = 0;
             var gradSeq: usize = 0;
             var emptyInner = false;
+            var clips = std.ArrayList(bool).empty;
+            defer clips.deinit(alloc);
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
                 const opRaw = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
+                // Local and feather clips have independent stack entries.
+                // Only world-space contours are registered here.
+                if (std.mem.eql(u8, cat, "clip")) {
+                    if (std.mem.startsWith(u8, opRaw, "push")) {
+                        const id = bindVals.get(arg(inv.args, "verbs") orelse "");
+                        clips.append(alloc, id != null) catch unreachable;
+                        if (id) |key| out.writer(alloc).print("<g clip-path=\"url(#c{s})\">\n", .{key}) catch unreachable;
+                    } else if (std.mem.eql(u8, opRaw, "pop") and (clips.pop() orelse false)) {
+                        out.appendSlice(alloc, "</g>\n") catch unreachable;
+                    }
+                    continue;
+                }
                 // Feather::rebuildInnerPath subtracts the offset silhouette
                 // from its bounds. Clipping that inverse to the original
                 // silhouette leaves no interior at zero blur and offset.
@@ -225,8 +259,6 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const alpha = opacity(alloc, bindVals, arg(inv.args, "o") orelse "1.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image{s} href=\"{s}\" x=\"{d}\" y=\"{d}\" width=\"{s}\" height=\"{s}\" opacity=\"{s}\"/>\n", .{ style, href, x, y, iw, ih, alpha }) catch unreachable) catch unreachable;
                 }
-                // clip.* verbs carry baked arrays and are handled by the clip
-                // rung; they are serialized as no-ops here.
             }
             out.appendSlice(alloc, "</svg>\n") catch unreachable;
             return out.toOwnedSlice(alloc) catch unreachable;
