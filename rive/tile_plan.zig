@@ -167,7 +167,29 @@ pub const Plan = struct {
         var layers = std.ArrayList(Layer).empty;
         var offsets = std.ArrayList(u32).empty;
         const sources = s.a.alloc(Source, s.paints.items.len) catch unreachable;
-        for (s.paints.items, sources) |p, *v| v.* = p.source;
+        // Preserve painter order and slot identities. A positive clip can
+        // only shrink a paint's bounds. A subtractive clip cannot bound it.
+        const Candidate = struct { paint: usize, shape: usize, lo: [2]i32, hi: [2]i32 };
+        var visible = std.ArrayList(Candidate).empty;
+        for (s.paints.items, sources, 0..) |p, *v, i| {
+            v.* = p.source;
+            if (v.kind < 0 and v.straight[3] == 0) continue;
+            if (v.kind >= 0 and v.opacity == 0) continue;
+            const sh = s.shapes.items[p.shape];
+            var bound = Candidate{ .paint = i, .shape = p.shape, .lo = sh.lo, .hi = sh.hi };
+            var next = sh.parent;
+            while (next) |id| {
+                const clip = s.shapes.items[id];
+                if (!clip.subtract) {
+                    for (0..2) |axis| {
+                        bound.lo[axis] = @max(bound.lo[axis], clip.lo[axis]);
+                        bound.hi[axis] = @min(bound.hi[axis], clip.hi[axis]);
+                    }
+                }
+                next = clip.parent;
+            }
+            if (bound.lo[0] < bound.hi[0] and bound.lo[1] < bound.hi[1]) append(s.a, &visible, bound);
+        }
         var t: usize = 0;
         var total: usize = 0;
         var refs: usize = 0;
@@ -183,11 +205,10 @@ pub const Plan = struct {
             while (t < n and jobs.items.len + s.shapes.items.len <= 16384) : (t += 1) {
                 const x = u(t % cols * 16);
                 const y = u(t / cols * 16);
-                for (s.paints.items, 0..) |p, i| {
-                    const sh = s.shapes.items[p.shape];
+                for (visible.items) |sh| {
                     if (sh.hi[0] <= x * 4096 or sh.hi[1] <= y * 4096 or sh.lo[0] >= (x + 16) * 4096 or sh.lo[1] >= (y + 16) * 4096) continue;
                     const first = u(clips.items.len);
-                    var next: ?usize = p.shape;
+                    var next: ?usize = sh.shape;
                     var own: u32 = undefined;
                     while (next) |id| {
                         const m = &s.shapes.items[id];
@@ -198,10 +219,10 @@ pub const Plan = struct {
                             append(s.a, &jobs, .{ x, y, band.first, band.count, @intFromBool(m.odd) });
                             if (s.verify) append(s.a, &ids, id);
                         }
-                        if (id == p.shape) own = m.job else append(s.a, &clips, m.job | (if (m.subtract) @as(u32, 1 << 31) else 0));
+                        if (id == sh.shape) own = m.job else append(s.a, &clips, m.job | (if (m.subtract) @as(u32, 1 << 31) else 0));
                         next = m.parent;
                     }
-                    append(s.a, &layers, .{ own, first, u(clips.items.len) - first, u(i) });
+                    append(s.a, &layers, .{ own, first, u(clips.items.len) - first, u(sh.paint) });
                 }
                 append(s.a, &offsets, u(layers.items.len));
             }
