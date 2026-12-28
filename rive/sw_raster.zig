@@ -128,7 +128,7 @@ fn fixed(p: Point) Fixed {
     }
     return out;
 }
-const Edge = struct { a: Fixed, b: Fixed, delta: i32 };
+pub const Edge = struct { a: Fixed, b: Fixed, delta: i32 };
 const Cross = struct {
     x: usize,
     delta: i32,
@@ -173,7 +173,7 @@ const Geometry = struct {
 
     // Each event is the first sample center >= the exact crossing. All
     // crossings in one inter-sample gap can be accumulated in any order.
-    fn scan(g: *Geometry, row: []u64, y: usize, odd: bool, scratch: []Cross) void {
+    fn scan(g: *const Geometry, row: []u64, y: usize, odd: bool, scratch: []Cross) void {
         @memset(row, 0);
         for (0..8) |sy| {
             const fy: i64 = @intCast(y * 4096 + sy * 512 + 256);
@@ -356,7 +356,21 @@ const Stroke = struct {
     }
 };
 
+pub fn verifyMask(edges: []Edge, x: usize, y: usize, odd: bool, actual: *const Mask) void {
+    const a = std.heap.page_allocator;
+    const g = Geometry{ .alloc = a, .edges = .{ .items = edges, .capacity = edges.len } };
+    const row = a.alloc(u64, x + 16) catch unreachable;
+    defer a.free(row);
+    const scratch = a.alloc(Cross, edges.len) catch unreachable;
+    defer a.free(scratch);
+    for (0..16) |i| {
+        g.scan(row, y + i, odd, scratch);
+        for (row[x..], 0..) |bits, j| if (bits != actual[i * 16 + j]) std.debug.panic("mask mismatch {},{} {x} vs {x}", .{ x + j, y + i, bits, actual[i * 16 + j] });
+    }
+}
+
 pub const Frame = struct {
+    plan: ?*@import("tile_plan.zig").Plan = null,
     stroke_base: ?Matrix = null,
     alloc: Allocator,
     width: usize,
@@ -573,6 +587,11 @@ pub const Frame = struct {
         shifted[5] += delta[1];
         f.mask(verbs, pts, m, false, false);
         f.mask(verbs, pts, shifted, false, true);
+        if (f.plan) |p| {
+            const last = p.stack.pop().?;
+            p.stack.items[p.stack.items.len - 1] = last;
+            return;
+        }
         // Collapse both intersections into one scope, retaining the old parent.
         const result = f.clips.pop().?;
         f.clips.items[f.clips.items.len - 1] = result;
@@ -594,6 +613,10 @@ pub const Frame = struct {
         f.path.clearRetainingCapacity();
     }
     pub fn unclip(f: *Frame) void {
+        if (f.plan) |p| {
+            _ = p.stack.pop() orelse @panic("tile clip underflow");
+            return;
+        }
         _ = f.clips.pop() orelse @panic("sw: clip.pop underflow");
     }
 
@@ -655,6 +678,7 @@ pub const Frame = struct {
     }
 
     fn cover(f: *Frame, geo: *Geometry, odd: bool, paints: anytype, subtract: bool) void {
+        if (f.plan) |p| return p.emit(geo.edges.items, odd, paints, subtract);
         const alloc = geo.alloc;
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
         const strip = alloc.alloc(u64, f.width * tile) catch unreachable;
@@ -707,6 +731,7 @@ pub const Frame = struct {
         if (next) |tiles| f.clips.append(f.alloc, tiles) catch unreachable;
     }
     pub fn resolve(f: *Frame) []u8 {
+        if (f.plan != null) @panic("tile frame requires GPU resolve");
         if (f.transforms.items.len != 0 or f.clips.items.len != 0) @panic("sw: unbalanced frame");
         const out = f.alloc.alloc(u8, f.pixels.len * 4) catch unreachable;
         for (f.pixels, 0..) |pixel, i| out[i * 4 ..][0..4].* = pixel.bytes();

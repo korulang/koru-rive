@@ -1,0 +1,49 @@
+const std = @import("std");
+const sw = @import("sw_raster.zig");
+fn rect(f: *sw.Frame, x: f64, y: f64, w: f64, h: f64) void {
+    f.move(x, y);
+    f.line(x + w, y);
+    f.line(x + w, y + h);
+    f.line(x, y + h);
+    f.close();
+}
+fn scene(f: *sw.Frame, flip: bool) void {
+    rect(f, -30, -30, 100, 100);
+    rect(f, 3.5, 2, 12, 13);
+    f.fill(1, 0, 0, 0.5, true);
+    const verbs = &[_]f64{ 0, 1, 1, 1, 5 };
+    const a = &[_]f64{ 0, 0, 16.5, 0, 16.5, 18, 0, 18 };
+    f.clip(verbs, a, false, false);
+    rect(f, 0, 0, 20, 20);
+    f.fill(0, 1, 0, 0.5, false);
+    f.clip(verbs, a, false, false);
+    rect(f, 0, 0, 20, 20);
+    f.fill(0, 0, 1, 0.5, false);
+    f.unclip();
+    f.clip(verbs, &.{ 16.5, 0, 20, 0, 20, 18, 16.5, 18 }, false, false);
+    rect(f, 0, 0, 20, 20);
+    f.fill(1, 1, 1, 1, false);
+    f.unclip();
+    rect(f, 0, 0, 20, 20);
+    if (flip) f.fillGroup(2, .{ .{ 1, 0, 0, 0.25 }, .{ 0, 0, 1, 0.5 } }, false) else f.fillGroup(2, .{ .{ 0, 0, 1, 0.5 }, .{ 1, 0, 0, 0.25 } }, false);
+    f.unclip();
+}
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var previous: ?[]u8 = null;
+    for ([_]bool{ false, true }) |flip| {
+        var host = sw.Frame.init(a, 19, 18);
+        var gpu = sw.Frame.init(a, 19, 18);
+        var plan = @import("tile_plan.zig").Plan{ .a = a, .verify = true };
+        gpu.plan = &plan;
+        scene(&host, flip);
+        scene(&gpu, flip);
+        const actual = plan.resolve(19, 18, @embedFile("tiles.metallib"));
+        try std.testing.expectEqualSlices(u8, host.resolve(), actual);
+        if (previous) |p| try std.testing.expect(!std.mem.eql(u8, p, actual));
+        previous = actual;
+    }
+    std.debug.print("PASS masks and RGBA both orders\n", .{});
+}

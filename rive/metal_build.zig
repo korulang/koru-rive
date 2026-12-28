@@ -52,3 +52,18 @@ pub fn compile(a: Alloc, source: Str) !Str {
     }
     return cwd.readFileAlloc(a, output, 32 * 1024 * 1024);
 }
+
+pub fn addTiles(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    const step = b.addSystemCommand(compiler(b.allocator));
+    step.addArg("-fno-fast-math");
+    step.addFileArg(b.path("rive/metal/tiles.metal"));
+    step.addArg("-o");
+    exe.root_module.addAnonymousImport("tiles.metallib", .{ .root_source_file = step.addOutputFileArg("tiles.metallib") });
+    const host = b.addSystemCommand(&.{ "xcrun", "clang", "-fobjc-arc", "-c" });
+    host.addFileArg(b.path("rive/metal/tiles.m"));
+    host.addArg("-o");
+    exe.addObjectFile(host.addOutputFileArg("tiles.o"));
+    exe.linkFramework("Metal");
+    exe.linkFramework("Foundation");
+    exe.linkSystemLibrary("objc");
+}
