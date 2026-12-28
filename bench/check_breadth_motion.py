@@ -6,6 +6,19 @@ import numpy as np
 from PIL import Image
 
 
+def dance(frames):
+    # The hair tip and the body's red-area centroid catch a frozen squash
+    # axis even when the forearm targets are in the right draw order.
+    red, green, blue = frames[:, 145:386].transpose(3, 0, 1, 2)
+    samples = []
+    for mask in (red > 235) & (green < 135) & (blue < 110):
+        y = np.where(mask)[0] + 145
+        if not len(y):
+            raise ValueError("missing character")
+        samples.append([y.min(), y.mean()])
+    return np.array(samples)
+
+
 def road(frames):
     # Match the unobstructed road profile against horizontal shifts at entry.
     strip = frames[:, 386:420, :, :]
@@ -57,5 +70,5 @@ if __name__ == "__main__":
     parser.add_argument("--refs", type=Path)
     args = parser.parse_args()
     for case, probe, limit in [("off_road_car", road, 1), ("bankcard", card, 2),
-                               ("superbowl", celebrations, 2)]:
+                               ("superbowl", celebrations, 2), ("spotify_kids_demo", dance, 1)]:
         check(args.work, args.refs or args.work, case, probe, limit)
