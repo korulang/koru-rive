@@ -1045,7 +1045,7 @@ const ChildAnimRef = struct { layout: bool = false, abObj: usize, parentSm: ?usi
 // vertex props. verts keeps the PV ring (with vobj/vtype) so the emitted
 // __vpts_<id> fn can rebuild geometry per frame; ptCount is the static
 // buildPath output length the runtime fn must reproduce exactly.
-const VpathSpec = struct { skin: ?PathSkin, id: usize, pathIdx: usize, closed: bool, verts: []const PV, ptCount: usize, spts: []const V2 };
+const VpathSpec = struct { relative: ?usize, skin: ?PathSkin, id: usize, pathIdx: usize, closed: bool, verts: []const PV, ptCount: usize, spts: []const V2 };
 // Animated-pt range inside a draw's concatenated pts array: emitPath swaps
 // literal coords for __vpts_<name> exprs while pp walks [ptStart, +count).
 const APt = struct { ptStart: usize, count: usize, name: []const u8 };
@@ -6326,6 +6326,8 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
         if (sp.pathIdx == path and sp.ptCount == points.len)
             return std.fmt.allocPrint(alloc, "__vpts_{d}", .{sp.id}) catch unreachable;
     }
+    const grouped = dec.objects[path].parent_obj != shape;
+    var relative: ?usize = null;
     const liveSkin = if (useSkin and dec.objects[path].type_key == 16) pathSkin(dec, cidx, path, shape, alloc) else null;
     if (liveSkin) |skin| {
         extra.put(shape, {}) catch unreachable;
@@ -6334,7 +6336,7 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
         const key = @as(u64, path) << 16;
         const hasParamAnim = evals.contains(key | 20) or evals.contains(key | 21) or
             evals.contains(key | 123) or evals.contains(key | 124);
-        if (!hasParamAnim and !nodeXformAnim(evals, path)) return null;
+        if (!grouped and !hasParamAnim and !nodeXformAnim(evals, path)) return null;
         if (layoutPathSizeOverride(dec, cidx, shape, path) != null) return null;
         if (dec.objects[path].type_key == 7) {
             if (evals.contains(key | 31) or evals.contains(key | 161) or
@@ -6346,8 +6348,13 @@ fn registerVpath(alloc: std.mem.Allocator, dec: *const core.Decoded, cidx: *cons
             if (vertHasAnim(evals, pv.vobj, pv.vtype)) break;
         } else return null;
     }
+    if (grouped and liveSkin == null) {
+        relative = shape;
+        extra.put(path, {}) catch unreachable;
+        extra.put(shape, {}) catch unreachable;
+    }
     const id = specs.items.len;
-    specs.append(alloc, .{ .skin = liveSkin, .id = id, .pathIdx = path, .closed = closed,
+    specs.append(alloc, .{ .relative = relative, .skin = liveSkin, .id = id, .pathIdx = path, .closed = closed,
         .verts = alloc.dupe(PV, verts) catch unreachable, .ptCount = points.len,
         .spts = alloc.dupe(V2, points) catch unreachable }) catch unreachable;
     return std.fmt.allocPrint(alloc, "__vpts_{d}", .{id}) catch unreachable;
@@ -6361,8 +6368,18 @@ fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx
     verbs: *std.ArrayList(u8), pts: *std.ArrayList(V2), apRanges: *std.ArrayList(APt), backwards: *std.ArrayList([2]usize)) void {
     for (dec.objects, 0..) |*pc, pci| {
         if (onlyPath != null and pci != onlyPath.?) continue;
-        if (pc.parent_obj != @as(i64, @intCast(i))) continue;
-        if (!(pc.type_key == 4 or pc.type_key == 7 or pc.type_key == 8 or pc.type_key == 16 or pc.type_key == 51 or pc.type_key == 52)) continue;
+        if (!isClipContour(pc.type_key)) continue;
+        // Path::onAdded finds the closest shape through grouping nodes.
+        var parent = pc.parent_obj;
+        var pathMat = localMat(pc);
+        var depth: usize = 0;
+        while (parent >= 0 and depth < dec.objects.len) : (depth += 1) {
+            const group = &dec.objects[@intCast(parent)];
+            if (group.type_key != 2) break;
+            pathMat = matMul(localMat(group), pathMat);
+            parent = group.parent_obj;
+        }
+        if (parent != i) continue;
         if ((propU(pc.props, 128, 0) & 1) != 0) continue;
         var cpvs = std.ArrayList(PV).empty;
         defer cpvs.deinit(allocator);
@@ -6390,7 +6407,6 @@ fn collectShapePath(allocator: std.mem.Allocator, dec: *const core.Decoded, cidx
         buildPath(cpvs.items, cclosed, &cverbs, &cpts, allocator);
         // buildPath emits path-local coordinates. Place the finished
         // contour (including rounded corners) inside its parent shape.
-        const pathMat = localMat(pc);
         for (cpts.items) |*pt| pt.* = xformV(pt.*, pathMat);
         deformSlicedPath(dec, cidx, i, cpts.items, allocator);
         if (cverbs.items.len > 0) {
@@ -16264,31 +16280,16 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             paint.print("    path_{d}: __Slot([{d}][2]f64, 1) = .{{}},\n", .{sp.id, sp.ptCount}) catch unreachable;
             vcode.writer(allocator).print("fn __vpts_{0d}(s: *Scene, anim: u64) *const [{1d}][2]f64 {{\n    return s.paint.path_{0d}.get(__compute_vpts_{0d}, .{{s, anim}});\n}}\n", .{sp.id, sp.ptCount}) catch unreachable;
             vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn __compute_vpts_{d}(s: *Scene, anim: u64) [{d}][2]f64 {{\n", .{ sp.id, sp.ptCount }) catch unreachable) catch unreachable;
-            if (vAnimStr == null and sp.skin == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
+            if (vAnimStr == null and sp.skin == null and sp.relative == null) vcode.appendSlice(allocator, "    _ = anim;\n") catch unreachable;
             // Per-vertex prop exprs: eval'd where keyed, literal otherwise.
             var vv = std.ArrayList(u8).empty;
             const pathObj = dec.objects[sp.pathIdx];
-            if (pathObj.type_key == 7) {
+            if (pathObj.type_key == 7 or pathObj.type_key == 4) {
                 const rw = kfExpr(&trackEvals, allocator, sp.pathIdx, 20, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 20, 0));
                 const rh = kfExpr(&trackEvals, allocator, sp.pathIdx, 21, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 21, 0));
                 const ox = kfExpr(&trackEvals, allocator, sp.pathIdx, 123, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 123, 0.5));
                 const oy = kfExpr(&trackEvals, allocator, sp.pathIdx, 124, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 124, 0.5));
-                vcode.writer(allocator).print("    const rw:f64={s}; const rh:f64={s}; const x0=-({s})*rw; const y0=-({s})*rh;\n", .{ rw, rh, ox, oy }) catch unreachable;
-                for ([_][]const u8{ "x0, y0", "x0+rw, y0", "x0+rw, y0+rh", "x0, y0+rh" }) |corner| {
-                    vv.writer(allocator).print("        .{{ .cubic=false, .pos=.{{{s}}}, .ip=.{{0,0}}, .op=.{{0,0}}, .rad=0 }},\n", .{corner}) catch unreachable;
-                }
-            } else if (pathObj.type_key == 4) {
-                const rw = kfExpr(&trackEvals, allocator, sp.pathIdx, 20, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 20, 0));
-                const rh = kfExpr(&trackEvals, allocator, sp.pathIdx, 21, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 21, 0));
-                const ox = kfExpr(&trackEvals, allocator, sp.pathIdx, 123, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 123, 0.5));
-                const oy = kfExpr(&trackEvals, allocator, sp.pathIdx, 124, "s", vAnimStr) orelse ff(allocator, propF(pathObj.props, 124, 0.5));
-                vcode.writer(allocator).print("    const rw:f64={s}; const rh:f64={s}; const rx=rw*0.5; const ry=rh*0.5; const ecx=-({s})*rw+rx; const ecy=-({s})*rh+ry; const cc={s};\n", .{ rw, rh, ox, oy, ff(allocator, CircleC) }) catch unreachable;
-                vv.writer(allocator).writeAll(
-                    "        .{ .cubic=true, .pos=.{ecx, ecy-ry}, .ip=.{ecx-rx*cc, ecy-ry}, .op=.{ecx+rx*cc, ecy-ry}, .rad=0 },\n" ++
-                    "        .{ .cubic=true, .pos=.{ecx+rx, ecy}, .ip=.{ecx+rx, ecy-ry*cc}, .op=.{ecx+rx, ecy+ry*cc}, .rad=0 },\n" ++
-                    "        .{ .cubic=true, .pos=.{ecx, ecy+ry}, .ip=.{ecx+rx*cc, ecy+ry}, .op=.{ecx-rx*cc, ecy+ry}, .rad=0 },\n" ++
-                    "        .{ .cubic=true, .pos=.{ecx-rx, ecy}, .ip=.{ecx-rx, ecy+ry*cc}, .op=.{ecx-rx, ecy-ry*cc}, .rad=0 },\n"
-                ) catch unreachable;
+                @import("rive/parametric_emit.zig").vertices(vcode.writer(allocator), vv.writer(allocator), pathObj.type_key == 7, rw, rh, ox, oy, ff(allocator, CircleC));
             } else for (sp.verts) |pv| {
                 const vo = &dec.objects[@intCast(pv.vobj)];
                 const px = kfExpr(&trackEvals, allocator, @intCast(pv.vobj), 24, "s", vAnimStr) orelse ff(allocator, propF(vo.props, 24, 0));
@@ -16386,7 +16387,9 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             // The fallback above already contains placed points. A successful
             // vertex rebuild is still path-local and needs the same transform.
             // Skinned contours are built in world space, including corner radii.
-            const pm = if (sp.skin) |skin| std.fmt.allocPrint(allocator, "__minv6(__cw_{d}(s, anim))", .{skin.shape}) catch unreachable else levelMatExpr(allocator, &dec, &trackEvals, sp.pathIdx, "s", vAnimStr);
+            const pm = if (sp.relative) |owner|
+                std.fmt.allocPrint(allocator, "__mm6(__minv6(__cw_{d}(s, anim)), __cw_{d}(s, anim))", .{owner, sp.pathIdx}) catch unreachable
+            else if (sp.skin) |skin| std.fmt.allocPrint(allocator, "__minv6(__cw_{d}(s, anim))", .{skin.shape}) catch unreachable else levelMatExpr(allocator, &dec, &trackEvals, sp.pathIdx, "s", vAnimStr);
             vcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    const pm = {s};\n", .{pm}) catch unreachable) catch unreachable;
             vcode.appendSlice(allocator, "    for (&buf) |*pt| { const x = pt[0]; const y = pt[1]; pt.* = .{ pm[0]*x + pm[2]*y + pm[4], pm[1]*x + pm[3]*y + pm[5] }; }\n    return buf;\n}\n") catch unreachable;
         }
