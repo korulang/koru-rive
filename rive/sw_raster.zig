@@ -816,7 +816,7 @@ pub const Frame = struct {
         f.clips.items[f.clips.items.len - 1] = result;
     }
 
-    fn mask(f: *Frame, verbs: []const f64, pts: []const f64, m: Matrix, odd: bool, subtract: bool) void {
+    fn mask(f: *Frame, verbs: []const f64, pts: []const f64, m: Matrix, odd: bool, inverse_path: bool) void {
         f.path.clearRetainingCapacity();
         f.painted = false;
         var k: usize = 0;
@@ -828,7 +828,32 @@ pub const Frame = struct {
             k += n;
         }
         if (k != pts.len) @panic("sw: extra clip coordinates");
-        f.raster(f.path.items, m, odd, [0]Color{}, subtract);
+        // Feather::rebuildInnerPath surrounds the reversed, shifted path
+        // with a rectangle. Negate both windings instead so we can keep
+        // the cubic commands. A double-covered point has winding 2-1,
+        // and survives where subtracting the whole mask would erase it.
+        if (inverse_path and pts.len >= 2) {
+            if (inverse(m)) |inv| {
+                const base = f.ctm();
+                const shift = map(inv, .{ base[4], base[5] });
+                var lo = Point{ pts[0], pts[1] };
+                var hi = lo;
+                for (0..pts.len / 2) |i| {
+                    const pt = Point{ pts[2 * i], pts[2 * i + 1] };
+                    lo = @min(lo, pt);
+                    hi = @max(hi, pt);
+                }
+                // The first clip restricts the result to the unshifted shape.
+                lo += shift - Point{ 1, 1 };
+                hi += shift + Point{ 1, 1 };
+                f.move(lo[0], lo[1]);
+                f.line(lo[0], hi[1]);
+                f.line(hi[0], hi[1]);
+                f.line(hi[0], lo[1]);
+                f.close();
+            }
+        }
+        f.raster(f.path.items, m, odd, [0]Color{}, false);
         f.path.clearRetainingCapacity();
     }
     pub fn unclip(f: *Frame) void {
@@ -1442,4 +1467,20 @@ test "cached cubic replay preserves device edges and rejects changed subdivision
     try std.testing.expect(!local.valid(.{ 0.25, 0, 0, 0.25, 0, 0 }));
     var tied = Geometry{ .alloc = alloc };
     try std.testing.expect(!local.replay(&tied, .{ 1, 0, 0, 1, 0.5 / 4096.0, 0 }));
+}
+
+test "inner inverse preserves double-wound overlap under world translation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 6, 1);
+    f.inner(&.{ 0, 1, 1, 1, 5, 0, 1, 1, 1, 5 }, &.{
+        0, 0, 6, 0, 6, 1, 0, 1,
+        1, 0, 3, 0, 3, 1, 1, 1,
+    }, .{ 1, 0 }, true);
+    rect(&f, 0, 0, 6, 1);
+    f.fill(1, 0, 0, 1, false);
+    f.unclip();
+    const pixels = f.resolve();
+    for ([_]u8{ 255, 0, 255, 255, 0, 0 }, 0..) |a, i|
+        try std.testing.expectEqual(a, pixels[4 * i + 3]);
 }

@@ -157,7 +157,7 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
                 // A literal unclipped paint has invariant device bounds,
                 // membership and color. Clip stacks stay conservative.
                 const constant = paint and parent == 0 and fixed and literal and opacity_fixed;
-                out.print(".{{.ordinal={d},.parent={d},.fixed={},.constant={},.role=.{s}}},\n", .{ ordinal, parent, fixed, constant, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
+                out.print(".{{.ordinal={d},.parent={d},.fixed={},.constant={},.role=.{s}}},\n", .{ ordinal, parent, fixed, constant, if (paint) "paint" else "clip" }) catch unreachable;
                 count += 1;
                 parent = count;
             }
