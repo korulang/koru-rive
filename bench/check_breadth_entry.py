@@ -139,6 +139,11 @@ def fingers(frames):
     return np.array(pairs)
 
 
+def chart_fade(frames):
+    # A short layout rectangle cuts the dark fade off halfway down.
+    return frames[:, [103, 110, 120, 140, 155], 309, 0]
+
+
 def pie_center(frames):
     # Sample the upper rim and the gradient across the doubly covered disk.
     return frames[:, [364, 373, 388, 409], 296]
@@ -158,6 +163,7 @@ if __name__ == "__main__":
                                ("spotify_kids_demo", cover, 1), ("spotify_kids_demo", wrists, 1),
                                ("spotify_kids_demo", compound_ink, 25), ("spotify_kids_demo", fingers, 4),
                                ("data_viz_demo", chart, 1), ("data_viz_demo", pie_center, 2),
+                               ("data_viz_demo", chart_fade, 2),
                                ("data_viz_demo", circle_strip, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
