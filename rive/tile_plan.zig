@@ -108,11 +108,17 @@ pub const Plan = struct {
                 for (p.stops) |v| s.pair(v);
             }
             if (p.texture) |im| {
+                // Preserve the unsnapped inverse through texel-space mapping.
+                src.width = u(im.width);
+                src.height = u(im.height);
+                src.opacity = @floatCast(p.opacity);
+                for (p.inv, 0..) |v, k| {
+                    const dim: f64 = @floatFromInt(if (k % 2 == 0) im.width else im.height);
+                    src.inv[k] = @floatCast(v * dim);
+                }
                 src.kind = 3;
                 src.offset = u(s.texels.items.len);
                 src.count = u(im.channels);
-                src.width = u(im.width);
-                src.height = u(im.height);
                 s.texels.appendSlice(s.a, im.pixels) catch unreachable;
             }
             append(s.a, &s.paints, .{ .shape = id, .source = src });

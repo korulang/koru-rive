@@ -45,6 +45,11 @@ static_assert(sizeof(Paint)==104,"paint ABI");
 inline float4 fetch(Paint p, device const uchar *data, uint2 pos) {
     uint k=p.offset+(pos.y*p.width+pos.x)*p.count;
     float a=p.count==4 ? data[k+3]/255.0f : 1;
+    if(a==1) {
+        float3 bytes=float3(data[k],data[k+1],data[k+2]);
+        float3 c=bytes/255.0f;
+        return float4(c+fma(-c,float3(255),bytes)/255.0f,1);
+    }
     return float4(float3(data[k],data[k+1],data[k+2])*(a/255.0f),a);
 }
 // Two-float arithmetic. Keep the residual of each coordinate and color
@@ -108,7 +113,7 @@ inline float4 shade(Paint p,float2 xy,device const Pair *stops,device const ucha
     float2 q=float2(p.inv[0],p.inv[1])*xy.x+float2(p.inv[2],p.inv[3])*xy.y+float2(p.inv[4],p.inv[5]);
     if(p.kind==3) {
         uint2 dim=uint2(p.width,p.height);
-        float2 z=clamp(q*float2(dim)-0.5f,0.0f,float2(dim-1));
+        float2 z=clamp(q-0.5f,0.0f,float2(dim-1));
         uint2 a=uint2(z), b=min(a+1,dim-1);
         float2 t=fract(z);
         float4 v=mix(mix(fetch(p,data,a),fetch(p,data,uint2(b.x,a.y)),t.x),
