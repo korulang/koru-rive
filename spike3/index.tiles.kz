@@ -67,6 +67,13 @@ var liveClock: ?std.time.Timer = null;
     const dt = @as(f64, @floatFromInt(@min(elapsed, 100_000_000))) / 1e9;
     tileBench = true;
     defer tileBench = false;
+    // Reconcile hover when resizing under a still mouse, and when it
+    // leaves the content without another move being delivered to the view.
+    if (liveHover) {
+        const v = liveViewport();
+        if (v.w != lastWidth or v.h != lastHeight or v.x < 0 or v.y < 0 or v.x >= v.w or v.y >= v.h)
+            sendLivePointer(s, v, v.x, v.y, .move);
+    }
     _ = advance_event.handler(&.{ .s = s, .dt = dt });
     _ = render_event.handler(&.{ .s = s });
     drainTiles();
@@ -74,16 +81,31 @@ var liveClock: ?std.time.Timer = null;
 
 // Oshun mouse coordinates are top-left content points. Both live profiles
 // use the artboard aspect ratio, so invert the centered contain fit once.
-extern fn tileViewport(w: *f64, h: *f64) void;
+const Viewport = struct { w: f64, h: f64, x: f64, y: f64 };
+extern fn tileViewport(w: *f64, h: *f64, x: *f64, y: *f64) void;
+fn liveViewport() Viewport {
+    var v: Viewport = undefined;
+    tileViewport(&v.w, &v.h, &v.x, &v.y);
+    return v;
+}
+var liveHover = false;
+var lastWidth: f64 = 0;
+var lastHeight: f64 = 0;
+fn sendLivePointer(s: *Scene, v: Viewport, x: f64, y: f64, kind: core.PointerKind) void {
+    if (!@hasDecl(@This(), "__sm_abw")) return;
+    const aw = @field(@This(), "__sm_abw");
+    const ah = @field(@This(), "__sm_abh");
+    lastWidth = v.w;
+    lastHeight = v.h;
+    liveHover = x >= 0 and y >= 0 and x < v.w and y < v.h;
+    if (v.w <= 0 or v.h <= 0) return;
+    const fit = @min(v.w / aw, v.h / ah);
+    const ax = (x - v.w * 0.5) / fit + aw * 0.5;
+    const ay = (y - v.h * 0.5) / fit + ah * 0.5;
+    _ = s.pointer(kind, ax, ay, 0, 0);
+}
+
 ~pub tor livePointer { s: *Scene<instance>, x: f64, y: f64, down: bool, up: bool }
 ~proc livePointer|zig {
-    var w: f64 = 0;
-    var h: f64 = 0;
-    tileViewport(&w, &h);
-    if (w > 0 and h > 0) {
-        const fit = @min(w / __sm_abw, h / __sm_abh);
-        const ax = (x - w * 0.5) / fit + __sm_abw * 0.5;
-        const ay = (y - h * 0.5) / fit + __sm_abh * 0.5;
-        _ = s.pointer(if (down) .down else if (up) .up else .move, ax, ay, 0, 0);
-    }
+    sendLivePointer(s, liveViewport(), x, y, if (down) .down else if (up) .up else .move);
 }

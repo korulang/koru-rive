@@ -1,12 +1,20 @@
 #import <Metal/Metal.h>
 #import <simd/simd.h>
+#import <AppKit/AppKit.h>
 
 extern id<MTLBuffer> tileResolve(unsigned *w, unsigned *h);
 static id<MTLCommandBuffer> reader;
-static double viewportWidth, viewportHeight;
-void tileViewport(double *width, double *height) {
-    *width=viewportWidth;
-    *height=viewportHeight;
+// The event pump may resize or move the content under a stationary
+// pointer without sending mouseMoved:. Query the current view in points.
+static __weak NSWindow *window;
+void tileViewport(double *width, double *height, double *x, double *y) {
+    NSWindow *win=window;
+    NSView *view=win.contentView;
+    NSPoint p=[view convertPoint:win.mouseLocationOutsideOfEventStream fromView:nil];
+    *width=view.bounds.size.width;
+    *height=view.bounds.size.height;
+    *x=p.x;
+    *y=*height-p.y;
 }
 static id<MTLRenderPipelineState> pipeline;
 
@@ -20,7 +28,7 @@ void waitTileReader(void) {
 }
 
 void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
-                  id<MTLRenderPipelineState> restore, float width, float height, const void *bytes, size_t length) {
+                  id<MTLRenderPipelineState> restore, NSWindow *win, float width, float height, const void *bytes, size_t length) {
     unsigned w,h;
     id<MTLBuffer> pixels=tileResolve(&w,&h);
     id<MTLDevice> device=enc.device;
@@ -46,8 +54,7 @@ void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
     d.usage=MTLTextureUsageShaderRead;
     id<MTLTexture> scene=[pixels newTextureWithDescriptor:d offset:0 bytesPerRow:w*4];
     if (!scene) abort();
-    viewportWidth=width;
-    viewportHeight=height;
+    window=win;
     float scale=fminf(width/w,height/h);
     vector_float4 rect={scale*w/width,scale*h/height,0,0}, crop={0,0,1,1}, tint={1,1,1,1};
     [enc setRenderPipelineState:pipeline];
