@@ -117,37 +117,62 @@ pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim
     return .{ 0, 0, 0, 0 };
 }
 
-test "Summary sides and ListItem margin use the occurrence mask" {
+test "Summary sides and ListItem margin use their selected animation tracks" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const Slots = struct {
-        fn read(slot: u32, _: void, mask: u64) f64 {
-            const right = mask == 1;
-            return switch (slot) {
-                598 => if (right) 3 else 2,
-                632 => if (right) 3 else 5,
-                508 => if (right) 20 else 0,
-                7 => 30,
-                8 => 10,
-                else => 0,
+        tracks: []const core.KfTrack,
+        fn fromAsset(alloc: std.mem.Allocator, name: []const u8) !@This() {
+            const path = try std.fmt.allocPrint(alloc, "rive-cpp/tests/unit_tests/assets/{s}.riv", .{name});
+            const data = std.fs.cwd().readFileAlloc(alloc, path, 16 << 20) catch |err| switch (err) {
+                error.FileNotFound => return error.SkipZigTest,
+                else => return err,
             };
+            const d = core.decode(alloc, data).?;
+            return .{ .tracks = core.extractTracks(alloc, &d) };
+        }
+        fn read(slot: u32, self: @This(), owner: u64) f64 {
+            if (slot == 7) return 30;
+            if (slot == 8) return 10;
+            if (slot == 0) return 0;
+            for (self.tracks) |*track| {
+                if (track.owner == owner and track.prop_key == slot) return core.evalKf(track, 0);
+            }
+            unreachable;
         }
     };
+    const summary = try Slots.fromAsset(a, "superbowl");
+    const menu = try Slots.fromAsset(a, "game_menu_ad_police_files");
+    // LinearAnimation object indices in the pinned files.
+    const left = 3366;
+    const right = 3359;
+    const idle = 616;
+    const click = 646;
     const row = Container{ .dir = 598, .algn = 0, .gapHS = 0, .gapVS = 0, .padLS = 0, .padRS = 0, .padTS = 0, .padBS = 0 };
     const label = Kid{ .idx = 1, .sw = 0, .sh = 0, .wu = 1, .hu = 1, .hasStyle = 1, .wS = 7, .hS = 8, .display = 0, .margin = 0 };
     const kids = [_]Kid{ label, .{ .idx = 2, .sw = 0, .sh = 0, .wu = 1, .hu = 1, .hasStyle = 1, .wS = 7, .hS = 8, .display = 0, .margin = 0 } };
-    try std.testing.expectEqual(@as(f64, 0), rect(row, &kids, {}, 0, 100, 40, 1, Slots.read)[0]);
-    try std.testing.expectEqual(@as(f64, 70), rect(row, &kids, {}, 1, 100, 40, 1, Slots.read)[0]);
+    try std.testing.expectEqual(@as(f64, 0), rect(row, &kids, summary, left, 100, 40, 1, Slots.read)[0]);
+    try std.testing.expectEqual(@as(f64, 70), rect(row, &kids, summary, right, 100, 40, 1, Slots.read)[0]);
     const column = comptime blk: {
         var c = row;
         c.dir = 0;
         c.algn = 632;
         break :blk c;
     };
-    try std.testing.expectEqual(@as(f64, 70), rect(column, &kids, {}, 0, 100, 40, 1, Slots.read)[0]);
-    try std.testing.expectEqual(@as(f64, 0), rect(column, &kids, {}, 1, 100, 40, 1, Slots.read)[0]);
+    try std.testing.expectEqual(@as(f64, 70), rect(column, &kids, summary, left, 100, 40, 1, Slots.read)[0]);
+    try std.testing.expectEqual(@as(f64, 0), rect(column, &kids, summary, right, 100, 40, 1, Slots.read)[0]);
     const item = comptime blk: {
         var child = label;
         child.margin = 508;
         break :blk child;
     };
-    try std.testing.expectEqual(@as(f64, 20), rect(column, &.{item}, {}, 1, 100, 40, 1, Slots.read)[0]);
+    const list = comptime blk: {
+        var c = column;
+        c.algn = 0;
+        break :blk c;
+    };
+    try std.testing.expectEqual(@as(f64, 0), rect(list, &.{item}, menu, idle, 100, 40, 1, Slots.read)[0]);
+    try std.testing.expectEqual(@as(f64, 20), rect(list, &.{item}, menu, click, 100, 40, 1, Slots.read)[0]);
 }
