@@ -997,6 +997,7 @@ const SpineEntry = struct { clipSize: ?[2]f32 = null, instance: Mat2, instIdx: u
 const IKLink = struct { root: usize, bones: []const usize, tip: usize, invert: bool };
 const ConsEnt = struct {
     layoutTarget: bool = false,
+    textSize: ?[2]f32 = null,
     ik: ?IKLink = null,
     kind: u16,
     constraint: usize,
@@ -7272,8 +7273,6 @@ fn emitConsApply(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals:
         return;
     }
     if (ce.kind == 83 or ce.kind == 89) {
-        // TransformComponent targets have empty constraintBounds and a zero
-        // localAnchor, so their origin is already the world matrix translation.
         const src = if (ce.srcLocal) consParentWorldExpr(alloc, dec, ce.tgt) else "null";
         const dst = if (ce.dstLocal or ce.mmLocal) consParentWorldExpr(alloc, dec, idx) else "null";
         const strength = kfExpr(trackEvals, alloc, ce.constraint, 172, "s", animStr) orelse sv;
@@ -7289,10 +7288,11 @@ fn emitConsApply(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals:
             }) catch unreachable) catch unreachable;
             return;
         }
-        const target = if (ce.layoutTarget) blk: {
+        const target = if (ce.layoutTarget or ce.textSize != null) blk: {
             const props = dec.objects[ce.constraint].props;
             const x = kfExpr(trackEvals, alloc, ce.constraint, 372, "s", animStr) orelse ff(alloc, propF(props, 372, 0));
             const y = kfExpr(trackEvals, alloc, ce.constraint, 373, "s", animStr) orelse ff(alloc, propF(props, 373, 0));
+            if (ce.textSize) |size| break :blk @import("rive/packed_layout.zig").textTarget(alloc, tgtW, dec.objects[ce.tgt].props, size, x, y, ff);
             break :blk std.fmt.allocPrint(alloc, "__packed_layout.anchor({s}, __lrectL_{d}(s, anim), {s}, {s})", .{ tgtW, ce.tgt, x, y }) catch unreachable;
         } else tgtW;
         body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __transformWorld(m, {s}, {s}, {s}, {s});\n", .{ target, src, dst, strength }) catch unreachable) catch unreachable;
@@ -12666,6 +12666,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             .constraint = constraint,
             .tgt = tidx,
             .layoutTarget = layoutTargets.contains(tidx),
+            .textSize = if (co.type_key == 83 and dec.objects[tidx].type_key == 134 and propU(dec.objects[tidx].props, 284, 0) == 0) textBoxSize(&dec, &cidx, tidx) else null,
             .str = propF(co.props, 172, 1.0),
             .srcLocal = propU(co.props, 179, 0) == 1,
             .dstLocal = propU(co.props, 180, 0) == 1,

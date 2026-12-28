@@ -349,3 +349,12 @@ test "constraint target uses frame origin once and anchors in local axes" {
     try std.testing.expectEqual([6]f64{ 1, 0, 0, 1, 35, 50 }, anchor(m, box, 0.5, 1));
     try std.testing.expectEqual([6]f64{ 0, 1, -1, 0, 0, 45 }, anchor(.{ 0, 1, -1, 0, 20, 30 }, box, 0.5, 1));
 }
+
+/// Text::localBounds offsets the measured box by the text origin. Attach
+/// the normalized constraint in local coordinates before space conversion.
+pub fn textTarget(a: std.mem.Allocator, world: []const u8, props: anytype, size: [2]f32, x: []const u8, y: []const u8, comptime literal: anytype) []const u8 {
+    return std.fmt.allocPrint(a, "__mm6({s}, .{{1,0,0,1,({s} - {s}) * {s},({s} - {s}) * {s}}})", .{
+        world, x,                                    literal(a, num(props, 366) orelse 0), literal(a, size[0]),
+        y,     literal(a, num(props, 367) orelse 0), literal(a, size[1]),
+    }) catch unreachable;
+}
