@@ -358,3 +358,14 @@ pub fn textTarget(a: std.mem.Allocator, world: []const u8, props: anytype, size:
         y,     literal(a, num(props, 367) orelse 0), literal(a, size[1]),
     }) catch unreachable;
 }
+
+/// In a single-child flex line that fills both axes the outer box is
+/// already solved. Point margins inset the child's border box on each side.
+pub fn insetFill(box: [4]f32, style: anytype) [4]f32 {
+    var margins: [4]f32 = undefined;
+    for (&margins, 0..) |*edge, i| {
+        edge.* = num(style, @intCast(508 + i)) orelse 0;
+        if (edge.* != 0 and (num(style, @intCast(613 + i)) orelse 0) != 1) return box;
+    }
+    return .{ box[0] + margins[0], box[1] + margins[2], @max(0, box[2] - margins[0] - margins[1]), @max(0, box[3] - margins[2] - margins[3]) };
+}
