@@ -50,19 +50,41 @@ by 500/512. Window resizing does not recompute the two rectangles.
 There is no general input reflection, VM binding API, responsive
 re-layout, or automatic hit routing here.
 
-## GPU ownership
+## Instance and GPU ownership
 
 The host owns device selection, the drawable, encoder and presentation.
 The [tile backend](../rive/metal/tiles.m) borrows the frame device and
 shares one compute queue and pipelines. It rejects a device switch.
-Each render drains compute before the canvas samples the result.
-The command buffer retains the texture, and the next draw gets a new
-resolve buffer so it cannot overwrite its sibling. Embedded rendering
-disables retained tile reuse. Both scenes render serially with no CPU
-pixel readback during normal playback. Each uses its own compiled module
-globals. One live instance per distinct module is verified. Concurrent
-rendering, multiple instances of the same module, and mixing with
-batched canvas draws are unverified.
+The original bridge allocated a fresh resolve for every draw to protect
+the previous canvas texture. Keeping an unchanged tile would have read
+uninitialized pixels from that new buffer. The shared mask and gradient
+storage could also be overwritten by the other panel.
+
+Each handle now owns a CPU tile history and matching Metal buffers.
+Geometry, coverage masks, gradient atlas, frozen paint prefix, previous
+live tiles and resolved colors survive alternating draws. Each draw
+drains compute before encoding the canvas rectangle. Before overwriting
+the resolve, the bridge waits for its last committed canvas reader. If
+the reader is still uncommitted, it allocates a fresh resolve and
+invalidates color reuse for that draw. The command retains the old
+texture. Normal playback needs no CPU pixel readback.
+
+Instances share compiled code, immutable layout and the backend's
+single-entry image cache (exact URI comparison and versioned upload).
+Even two copies of one module need separate evaluator memo tables.
+Two clocks can have identical paint epochs, evaluator IDs, animation
+masks and child ticks while sampling different root times. The 2,048
+memo slots now live on each player's paint state. Re-emit older modules
+before rebuilding a host. The tradeoff is memory per instance, including
+up to 80 MiB of retained masks plus 32 MiB of mask scratch for a full
+allocation, in addition to geometry, gradient and framebuffer storage.
+Call `free` to release instance history.
+
+Keep calls serial. A module still shares its temporary frame arena and
+plan, and the bridge shares queue submission state and transient uploads.
+Parallel scene encoding would need independent scratch and submission
+state plus ordered handoff to the host's canvas encoder. Mixing with
+batched canvas draws remains unverified.
 
 ## Verification
 
@@ -91,3 +113,48 @@ outliers at browser ticks 1 and 16. Click had 3,257 in both color states.
 These measurements include drawable filtering. They are separate from
 the six source-free software and Metal fixture pairs, which kept their
 archived hashes at maxdiff zero.
+
+
+## Two instances of Echo
+
+[Twins](../embed/twins.kz) imports Echo once and calls `init` twice.
+Each instance renders 1024 × 884 pixels into a 512 × 442 point panel.
+Use a separate workspace. The last command restores interactive playback.
+
+```sh
+python3 bench/embed.py /tmp/scene-twins --twins
+python3 bench/check_twins.py /tmp/scene-twins --measure
+python3 bench/embed.py /tmp/scene-twins --twins --host-only
+```
+
+At callback 31 the clocks reach 0.5 and 1.0 seconds (first call at
+zero, then steps of 1/60 and 1/30). The [check](../bench/check_twins.py)
+compares each panel against a separate process running only that clock
+with tile reuse disabled. It also compares the combined drawable with
+reuse off, on and instrumented. All RGB comparisons gave maxdiff 0.
+The original host implementation differed on 22,041 right-panel pixels
+(max channel difference 220) and zero left-panel pixels. Both instances
+started at 47,969 coverage jobs. At callback 31 each retained 2,466 of
+3,584 tiles and an 18-paint prefix, with 6,917 and 6,973 jobs respectively.
+The Ball and Click callback 31 BMPs also matched the prior host byte
+for byte in both idle and pressed runs.
+
+### Serial cost
+
+On the M2 Pro, ReleaseFast, three 180-callback runs per mode, discarding
+the first 30 callbacks of each run, gave the following ranges. The first
+run overlapped fixture builds. Each sample sums two consecutive
+`SPIKE3_DRAW_TIME=1` intervals including prior reader waits, scene paint,
+tile packing, compute completion and canvas rectangle encoding. It
+excludes advance, presentation and screenshot readback.
+
+| Tile reuse | Pair median (ms) | Pair p95 (ms) |
+|---|---:|---:|
+| On | 15.97–17.64 | 17.20–18.64 |
+| Off | 49.45–55.70 | 51.31–58.48 |
+
+The earlier 2.84 ms single-scene figure does not predict this autoplay
+workload. Each embedded draw here took about 8–9 ms at the median.
+Serial rendering matters for two full-resolution Echos. The p95 already
+exceeds a 16.67 ms frame budget before presentation. This implementation
+accepts that limit. No parallel speedup was measured.

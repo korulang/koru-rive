@@ -61,21 +61,39 @@ if __name__ == '__main__':
     parser.add_argument('--host-only',action='store_true')
     parser.add_argument('--frames',type=int)
     parser.add_argument('--press',action='store_true')
+    parser.add_argument('--twins', action='store_true')
+    parser.add_argument('--solo',choices=('a','b'),help='build a single Echo reference')
+    parser.add_argument('--no-snap',action='store_true',help='bounded run without drawable readback')
     args = parser.parse_args()
+    if args.solo and not args.twins:
+        parser.error('--solo requires --twins')
+    if args.twins and args.press:
+        parser.error('--press is for the pair host')
     work = args.work.resolve()
     setup(work)
     assets = ROOT/'rive-cpp/tests/unit_tests/assets'
-    if not args.host_only:
+    name = 'twins' if args.twins else 'pair'
+    if args.twins and not args.host_only:
+        emit(work,'echo',assets/'echo_show_demo.riv','Main_Artboard',1024,884,True)
+    elif not args.host_only:
         emit(work,'ball',assets/'ball_test.riv','Artboard',512,512,True)
         emit(work,'click',assets/'click_event.riv','art-2',512,512)
-    host = (ROOT/'embed/pair.kz').read_text()
+    host = (ROOT/'embed'/f'{name}.kz').read_text()
+    if args.solo:
+        other = 'b' if args.solo == 'a' else 'a'
+        host = ''.join(line for line in host.splitlines(keepends=True)
+                       if f'init(): {other}' not in line and f'(s: {other},' not in line)
+        host = host.replace(f' |> scenes/echo:free(s: {other})','')
+        name += args.solo
     if args.press:
         host = host.replace('    |> libs/canvas:frames', """    |> scenes/click:advance(s: b, dt: 0.0)
     |> scenes/click:pointer(s: b, x: 50.0, y: 50.0, down: true, up: false)
     |> libs/canvas:frames""")
     if args.frames:
         host = host.replace('frames(win: w)', f'frames(win: w, count: {args.frames})')
-        host = host.replace('        ! mouse-down', '            |> libs/canvas:window.snap(path: "pair.bmp")\n        ! mouse-down')
-    (work/'pair.kz').write_text(host)
-    subprocess.run(['koruc','build','pair.kz','--build=tiles','-O','ReleaseFast','-o',work/'pair'],
+    if args.frames and not args.no_snap:
+        event = '        ! key-down' if args.twins else '        ! mouse-down'
+        host = host.replace(event, f'            |> libs/canvas:window.snap(path: "{name}.bmp")\n'+event)
+    (work/f'{name}.kz').write_text(host)
+    subprocess.run(['koruc','build',f'{name}.kz','--build=tiles','-O','ReleaseFast','-o',work/name],
                    cwd=work,check=True)
