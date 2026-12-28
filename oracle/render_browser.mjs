@@ -20,6 +20,8 @@ const [mod, tickArg, out, sizeArg, abArg, smArg] = process.argv.slice(2);
 const tick = parseInt(tickArg, 10);
 // RIVE_BROWSER_SERIES=<existing dir> saves tick-1.png ... tick-N.png
 // from the RAF callbacks, with no extra draw calls on either backend.
+// Sparse readback still pumps every RAF, including events between captures.
+const captures = process.env.RIVE_CAPTURE_TICKS?.split(',').map(Number);
 const pumpOnly = Boolean(process.env.RIVE_BROWSER_SERIES);
 const seriesDir = process.env.RIVE_BROWSER_SERIES || process.env.RIVE_CANVAS_SERIES;
 if (!pumpOnly && seriesDir && mod !== 'rive_canvas') throw new Error('Frame capture requires Canvas2D');
@@ -112,7 +114,11 @@ const PAGE = (m) => `<!doctype html><html><body style="margin:0;background:trans
     window.__endBadgeTick?.();
     // Sample after the callbacks, before any inputs for the next tick or
     // the final zero-delta redraw. This leaves the runtime clock untouched.
-    if (${Boolean(seriesDir)}) (window.__frames ||= []).push(document.querySelector('canvas').toDataURL());
+    if (${Boolean(seriesDir)}) {
+      const keep = ${JSON.stringify(captures || null)};
+      (window.__frames ||= []).push(!keep || keep.includes(window.__cbCounts.length)
+        ? document.querySelector('canvas').toDataURL() : null);
+    }
   } };
 </script>
 <script src="/node_modules/${player(m)}/rive.js"></script>
@@ -208,7 +214,11 @@ window.__ready = (async () => {
               const advance = player[method];
               player[method] = function(dt, ...rest) {
                 window.__clockTrace.push({method, index, ms: window.__fakeNow, dt});
-                return advance.call(this, dt, ...rest);
+                const result = advance.call(this, dt, ...rest);
+                if (${process.env.RIVE_TRACE_STATES === '1'} && method === 'advanceAndApply') {
+                  window.__clockTrace.at(-1).changed = this.statesChanged;
+                }
+                return result;
               };
             });
           }
@@ -276,6 +286,17 @@ window.__ready = (async () => {
                 window.__smLog.push('MISSING-VM:' + ev.name + ' ' + diag);
               }
             } catch (e) { window.__smLog.push('ERR-VM:' + ev.name + ':' + e.message); }
+            continue;
+          }
+          // Match the player's listener dispatch after coordinate conversion.
+          const pointer = {pointerdown:'pointerDown', pointermove:'pointerMove',
+                           pointerup:'pointerUp', pointerexit:'pointerExit'}[ev.name];
+          if (typeof pointer === 'string' && typeof ev.value === 'string') {
+            const [x, y, id = 0] = ev.value.split(',').map(Number);
+            const machines = r.animator.stateMachines;
+            if (!machines.length || !Number.isFinite(x + y + id)) throw Error('Invalid pointer input');
+            for (const machine of machines) machine.instance[pointer](x, y, id);
+            window.__smLog.push(ev.name + '@' + ev.tick + '=' + ev.value);
             continue;
           }
           const inp = smInputs().find(i => i.name === ev.name);
@@ -472,7 +493,7 @@ fs.writeFileSync(out, buf);
 if (seriesDir) {
   const frames = await page.evaluate(() => window.__frames);
   if (frames.length !== tick) throw new Error('Missing browser frames');
-  frames.forEach((data, i) => fs.writeFileSync(path.join(seriesDir, 'tick-' + (i+1) + '.png'),
+  frames.forEach((data, i) => data && fs.writeFileSync(path.join(seriesDir, 'tick-' + (i+1) + '.png'),
     Buffer.from(data.split(',')[1], 'base64')));
 }
 const bound = await page.evaluate(() => window.__bound || false);
