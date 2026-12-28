@@ -989,7 +989,7 @@ const DmatSpec = struct { followBase: ?[]const u8 = null, id: usize, idx: usize,
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
 // whether that chain carries transform keyframes. Stored outermost→innermost.
-const SpineEntry = struct { solvedBox: bool = false, instance: Mat2, instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
+const SpineEntry = struct { clipSize: ?[2]f32 = null, instance: Mat2, instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
 // Transform-constraint record: constrained object index -> target object index
 // + strength + constraint kind (83=Transform, 87=Translation, 88=Scale, 89=Rotation) + the full
 // TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
@@ -2899,7 +2899,7 @@ const TextFlow = struct {
             extent[1 - mainAxis] = @max(extent[1 - mainAxis], child[1 - mainAxis]);
             seen = true;
         }
-        if (!seen) return box;
+        // Empty hug leaves contribute only padding, never the editor size.
         const pad = lcPad4(dec, cidx, node);
         if (propU(st, 655, 0) == 2) box[0] = extent[0] + pad[0] + pad[1];
         if (propU(st, 656, 0) == 2) box[1] = extent[1] + pad[2] + pad[3];
@@ -6186,7 +6186,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
                 // chain carries transform keyframes.
-                const sentry: SpineEntry = .{ .solvedBox = flexBox != null, .instance = instWm, .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
+                const sentry: SpineEntry = .{ .clipSize = if (flexBox) |box| .{box[2], box[3]} else null, .instance = instWm, .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
@@ -13211,11 +13211,14 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         // A background outside a layout mask leaves existing shape clips
         // untouched. Layout entries occupy the prefix above the object IDs.
         const transition = dc.bg == null or wantCs.items.len != 0 or
-            (clipStack.items.len != 0 and clipStack.items[0].idx >= dec.objects.len);
+            (clipStack.items.len != 0 and (clipStack.items[0].idx >= dec.objects.len or
+                dec.objects[clipStack.items[0].idx].type_key == 452));
         // A hosted artboard can clip its own content. Keep this outside
         // descendant ClippingShapes and share it across consecutive draws.
+        var fixedMount = true;
         if (dc.bg == null) for (dc.spine) |mount| {
-            if (dec.objects[mount.instIdx].type_key != 92) continue;
+            if (mount.originRt != null or mount.chainAnim or chainHasCons(&dec, &consByNode, mount.instIdx)) fixedMount = false;
+            if (dec.objects[mount.instIdx].type_key != 92 and !(fixedMount and mount.clipSize != null)) continue;
             const child = resolveNestedArtboard(&dec, mount.instIdx) orelse continue;
             if (propB(dec.objects[child].props, 196, true)) wantCs.append(allocator, mount.instIdx) catch unreachable;
         };
@@ -13262,7 +13265,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         if (transition) clipStack.items.len = csCommon;
         for (wantCs.items[csCommon..]) |wci| {
             const layout = wci >= dec.objects.len;
-            const hosted = !layout and dec.objects[wci].type_key == 92;
+            const hosted = !layout and (dec.objects[wci].type_key == 92 or dec.objects[wci].type_key == 452);
             const odd = !layout and !hosted and propU(dec.objects[wci].props, 93, 0) == 1;
             // Rive ClippingShape::addFillPaths reads every fill, including
             // invisible ones. A stroke never supplies mask geometry. Only
@@ -13362,6 +13365,18 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 cVerbs.appendSlice(allocator, lc.verbs) catch unreachable;
                 cPts.appendSlice(allocator, lc.pts) catch unreachable;
                 live = lc.world;
+            } else if (hosted and dec.objects[wci].type_key == 452) {
+                // The mounted clip uses the solved box before frame-origin
+                // translation. A deformed path can extend beyond either edge.
+                const mount = for (dc.spine) |m| {
+                    if (m.instIdx == wci) break m;
+                } else unreachable;
+                const size = mount.clipSize.?;
+                cVerbs.appendSlice(allocator, &.{0,1,1,1,5}) catch unreachable;
+                cPts.appendSlice(allocator, &.{
+                    .{.x=0,.y=0}, .{.x=size[0],.y=0}, .{.x=size[0],.y=size[1]}, .{.x=0,.y=size[1]},
+                }) catch unreachable;
+                live = worldLitExpr(allocator, matMul(mount.crossBase, mount.instance));
             } else if (hosted) {
                 const props = dec.objects[resolveNestedArtboard(&dec, wci).?].props;
                 const w = propF(props, 7, 0);
@@ -15948,7 +15963,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 const om = se.origin;
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, om[0]), ff(allocator, om[1]), ff(allocator, om[2]), ff(allocator, om[3]), ff(allocator, om[4]), ff(allocator, om[5]) }) catch unreachable) catch unreachable;
                 // Static layout mounts store placement in the solved instance.
-                if (se.solvedBox and !se.chainAnim) {
+                if (se.clipSize != null and !se.chainAnim) {
                     dw.print("    m = __mmul({s}, m);\n", .{worldLitExpr(allocator, se.instance)}) catch unreachable;
                     continue;
                 }

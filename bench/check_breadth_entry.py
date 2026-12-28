@@ -53,6 +53,19 @@ def chart(frames):
     return np.array(boxes)
 
 
+def circle_strip(frames):
+    # The mounted 120-unit board clips the arcs. Ensure the next sibling
+    # still paints the rightmost pink bar outside that clip.
+    boxes = []
+    for frame in frames:
+        crop = frame[231:311, 90:410]
+        y, x = np.where((np.ptp(crop, axis=2) > 90) & (crop.max(axis=2) > 120))
+        if not len(x) or frame[197, 380, 0] < 200:
+            raise ValueError("missing circles or clipped sibling")
+        boxes.append([x.min() + 90, x.max() + 90, y.min() + 231, y.max() + 231])
+    return np.array(boxes)
+
+
 def backdrop(frames):
     return frames[:, 15, 250]
 
@@ -64,6 +77,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for name, probe, limit in [("superbowl", table, 1), ("superbowl", markers, 300),
                                ("data_viz_demo", chart, 1),
+                               ("data_viz_demo", circle_strip, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
         check(args.work, args.refs or args.work, name, probe, limit)
