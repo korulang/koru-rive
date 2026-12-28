@@ -245,15 +245,27 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
     }
     if(k<end) {
         float4 sum=0;
+        // Samples with identical layer membership have identical color.
+        // Mark transitions, including the boundary between the two words.
+        uint2 changes=0;
+        for(uint j=k;j<end;++j) {
+            uint2 m=intersectMask(bits,clips,layers[j],p);
+            changes |= m ^ ((m<<1) | uint2(0u,m.x>>31));
+        }
+        changes.x |= 1u;
+        float4 dst=base;
         for(uint sample=0;sample<64;++sample) {
-            float4 dst=base;
-            for(uint j=k;j<end;++j) {
-                Layer l=layers[j];
-                uint2 m=intersectMask(bits,clips,l,p);
-                if(!(m[sample>>5]&(1u<<(sample&31)))) continue;
-                float4 s=shade(paints[l.paint],float2(x,y)+0.5f,stops,data);
-                dst=compose(paints[l.paint],s,dst);
+            if(changes[sample>>5] & (1u<<(sample&31))) {
+                dst=base;
+                for(uint j=k;j<end;++j) {
+                    Layer l=layers[j];
+                    uint2 m=intersectMask(bits,clips,l,p);
+                    if(!(m[sample>>5]&(1u<<(sample&31)))) continue;
+                    float4 s=shade(paints[l.paint],float2(x,y)+0.5f,stops,data);
+                    dst=compose(paints[l.paint],s,dst);
+                }
             }
+            // Preserve the original binary32 reduction order.
             sum+=dst/64.0f;
         }
         base=sum;
