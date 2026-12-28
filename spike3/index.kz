@@ -7961,6 +7961,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     // ---- SVG serializer (local to the transform; needs `ast` in scope) -----
     // Static SVG projection of the emitted render verbs.
     const svg = struct {
+        // Image dimensions and normalized origins are emitted as literals.
+        fn imageOffset(size: []const u8, origin: []const u8) f64 {
+            const extent = std.fmt.parseFloat(f64, size) catch unreachable;
+            return -extent * (std.fmt.parseFloat(f64, origin) catch unreachable);
+        }
         fn arg(args: []const ast.Arg, name: []const u8) ?[]const u8 {
             for (args) |a| if (std.mem.eql(u8, a.name, name)) return a.value;
             return null;
@@ -8115,7 +8120,10 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     const href = if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') raw[1 .. raw.len - 1] else raw;
                     const iw = arg(inv.args, "w") orelse "0.0";
                     const ih = arg(inv.args, "h") orelse "0.0";
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image href=\"{s}\" width=\"{s}\" height=\"{s}\"/>\n", .{ href, iw, ih }) catch unreachable) catch unreachable;
+                    const x = imageOffset(iw, arg(inv.args, "ox") orelse unreachable);
+                    const y = imageOffset(ih, arg(inv.args, "oy") orelse unreachable);
+                    const alpha = opacity(alloc, bindVals, arg(inv.args, "o") orelse "1.0");
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image href=\"{s}\" x=\"{d}\" y=\"{d}\" width=\"{s}\" height=\"{s}\" opacity=\"{s}\"/>\n", .{ href, x, y, iw, ih, alpha }) catch unreachable) catch unreachable;
                 }
                 // clip.* verbs carry baked arrays and are handled by the clip
                 // rung; they are serialized as no-ops here.

@@ -58,6 +58,13 @@ def check_entry(work, name, board):
         refs = [p.get("stroke", p.get("fill")) for p in paths]
         if refs != ["url(#g0)", "url(#g2)", "url(#g3)"]:
             raise ValueError(f"incorrect gradient references {refs}")
+    elif name == "echo_show_demo":
+        image, = svg.findall(".//{*}image")
+        draw, = [op for op in ops if op["op"] == "draw.image"]
+        placement = tuple(float(image.get(k, "0")) for k in ("x", "y", "width", "height", "opacity"))
+        expected = (-draw["ox"] * draw["w"], -draw["oy"] * draw["h"], draw["w"], draw["h"], draw["o"])
+        if placement != expected or placement != (-511, -445, 1022, 890, 1):
+            raise ValueError(f"incorrect background image placement {placement}")
     elif name == "click_event":
         # sm-1 enters red. The inactive static color is grey.
         fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]
@@ -147,6 +154,7 @@ if __name__ == "__main__":
         setup(work)
         check_entry(work, "gradients", "Gradients")
         check_entry(work, "trim_path_linear", "New Artboard")
+        check_entry(work, "echo_show_demo", "Main_Artboard")
         check_entry(work, "click_event", "art-2")
         check_entry(work, "ball_test", "Artboard")
         actual = compile_frames(work)
