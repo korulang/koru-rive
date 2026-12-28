@@ -14,6 +14,7 @@ extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [4]u32, out: 
 const Edge = [5]i32;
 const Job = [5]u32;
 const Layer = [4]u32;
+const Band = struct { first: u32, count: u32 };
 const Shape = struct {
     first: u32,
     count: u32,
@@ -24,6 +25,7 @@ const Shape = struct {
     hi: [2]i32,
     tile: ?usize = null,
     job: u32 = 0,
+    bands: []Band = &.{},
 };
 const Paint = struct { shape: usize, source: Source };
 const Source = extern struct {
@@ -141,6 +143,24 @@ pub const Plan = struct {
         const out: []u8 = if (s.capture) s.a.alloc(u8, w * h * 4) catch unreachable else &[_]u8{};
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
+        // An edge can contribute winding anywhere to its right, but only
+        // within [ay,by). Share that exact conservative list across a row.
+        const rows = (h + 15) / 16;
+        var binned = std.ArrayList(Edge).empty;
+        for (s.shapes.items) |*sh| {
+            sh.bands = s.a.alloc(Band, rows) catch unreachable;
+            for (sh.bands, 0..) |*band, row| {
+                const top = u(row) << 16; // 16 pixels in Q12
+                const bottom = top + 65536;
+                const first = u(binned.items.len);
+                if (sh.hi[1] > top and sh.lo[1] < bottom) {
+                    for (s.edges.items[sh.first..][0..sh.count]) |e| {
+                        if (e[1] < bottom and e[3] > top) append(s.a, &binned, e);
+                    }
+                }
+                band.* = .{ .first = first, .count = u(binned.items.len) - first };
+            }
+        }
         var jobs = std.ArrayList(Job).empty;
         var ids = std.ArrayList(usize).empty;
         var clips = std.ArrayList(u32).empty;
@@ -174,7 +194,8 @@ pub const Plan = struct {
                         if (m.tile != t) {
                             m.tile = t;
                             m.job = u(jobs.items.len);
-                            append(s.a, &jobs, .{ x, y, m.first, m.count, @intFromBool(m.odd) });
+                            const band = m.bands[y / 16];
+                            append(s.a, &jobs, .{ x, y, band.first, band.count, @intFromBool(m.odd) });
                             if (s.verify) append(s.a, &ids, id);
                         }
                         if (id == p.shape) own = m.job else append(s.a, &clips, m.job | (if (m.subtract) @as(u32, 1 << 31) else 0));
@@ -185,7 +206,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(s.edges.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };
