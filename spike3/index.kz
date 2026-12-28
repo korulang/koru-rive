@@ -4242,15 +4242,26 @@ fn measureLine(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, ro
 // belongs to this draw, not to the shared template or the saved design box.
 fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, line: TextLine, row: ?RowBind) ?[2]f32 {
     const text = dec.objects[idx];
-    if (text.parent_obj < 0 or propU(text.props, 284, 0) == 1 or isFlexItemSpike(dec, cidx, idx)) return null;
+    if (text.parent_obj < 0 or isFlexItemSpike(dec, cidx, idx)) return null;
     const label: usize = @intCast(text.parent_obj);
     const leaf = dec.objects[label];
     if (leaf.type_key != 409 or leaf.parent_obj < 0) return null;
     const parent: usize = @intCast(leaf.parent_obj);
     const style = layoutStyleProps(dec, cidx, label);
-    if (propU(style, 655, 0) == 1 and propU(style, 656, 0) == 1 and propU(text.props, 281, 0) == 2) {
+    // Auto-height text without an authored width takes the content
+    // width from the layout leaf. Align the complete line, across runs.
+    if (propU(text.props, 284, 0) == 1) {
+        if (propF(text.props, 285, 0) != 0 or propU(style, 655, 0) != 1) return null;
+        const flow = TextFlow{ .idx = idx, .line = line, .row = row };
+        const r = layoutRectMeasured(dec, cidx, label, flow) orelse return null;
+        const pad = lcPad4(dec, cidx, label);
+        const free = r[2] - pad[0] - pad[1] - line.width;
+        const shift = switch (propU(text.props, 281, 0)) { 1 => free, 2 => free / 2, else => 0 };
+        return .{ r[0] + pad[0] + shift, r[1] + pad[2] };
+    }
+    if (propU(style, 655, 0) == 1 and propU(style, 656, 0) == 1 and (propU(text.props, 281, 0) == 2 or propU(text.props, 685, 0) == 2)) {
         const r = layoutWorldRect(dec, cidx, label) orelse return null;
-        return .{ r[0] + (r[2] - line.width) / 2, r[1] + (r[3] - line.ascent - line.below) / 2 };
+        return .{ r[0] + (if (propU(text.props, 281, 0) == 2) (r[2] - line.width) / 2 else 0), r[1] + (r[3] - line.ascent - line.below) / 2 };
     }
     if (dec.objects[parent].type_key != 409) return null;
     var intrinsic = false;
@@ -14542,6 +14553,9 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 const y = pos[1] - origin[1];
                 // Layout translation precedes the authored text transform.
                 const base = if (dc.textBase != null) matIdent() else dc.base;
+                // The solved box replaces editor translations on layout
+                // ancestors. Only the text node has a remaining local offset.
+                textWorld = matMul(base, localMatB(&dec, i, &bindMap));
                 const label: usize = @intCast(o.parent_obj);
                 if (dc.rowVm == null and lrtNeeded(&lrtState, &trackEvals, &dec, &cidx, label, ab)) {
                     lrtMark(&lrtState, label, false, true);
@@ -14551,7 +14565,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                         rect, ff(allocator, pad[0] - origin[0]), rect, ff(allocator, pad[2] - origin[1]),
                     }) catch unreachable;
                     textLayout = bgCompose(allocator, dc.textBase orelse worldLitExpr(allocator, dc.base), offset);
-                    textWorld = worldMatB(&dec, i, &bindMap);
+                    textWorld = localMatB(&dec, i, &bindMap);
                 } else {
                     textWorld[4] += base[0] * x + base[2] * y;
                     textWorld[5] += base[1] * x + base[3] * y;
