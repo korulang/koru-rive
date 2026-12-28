@@ -148,7 +148,126 @@ const Geometry = struct {
     }
 };
 
+fn inverse(m: Matrix) ?Matrix {
+    const det = m[0] * m[3] - m[1] * m[2];
+    if (det == 0) return null;
+    return .{ m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det };
+}
+
+fn scale(v: Point, s: f64) Point {
+    return v * @as(Point, @splat(s));
+}
+fn cross(a: Point, b: Point) f64 {
+    return a[0] * b[1] - a[1] * b[0];
+}
+fn normal(u: Point, h: f64) Point {
+    return .{ u[1] * h, -u[0] * h };
+}
+
+// Expand in the width basis. Consistent triangle winding turns the existing
+// nonzero scan into a union, including retraced edges and crossing contours.
+const Stroke = struct {
+    geo: *Geometry,
+    basis: Matrix,
+    half: f64,
+    join: i64,
+    cap: i64,
+
+    fn triangle(s: Stroke, a: Point, b: Point, c: Point) void {
+        const p = map(s.basis, a);
+        const q = map(s.basis, b);
+        const r = map(s.basis, c);
+        const forward = cross(q - p, r - p) > 0;
+        const u = if (forward) q else r;
+        const v = if (forward) r else q;
+        s.geo.line(p, u);
+        s.geo.line(u, v);
+        s.geo.line(v, p);
+    }
+    fn disc(s: Stroke, p: Point) void {
+        const m = s.basis;
+        const radius = s.half * @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]);
+        // Sagitta <= r * angle^2 / 8. Keep the four extrema exact.
+        const quarters = @max(2, @ceil(std.math.pi * @sqrt(2 * radius)));
+        if (quarters > 16384) @panic("sw: round stroke subdivision limit");
+        const count: usize = @intFromFloat(4 * quarters);
+        const delta = std.math.tau / @as(f64, @floatFromInt(count));
+        const start = p + Point{ s.half, 0 };
+        var prev = start;
+        for (1..count) |i| {
+            const angle = delta * @as(f64, @floatFromInt(i));
+            const next = p + scale(.{ @cos(angle), @sin(angle) }, s.half);
+            s.triangle(p, prev, next);
+            prev = next;
+        }
+        s.triangle(p, prev, start);
+    }
+    fn corner(s: Stroke, p: Point, prev: Point, next: Point) void {
+        if (s.join == 1) return s.disc(p);
+        const turn = cross(prev, next);
+        if (turn == 0) return;
+        const side = if (turn > 0) s.half else -s.half;
+        const a = normal(prev, side);
+        const b = normal(next, side);
+        s.triangle(p, p + a, p + b);
+        // Match Metal strokeJoin's four-half-width miter limit.
+        const denom = 1 + @reduce(.Add, prev * next);
+        if (s.join == 0 and denom >= 0.125)
+            s.triangle(p + a, p + scale(a + b, 1 / denom), p + b);
+    }
+    fn contour(s: Stroke, points: []const Point, closed: bool) void {
+        if (points.len < 2) return;
+        var first: ?Point = null;
+        var prev: Point = undefined;
+        const edges = if (closed) points.len else points.len - 1;
+        for (0..edges) |i| {
+            var a = points[i];
+            var b = points[(i + 1) % points.len];
+            const d = b - a;
+            const len = @sqrt(@reduce(.Add, d * d));
+            if (len == 0) continue;
+            const dir = scale(d, 1 / len);
+            if (first != null) s.corner(a, prev, dir) else {
+                first = dir;
+                if (!closed and s.cap == 1) s.disc(a);
+                if (!closed and s.cap == 2) a -= scale(dir, s.half);
+            }
+            if (!closed and i + 2 == points.len) {
+                if (s.cap == 1) s.disc(b);
+                if (s.cap == 2) b += scale(dir, s.half);
+            }
+            const n = normal(dir, s.half);
+            s.triangle(a + n, b + n, b - n);
+            s.triangle(a + n, b - n, a - n);
+            prev = dir;
+        }
+        if (closed and first != null) s.corner(points[0], prev, first.?);
+    }
+    fn expand(s: Stroke, path: []const Segment, measure: Matrix) void {
+        var points: std.ArrayList(Point) = .empty;
+        for (path) |seg| switch (seg) {
+            .move => |p| {
+                s.contour(points.items, false);
+                points.clearRetainingCapacity();
+                points.append(s.geo.alloc, map(measure, p)) catch unreachable;
+            },
+            .line => |p| {
+                const q = map(measure, p);
+                const prev = points.getLastOrNull() orelse @panic("sw: missing stroke move");
+                if (@reduce(.Or, prev != q)) points.append(s.geo.alloc, q) catch unreachable;
+            },
+            .close => {
+                s.contour(points.items, true);
+                if (points.items.len > 0) points.shrinkRetainingCapacity(1);
+            },
+            .cubic => @panic("sw: unsupported cubic stroke"),
+        };
+        s.contour(points.items, false);
+    }
+};
+
 pub const Frame = struct {
+    stroke_base: ?Matrix = null,
     alloc: Allocator,
     width: usize,
     height: usize,
@@ -157,6 +276,27 @@ pub const Frame = struct {
     clips: std.ArrayList([]ClipTile) = .empty,
     path: std.ArrayList(Segment) = .empty,
     painted: bool = false,
+
+    pub fn worldStroke(f: *Frame, base: Matrix) void {
+        const stack = f.transforms.items;
+        f.stroke_base = if (stack.len > 1) compose(stack[stack.len - 2], base) else base;
+    }
+
+    pub fn stroke(f: *Frame, rgba: [4]f64, width: f64, join: i64, cap: i64) void {
+        defer f.stroke_base = null;
+        f.painted = true;
+        if (width <= 0) return;
+        if (join < 0 or join > 2 or cap < 0 or cap > 2) @panic("sw: unknown stroke style");
+        var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer tmp.deinit();
+        var geo = Geometry{ .alloc = tmp.allocator() };
+        const basis = f.stroke_base orelse f.ctm();
+        const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return, f.ctm()) else identity;
+        const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
+        style.expand(f.path.items, measure);
+        const a = rgba[3];
+        f.cover(&geo, false, .{ @floatCast(rgba[0] * a), @floatCast(rgba[1] * a), @floatCast(rgba[2] * a), @floatCast(a) });
+    }
 
     pub fn init(alloc: Allocator, w: usize, h: usize) Frame {
         if (w == 0 or h == 0 or w > 8192 or h > 8192) @panic("sw: invalid dimensions");
@@ -244,6 +384,11 @@ pub const Frame = struct {
             },
         };
         if (start) |s| geo.line(cur, s);
+        f.cover(&geo, odd, src);
+    }
+
+    fn cover(f: *Frame, geo: *Geometry, odd: bool, src: ?Color) void {
+        const alloc = geo.alloc;
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
         const strip = alloc.alloc(u64, f.width * tile) catch unreachable;
         const cols = (f.width + tile - 1) / tile;
@@ -441,4 +586,84 @@ test "even-odd local hole, empty child, sibling and restored parent across tiles
         const expected: [4]u8 = if (x == 0 or x == 35 or (x >= 15 and x < 18)) @splat(0) else if (x < 20) .{ 255, 0, 0, 255 } else .{ 0, 255, 0, 255 };
         try std.testing.expectEqual(expected, pixels[x * 4 ..][0..4].*);
     }
+}
+
+test "one translucent stroke covers reversed repeated segments and miter corners once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 6, 6);
+    rect(&f, 1, 1, 4, 4);
+    f.move(1, 1);
+    f.line(1, 5);
+    f.line(5, 5);
+    f.line(5, 1);
+    f.line(1, 1);
+    f.close();
+    f.stroke(.{ 1, 1, 1, 0.5 }, 2, 0, 0);
+    const out = f.resolve();
+    for (0..36) |i| {
+        const x = i % 6;
+        const y = i / 6;
+        const expected: [4]u8 = if (x >= 2 and x < 4 and y >= 2 and y < 4) @splat(0) else .{ 255, 255, 255, 128 };
+        try std.testing.expectEqual(expected, out[i * 4 ..][0..4].*);
+    }
+}
+
+test "world stroke consumes the parent width basis once under anisotropic scale" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 10, 12);
+    f.push(.{ 1, 0, 0, 2, 1, 0 });
+    f.push(.{ 2, 0, 0, 3, 0, 0 });
+    f.move(0, 1);
+    f.line(2, 1);
+    f.worldStroke(identity);
+    f.stroke(.{ 1, 0, 0, 1 }, 2, 0, 0);
+    f.move(2, 1);
+    f.line(4, 1);
+    f.stroke(.{ 0, 1, 0, 1 }, 2, 0, 0);
+    f.pop();
+    f.pop();
+    const out = f.resolve();
+    for (0..120) |i| {
+        const x = i % 10;
+        const y = i / 10;
+        const expected: [4]u8 = if (x >= 1 and x < 5 and y >= 4 and y < 8) .{ 255, 0, 0, 255 } else if (x >= 5 and x < 9) .{ 0, 255, 0, 255 } else @splat(0);
+        try std.testing.expectEqual(expected, out[i * 4 ..][0..4].*);
+    }
+}
+
+test "caps and joins cover distinct outer samples" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..3) |style| {
+        var f = Frame.init(arena.allocator(), 20, 20);
+        f.move(5, 10);
+        f.line(10, 10);
+        f.line(10, 15);
+        f.stroke(.{ 1, 1, 1, 1 }, 8, @intCast(style), @intCast(style));
+        const out = f.resolve();
+        // Point samples in the corner square outside both segment bodies.
+        try std.testing.expectEqual(@as(u8, if (style == 0) 255 else 0), out[(6 * 20 + 13) * 4 + 3]);
+        // At offsets (2..3, 2..3), 61 of 64 centers satisfy x²+y² < 16.
+        const corner = [_]u8{ 255, 243, 0 };
+        try std.testing.expectEqual(corner[style], out[(7 * 20 + 12) * 4 + 3]);
+        try std.testing.expectEqual(@as(u8, if (style == 2) 255 else 0), out[(6 * 20 + 1) * 4 + 3]);
+        try std.testing.expectEqual(@as(u8, if (style == 0) 0 else 255), out[(9 * 20 + 2) * 4 + 3]);
+    }
+}
+
+test "acute miter falls back to bevel" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var frames: [2][]u8 = undefined;
+    for ([_]i64{ 0, 2 }, 0..) |join, i| {
+        var f = Frame.init(arena.allocator(), 40, 12);
+        f.move(1, 5);
+        f.line(16, 5);
+        f.line(1, 8);
+        f.stroke(.{ 1, 1, 1, 1 }, 4, join, 0);
+        frames[i] = f.resolve();
+    }
+    try std.testing.expectEqualSlices(u8, frames[0], frames[1]);
 }
