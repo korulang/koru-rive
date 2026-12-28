@@ -1,4 +1,4 @@
-// Frame-owned, noninterlaced 8/16-bit truecolor PNG. No platform drawing APIs.
+// Frame-owned, noninterlaced 8/16-bit truecolor PNG and static WebP. No platform drawing APIs.
 const std = @import("std");
 const Image = @This();
 width: usize,
@@ -23,6 +23,8 @@ pub fn decode(alloc: std.mem.Allocator, uri: []const u8) !Image {
     const decoder = std.base64.standard.Decoder;
     const raw = try alloc.alloc(u8, try decoder.calcSizeForSlice(text));
     try decoder.decode(raw, text);
+    const webp = @import("webp.zig");
+    if (webp.isWebP(raw)) return webp.decode(alloc, raw);
     if (raw.len < 33 or !std.mem.startsWith(u8, raw, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")) return error.UnsupportedFormat;
     const w: usize = word(raw[16..]);
     const h: usize = word(raw[20..]);
@@ -115,4 +117,25 @@ test "profiled RGBA16 unfilters Sub and Up before reducing precision" {
         1, 254, 128, 255, 1, 0, 129, 0,
         1, 0,   129, 0,   2, 1, 130, 1,
     }, im.pixels);
+}
+
+test "embedded WebP lossless VP8L and lossy VP8 with separate alpha" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Two texels of the same color with different coverage. RGB must
+    // stay straight even when the first texel is only half opaque.
+    const lossless = try decode(arena.allocator(), "data:image/webp;base64,UklGRiAAAABXRUJQVlA4TBQAAAAvAQAAEA8wdTMxy/8DjAdUIKL/AQ==");
+    try std.testing.expectEqualSlices(u8, &.{ 19, 117, 203, 128, 19, 117, 203, 255 }, lossless.pixels);
+    const lossy = try decode(arena.allocator(), "data:image/webp;base64,UklGRlwAAABXRUJQVlA4WAoAAAAQAAAAAQAAAAAAQUxQSAMAAAAAgP8AVlA4IDIAAAAQAgCdASoCAAEAAMASJaACdLoB+AH6AAPIAP7zaZf/MuZRSsP+Zef/kb+PnRv/KBAAAA==");
+    for ([_]Image{ lossless, lossy }) |im| {
+        try std.testing.expect(im.width == 2 and im.height == 1 and im.channels == 4);
+        try std.testing.expect(im.pixels[3] == 128 and im.pixels[7] == 255);
+        for (im.pixels, lossless.pixels) |v, expected| try std.testing.expect(@abs(@as(i16, v) - expected) <= 3);
+    }
+}
+
+test "WebP rejects truncated and animated containers" {
+    const webp = @import("webp.zig");
+    try std.testing.expectError(error.InvalidWebP, webp.decode(std.testing.allocator, "RIFF\x30\x00\x00\x00WEBPVP8L"));
+    try std.testing.expectError(error.AnimatedWebP, webp.decode(std.testing.allocator, "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02" ++ "\x00" ** 9));
 }
