@@ -41,3 +41,122 @@ The first development-loop targets are reusing the compiler process
 and avoiding regeneration and native recompilation of unchanged scenes.
 Skipping the final link during module emission only moves that native
 work into the host build. It does not remove it.
+
+## Prepared scene builds
+
+The [scene driver](../bench/scene_build.py) is an opt-in preview path.
+Use a dedicated build directory on macOS with the same toolchain and
+sibling checkouts as [the module example](scene-modules.md). The normal
+ReleaseFast build remains the release and reference path.
+
+```sh
+asset=rive-cpp/tests/unit_tests/assets/echo_show_demo.riv
+python3 -B bench/scene_build.py /tmp/scenes "$asset" Main_Artboard 1024 884 --optimize-backend --prepare
+# Edit or replace the asset, then run just this command.
+python3 -B bench/scene_build.py /tmp/scenes "$asset" Main_Artboard 1024 884 --optimize-backend
+/tmp/scenes/zig-out/bin/output
+# With Pillow and NumPy, check the prepared workspace against archived hashes.
+python3 -B bench/check_scene_build.py /tmp/scenes
+```
+
+### Where the minute went
+
+Another fresh Echo run took 70.05 s versus 71.77 s above. Sampling the
+koruc subprocess tree at roughly 0.12 s intervals alongside timestamped
+compiler messages gave these consecutive wall intervals. They include
+driver overhead. Global caches were left intact.
+
+| Stage | Seconds |
+|---|---:|
+| Frontend through generated build files | 1.58 |
+| Driver and backend cache lookup before zig build | 4.08 |
+| Backend build runner startup | 3.34 |
+| Zig build-exe for the compiler backend | 17.31 |
+| Install, cache handling and launch of the compiled backend | 4.11 |
+| Load AST, transform and emit output Zig | 8.59 |
+| Output build runner, Metal and ObjC preparation | 5.05 |
+| Output Zig build-exe through exit | 25.99 |
+
+Zig compiles and links in the same process. Object-to-executable final
+write gaps were 0.45 s for the backend and 0.35 s for the output, an
+approximation of the tail only. They cannot isolate all linker work.
+The output Metal and ObjC tools ran concurrently within about a second.
+The earlier decoder markers put actual Echo decode around 9 ms.
+
+### What changes on an edit
+
+Koru already caches backend binaries. Preparation retains the fixed
+bench-gate entry, program.ast.json, compiler_env.json and compiled
+transform backend in one workspace. The scene enters through the same
+environment parameters as before. Subsequent calls skip koruc and run
+the backend directly. The driver checks the tool paths and metadata,
+source fingerprints and prepared files. A change requires preparation
+again. The most recent scene also has a content receipt covering the
+asset, settings and emitted Zig. The check works for an in-place edit
+even if file size stays constant. Use only self-contained assets.
+
+| Experiment | Wall seconds | Scope |
+|---|---:|---|
+| Replay normal backend | 8.44 | AST through emitted Zig, no native build |
+| Replay optimized backend | 1.44 | Same boundary |
+| Stripped LLVM Debug | 4.66 | Direct edited Zig build-exe |
+| ReleaseFast | 22.59 | Direct edited Zig build-exe |
+| Prepared edited Echo | 4.30 | Whole command including 1.34 s emission and 2.89 s native finish |
+| Restore Echo | 4.20 | Whole command |
+| Unchanged Echo | 0.20 | Whole command, cached emission and binary |
+| Ball | 0.81 | Whole command in same workspace |
+
+These are individual measurements. The direct Zig trials and the
+prepared driver use different caches and build invocations. During
+development six alternating edit/restore commands took 4.16–4.25 s.
+The final driver also verifies prepared artifacts. The table uses its
+same-path [regression run](../bench/check_scene_build.py). Timings end
+before execution and pixel capture.
+
+**Preparation is expensive.** The optimized backend alone took 227 s
+wall, 177 s user and about 5 GB peak RSS once. Other compiler experiments
+and swap pressure overlapped that run. This is additional to preparing
+the normal Koru entry. Re-preparing with both backend caches populated
+took 10.95 s. Omit --optimize-backend on both calls to use the ordinary
+backend and avoid this investment. It costs more per edit. Preparation
+also performs an initial emission through koruc --deep-check.
+
+The preview uses stripped Debug with LLVM. Zig's build graph caches
+the Objective-C objects, metallibs, build runner and unchanged native
+outputs. Changed Zig still compiles as a unit with its Zig runtime.
+There is no separate reusable Zig runtime object. Zig 0.15.2 reported
+that saving linker state for Mach-O is unimplemented under -fincremental.
+The non-LLVM trial was stopped under swap pressure. Neither is enabled.
+Preview performance at playback is unmeasured.
+
+All six entry poses matched the archived SW and Metal RGBA hashes.
+The Echo edit replaced 33 black color records and changed 231,428 pixels.
+Its preview matched a separately compiled ReleaseFast render and
+restoration matched the original. These are pixel claims. The optimized
+backend printed one Echo coordinate as -53.543705 versus -53.54371 in
+two locations. The generated sources and native executables are not
+byte-identical across build modes. Other scenes and later poses remain
+unverified for preview.
+
+### Rebuild a scene inside a host
+
+```sh
+python3 -B bench/embed.py /tmp/pair
+python3 -B bench/scene_build.py /tmp/scenes rive-cpp/tests/unit_tests/assets/ball_test.riv Artboard 512 512 --optimize-backend --module ball --destination /tmp/pair --relink
+/tmp/pair/zig-out/bin/output
+```
+
+This assumes the prepared workspace above. The destination must be
+a separate, already built host. Use --machine for machine playback.
+Omit --relink to publish only the module. Rebuild through embed.py
+when host code, module interfaces, toolchain or build requirements
+change. Keep one writer per host. The host preview does not replace
+the original pair executable.
+
+With the 31-frame snapshot host, first preview link took 5.53 s.
+Changing Ball's blue paint to orange and relinking took 1.10 s,
+restoration 1.05 s. The edit changed 83,253 native drawable pixels.
+Click's half stayed identical. Original and restored snapshots both
+matched the ReleaseFast pair at maxdiff zero. The host reuses the
+unchanged Click source and the generated host entry. Zig still sees
+both imports during native compilation.
