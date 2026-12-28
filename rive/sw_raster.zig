@@ -15,6 +15,8 @@ const identity: Matrix = .{ 1, 0, 0, 1, 0, 0 };
 const Segment = union(enum) { move: Point, line: Point, cubic: [3]Point, close };
 pub const Paint = struct {
     rgba: [4]f64 = .{ 0, 0, 0, 0 },
+    mode: i64 = 3,
+    amount: f64 = 0,
     kind: i64 = -1,
     opacity: f64 = 1,
     start: Point = .{ 0, 0 },
@@ -69,19 +71,16 @@ const Pixel = struct {
     base: Color = clear,
     samples: ?*[64]Color = null,
 
-    fn over(dst: *Color, src: Color) void {
-        for (0..4) |i| dst[i] = src[i] + dst[i] * (1 - src[3]);
-    }
-
-    fn paint(p: *Pixel, mask: u64, src: Color, alloc: Allocator) void {
+    fn paint(p: *Pixel, mask: u64, src: [4]f64, mode: i64, amount: f64, alloc: Allocator) void {
+        const over = @import("sw_blend.zig").compose;
         if (mask == 0 or src[3] == 0) return;
-        if (mask == full and p.samples == null) return over(&p.base, src);
+        if (mask == full and p.samples == null) return over(&p.base, src, mode, amount);
         if (p.samples == null) {
             p.samples = alloc.create([64]Color) catch @panic("sw: sample storage exhausted");
             p.samples.?.* = @splat(p.base);
         }
         var bits = mask;
-        while (bits != 0) : (bits &= bits - 1) over(&p.samples.?[@ctz(bits)], src);
+        while (bits != 0) : (bits &= bits - 1) over(&p.samples.?[@ctz(bits)], src, mode, amount);
     }
 
     fn bytes(p: Pixel) [4]u8 {
@@ -539,9 +538,7 @@ pub const Frame = struct {
                             const center: Point = .{ @as(f64, @floatFromInt(tx * tile + x)) + 0.5, @as(f64, @floatFromInt(y0 + y)) + 0.5 };
                             inline for (paints) |paint| {
                                 const c = paint.sample(center);
-                                const a = c[3];
-                                const color: Color = .{ @floatCast(c[0] * a), @floatCast(c[1] * a), @floatCast(c[2] * a), @floatCast(a) };
-                                f.pixels[y0 * f.width + i].paint(bits, color, f.alloc);
+                                f.pixels[y0 * f.width + i].paint(bits, c, paint.mode, paint.amount, f.alloc);
                             }
                         } else {
                             mask[k] = bits;
@@ -837,4 +834,17 @@ test "gradient stops, opacity, collapsed axes and inverse angular placement" {
     try std.testing.expectEqual([4]f64{ 0.5, 1, 0.5, 0.5 }, p.sample(.{ 12, 5 }));
     p.stops = &.{};
     try std.testing.expectEqual([4]f64{ 0, 0, 0, 0 }, p.sample(.{ 0, 0 }));
+}
+
+test "multiply sees per-sample backdrop through a gradient stroke" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 2, 1);
+    rect(&f, 0, 0, 0.5, 1);
+    f.fill(1, 0, 0, 1, false);
+    f.move(0, 0.5);
+    f.line(2, 0.5);
+    f.strokePaint(.{ .kind = 0, .end = .{ 2, 0 }, .stops = &.{ 0, 1, 0, 1, 0, 0, 0, 1, 1, 1 }, .mode = 24 }, 1, 0, 0);
+    // Red times cyan is black on the left half, transparent backdrop elsewhere.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 96, 32, 255, 0, 64, 191, 255 }, f.resolve());
 }
