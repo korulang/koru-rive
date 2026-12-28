@@ -48,6 +48,8 @@ pub fn main() !void {
         gpu.plan = &plan;
         scene(&host, flip);
         scene(&gpu, flip);
+        // Force a command-buffer boundary after every tile in one order.
+        if (flip) plan.strip_limit = plan.shapes.items.len;
         const actual = plan.resolve(19, 18, @embedFile("tiles.metallib"));
         try std.testing.expectEqualSlices(u8, host.resolve(), actual);
         if (previous) |p| try std.testing.expect(!std.mem.eql(u8, p, actual));

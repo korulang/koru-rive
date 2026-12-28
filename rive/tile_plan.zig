@@ -90,6 +90,7 @@ pub const Plan = struct {
     texels: std.ArrayList(u8) = .empty,
     capture: bool = true,
     verify: bool = false,
+    strip_limit: usize = 16384,
     reference: std.ArrayList([]sw.Edge) = .empty,
 
     fn pair(s: *Plan, v: f64) void {
@@ -227,8 +228,8 @@ pub const Plan = struct {
             layers.clearRetainingCapacity();
             offsets.clearRetainingCapacity();
             append(s.a, &offsets, 0);
-            if (s.shapes.items.len > 16384) @panic("single tile budget");
-            while (t < n and jobs.items.len + s.shapes.items.len <= 16384) : (t += 1) {
+            if (s.strip_limit > 16384 or s.shapes.items.len > s.strip_limit) @panic("single tile budget");
+            while (t < n and jobs.items.len + s.shapes.items.len <= s.strip_limit) : (t += 1) {
                 const x = u(t % cols * 16);
                 const y = u(t / cols * 16);
                 for (visible.items) |sh| {

@@ -73,10 +73,14 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         size_t jobs=data[1].len/20, tiles=data[5].len/4-1;
         double t=profile ? nowMs() : 0;
         if (!info[2] || masks) {
-            coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
-            strips=jobsTotal=edgeLists=payload=0;
             retire(cursor);
             frame = [queue commandBuffer];
+        }
+        // Raw-mask verification retires each strip. Preserve earlier pixels
+        // and the shared inputs across those command-buffer boundaries.
+        if (!info[2]) {
+            coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
+            strips=jobsTotal=edgeLists=payload=0;
             rgba = [device newBufferWithLength:info[0]*info[3]*4 options:0];
             edges=upload(data[0]);
             paints=upload(data[4]);
@@ -135,7 +139,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         if (output || masks) {
             retire(cursor);
             if(masks && jobs) memcpy(masks,bits.contents,jobs*2048);
-            if(output) memcpy(output,rgba.contents,rgba.length);
+            if(output && info[2]+tiles == info[1]*((info[3]+15)/16)) memcpy(output,rgba.contents,rgba.length);
         }
         cursor=(cursor+1)%3;
     }
