@@ -3061,7 +3061,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
                 // Yoga gives an intrinsic text leaf an at-most cross size.
                 // Limit its measured box before alignment, leaving the
                 // natural line metrics and explicit boxes intact.
-                const label = dec.objects[text.idx].parent_obj;
+                const label = if (text.idx < dec.objects.len) dec.objects[text.idx].parent_obj else -1;
                 if (label == ki and propU(dec.objects[text.idx].props, 284, 0) == 0) {
                     const cross: usize = if (horiz) 1 else 0;
                     size[cross] = @min(size[cross], crossExtent);
@@ -5694,16 +5694,17 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
             // owning artboard's origin and viewport transform separate.
             var shapeBase = baseMat;
             if (o.type_key == 3 and o.parent_obj >= 0 and !isFlexItemSpike(dec, cidx, i)) {
-                const parent: usize = @intCast(o.parent_obj);
+                // A group of ordinary nodes between the drawable and its
+                // cell still inherits the cell's solved position.
+                var parent: usize = @intCast(o.parent_obj);
+                while (dec.objects[parent].type_key == 2 and dec.objects[parent].parent_obj >= 0)
+                    parent = @intCast(dec.objects[parent].parent_obj);
                 if (dec.objects[parent].type_key == 409) {
-                    for (cidx.get(@intCast(parent))) |styleIdx| {
-                        const style = dec.objects[styleIdx];
-                        if (style.type_key != 420 or !propB(style.props, 606, false)) continue;
-                        if (layoutWorldRect(dec, cidx, parent)) |rect| {
-                            shapeBase = matMul(baseMat, .{ 1, 0, 0, 1, rect[0] - abOrgOff[0], rect[1] - abOrgOff[1] });
-                        }
-                        break;
-                    }
+                    const grouped = parent != o.parent_obj;
+                    const flow = TextFlow{ .idx = std.math.maxInt(usize), .line = .{}, .row = null };
+                    const rect = if (grouped) layoutRectMeasured(dec, cidx, parent, flow)
+                        else if (propB(layoutStyleProps(dec, cidx, parent), 606, false)) layoutWorldRect(dec, cidx, parent) else null;
+                    if (rect) |r| shapeBase = matMul(baseMat, .{ 1, 0, 0, 1, r[0] - abOrgOff[0], r[1] - abOrgOff[1] });
                 }
             }
             draws.append(alloc, .{ .idx = i, .wm = matMul(shapeBase, worldMatB(dec, i, bindMap)), .base = shapeBase, .opq = opEff, .anim = anim, .spine = spine, .run = drawRunFor(dec, cidx, i, evals) }) catch unreachable;
