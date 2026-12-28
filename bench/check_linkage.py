@@ -38,13 +38,27 @@ def compile_scene(work, fixture, artboard, driver):
 
 
 def check_entry(work, name, board):
-    exe, env, svg = compile_scene(work, BALL.with_name(name + ".riv"), board,
+    fixture = ROOT / "fixtures/gradients/gradients.riv" if name == "gradients" else BALL.with_name(name + ".riv")
+    exe, env, svg = compile_scene(work, fixture, board,
                                   (ROOT / "bench-gate.kz").read_text())
     out = work / (name + ".jsonl")
     subprocess.run([exe], cwd=work, env=dict(env, SPIKE3_OUT_REC=str(out)), check=True)
     ops = [json.loads(line) for line in out.read_text().splitlines()]
     paths = svg.findall(".//{*}path")
-    if name == "click_event":
+    if name == "gradients":
+        draws = [op["op"] for op in ops if op["op"].startswith("draw.")]
+        if draws != ["draw.strokeGradient", "draw.fillAngularGradient",
+                     "draw.fillGradient", "draw.fillGradient"]:
+            raise ValueError(f"incorrect gradient stream {draws}")
+        # The angular paint has no SVG equivalent but retains its ordinal.
+        defs = svg.find("{*}defs")
+        ids = [(node.get("id"), node.tag.split("}")[-1]) for node in defs]
+        if ids != [("g0", "linearGradient"), ("g2", "radialGradient"), ("g3", "linearGradient")]:
+            raise ValueError(f"incorrect gradient definitions {ids}")
+        refs = [p.get("stroke", p.get("fill")) for p in paths]
+        if refs != ["url(#g0)", "url(#g2)", "url(#g3)"]:
+            raise ValueError(f"incorrect gradient references {refs}")
+    elif name == "click_event":
         # sm-1 enters red. The inactive static color is grey.
         fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]
         if fills != [[0.749, 0, 0, 0.8]] * 2:
@@ -125,6 +139,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         setup(work)
+        check_entry(work, "gradients", "Gradients")
         check_entry(work, "trim_path_linear", "New Artboard")
         check_entry(work, "click_event", "art-2")
         check_entry(work, "ball_test", "Artboard")
