@@ -8064,7 +8064,7 @@ const ChildIndex = struct {
     }
 };
 
-// Frame-scoped memo wrapper for __eval_N (perf-arc-1): one flat store, slot =
+// Frame-scoped memo wrapper for __eval_N (perf-arc-1): per instance, slot =
 // (paint.epoch, eval id, anim mask, child_ticks bits). paint.epoch is bumped by
 // render() per frame and by scriptInstances per placement/source pass, so it
 // already denotes the pose; child_ticks joins the key anyway because eval
@@ -8082,8 +8082,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     // child samples. Only a stable paint pass can reuse evaluator values.
     w.writer(alloc).print("    if (s.advancing) return {s};\n", .{implCall}) catch unreachable;
     w.writer(alloc).print("    const __t: u64 = if (s.child_ticks) |__ct| @as(u64, @bitCast(__ct)) else 0;\n    const __i = @as(usize, @intCast((({s} *% 0x9E3779B97F4A7C15) ^ (__t *% 0xD6E8FEB86659FD93)) >> 53)) ^ ({d} & 2047);\n", .{ animKey, grpIdx }) catch unreachable;
-    w.writer(alloc).print("    if (s.paint.epoch != 0 and __ec_stamp[__i] == s.paint.epoch and __ec_id[__i] == {d} and __ec_anim[__i] == {s} and __ec_ticks[__i] == __t) return __ec_val[__i];\n", .{ grpIdx, animKey }) catch unreachable;
-    w.writer(alloc).print("    const __v = {s};\n    __ec_val[__i] = __v;\n    __ec_anim[__i] = {s};\n    __ec_ticks[__i] = __t;\n    __ec_id[__i] = {d};\n    __ec_stamp[__i] = s.paint.epoch;\n    return __v;\n}}\n", .{ implCall, animKey, grpIdx }) catch unreachable;
+    w.writer(alloc).print("    if (s.paint.epoch != 0 and s.paint.ec_stamp[__i] == s.paint.epoch and s.paint.ec_id[__i] == {d} and s.paint.ec_anim[__i] == {s} and s.paint.ec_ticks[__i] == __t) return s.paint.ec_val[__i];\n", .{ grpIdx, animKey }) catch unreachable;
+    w.writer(alloc).print("    const __v = {s};\n    s.paint.ec_val[__i] = __v;\n    s.paint.ec_anim[__i] = {s};\n    s.paint.ec_ticks[__i] = __t;\n    s.paint.ec_id[__i] = {d};\n    s.paint.ec_stamp[__i] = s.paint.epoch;\n    return __v;\n}}\n", .{ implCall, animKey, grpIdx }) catch unreachable;
     return w.toOwnedSlice(alloc) catch unreachable;
 }
 
@@ -9476,10 +9476,6 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     defer holdWrites.deinit(allocator);
     var evalSmK = std.AutoHashMap(u64, i64).init(allocator);
     defer evalSmK.deinit();
-    if (memoEval) {
-        const ecDecls = "var __ec_val: [2048]f64 = undefined;\nvar __ec_anim: [2048]u64 = @splat(0);\nvar __ec_id: [2048]u32 = @splat(0);\nvar __ec_stamp: [2048]u64 = @splat(0);\nvar __ec_ticks: [2048]u64 = @splat(0);\n";
-        appended.append(allocator, ast.Item{ .inline_code = ast.InlineCode{ .code = ecDecls, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } }) catch unreachable;
-    }
     // A keyed joystick samples its own property in the owning machine,
     // even when the scrubbed animation has no active state. Resolve forward
     // references in the same stable iteration order as evaluator emission.
@@ -15783,6 +15779,14 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     paint.writeAll(handlers.items) catch unreachable;
     paint.writeAll("        return false;\n    }\n};\n") catch unreachable;
     paint.writeAll("const __Paint = struct {\n    epoch: u64 = 0,\n") catch unreachable;
+    if (memoEval) paint.writeAll(
+        \\    ec_val: [2048]f64 = undefined,
+        \\    ec_anim: [2048]u64 = undefined,
+        \\    ec_id: [2048]u32 = undefined,
+        \\    ec_stamp: [2048]u64 = @splat(0),
+        \\    ec_ticks: [2048]u64 = undefined,
+        \\
+    ) catch unreachable;
     if (dmatSpecs.items.len > 0 or lrtState.lrects.count() > 0 or lrtState.fns.items.len > 0 or lrtState.lvals.items.len > 0) {
         var dcode = std.ArrayList(u8).empty;
         dcode.appendSlice(allocator, "fn __mmul(a: [6]f64, b: [6]f64) [6]f64 {\n    return .{ a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5] };\n}\n") catch unreachable;
