@@ -126,11 +126,14 @@ def check_entry(work, name, board, autoplay=False):
             raise ValueError(f"missing mounted text in SVG {recorded_runs}")
         # Compare positive-alpha paint order and alpha at recorder precision.
         visible = []
+        matrices = []
         modes = {14: "screen", 15: "overlay", 17: "lighten", 18: "color-dodge",
                  21: "soft-light", 24: "multiply"}
         empty_inner = False
         for op in ops:
             verb = op["op"]
+            if verb == "transform.push":
+                matrix = op["m"]
             if verb == "feather.pushInner":
                 empty_inner = op["strength"] == 0 and op["off"] == [0, 0]
             elif verb == "feather.pop":
@@ -139,9 +142,21 @@ def check_entry(work, name, board, autoplay=False):
                 continue
             alpha = op["opacity"] if "Gradient" in verb else op["rgba"][3]
             if alpha > 0:
+                matrices.append(matrix)
                 visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha, op.get("blend"), empty_inner))
         if len(paths) != len(visible):
             raise ValueError(f"{len(paths)} SVG paints for {len(visible)} visible recorder paints")
+        if autoplay:
+            # The Canvas entry trace has two sets of three collapsed rain
+            # paths. Positive alpha alone cannot establish their visibility.
+            rain = [m[4:] for m in matrices if m[:4] == [0, 0, 0, 0]]
+            expected = [[480.4444, 272.9774], [511.8839, 291.3661], [543.3227, 287.9043]]
+            for point in expected:
+                if rain.count(point) != 2:
+                    raise ValueError(f"missing collapsed rain pair at {point}")
+            projected = [list(map(float, group.get("transform")[7:-1].split()))
+                         for group in svg.findall(".//{*}g") for _ in group.findall("{*}path")]
+            np.testing.assert_allclose(projected, matrices, atol=0.0001, rtol=0)
         for path, (kind, gradient, alpha, blend, empty) in zip(paths, visible):
             if (path.get("visibility") == "hidden") != (empty and kind == "fill"):
                 raise ValueError("incorrect inner feather coverage")

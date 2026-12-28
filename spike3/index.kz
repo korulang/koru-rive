@@ -12419,6 +12419,31 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
     // Keep sampled entry values separate from the runtime bind pose.
+    // Reuse the child bake only for settled layers with unchanged inputs.
+    // A driven clock, an instance input or a blend needs mount-specific
+    // samples and cannot safely reuse the artboard's first bake.
+    var settledMasks = std.StringHashMap(void).init(allocator);
+    defer settledMasks.deinit();
+    if (entryPose) children: for (childSms.items, 0..) |cs, k| {
+        const g = cs.graph;
+        if (childNests.items[k].items.len != 0 or
+            g.vmc_ti.len != 0 or g.vmt_ti.len != 0 or g.abc_ti.len != 0) continue;
+        for (g.t_dur) |duration| if (duration != 0) continue :children;
+        // bakeSmInfo uses input defaults. Only share that sample when the
+        // parent writes the same values before the child's first tick.
+        for (childNestVals.items[k].items) |nv| {
+            if (nv.inputIdx >= cs.inputs.len) continue;
+            const input = cs.inputs[nv.inputIdx];
+            if (input.kind == 2 or nv.isNum != (input.kind == 1)) continue;
+            const props = dec.objects[nv.srcIdx].props;
+            const initial: f64 = if (nv.isNum) propF(props, nv.prop, @floatCast(input.value))
+                else @floatFromInt(@intFromBool(propB(props, nv.prop, input.value != 0)));
+            const mask = if (cs.parentSm) |parent| childAnims.items[parent].arg else "s.sm_anim_mask";
+            const expr = kfExpr(&trackEvals, allocator, nv.srcIdx, nv.prop, "s", mask);
+            if (xfBindVal(expr, initial, &bindVals) != input.value) continue :children;
+        }
+        settledMasks.put(childAnims.items[k].arg, {}) catch unreachable;
+    };
     var entryTransforms = bindMap.clone() catch unreachable;
     defer entryTransforms.deinit();
     var transformTracks = trackEvals.iterator();
@@ -14732,11 +14757,16 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     cn = @intCast(po);
                 }
                 const call = mountedMatrixCall(allocator, &dec, &trackEvals, &nmatIdxs, did, clock, dAnim orelse "0", dc.spine);
+                // A static mount already includes the complete crossing in
+                // dc.base. Sample only the child-local chain at entry.
+                const sampled = if (dc.spine.len != 0 and settledMasks.contains(dAnim orelse "") and !spineAnim and !chainCw and dc.followBase == null)
+                    matMul(dc.base, worldMatB(&dec, i, &entryTransforms))
+                else dc.wm;
                 const argNames = [_][]const u8{ "a", "b", "c", "d", "e", "g" };
                 for (argNames, 0..) |an, j| {
                     const expr = std.fmt.allocPrint(allocator, "{s}[{d}]", .{ call, j }) catch unreachable;
                     args[1 + j] = mkArg.f(allocator, an, expr);
-                    bindVals.put(expr, ff(allocator, dc.wm[j])) catch {};
+                    bindVals.put(expr, ff(allocator, sampled[j])) catch unreachable;
                 }
             } else {
             const kx = kfExpr(&trackEvals, allocator, i, 13, "s", dAnim);
