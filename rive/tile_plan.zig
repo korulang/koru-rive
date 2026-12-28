@@ -4,7 +4,7 @@ const sw = @import("sw_raster.zig");
 const Alloc = std.mem.Allocator;
 const Image = @import("sw_image.zig");
 
-// Single-entry cache owned by the process-wide tiles backend. Compare the
+// Single-entry cache owned by the tile history. Compare the
 // complete URI, including for callers that reuse a mutable byte buffer.
 // Borrow the first cached image until submission. Eviction flushes its
 // bytes into the frame before freeing them. Metal owns its own copy.
@@ -14,7 +14,7 @@ var cached: ?CachedImage = null;
 var image_version: u64 = 0;
 
 pub fn tileImage(plan: *Plan, tmp: Alloc, uri: []const u8) !Image {
-    if (cached) |entry| if (std.mem.eql(u8, entry.uri, uri)) return entry.image;
+    if (plan.history.cached) |entry| if (std.mem.eql(u8, entry.uri, uri)) return entry.image;
     var image = try Image.decode(tmp, uri);
     if (uri.len + image.pixels.len > 16 * 1024 * 1024) return image;
     const a = std.heap.page_allocator;
@@ -23,13 +23,13 @@ pub fn tileImage(plan: *Plan, tmp: Alloc, uri: []const u8) !Image {
         a.free(key);
         return image;
     };
-    if (cached) |old| {
+    if (plan.history.cached) |old| {
         plan.materialize();
         a.free(old.uri);
         a.free(old.image.pixels);
     }
-    image_version += 1;
-    cached = .{ .uri = key, .image = image };
+    plan.history.image_version += 1;
+    plan.history.cached = .{ .uri = key, .image = image };
     return image;
 }
 
@@ -230,7 +230,7 @@ const Prefix = struct {
             const v = &paint.source;
             if (!p.accept(std.mem.asBytes(v))) break;
             if (v.kind == 3) {
-                if (s.borrowed == null or !p.accept(std.mem.asBytes(&image_version))) break;
+                if (s.borrowed == null or !p.accept(std.mem.asBytes(&s.history.image_version))) break;
             } else if (v.kind >= 0) {
                 if (!p.accept(std.mem.sliceAsBytes(s.stops.items[v.offset..][0 .. 11 + 5 * v.count]))) break;
             }
@@ -243,6 +243,9 @@ const Prefix = struct {
 
 // CPU cache indices and their Metal backing must have the same lifetime.
 pub const History = struct {
+    cached: ?CachedImage = null,
+    image_version: u64 = 0,
+    sources: sw.Sources = .{ .alloc = std.heap.page_allocator },
     geometry: sw.GeometryStore = .{},
     retained: std.AutoHashMapUnmanaged(Key, u32) = .empty,
     capacity: u32 = 0,
@@ -261,6 +264,13 @@ pub const History = struct {
 
     pub fn deinit(self: *History) void {
         const a = std.heap.page_allocator;
+        if (self.cached) |entry| {
+            a.free(entry.uri);
+            a.free(entry.image.pixels);
+        }
+        var images = self.sources.images.valueIterator();
+        while (images.next()) |im| a.free(im.pixels);
+        self.sources.images.deinit(a);
         self.retained.deinit(a);
         a.free(self.direct);
         a.free(self.previous);
@@ -364,7 +374,7 @@ pub const Plan = struct {
                 }
                 src.kind = 3;
                 src.count = u(im.channels);
-                if (s.texels.items.len == 0 and cached != null and im.pixels.ptr == cached.?.image.pixels.ptr) {
+                if (s.texels.items.len == 0 and s.history.cached != null and im.pixels.ptr == s.history.cached.?.image.pixels.ptr) {
                     s.borrowed = im.pixels;
                     src.offset = 0;
                 } else {
@@ -542,7 +552,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (history.capacity == 0) 0 else scratch + history.capacity, history.gradient_pixels, @intFromBool(reset), frozen }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (history.capacity == 0) 0 else scratch + history.capacity, history.gradient_pixels, @intFromBool(reset), frozen }, if (s.borrowed != null) history.image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

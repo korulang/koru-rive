@@ -8,7 +8,7 @@
     @import("rive/metal_build.zig").addTiles(b, exe);
 }
 
-var tilePlan: @import("rive/tile_plan.zig").Plan = undefined;
+threadlocal var tilePlan: @import("rive/tile_plan.zig").Plan = undefined;
 fn beginHeadless(w: usize, h: usize) void {
     const a = sw_arena.allocator();
     tilePlan = .{ .capture = !tileBench, .a = a, .layout = &@field(@This(), "__tileLayout") };
@@ -35,7 +35,7 @@ pub const TileRun = []const TileSegment;
 }
 
 // Benchmark and drawable delivery both bypass frame capture.
-var tileBench = false;
+threadlocal var tileBench = false;
 extern fn drainTiles() void;
 ~pub tor measureTiles { s: *Scene<instance> }
 ~proc measureTiles|zig {
@@ -111,12 +111,18 @@ fn sendLivePointer(s: *Scene, v: Viewport, x: f64, y: f64, kind: core.PointerKin
     sendLivePointer(s, liveViewport(), x, y, if (down) .down else if (up) .up else .move);
 }
 
-// The frame builder is serial. Only the instance owns retained data.
+// Scratch is local to the worker. Persistent source images follow the instance.
 const TileHistory = @import("rive/tile_plan.zig").History;
-var embedded: ?*TileHistory = null;
+threadlocal var embedded: ?*TileHistory = null;
 pub fn renderEmbedded(scene: *Scene, history: *TileHistory) void {
     if (embedded != null) @panic("nested tile render");
     embedded = history;
+    const saved = sw_sources;
+    sw_sources = history.sources;
+    defer {
+        history.sources = sw_sources;
+        sw_sources = saved;
+    }
     tileBench = true;
     defer {
         embedded = null;

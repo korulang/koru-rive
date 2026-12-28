@@ -61,6 +61,7 @@ if __name__ == '__main__':
     parser.add_argument('--host-only',action='store_true')
     parser.add_argument('--frames',type=int)
     parser.add_argument('--press',action='store_true')
+    parser.add_argument('--serial', action='store_true')
     parser.add_argument('--twins', action='store_true')
     parser.add_argument('--solo',choices=('a','b'),help='build a single Echo reference')
     parser.add_argument('--no-snap',action='store_true',help='bounded run without drawable readback')
@@ -79,6 +80,10 @@ if __name__ == '__main__':
         emit(work,'ball',assets/'ball_test.riv','Artboard',512,512,True)
         emit(work,'click',assets/'click_event.riv','art-2',512,512)
     host = (ROOT/'embed'/f'{name}.kz').read_text()
+    if args.twins and (args.serial or args.solo):
+        host = ''.join(line for line in host.splitlines(keepends=True) if ':prepare(' not in line)
+        for token in ('first','second'):
+            host = host.replace(f'present(ready: {token}, ', 'render(')
     if args.solo:
         other = 'b' if args.solo == 'a' else 'a'
         host = ''.join(line for line in host.splitlines(keepends=True)

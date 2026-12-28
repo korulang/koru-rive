@@ -26,12 +26,12 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     [enc endEncoding];
 }
-static id<MTLCommandBuffer> pending[3], frame;
-static id<MTLBuffer> paints, stops, texels;
-// A history mirrors one tile_plan.History. Scratch uploads and the
-// versioned immutable image may be shared on the serial compute queue.
 @interface KoruTileHistory : NSObject {
 @public
+    id<MTLCommandBuffer> pending[3], frame;
+    id<MTLBuffer> paints, stops, texels;
+    uint64_t resident;
+    unsigned cursor, sceneWidth, sceneHeight;
     id<MTLBuffer> bits, rgba, atlas, prefix;
     id<MTLCommandBuffer> reader;
     unsigned lastPrefix, lastWidth;
@@ -40,12 +40,14 @@ static id<MTLBuffer> paints, stops, texels;
 @end
 @implementation KoruTileHistory
 @end
-static KoruTileHistory *standalone, *active;
-static unsigned cursor;
-static unsigned sceneWidth, sceneHeight;
+static KoruTileHistory *standalone;
+// The module owns this reference through the entire worker call.
+static _Thread_local __unsafe_unretained KoruTileHistory *active;
+static KoruTileHistory *current(void) { return active ?: standalone; }
+static dispatch_once_t initDevice, initPipeline;
 static BOOL profile;
-static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
-static size_t strips, jobsTotal, edgeLists, payload, kept;
+static _Thread_local double coverMs, compositeMs, setupMs, encodeMs, submitMs;
+static _Thread_local size_t strips, jobsTotal, edgeLists, payload, kept;
 static double nowMs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-6;
 }
@@ -59,11 +61,11 @@ static void sample(id<MTLCommandBuffer> cb, double *metric) {
     *metric += (cb.GPUEndTime-cb.GPUStartTime)*1000;
 }
 static void retire(unsigned i) {
-    id<MTLCommandBuffer> cb = pending[i];
+    id<MTLCommandBuffer> cb = current()->pending[i];
     if (!cb) return;
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@",cb.error); abort(); }
-    pending[i] = nil;
+    current()->pending[i] = nil;
 }
 void drainTiles(void) {
     for (unsigned i=0;i<3;i++) retire(i);
@@ -78,8 +80,9 @@ void freeTileHistory(void *handle) {
 // Hold the resolve until the previous canvas pass finishes sampling it.
 // Another draw into the same uncommitted pass needs its own resolve.
 bool beginTileDraw(void *handle, id<MTLDevice> host, id<MTLCommandBuffer> cmd) {
-    if (!host || !cmd || (device && host != device) || active) abort();
-    device = host;
+    if (!host || !cmd || active) abort();
+    dispatch_once(&initDevice, ^{ device = host; });
+    if (device != host) abort();
     active = (__bridge KoruTileHistory *)handle;
     active->start = nowMs();
     id<MTLCommandBuffer> prior = active->reader;
@@ -93,8 +96,16 @@ bool beginTileDraw(void *handle, id<MTLDevice> host, id<MTLCommandBuffer> cmd) {
     return discard;
 }
 
+void selectTileHistory(void *handle) {
+    if (active) abort();
+    active = (__bridge KoruTileHistory *)handle;
+    active->start = 0;
+}
+
 void endTileDraw(void) {
-    if (getenv("SPIKE3_DRAW_TIME"))
+    if (getenv("SPIKE3_INTERVAL"))
+        fprintf(stderr, "TILE_INTERVAL %.6f %.6f\n", active->start, nowMs());
+    if (active->start && getenv("SPIKE3_DRAW_TIME"))
         fprintf(stderr, "TILE_DRAW ms=%.6f\n", nowMs()-active->start);
     active = nil;
 }
@@ -104,9 +115,9 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
     @autoreleasepool {
         if (!active && !standalone) standalone = [KoruTileHistory new];
         KoruTileHistory *history = active ?: standalone;
-        if (!queue) {
+        dispatch_once(&initPipeline, ^{
             profile = getenv("SPIKE3_TILE_STATS")!=NULL;
-            if (!device) device = MTLCreateSystemDefaultDevice();
+            dispatch_once(&initDevice, ^{ device = MTLCreateSystemDefaultDevice(); });
             queue = [device newCommandQueue];
             if (!queue) abort();
             NSError *error = nil;
@@ -116,12 +127,12 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             coverage = pipeline(lib,@"membership");
             composite = pipeline(lib,@"ordered");
             fprintf(stderr,"Metal device %s\n", device.name.UTF8String);
-        }
+        });
         size_t jobs=data[1].len/24, tiles=data[5].len/4-1;
         double t=profile ? nowMs() : 0;
         if (!info[2] || masks) {
-            retire(cursor);
-            frame = [queue commandBuffer];
+            retire(history->cursor);
+            history->frame = [queue commandBuffer];
         }
         // Raw-mask verification retires each strip. Preserve earlier pixels
         // and the shared inputs across those command-buffer boundaries.
@@ -129,7 +140,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
             strips=jobsTotal=edgeLists=payload=kept=0;
             // Tracked writes on one queue preserve unchanged final tiles.
-            sceneWidth=info[0]; sceneHeight=info[3];
+            history->sceneWidth=info[0]; history->sceneHeight=info[3];
             size_t pixels=(size_t)info[0]*info[3]*4;
             if (!history->rgba || history->rgba.length!=pixels)
                 history->rgba = [device newBufferWithLength:pixels options:0];
@@ -151,18 +162,17 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
                 history->lastPrefix=info[7];
                 history->lastWidth=info[0];
             }
-            paints=upload(data[4]);
-            stops=upload(data[6]);
+            history->paints=upload(data[4]);
+            history->stops=upload(data[6]);
             // Only a complete, immutable decoded entry has a version.
             // A mixed payload is always copied before the host arena resets.
-            static uint64_t resident;
-            if (!version || version!=resident) {
-                texels=upload(data[7]);
-                resident=version;
+            if (!version || version!=history->resident) {
+                history->texels=upload(data[7]);
+                history->resident=version;
                 if(profile) payload+=data[7].len;
             }
         }
-        id<MTLCommandBuffer> cb=frame;
+        id<MTLCommandBuffer> cb=history->frame;
         // The immutable suffix survives strip and frame boundaries. Tracked
         // commands on the same queue publish first-use writes before reads.
         size_t bytes=MAX(jobs,info[4])*2048;
@@ -189,15 +199,15 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
                 encodeMs+=nowMs()-t;
                 sample(cb,&coverMs);
                 t=nowMs();
-                cb=frame=[queue commandBuffer];
+                cb=history->frame=[queue commandBuffer];
             }
         }
         id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
         [enc setBuffer:history->bits offset:0 atIndex:0];
-        for(int i=1;i<=4;i++) [enc setBuffer:(i==3 ? paints : upload(data[i+1])) offset:0 atIndex:i];
+        for(int i=1;i<=4;i++) [enc setBuffer:(i==3 ? history->paints : upload(data[i+1])) offset:0 atIndex:i];
         [enc setBuffer:history->rgba offset:0 atIndex:5];
-        [enc setBuffer:stops offset:0 atIndex:7];
-        [enc setBuffer:texels offset:0 atIndex:8];
+        [enc setBuffer:history->stops offset:0 atIndex:7];
+        [enc setBuffer:history->texels offset:0 atIndex:8];
         [enc setBuffer:history->atlas offset:0 atIndex:9];
         [enc setBuffer:history->prefix offset:0 atIndex:10];
         [enc setBytes:info+7 length:4 atIndex:11];
@@ -207,7 +217,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             encodeMs+=nowMs()-t;
             sample(cb,&compositeMs);
             if(info[2]+tiles < info[1]*((info[3]+15)/16)) {
-                frame=[queue commandBuffer];
+                history->frame=[queue commandBuffer];
                 if(!masks) return;
             }
             fprintf(stderr,"TILE_STATS prefix=%u strips=%zu kept=%zu jobs=%zu edges=%zu upload=%zu setup_ms=%.3f encode_ms=%.3f submit_ms=%.3f membership_ms=%.3f ordered_ms=%.3f\n",
@@ -216,20 +226,20 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
         // Tracked dependencies order each strip's mask writes and reads.
         if (!masks && info[2]+tiles < info[1]*((info[3]+15)/16)) return;
         if(!profile) [cb commit];
-        pending[cursor]=cb;
-        frame=nil;
+        history->pending[history->cursor]=cb;
+        history->frame=nil;
         if (output || masks) {
-            retire(cursor);
+            retire(history->cursor);
             if(masks && jobs) memcpy(masks,history->bits.contents,jobs*2048);
             if(output && info[2]+tiles == info[1]*((info[3]+15)/16)) memcpy(output,history->rgba.contents,history->rgba.length);
         }
-        cursor=(cursor+1)%3;
+        history->cursor=(history->cursor+1)%3;
     }
 }
 
 // Live presentation borrows the persistent straight-alpha resolve after drain.
 id<MTLBuffer> tileResolve(unsigned *w, unsigned *h) {
-    *w=sceneWidth;
-    *h=sceneHeight;
+    *w=current()->sceneWidth;
+    *h=current()->sceneHeight;
     return (active ?: standalone)->rgba;
 }
