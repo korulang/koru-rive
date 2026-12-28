@@ -25,7 +25,25 @@ const Shape = struct {
     tile: ?usize = null,
     job: u32 = 0,
 };
-const Paint = struct { shape: usize, source: [4]f32 };
+const Paint = struct { shape: usize, source: Source };
+const Source = extern struct {
+    rgba: [4]f32,
+    straight: [4]f32,
+    inv: [6]f32,
+    axis: [4]f32,
+    kind: i32,
+    mode: u32,
+    amount: f32,
+    opacity: f32,
+    offset: u32,
+    count: u32,
+    width: u32,
+    height: u32,
+};
+comptime {
+    if (@sizeOf(Source) != 104) @compileError("Metal paint layout");
+}
+
 fn u(n: usize) u32 {
     return std.math.cast(u32, n) orelse @panic("tile index overflow");
 }
@@ -38,6 +56,8 @@ pub const Plan = struct {
     shapes: std.ArrayList(Shape) = .empty,
     paints: std.ArrayList(Paint) = .empty,
     stack: std.ArrayList(usize) = .empty,
+    stops: std.ArrayList(f32) = .empty,
+    texels: std.ArrayList(u8) = .empty,
     verify: bool = false,
     reference: std.ArrayList([]sw.Edge) = .empty,
 
@@ -60,9 +80,33 @@ pub const Plan = struct {
         if (s.verify) append(s.a, &s.reference, s.a.dupe(sw.Edge, edges) catch unreachable);
         if (paints.len == 0) append(s.a, &s.stack, id);
         inline for (paints) |p| {
-            if (p.kind != -1 or p.texture != null or p.mode != 3) @panic("unsupported tile paint");
             const c = p.rgba;
-            append(s.a, &s.paints, .{ .shape = id, .source = .{ @floatCast(c[0] * c[3]), @floatCast(c[1] * c[3]), @floatCast(c[2] * c[3]), @floatCast(c[3]) } });
+            var src = Source{
+                .rgba = .{ @floatCast(c[0] * c[3]), @floatCast(c[1] * c[3]), @floatCast(c[2] * c[3]), @floatCast(c[3]) },
+                .straight = undefined,
+                .inv = undefined,
+                .axis = .{ @floatCast(p.start[0]), @floatCast(p.start[1]), @floatCast(p.end[0]), @floatCast(p.end[1]) },
+                .kind = @intCast(p.kind),
+                .mode = @intCast(p.mode),
+                .amount = @floatCast(p.amount),
+                .opacity = @floatCast(p.opacity),
+                .offset = u(s.stops.items.len),
+                .count = u(p.stops.len / 5),
+                .width = 0,
+                .height = 0,
+            };
+            for (&src.straight, c) |*d, v| d.* = @floatCast(v);
+            for (&src.inv, p.inv) |*d, v| d.* = @floatCast(v);
+            for (p.stops) |v| append(s.a, &s.stops, @as(f32, @floatCast(v)));
+            if (p.texture) |im| {
+                src.kind = 3;
+                src.offset = u(s.texels.items.len);
+                src.count = u(im.channels);
+                src.width = u(im.width);
+                src.height = u(im.height);
+                s.texels.appendSlice(s.a, im.pixels) catch unreachable;
+            }
+            append(s.a, &s.paints, .{ .shape = id, .source = src });
         }
     }
 
@@ -76,7 +120,7 @@ pub const Plan = struct {
         var clips = std.ArrayList(u32).empty;
         var layers = std.ArrayList(Layer).empty;
         var offsets = std.ArrayList(u32).empty;
-        const sources = s.a.alloc([4]f32, s.paints.items.len) catch unreachable;
+        const sources = s.a.alloc(Source, s.paints.items.len) catch unreachable;
         for (s.paints.items, sources) |p, *v| v.* = p.source;
         var t: usize = 0;
         var total: usize = 0;
@@ -115,7 +159,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(s.edges.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items) }, &.{ u(w), u(cols), u(start), u(h) }, out.ptr, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(s.edges.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, out.ptr, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

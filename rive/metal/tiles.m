@@ -56,6 +56,8 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
         [enc setBuffer:bits offset:0 atIndex:0];
         for(int i=1;i<=4;i++) [enc setBuffer:upload(data[i+1]) offset:0 atIndex:i];
         [enc setBuffer:rgba offset:0 atIndex:5];
+        [enc setBuffer:upload(data[6]) offset:0 atIndex:7];
+        [enc setBuffer:upload(data[7]) offset:0 atIndex:8];
         [enc setBytes:info length:16 atIndex:6];
         dispatch(enc,composite,tiles*256);
         [cb commit];

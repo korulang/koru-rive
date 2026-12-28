@@ -27,6 +27,14 @@ fn scene(f: *sw.Frame, flip: bool) void {
     rect(f, 0, 0, 20, 20);
     if (flip) f.fillGroup(2, .{ .{ 1, 0, 0, 0.25 }, .{ 0, 0, 1, 0.5 } }, false) else f.fillGroup(2, .{ .{ 0, 0, 1, 0.5 }, .{ 1, 0, 0, 0.25 } }, false);
     f.unclip();
+    f.inner(verbs, a, .{ 1.25, 0 }, true);
+    for (14..29) |mode| {
+        rect(f, 0, 0, 19, 18);
+        f.fillPaint(.{ .rgba = .{ 0.5, 0.125, 0.75, 0.25 }, .mode = @intCast(mode) }, false);
+    }
+    f.unclip();
+    rect(f, 0, 0, 19, 18);
+    f.fillPaint(.{ .rgba = .{ 0.25, 0, 0, 0.125 }, .mode = 12, .amount = 0.01 }, false);
 }
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
