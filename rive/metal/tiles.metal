@@ -266,41 +266,43 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
         base=compose(paints[l.paint],s,base);
     }
     if(k<end) {
-        // A layer has one source per pixel. Partition the sample set by
-        // clipped membership, then shade each layer once per partition batch.
+        // A paint has one source per pixel regardless of subpixel coverage.
+        // Fork the accumulated color only when a clipped layer splits a group.
         uint2 remaining=~uint2(0u);
         float4 sum=0;
         uint sample=0;
         while(sample<64) {
             uint2 group[4]={remaining};
             uint n=1;
-            for(uint j=k;j<end;++j) {
-                uint2 m=intersectMask(bits,clips,layers[j],p);
-                uint old=n;
-                for(uint t=0;t<old;++t) {
-                    uint2 yes=group[t]&m, no=group[t]&~m;
-                    if(any(yes!=0u) && any(no!=0u)){
-                        group[t]=yes;
-                        if(n<4) group[n++]=no;
-                        else {
-                            // Keep the subset containing its earliest sample.
-                            uint2 both=yes|no;
-                            uint word=both.x ? 0 : 1;
-                            uint first=both[word]&(-both[word]);
-                            if(no[word]&first) group[t]=no;
-                        }
-                    }
-                }
-            }
             float4 dst[4]={base,base,base,base};
-            for(uint j=k;j<end;++j){
+            for(uint j=k;j<end;++j) {
                 Layer l=layers[j];
                 uint2 m=intersectMask(bits,clips,l,p);
                 if(!any(m!=0u)) continue;
                 Paint paint=paints[l.paint];
                 float4 s=shade(paint,float2(x,y)+0.5f,stops,data);
-                for(uint t=0;t<n;++t)
-                    if(any((group[t]&m)!=0u)) dst[t]=compose(paint,s,dst[t]);
+                if(s.a==0) continue;
+                uint old=n;
+                for(uint t=0;t<old;++t) {
+                    uint2 yes=group[t]&m, no=group[t]&~m;
+                    if(!any(yes!=0u)) continue;
+                    if(any(no!=0u)){
+                        if(n<4){
+                            dst[n]=dst[t];
+                            group[n++]=no;
+                        } else {
+                            // Retain the earliest sample. The other subset retries below.
+                            uint word=group[t].x ? 0 : 1;
+                            uint first=group[t][word]&(-group[t][word]);
+                            if(no[word]&first){
+                                group[t]=no;
+                                continue;
+                            }
+                        }
+                        group[t]=yes;
+                    }
+                    dst[t]=compose(paint,s,dst[t]);
+                }
             }
             // Reduce only a contiguous prefix in original binary32 order.
             // Overflow subsets remain for the next batch. The earliest
