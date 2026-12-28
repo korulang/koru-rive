@@ -9,6 +9,12 @@ const SwFrame = @import("rive/sw_raster.zig").Frame;
 var sw_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var sw_target: ?SwFrame = null;
 
+// Only the most recent successful flush can supply a frame.save.
+var sw_flushed = false;
+fn swOutput() []const u8 {
+    return std.posix.getenv("SPIKE3_OUT_RGBA") orelse "spike3.rgba";
+}
+
 fn swFrame() *SwFrame {
     return if (sw_target) |*frame| frame else @panic("sw: no active frame");
 }
@@ -19,6 +25,7 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 ~proc frame.begin|zig {
     _ = f;
     if (sw_target != null) @panic("sw: nested frame");
+    sw_flushed = false;
     sw_target = SwFrame.init(sw_arena.allocator(), @intFromFloat(@round(width)), @intFromFloat(@round(height)));
 }
 
@@ -26,8 +33,9 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 ~proc frame.flush|zig {
     _ = f;
     const rgba = swFrame().resolve();
-    const path = std.posix.getenv("SPIKE3_OUT_RGBA") orelse "spike3.rgba";
+    const path = swOutput();
     std.fs.cwd().writeFile(.{ .sub_path = path, .data = rgba }) catch @panic("sw: failed to write RGBA");
+    sw_flushed = true;
     sw_target = null;
     _ = sw_arena.reset(.free_all);
 }
@@ -143,8 +151,12 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 
 ~pub tor frame.save { dir: string, index: usize }
 ~proc frame.save|zig {
-    _ = dir; _ = index;
-    @panic("sw: unsupported frame.save");
+    if (!sw_flushed) @panic("sw: frame.save without flush");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const name = std.fmt.bufPrint(&buf, "{s}/spike3-frame-{d}.rgba", .{dir, index}) catch @panic("sw: frame path too long");
+    const cwd = std.fs.cwd();
+    cwd.copyFile(swOutput(), cwd, name, .{}) catch @panic("sw: failed to save frame");
+    sw_flushed = false;
 }
 
 ~pub tor feather.outer { f: i64, strength: f64 }
