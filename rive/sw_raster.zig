@@ -432,7 +432,7 @@ pub const Frame = struct {
         const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return, f.ctm()) else identity;
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
-        f.cover(&geo, false, [1]Paint{paint.prepare(f.ctm())});
+        f.cover(&geo, false, [1]Paint{paint.prepare(f.ctm())}, false);
     }
 
     pub fn init(alloc: Allocator, w: usize, h: usize) Frame {
@@ -463,6 +463,23 @@ pub const Frame = struct {
     }
 
     pub fn clip(f: *Frame, verbs: []const f64, pts: []const f64, local: bool, odd: bool) void {
+        f.mask(verbs, pts, if (local) f.ctm() else identity, odd, false);
+    }
+
+    pub fn inner(f: *Frame, verbs: []const f64, pts: []const f64, offset: Point, world: bool) void {
+        const m = f.ctm();
+        var shifted = m;
+        const delta = if (world) offset else map(m, offset) - Point{ m[4], m[5] };
+        shifted[4] += delta[0];
+        shifted[5] += delta[1];
+        f.mask(verbs, pts, m, false, false);
+        f.mask(verbs, pts, shifted, false, true);
+        // Collapse both intersections into one scope, retaining the old parent.
+        const result = f.clips.pop().?;
+        f.clips.items[f.clips.items.len - 1] = result;
+    }
+
+    fn mask(f: *Frame, verbs: []const f64, pts: []const f64, m: Matrix, odd: bool, subtract: bool) void {
         f.path.clearRetainingCapacity();
         f.painted = false;
         var k: usize = 0;
@@ -474,7 +491,7 @@ pub const Frame = struct {
             k += n;
         }
         if (k != pts.len) @panic("sw: extra clip coordinates");
-        f.raster(f.path.items, if (local) f.ctm() else identity, odd, [0]Color{});
+        f.raster(f.path.items, m, odd, [0]Color{}, subtract);
         f.path.clearRetainingCapacity();
     }
     pub fn unclip(f: *Frame) void {
@@ -494,16 +511,16 @@ pub const Frame = struct {
         if (count == 0) @compileError("empty fill group");
         var paints: [count]Paint = undefined;
         inline for (colors, 0..) |c, i| paints[i] = .{ .rgba = c };
-        f.raster(f.path.items, f.ctm(), odd, paints);
+        f.raster(f.path.items, f.ctm(), odd, paints, false);
         f.painted = true;
     }
 
     pub fn fillPaint(f: *Frame, paint: Paint, odd: bool) void {
-        f.raster(f.path.items, f.ctm(), odd, [1]Paint{paint.prepare(f.ctm())});
+        f.raster(f.path.items, f.ctm(), odd, [1]Paint{paint.prepare(f.ctm())}, false);
         f.painted = true;
     }
 
-    fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, paints: anytype) void {
+    fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, paints: anytype, subtract: bool) void {
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
         const alloc = tmp.allocator();
@@ -535,10 +552,10 @@ pub const Frame = struct {
             },
         };
         if (start) |s| geo.line(cur, s);
-        f.cover(&geo, odd, paints);
+        f.cover(&geo, odd, paints, subtract);
     }
 
-    fn cover(f: *Frame, geo: *Geometry, odd: bool, paints: anytype) void {
+    fn cover(f: *Frame, geo: *Geometry, odd: bool, paints: anytype, subtract: bool) void {
         const alloc = geo.alloc;
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
         const strip = alloc.alloc(u64, f.width * tile) catch unreachable;
@@ -553,14 +570,14 @@ pub const Frame = struct {
             for (0..cols) |tx| {
                 const index = ty * cols + tx;
                 const parent_tile = if (parent) |tiles| tiles[index] else ClipTile.solid;
-                var mask: Mask = @splat(0);
+                var tile_mask: Mask = @splat(0);
                 var any: u64 = 0;
                 var all: u64 = full;
                 for (0..h) |y| {
                     for (0..@min(tile, f.width - tx * tile)) |x| {
                         const k = y * tile + x;
                         const i = y * f.width + tx * tile + x;
-                        const bits = strip[i] & switch (parent_tile) {
+                        const bits = (if (subtract) ~strip[i] else strip[i]) & switch (parent_tile) {
                             .solid => full,
                             .empty => @as(u64, 0),
                             .mixed => |v| v[k],
@@ -573,7 +590,7 @@ pub const Frame = struct {
                                 f.pixels[y0 * f.width + i].paint(bits, c, paint.mode, paint.amount, f.alloc);
                             }
                         } else {
-                            mask[k] = bits;
+                            tile_mask[k] = bits;
                             any |= bits;
                             all &= bits;
                         }
@@ -582,7 +599,7 @@ pub const Frame = struct {
                 if (next) |tiles| {
                     if (any == 0) tiles[index] = .empty else if (all == full) tiles[index] = .solid else {
                         const copy = f.alloc.create(Mask) catch unreachable;
-                        copy.* = mask;
+                        copy.* = tile_mask;
                         tiles[index] = .{ .mixed = copy };
                     }
                 }
@@ -895,5 +912,29 @@ test "cubic strip has tangent butt ends and no authored interior joins" {
         try std.testing.expectEqual(@as(u8, 128), rgba[(3 * 16 + 8) * 4 + 3]);
         try std.testing.expectEqual(@as(u8, 0), rgba[(12 * 16 + 2) * 4 + 3]);
         for (0..256) |i| try std.testing.expect(rgba[i * 4 + 3] <= 128);
+    }
+}
+
+test "inner offset preserves parent and distinguishes local from world" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..3) |i| {
+        var f = Frame.init(arena.allocator(), 6, 1);
+        const verbs = &[_]f64{ 0, 1, 1, 1, 5 };
+        const pts = &[_]f64{ 0, 0, 2, 0, 2, 1, 0, 1 };
+        f.clip(verbs, &.{ 1.5, 0, 5, 0, 5, 1, 1.5, 1 }, false, false);
+        f.push(.{ 2, 0, 0, 1, 1, 0 });
+        f.inner(verbs, pts, .{ if (i == 2) 0 else 1, 0 }, i == 1);
+        f.pop();
+        rect(&f, 0, 0, 6, 1);
+        f.fill(1, 0, 0, 1, false);
+        f.unclip();
+        rect(&f, 4, 0, 2, 1);
+        f.fill(0, 1, 0, 1, false);
+        f.unclip();
+        const pixels = f.resolve();
+        try std.testing.expectEqual(@as(u8, if (i == 2) 0 else 128), pixels[7]);
+        try std.testing.expectEqual(@as(u8, if (i == 0) 255 else 0), pixels[11]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255, 0, 0, 0, 0 }, pixels[16..]);
     }
 }
