@@ -27,8 +27,10 @@ void waitTileReader(void) {
     reader=nil;
 }
 
-void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
-                  id<MTLRenderPipelineState> restore, NSWindow *win, float width, float height, const void *bytes, size_t length) {
+void drawTileRect(id<MTLRenderCommandEncoder> enc, id<MTLRenderPipelineState> restore,
+                  float width, float height, float x, float y, float rw, float rh,
+                  const void *bytes, size_t length) {
+    if (width<=0 || height<=0 || rw<=0 || rh<=0) return;
     unsigned w,h;
     id<MTLBuffer> pixels=tileResolve(&w,&h);
     id<MTLDevice> device=enc.device;
@@ -54,9 +56,8 @@ void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
     d.usage=MTLTextureUsageShaderRead;
     id<MTLTexture> scene=[pixels newTextureWithDescriptor:d offset:0 bytesPerRow:w*4];
     if (!scene) abort();
-    window=win;
-    float scale=fminf(width/w,height/h);
-    vector_float4 rect={scale*w/width,scale*h/height,0,0}, crop={0,0,1,1}, tint={1,1,1,1};
+    float scale=fminf(rw/w,rh/h);
+    vector_float4 rect={scale*w/width,scale*h/height,(2*x+rw)/width-1,1-(2*y+rh)/height}, crop={0,0,1,1}, tint={1,1,1,1};
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:&rect length:sizeof(rect) atIndex:0];
     [enc setVertexBytes:&crop length:sizeof(crop) atIndex:1];
@@ -64,5 +65,11 @@ void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
     [enc setFragmentBytes:&tint length:sizeof(tint) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc setRenderPipelineState:restore];
+}
+
+void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
+                  id<MTLRenderPipelineState> restore, NSWindow *win, float width, float height, const void *bytes, size_t length) {
+    window=win;
+    drawTileRect(enc,restore,width,height,0,0,width,height,bytes,length);
     reader=cmd;
 }

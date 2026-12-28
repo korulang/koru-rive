@@ -55,12 +55,20 @@ static void retire(unsigned i) {
 void drainTiles(void) {
     for (unsigned i=0;i<3;i++) retire(i);
 }
+// Embedded scenes share the host device and one serial compute queue.
+// The canvas command buffer retains the previous texture through display.
+void bindTileDevice(id<MTLDevice> host) {
+    if (!host || (device && host != device)) abort();
+    device = host;
+    rgba = nil;
+}
+
 void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t version,
                  void *output, void *masks) {
     @autoreleasepool {
         if (!queue) {
             profile = getenv("SPIKE3_TILE_STATS")!=NULL;
-            device = MTLCreateSystemDefaultDevice();
+            if (!device) device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueue];
             if (!queue) abort();
             NSError *error = nil;
