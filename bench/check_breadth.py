@@ -24,7 +24,7 @@ def gap(a, b):
     return np.abs(a - b).max(axis=2)
 
 
-def browser_series(refs, asset, board, backend):
+def browser_series(refs, asset, board, backend, method="advance"):
     dest = refs / asset.stem / backend
     log = dest / "log"
     if not dest.exists():
@@ -40,17 +40,17 @@ def browser_series(refs, asset, board, backend):
     clock = json.loads(next(line[6:] for line in lines if line.startswith("CLOCK ")))
     if (info["ab"] != board or info["version"] != "2.37.0" or info["bound"]
             or info["cbCounts"] != [1] * 7 or info["errors"] or len(clock) != 7
-            or any(x["method"] != "advance" or abs(x["dt"] - (1 / 30 if i else 0)) > 1e-7
+            or any(x["method"] != method or abs(x["dt"] - (1 / 30 if i else 0)) > 1e-7
                    for i, x in enumerate(clock))):
         raise ValueError(f"unexpected browser run in {dest}")
     return dest
 
 
-def check(row, refs, work):
+def check(row, refs, work, *, method="advance"):
     asset, board = (ROOT / row["path"]).resolve(), row["artboard"]
     if hashlib.sha256(asset.read_bytes()).hexdigest() != row["sha256"]:
         raise ValueError(f"fixture changed: {asset}")
-    browsers = [browser_series(refs, asset, board, m) for m in ("rive_canvas", "rive_webgl")]
+    browsers = [browser_series(refs, asset, board, m, method) for m in ("rive_canvas", "rive_webgl")]
     dest = work / asset.stem
     steps = dest / "steps"
     steps.mkdir(parents=True)
