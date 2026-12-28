@@ -14729,6 +14729,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 args[1]=mkArg.f(allocator,"run",std.fmt.allocPrint(allocator,"{s}.numberRun({d},{s})",.{scene,ei,ff(allocator,runX)}) catch unreachable);
                                 invs.append(allocator,mkInv.f(allocator,home,"path.numberRun",args)) catch unreachable;
                             } else emitPath.f(&invs, home, frame, allocator, gv.items, gp.items, &.{}, "", null);
+                            const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, paintIdx, i, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
+                            const nExtra: usize = if (be.on) 2 else 0;
                             if (gradientOf(&dec, paintIdx)) |gi| {
                                 const stops = gradientStops(&dec, gi.grad_idx, allocator);
                                 var textStops = std.ArrayList(f64).empty;
@@ -14747,7 +14749,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 const gItem = allocator.create(ast.Item) catch unreachable;
                                 gItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = gcode.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
                                 appended.append(allocator, gItem.*) catch unreachable;
-                                const args = allocator.alloc(ast.Arg, 8) catch unreachable;
+                                const args = allocator.alloc(ast.Arg, 8 + nExtra) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 args[1] = mkArg.f(allocator, "kind", if (gi.kind == 17) "1" else "0");
                                 const alpha = ff(allocator, gi.opacity * staticAlpha * opacity);
@@ -14759,7 +14761,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 args[7] = mkArg.f(allocator, "stops", std.fmt.allocPrint(allocator, "&__grad_{d}_stops", .{gradCount}) catch unreachable);
                                 svg.gradient(allocator, &gradDefs, gradCount, gi.kind == 17, .{ gi.sx, gi.sy, gi.ex, gi.ey }, textStops.items);
                                 gradCount += 1;
-                                invs.append(allocator, mkInv.f(allocator, home, "draw.fillGradient", args)) catch unreachable;
+                                if (be.on) {
+                                    args[8] = mkArg.f(allocator, "blend", std.fmt.allocPrint(allocator, "{d}", .{be.mode}) catch unreachable);
+                                    args[9] = mkArg.f(allocator, "amt", be.amt);
+                                }
+                                invs.append(allocator, mkInv.f(allocator, home, if (be.on) "draw.fillGradientBlend" else "draw.fillGradient", args)) catch unreachable;
                             } else {
                                 const r = @as(f64, @floatFromInt((textColor >> 16) & 0xFF)) / 255.0;
                                 const g = @as(f64, @floatFromInt((textColor >> 8) & 0xFF)) / 255.0;
@@ -14768,8 +14774,6 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 // SolidColor::applyTo rounds the modulated alpha to a byte.
                                 const a = if (fade != null) @round(baseAlpha * opacity * 255.0) / 255.0 else baseAlpha;
                                 const aExpr = paintAlpha(allocator, ff(allocator, a), liveAlpha, dc.opq);
-                                const be = blendEmit(allocator, &dec, &trackEvals, &evalVariants, paintIdx, i, clock, dc.anim orelse smAnimArg, dc.rowAge, rowSMSq.items);
-                                const nExtra: usize = if (be.on) 2 else 0;
                                 const args = allocator.alloc(ast.Arg, 5 + nExtra) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 args[1] = mkArg.f(allocator, "r", ff(allocator, r));
