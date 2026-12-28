@@ -67,7 +67,7 @@ def circle_strip(frames):
 
 
 def backdrop(frames):
-    return frames[:, 15, 250]
+    return frames[:, [15, 265], [250, 420]]
 
 
 if __name__ == "__main__":

@@ -6575,6 +6575,13 @@ fn matInverse(m: Mat2) ?Mat2 {
 // emitted structure (clip-to-shape + draw inner path); an outer feather is a
 // paint effect the render vocabulary applies without changing geometry.
 const FeatherInfo = struct { idx: usize, inner: bool, strength: f32, offX: f32, offY: f32, space_world: bool };
+// Without blur an unshifted inverse path clipped to itself has no area.
+fn emptyInner(dec: *const core.Decoded, cidx: *const ChildIndex, tracks: *const std.AutoHashMap(u64, []const u8), paint: usize) bool {
+    const fx = featherOf(dec, cidx, paint) orelse return false;
+    const base = @as(u64, fx.idx) << 16;
+    return fx.inner and fx.offX == 0 and fx.offY == 0 and !tracks.contains(base | 750) and !tracks.contains(base | 751);
+}
+
 fn featherOf(dec: *const core.Decoded, cidx: *const ChildIndex, paintIdx: usize) ?FeatherInfo {
     for (cidx.get(@intCast(paintIdx))) |fii| {
         const f = &dec.objects[fii];
@@ -12430,14 +12437,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             }
             continue;
         }
-        // With blur disabled the clipped inverse of the same unshifted
-        // bounds is empty. Never paint it as a second opaque rectangle.
-        if (isFill and !featherBlur) {
-            if (featherOf(&dec, &cidx, spi)) |fx| {
-                if (fx.inner and fx.offX == 0 and fx.offY == 0 and
-                    !trackEvals.contains((@as(u64, fx.idx) << 16) | 750) and !trackEvals.contains((@as(u64, fx.idx) << 16) | 751)) continue;
-            }
-        }
+        if (isFill and !featherBlur and emptyInner(&dec, &cidx, &trackEvals, spi)) continue;
         const color = paintColorBound(&dec, &cidx, spi);
         if ((color >> 24) & 0xFF == 0) continue;
         {
@@ -13607,7 +13607,9 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 args[2] = mkArg.f(allocator, "g", if (selected) "s.child_board.?.channel(8)" else bgX orelse ff(allocator, g));
                 args[3] = mkArg.f(allocator, "b", if (selected) "s.child_board.?.channel(0)" else bbX orelse ff(allocator, b));
                 args[4] = mkArg.f(allocator, "a", if (selected) "s.child_board.?.channel(24) * s.script_opacity" else aFinal);
-                invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
+                const paint = if (bg.solid) |si| dec.objects[si].parent_obj else -1;
+                if (selected or featherBlur or o.type_key != 409 or paint < 0 or !emptyInner(&dec, &cidx, &trackEvals, @intCast(paint)))
+                    invs.append(allocator, mkInv.f(allocator, home, "draw.fill", args)) catch unreachable;
                 // A list item draws its artboard paints in order, before the
                 // row contents. Reuse the fill path, transform and clip here.
                 // rowVm alone would also match nested backgrounds in the row.
