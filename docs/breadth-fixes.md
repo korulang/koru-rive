@@ -1,5 +1,7 @@
 # Breadth follow-up on Metal tiles
 
+See the [later motion fixes and updated count](breadth-motion.md).
+
 The [original census](breadth-census.md) is the baseline. Its 13 files span all boards, while the visual sample selects one board per file, unbound autoplay, ticks 1–7. A new converter can repair a real binding without changing any pixel of that sample.
 
 ## Seven-frame sample
