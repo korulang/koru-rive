@@ -1083,6 +1083,25 @@ fn internImageLiterals(allocator: std.mem.Allocator, verbs: []@import("ast").Inv
 }
 
 fn verbChain(allocator: std.mem.Allocator, owned: []const @import("ast").Invocation, location: anytype) @import("ast").Continuation {
+    // Count source-proven literal point verbs separately from placement.
+    // Keep the complete ordinal stream so branch-local counts remain auditable.
+    if (std.posix.getenv("SPIKE3_PLAN_CENSUS") != null) {
+        var depth: isize = 0;
+        for (owned, 0..) |inv, ordinal| {
+            const name = std.mem.join(allocator, ".", inv.path.segments) catch unreachable;
+            var expressions: usize = 0;
+            for (inv.args) |arg| {
+                if (std.mem.eql(u8, arg.name, "f")) continue;
+                _ = std.fmt.parseFloat(f64, arg.value) catch {
+                    expressions += 1;
+                    continue;
+                };
+            }
+            std.debug.print("PLAN {d} {s} depth={d} nonnumeric={d}\n", .{ ordinal, name, depth, expressions });
+            if (std.mem.startsWith(u8, name, "clip.push") or std.mem.eql(u8, name, "feather.pushInner")) depth += 1;
+            if (std.mem.eql(u8, name, "clip.pop") or std.mem.eql(u8, name, "feather.pop")) depth -= 1;
+        }
+    }
     const ast = @import("ast");
     const n = owned.len;
     if (n == 0) @panic("Empty verb flow");
