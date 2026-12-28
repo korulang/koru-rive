@@ -5057,7 +5057,7 @@ fn lrtPropIsLayout(tk: u64, prop: u16) bool {
     return switch (tk) {
         1, 409, 559 => prop == 7 or prop == 8,
         452 => prop == 7 or prop == 8 or prop == 663 or prop == 664,
-        420 => prop == 596 or prop == 498 or prop == 499 or (prop >= 512 and prop <= 515),
+        420 => prop == 596 or prop == 598 or prop == 632 or prop == 508 or prop == 498 or prop == 499 or (prop >= 512 and prop <= 515),
         100 => prop == 13 or prop == 14,
         else => false,
     };
@@ -5080,7 +5080,7 @@ fn lrtBuild(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u6
 fn lrtPropExpr(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, idx: usize, prop: u16, def: f32) []const u8 {
     _ = lrt;
     if (kfExpr(evals, alloc, idx, prop, "s", "anim")) |e| return e;
-    return ff(alloc, propF(dec.objects[idx].props, prop, def));
+    return ff(alloc, propNumF(dec.objects[idx].props, prop, def));
 }
 
 fn lrtSlot(lrt: *LrtState, alloc: std.mem.Allocator, key: u64, expr: []const u8) u32 {
@@ -5161,7 +5161,7 @@ fn lrtStyleWraps(dec: *const core.Decoded, cidx: *const ChildIndex, pidx: usize)
 fn lrtNeeded(lrt: *const LrtState, evals: *std.AutoHashMap(u64, []const u8), dec: *const core.Decoded, cidx: *const ChildIndex, idx: usize, rootAb: usize) bool {
     var hit = false;
     var top: i64 = -1;
-    var display = false;
+    var liveStyle = false;
     var p = dec.objects[idx].parent_obj;
     while (p >= 0) {
         const po = &dec.objects[@intCast(p)];
@@ -5169,16 +5169,17 @@ fn lrtNeeded(lrt: *const LrtState, evals: *std.AutoHashMap(u64, []const u8), dec
             if (lrtStyleWraps(dec, cidx, @intCast(p))) return false;
             if (lrtContainerRt(lrt, evals, dec, cidx, @intCast(p))) hit = true;
             for (cidx.get(@intCast(p))) |kid| {
+                if (lrtHas(lrt, kid, 598) or lrtHas(lrt, kid, 632)) liveStyle = true;
                 if (dec.objects[kid].type_key != 409) continue;
                 for (cidx.get(@intCast(kid))) |si| {
-                    if (lrtHas(lrt, si, 596)) display = true;
+                    if (lrtHas(lrt, si, 596) or lrtHas(lrt, si, 508)) liveStyle = true;
                 }
             }
         }
         if (po.type_key == 1) { top = p; break; }
         p = po.parent_obj;
     }
-    return display or (hit and top == @as(i64, @intCast(rootAb)));
+    return liveStyle or (hit and top == @as(i64, @intCast(rootAb)));
 }
 
 // Record that idx's rect is consumed at runtime (bit0 = __lrect_, bit1 =
@@ -5278,8 +5279,13 @@ fn lrtKidRow(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u
                 break;
             }
         }
-        wS = lrtPropSlot(lrt, alloc, evals, dec, ki, 7, 0);
-        hS = lrtPropSlot(lrt, alloc, evals, dec, ki, 8, 0);
+        // A hug declaration stores the editor's box. Measure the intrinsic
+        // content before reversing the row or aligning its text column.
+        const flow = TextFlow{ .idx = std.math.maxInt(usize), .line = .{}, .row = null };
+        const size = if (sw == 2 or sh == 2) flow.size(dec, cidx, ki, 0) else [2]f32{ 0, 0 };
+        const key = @as(u64, @intCast(ki)) << 16;
+        wS = if (sw == 2 and !lrtHas(lrt, ki, 7)) lrtSlot(lrt, alloc, key | 7, ff(alloc, size[0])) else lrtPropSlot(lrt, alloc, evals, dec, ki, 7, 0);
+        hS = if (sh == 2 and !lrtHas(lrt, ki, 8)) lrtSlot(lrt, alloc, key | 8, ff(alloc, size[1])) else lrtPropSlot(lrt, alloc, evals, dec, ki, 8, 0);
     }
     return .{ .idx = @intCast(ki), .sw = @floatFromInt(sw), .sh = @floatFromInt(sh), .wu = @floatFromInt(wu), .hu = @floatFromInt(hu), .hasStyle = @floatFromInt(@intFromBool(hasStyle)), .wS = wS, .hS = hS };
 }
@@ -5292,8 +5298,8 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
     lrt.flexes.put(key, true) catch unreachable;
     const kids = lrtKidsOf(dec, cidx, pidx, alloc);
     // Container style = FIRST 420 child (flexChildRect rule).
-    var dirV: u64 = 2;
-    var algnV: u64 = 0;
+    var dirV: u32 = undefined;
+    var algnV: u32 = undefined;
     var hasStyle420 = false;
     var gapHSE: u32 = 0;
     var gapVSE: u32 = 0;
@@ -5304,8 +5310,8 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
     for (cidx.get(@intCast(pidx))) |si| {
         const st = &dec.objects[si];
         if (st.type_key != 420) continue;
-        dirV = propU(st.props, 598, 2);
-        algnV = propU(st.props, 632, 0);
+        dirV = lrtPropSlot(lrt, alloc, evals, dec, si, 598, 2);
+        algnV = lrtPropSlot(lrt, alloc, evals, dec, si, 632, 0);
         gapHSE = lrtPropSlot(lrt, alloc, evals, dec, si, 498, 0);
         gapVSE = lrtPropSlot(lrt, alloc, evals, dec, si, 499, 0);
         padLSE = lrtPropSlot(lrt, alloc, evals, dec, si, 512, 0);
@@ -5317,6 +5323,8 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
     }
     if (!hasStyle420) {
         const z = lrtSlot(lrt, alloc, (key << 8) | 0x6000, "0.0");
+        dirV = lrtSlot(lrt, alloc, (key << 16) | 598, "2.0");
+        algnV = z;
         gapHSE = z; gapVSE = z; padLSE = z; padRSE = z; padTSE = z; padBSE = z;
     }
     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "const __LCont_{d} = __LCont{{ .dir = {d}, .gapHS = {d}, .gapVS = {d}, .padLS = {d}, .padRS = {d}, .padTS = {d}, .padBS = {d}, .algn = {d} }};\n", .{ pidx, dirV, gapHSE, gapVSE, padLSE, padRSE, padTSE, padBSE, algnV }) catch unreachable) catch unreachable;
@@ -5326,15 +5334,18 @@ fn lrtEmitContainer(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHa
     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "const {s} = [_]__LKid{{", .{kidN}) catch unreachable) catch unreachable;
     for (kids) |ki| {
         const row = lrtKidRow(lrt, alloc, evals, dec, cidx, ki);
+        const margin = for (cidx.get(@intCast(ki))) |si| {
+            if (lrtHas(lrt, si, 508)) break lrtPropSlot(lrt, alloc, evals, dec, si, 508, 0);
+        } else std.math.maxInt(u32);
         const display = for (cidx.get(@intCast(ki))) |si| {
             if (lrtHas(lrt, si, 596)) break lrtPropSlot(lrt, alloc, evals, dec, si, 596, 0);
         } else std.math.maxInt(u32);
-        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d}, .display = {d} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS, display }) catch unreachable) catch unreachable;
+        out.appendSlice(alloc, std.fmt.allocPrint(alloc, " .{{ .idx = {d}, .sw = {s}, .sh = {s}, .wu = {s}, .hu = {s}, .hasStyle = {s}, .wS = {d}, .hS = {d}, .display = {d}, .margin = {d} }},", .{ row.idx, ff(alloc, row.sw), ff(alloc, row.sh), ff(alloc, row.wu), ff(alloc, row.hu), ff(alloc, row.hasStyle), row.wS, row.hS, display, margin }) catch unreachable) catch unreachable;
     }
     out.appendSlice(alloc, " };\n") catch unreachable;
     // __flex_<p>: packed (non-wrap) flexChildRect port — inputs via __lval.
     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "fn {s}(s: *Scene, anim: u64, pw: f64, ph: f64, child: u32) [4]f64 {{\n", .{flexN}) catch unreachable) catch unreachable;
-    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const ct = {s};\n    const horiz = ct.dir == 2 or ct.dir == 3;\n    const gapH = __lval(ct.gapHS, s, anim);\n    const gapV = __lval(ct.gapVS, s, anim);\n    const padL = __lval(ct.padLS, s, anim);\n    const padR = __lval(ct.padRS, s, anim);\n    const padT = __lval(ct.padTS, s, anim);\n    const padB = __lval(ct.padBS, s, anim);\n    const cw = pw - padL - padR;\n    const ch = ph - padT - padB;\n    if (cw <= 0 or ch <= 0) return .{{ 0, 0, 0, 0 }};\n    const availMain = if (horiz) cw else ch;\n    const crossExtent = if (horiz) ch else cw;\n    const gap = if (horiz) gapH else gapV;\n    const NK = {s}.len;\n    if (NK == 0) return .{{ 0, 0, 0, 0 }};\n    var visible: [NK]bool = undefined;\n    var count: usize = 0;\n    var msA: [NK]f64 = undefined;\n    var csA: [NK]f64 = undefined;\n    var mdA: [NK]f64 = undefined;\n    var cdA: [NK]f64 = undefined;\n    for ({s}, 0..) |kd, k| {{\n        visible[k] = __lval(kd.display, s, anim) != 1;\n        if (!visible[k]) continue;\n        count += 1;\n        const md0 = if (horiz) __lval(kd.wS, s, anim) else __lval(kd.hS, s, anim);\n        const cd0 = if (horiz) __lval(kd.hS, s, anim) else __lval(kd.wS, s, anim);\n        var ms = if (horiz) kd.sw else kd.sh;\n        var cs = if (horiz) kd.sh else kd.sw;\n        if (kd.hasStyle == 0 and md0 == 0 and cd0 == 0) {{ ms = 1; cs = 1; }}\n        msA[k] = ms;\n        csA[k] = cs;\n        mdA[k] = md0;\n        cdA[k] = cd0;\n    }}\n    var totalFixedMain: f64 = 0;\n    var nFill: f64 = 0;\n    for (0..NK) |k| {{\n        if (!visible[k]) continue;\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        if (msA[k] == 1) {{\n            nFill += 1;\n        }} else {{\n            totalFixedMain += if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        }}\n    }}\n    const gapsTotal = if (count > 1) gap * @as(f64, @floatFromInt(count - 1)) else 0;\n    var leftover = availMain - totalFixedMain - gapsTotal;\n    if (leftover < 0) leftover = 0;\n    const fillShare = if (nFill > 0) leftover / nFill else 0;\n    const xj: u64 = switch (ct.algn) {{ 0, 3, 6 => 0, 1, 4, 7 => 1, 2, 5, 8 => 2, else => 0 }};\n    const yj: u64 = switch (ct.algn) {{ 0, 1, 2 => 0, 3, 4, 5 => 1, 6, 7, 8 => 2, else => 0 }};\n    const mainAl = if (horiz) xj else yj;\n    const crossAl = if (horiz) yj else xj;\n    var groupMain: f64 = gapsTotal;\n    for (0..NK) |k| {{\n        if (!visible[k]) continue;\n        const kd = {s}[k];\n        const mu = if (horiz) kd.wu else kd.hu;\n        groupMain += if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n    }}\n    const mainShift = switch (mainAl) {{ 1 => (availMain - groupMain) / 2, 2 => availMain - groupMain, else => 0 }};\n    var acc: f64 = if (horiz) padL else padT;\n    for ({s}, 0..) |kd, k| {{\n        if (!visible[k]) continue;\n        const mu = if (horiz) kd.wu else kd.hu;\n        const cu = if (horiz) kd.hu else kd.wu;\n        const mainSz = if (msA[k] == 1) fillShare else if (mu == 2) mdA[k] * availMain / 100 else mdA[k];\n        const crossSz = if (csA[k] == 1) crossExtent else if (cu == 2) cdA[k] * crossExtent / 100 else cdA[k];\n        if (kd.idx == child) {{\n            const crossShift = switch (crossAl) {{ 1 => (crossExtent - crossSz) / 2, 2 => crossExtent - crossSz, else => 0 }};\n            const ox = if (horiz) acc + mainShift else padL + crossShift;\n            const oy = if (horiz) padT + crossShift else acc + mainShift;\n            const w = if (horiz) mainSz else crossSz;\n            const h = if (horiz) crossSz else mainSz;\n            return .{{ ox, oy, w, h }};\n        }}\n        acc += mainSz + gap;\n    }}\n    return .{{ 0, 0, 0, 0 }};\n}}\n", .{ contN, kidN, kidN, kidN, kidN, kidN }) catch unreachable) catch unreachable;
+    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    return __packed_layout.rect({s}, &{s}, s, anim, pw, ph, child, __lval);\n}}\n", .{ contN, kidN }) catch unreachable) catch unreachable;
 }
 
 // Emit one __lrect_<i>/__lrectL_<i> fn pair member. variant 0 = flexWorldRect
@@ -5387,7 +5398,7 @@ fn lrtEmitAll(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(
     it = lrt.lrects.iterator();
     while (it.next()) |e| snap.append(alloc, .{ .idx = @intCast(e.key_ptr.*), .bits = e.value_ptr.* }) catch unreachable;
     // Shared row/container types — emitted once regardless of container count.
-    out.appendSlice(alloc, "const __LCont = struct { dir: u64, gapHS: u32, gapVS: u32, padLS: u32, padRS: u32, padTS: u32, padBS: u32, algn: u64 };\nconst __LKid = struct { idx: u32, sw: f64, sh: f64, wu: f64, hu: f64, hasStyle: f64, wS: u32, hS: u32, display: u32 };\n") catch unreachable;
+    out.appendSlice(alloc, "const __packed_layout = @import(\"rive/packed_layout.zig\");\nconst __LCont = __packed_layout.Container;\nconst __LKid = __packed_layout.Kid;\n") catch unreachable;
     // Pass 1: emit every container on every marked chain FIRST — container
     // emission creates all the __lval slots (style numerics, kid decls), so
     // the __lval switch below sees the complete slot table.
@@ -9104,6 +9115,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const dflt: f32 = switch (tr.prop_key) {
                 13, 14, 15 => 0.0,
                 16, 17, 18, 46, 199, 200 => 1.0,
+                598 => 2.0,
                 else => 0.0,
             };
             // Omitted opacity means fully visible. An inactive animation's
@@ -9112,6 +9124,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             // Unplayed gradients retain default opacity and stop position.
             if ((tr.prop_key == 46 and (dec.objects[objIdx].type_key == 17 or dec.objects[objIdx].type_key == 22)) or
                 (tr.prop_key == 39 and dec.objects[objIdx].type_key == 19) or
+                tr.prop_key == 598 or tr.prop_key == 632 or tr.prop_key == 508 or
                 tr.prop_key == 18 or ((!anySm or (rootTimeline != null and tr.ab == @as(i64, @intCast(ab)))) and tr.prop_key >= 13 and tr.prop_key <= 17) or
                 propByKey(dec.objects[objIdx].props, tr.prop_key) != null) {
                 break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
@@ -9126,6 +9139,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const dflt: f32 = switch (tr.prop_key) {
                 13, 14, 15 => 0.0,
                 16, 17, 18, 46, 199, 200 => 1.0,
+                598 => 2.0,
                 else => 0.0,
             };
             break :blk ff(allocator, propNumF(dec.objects[objIdx].props, tr.prop_key, dflt));
@@ -14407,6 +14421,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             // A live mount owns the entire outer matrix. Compose local
             // placement and paint offsets below it exactly once.
             var textWorld = if (dc.textBase != null) worldMatB(&dec, i, &bindMap) else dc.wm;
+            var textLayout: ?[]const u8 = null;
             if (textLayoutOffset(&dec, &cidx, i, line, dc.rowVm)) |pos| {
                 const owner = owningArtboard(&dec, i) orelse continue;
                 const origin = layoutOriginOffsetForSpike(&dec, &cidx, owner, ab, allocator);
@@ -14414,8 +14429,20 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 const y = pos[1] - origin[1];
                 // Layout translation precedes the authored text transform.
                 const base = if (dc.textBase != null) matIdent() else dc.base;
-                textWorld[4] += base[0] * x + base[2] * y;
-                textWorld[5] += base[1] * x + base[3] * y;
+                const label: usize = @intCast(o.parent_obj);
+                if (dc.rowVm == null and lrtNeeded(&lrtState, &trackEvals, &dec, &cidx, label, ab)) {
+                    lrtMark(&lrtState, label, false, true);
+                    const pad = lcPad4(&dec, &cidx, label);
+                    const rect = std.fmt.allocPrint(allocator, "__lrectL_{d}(s, {s})", .{ label, dc.anim orelse smAnimArg orelse "0" }) catch unreachable;
+                    const offset = std.fmt.allocPrint(allocator, "[_]f64{{ 1, 0, 0, 1, {s}[0] + ({s}), {s}[1] + ({s}) }}", .{
+                        rect, ff(allocator, pad[0] - origin[0]), rect, ff(allocator, pad[2] - origin[1]),
+                    }) catch unreachable;
+                    textLayout = bgCompose(allocator, dc.textBase orelse worldLitExpr(allocator, dc.base), offset);
+                    textWorld = worldMatB(&dec, i, &bindMap);
+                } else {
+                    textWorld[4] += base[0] * x + base[2] * y;
+                    textWorld[5] += base[1] * x + base[3] * y;
+                }
             }
             // Center a single auto-height line in its authored box. The
             // offset belongs to the whole bound line, before any run advances.
@@ -14535,7 +14562,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                             {
                                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
-                                const live = if (dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
+                                const live = if (textLayout orelse dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
                                 const entry = if (live != null) mountedEntry(&dec, dc.spine, &entryTransforms, wm) else null;
                                 for ([_][]const u8{ "a", "b", "c", "d", "e", "g" }, 0..) |name, j| {
                                     if (j >= 4 and keyedOffset != null) {
