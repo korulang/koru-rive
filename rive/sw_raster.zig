@@ -382,6 +382,7 @@ const Placement = struct {
     cap: i64 = 0,
 };
 const Memo = struct {
+    pool: *GeometryStore,
     tile_edges: ?@import("tile_plan.zig").PackedEdges = null,
     path: ?[]const Segment = null,
     placement: Placement = undefined,
@@ -396,13 +397,14 @@ const Memo = struct {
     const Vertex = struct { p: Point, move: bool, midpoint: bool };
     const Local = struct {
         alloc: Allocator,
+        budget: usize,
         vertices: std.ArrayList(Vertex) = .empty,
         accepted: f64 = 0,
         rejected: f64 = std.math.inf(f64),
         bound: f64 = 0,
 
         fn add(self: *Local, p: Point, move: bool, midpoint: bool) !void {
-            if (self.vertices.items.len >= space / @sizeOf(Vertex)) return error.Full;
+            if (self.vertices.items.len >= self.budget / @sizeOf(Vertex)) return error.Full;
             try self.vertices.append(self.alloc, .{ .p = p, .move = move, .midpoint = midpoint });
         }
 
@@ -513,7 +515,7 @@ const Memo = struct {
         const placement = if (self.translated) Matrix{ 1, 0, 0, 1, m[4], m[5] } else m;
         if (!self.attempted) {
             self.attempted = true;
-            var local = Local{ .alloc = geo.alloc };
+            var local = Local{ .alloc = geo.alloc, .budget = self.pool.space };
             var path = self.path.?;
             if (self.translated) {
                 const linear = Matrix{ m[0], m[1], m[2], m[3], 0, 0 };
@@ -528,10 +530,10 @@ const Memo = struct {
             }
             local.build(path, placement) catch return false;
             const bytes = std.mem.sliceAsBytes(local.vertices.items).len;
-            if (bytes > space) return false;
-            space -= bytes;
-            local.vertices = .fromOwnedSlice(store.allocator().dupe(Vertex, local.vertices.items) catch unreachable);
-            local.alloc = store.allocator();
+            if (bytes > self.pool.space) return false;
+            self.pool.space -= bytes;
+            local.vertices = .fromOwnedSlice(self.pool.store.allocator().dupe(Vertex, local.vertices.items) catch unreachable);
+            local.alloc = self.pool.store.allocator();
             self.local = local;
         }
         if (self.local) |*local| return local.replay(geo, placement);
@@ -548,31 +550,34 @@ const Memo = struct {
     fn remember(self: *Memo, path: []const Segment, placement: Placement, edges: []const Edge) void {
         if (self.path != null) return;
         const bytes = std.mem.sliceAsBytes(path).len + std.mem.sliceAsBytes(edges).len;
-        if (bytes > space) return;
-        space -= bytes;
-        self.path = store.allocator().dupe(Segment, path) catch unreachable;
+        if (bytes > self.pool.space) return;
+        self.pool.space -= bytes;
+        self.path = self.pool.store.allocator().dupe(Segment, path) catch unreachable;
         self.placement = placement;
-        self.edges = store.allocator().dupe(Edge, edges) catch unreachable;
+        self.edges = self.pool.store.allocator().dupe(Edge, edges) catch unreachable;
     }
 };
 const Slot = @import("tile_plan.zig").Slot;
-var layout_owner: ?[*]const Slot = null;
-var store = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-var space: usize = 0;
-var entries: []Memo = &.{};
+pub const GeometryStore = struct {
+    layout_owner: ?[*]const Slot = null,
+    store: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+    space: usize = 0,
+    entries: []Memo = &.{},
+};
 
 fn geometryMemo(f: *Frame) ?*Memo {
     const plan = f.plan orelse return null;
     const slots = plan.layout orelse return null;
-    if (layout_owner != slots.ptr) {
-        @import("tile_plan.zig").Plan.invalidateMemoMasks();
-        _ = store.reset(.free_all);
-        space = 32 * 1024 * 1024;
-        entries = store.allocator().alloc(Memo, slots.len) catch unreachable;
-        @memset(entries, .{});
-        layout_owner = slots.ptr;
+    const pool = &plan.history.geometry;
+    if (pool.layout_owner != slots.ptr) {
+        plan.invalidateMemoMasks();
+        _ = pool.store.reset(.free_all);
+        pool.space = 32 * 1024 * 1024;
+        pool.entries = pool.store.allocator().alloc(Memo, slots.len) catch unreachable;
+        @memset(pool.entries, .{ .pool = pool });
+        pool.layout_owner = slots.ptr;
     }
-    return &entries[plan.shapes.items.len];
+    return &pool.entries[plan.shapes.items.len];
 }
 
 pub const Frame = struct {
@@ -666,7 +671,7 @@ pub const Frame = struct {
         const memo = geometryMemo(f);
         if (memo) |entry| {
             if (entry.matches(f.path.items) and std.meta.eql(entry.placement, placement))
-                return f.plan.?.emitMemo(store.allocator(), &entry.tile_edges, entry.edges, false, [1]Paint{paint.prepare(f.ctm())}, false);
+                return f.plan.?.emitMemo(entry.pool.store.allocator(), &entry.tile_edges, entry.edges, false, [1]Paint{paint.prepare(f.ctm())}, false);
         }
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
@@ -896,7 +901,7 @@ pub const Frame = struct {
         if (memo) |entry| {
             if (entry.matches(path) and entry.placement.width == 0) {
                 if (std.meta.eql(entry.placement.matrix, m))
-                    return f.plan.?.emitMemo(store.allocator(), &entry.tile_edges, entry.edges, odd, paints, subtract);
+                    return f.plan.?.emitMemo(entry.pool.store.allocator(), &entry.tile_edges, entry.edges, odd, paints, subtract);
                 var fast = Geometry{ .alloc = f.alloc };
                 if (entry.replay(&fast, m))
                     return f.plan.?.emit(fast.edges.items, odd, paints, subtract);
@@ -1449,11 +1454,8 @@ test "cached cubic replay preserves device edges and rejects changed subdivision
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const prior = space;
-    defer space = prior;
-    space = 1024 * 1024;
     const path = [_]Segment{ .{ .move = .{ 0, 0 } }, .{ .cubic = .{ .{ 0, 8 }, .{ 8, 8 }, .{ 8, 0 } } }, .close };
-    var local = Memo.Local{ .alloc = alloc };
+    var local = Memo.Local{ .alloc = alloc, .budget = 1024 * 1024 };
     try local.build(&path, identity);
     for ([_]Matrix{ .{ 1, 0, 0, 1, 2, -4 }, .{ 0, 1, 1, 0, 4, 1 } }) |m| {
         var actual = Geometry{ .alloc = alloc };

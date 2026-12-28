@@ -27,7 +27,20 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
     [enc endEncoding];
 }
 static id<MTLCommandBuffer> pending[3], frame;
-static id<MTLBuffer> bits, rgba, paints, stops, texels, atlas, prefix;
+static id<MTLBuffer> paints, stops, texels;
+// A history mirrors one tile_plan.History. Scratch uploads and the
+// versioned immutable image may be shared on the serial compute queue.
+@interface KoruTileHistory : NSObject {
+@public
+    id<MTLBuffer> bits, rgba, atlas, prefix;
+    id<MTLCommandBuffer> reader;
+    unsigned lastPrefix, lastWidth;
+    double start;
+}
+@end
+@implementation KoruTileHistory
+@end
+static KoruTileHistory *standalone, *active;
 static unsigned cursor;
 static unsigned sceneWidth, sceneHeight;
 static BOOL profile;
@@ -55,17 +68,42 @@ static void retire(unsigned i) {
 void drainTiles(void) {
     for (unsigned i=0;i<3;i++) retire(i);
 }
-// Embedded scenes share the host device and one serial compute queue.
-// The canvas command buffer retains the previous texture through display.
-void bindTileDevice(id<MTLDevice> host) {
-    if (!host || (device && host != device)) abort();
+void *newTileHistory(void) {
+    return (__bridge_retained void *)[KoruTileHistory new];
+}
+void freeTileHistory(void *handle) {
+    CFRelease(handle);
+}
+
+// Hold the resolve until the previous canvas pass finishes sampling it.
+// Another draw into the same uncommitted pass needs its own resolve.
+bool beginTileDraw(void *handle, id<MTLDevice> host, id<MTLCommandBuffer> cmd) {
+    if (!host || !cmd || (device && host != device) || active) abort();
     device = host;
-    rgba = nil;
+    active = (__bridge KoruTileHistory *)handle;
+    active->start = nowMs();
+    id<MTLCommandBuffer> prior = active->reader;
+    bool discard = prior && prior.status < MTLCommandBufferStatusCommitted;
+    if (discard) active->rgba = nil;
+    else if (prior) {
+        [prior waitUntilCompleted];
+        if (prior.error) { NSLog(@"%@", prior.error); abort(); }
+    }
+    active->reader = cmd;
+    return discard;
+}
+
+void endTileDraw(void) {
+    if (getenv("SPIKE3_DRAW_TIME"))
+        fprintf(stderr, "TILE_DRAW ms=%.6f\n", nowMs()-active->start);
+    active = nil;
 }
 
 void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t version,
                  void *output, void *masks) {
     @autoreleasepool {
+        if (!active && !standalone) standalone = [KoruTileHistory new];
+        KoruTileHistory *history = active ?: standalone;
         if (!queue) {
             profile = getenv("SPIKE3_TILE_STATS")!=NULL;
             if (!device) device = MTLCreateSystemDefaultDevice();
@@ -93,26 +131,25 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             // Tracked writes on one queue preserve unchanged final tiles.
             sceneWidth=info[0]; sceneHeight=info[3];
             size_t pixels=(size_t)info[0]*info[3]*4;
-            if (!rgba || rgba.length!=pixels)
-                rgba = [device newBufferWithLength:pixels options:0];
+            if (!history->rgba || history->rgba.length!=pixels)
+                history->rgba = [device newBufferWithLength:pixels options:0];
             // New layouts and growth start cold. Older in-flight commands
             // retain their buffers. A zero alpha marks an unfilled pixel.
             size_t need=MAX(1,info[5])*16;
-            if (info[6] || !atlas || atlas.length<need) {
+            if (info[6] || !history->atlas || history->atlas.length<need) {
                 size_t size=16;
                 while(size<need) size*=2;
-                atlas=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
-                if (!atlas) abort();
-                memset(atlas.contents,0,size);
+                history->atlas=[device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                if (!history->atlas) abort();
+                memset(history->atlas.contents,0,size);
             }
-            static unsigned lastPrefix, lastWidth;
             size_t length=info[7] ? pixels*4 : 16;
-            if (!prefix || lastPrefix!=info[7] || lastWidth!=info[0] || prefix.length!=length) {
-                prefix=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
-                if (!prefix) abort();
-                memset(prefix.contents,0,length);
-                lastPrefix=info[7];
-                lastWidth=info[0];
+            if (!history->prefix || history->lastPrefix!=info[7] || history->lastWidth!=info[0] || history->prefix.length!=length) {
+                history->prefix=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
+                if (!history->prefix) abort();
+                memset(history->prefix.contents,0,length);
+                history->lastPrefix=info[7];
+                history->lastWidth=info[0];
             }
             paints=upload(data[4]);
             stops=upload(data[6]);
@@ -129,9 +166,9 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
         // The immutable suffix survives strip and frame boundaries. Tracked
         // commands on the same queue publish first-use writes before reads.
         size_t bytes=MAX(jobs,info[4])*2048;
-        if (!bits || bits.length < bytes)
-            bits=[device newBufferWithLength:MAX(16,bytes) options:MTLResourceStorageModeShared];
-        if (!bits || !rgba || !cb) abort();
+        if (!history->bits || history->bits.length < bytes)
+            history->bits=[device newBufferWithLength:MAX(16,bytes) options:MTLResourceStorageModeShared];
+        if (!history->bits || !history->rgba || !cb) abort();
         if(profile) {
             setupMs+=nowMs()-t;
             ++strips;
@@ -146,7 +183,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
             [enc setBuffer:upload(data[0]) offset:0 atIndex:0];
             [enc setBuffer:upload(data[1]) offset:0 atIndex:1];
-            [enc setBuffer:bits offset:0 atIndex:2];
+            [enc setBuffer:history->bits offset:0 atIndex:2];
             dispatch(enc,coverage,jobs*256);
             if(profile) {
                 encodeMs+=nowMs()-t;
@@ -156,13 +193,13 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             }
         }
         id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
-        [enc setBuffer:bits offset:0 atIndex:0];
+        [enc setBuffer:history->bits offset:0 atIndex:0];
         for(int i=1;i<=4;i++) [enc setBuffer:(i==3 ? paints : upload(data[i+1])) offset:0 atIndex:i];
-        [enc setBuffer:rgba offset:0 atIndex:5];
+        [enc setBuffer:history->rgba offset:0 atIndex:5];
         [enc setBuffer:stops offset:0 atIndex:7];
         [enc setBuffer:texels offset:0 atIndex:8];
-        [enc setBuffer:atlas offset:0 atIndex:9];
-        [enc setBuffer:prefix offset:0 atIndex:10];
+        [enc setBuffer:history->atlas offset:0 atIndex:9];
+        [enc setBuffer:history->prefix offset:0 atIndex:10];
         [enc setBytes:info+7 length:4 atIndex:11];
         [enc setBytes:info length:16 atIndex:6];
         dispatch(enc,composite,tiles*256);
@@ -183,8 +220,8 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
         frame=nil;
         if (output || masks) {
             retire(cursor);
-            if(masks && jobs) memcpy(masks,bits.contents,jobs*2048);
-            if(output && info[2]+tiles == info[1]*((info[3]+15)/16)) memcpy(output,rgba.contents,rgba.length);
+            if(masks && jobs) memcpy(masks,history->bits.contents,jobs*2048);
+            if(output && info[2]+tiles == info[1]*((info[3]+15)/16)) memcpy(output,history->rgba.contents,history->rgba.length);
         }
         cursor=(cursor+1)%3;
     }
@@ -194,5 +231,5 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
 id<MTLBuffer> tileResolve(unsigned *w, unsigned *h) {
     *w=sceneWidth;
     *h=sceneHeight;
-    return rgba;
+    return (active ?: standalone)->rgba;
 }

@@ -53,35 +53,26 @@ const scratch = 16384;
 // first use. Others must first hit the slot's immutable device-edge memo.
 const max_retained = 40960;
 const Key = struct { slot: u32, x: u32, y: u32 };
-var retained: std.AutoHashMapUnmanaged(Key, u32) = .empty;
-var capacity: u32 = 0;
-var owner: ?[*]const Slot = null;
 // Tile-major for locality. A retained mask index fits in 16 bits and
 // zero is never a retained index. Keep the sparse map for large layouts.
-var direct: []u16 = &.{};
-var occupied: u32 = 0;
-var grid: [2]usize = .{ 0, 0 };
-fn prepare(slots: []const Slot, tiles: usize, cols: usize) void {
-    if (owner == slots.ptr and grid[0] == tiles and grid[1] == cols) return;
-    grid = .{ tiles, cols };
+fn prepare(history: *History, slots: []const Slot, tiles: usize, cols: usize) void {
+    if (history.owner == slots.ptr and history.grid[0] == tiles and history.grid[1] == cols) return;
+    history.grid = .{ tiles, cols };
     const len = if (slots.len * tiles <= 4 * 1024 * 1024) slots.len * tiles * 2 else 0;
-    if (direct.len != len) {
-        if (direct.len != 0) std.heap.page_allocator.free(direct);
-        direct = std.heap.page_allocator.alloc(u16, len) catch &.{};
+    if (history.direct.len != len) {
+        if (history.direct.len != 0) std.heap.page_allocator.free(history.direct);
+        history.direct = std.heap.page_allocator.alloc(u16, len) catch &.{};
     }
-    @memset(direct, 0);
-    occupied = 0;
-    owner = slots.ptr;
-    retained.clearRetainingCapacity();
-    capacity = u(@min(max_retained, slots.len * tiles));
+    @memset(history.direct, 0);
+    history.occupied = 0;
+    history.owner = slots.ptr;
+    history.retained.clearRetainingCapacity();
+    history.capacity = u(@min(max_retained, slots.len * tiles));
 }
 
-// The ordered queue owns one persistent output. Only tiles free of live
+// Each history owns one persistent output. Only tiles free of live
 // paints on BOTH frames may keep their bytes. A departing overlay must
 // redraw its old bounds even when the current stack is empty.
-var previous: []bool = &.{};
-var previous_layout: ?[*]const Slot = null;
-var previous_size: [2]usize = .{ 0, 0 };
 const keep: u32 = 1 << 31;
 
 fn markLive(live: []bool, cols: usize, lo: [2]i32, hi: [2]i32) void {
@@ -167,18 +158,14 @@ const Gradient = struct {
     rect: [4]u32 = @splat(0),
     height: u32 = 0,
 };
-var gradients: []?Gradient = &.{};
-var gradient_store = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-var gradient_pixels: u32 = 0;
-var gradient_owner: ?[*]const Slot = null;
 
-fn cacheGradient(i: usize, p: *Source, stops: []const [2]f32, lo: [2]i32, hi: [2]i32, w: usize, h: usize) void {
+fn cacheGradient(history: *History, i: usize, p: *Source, stops: []const [2]f32, lo: [2]i32, hi: [2]i32, w: usize, h: usize) void {
     if (p.kind < 0 or p.kind > 2 or p.count == 0 or p.count > 64) return;
     // Includes all high and low words of inverse, axis, opacity and stops.
     const key = std.mem.sliceAsBytes(stops[p.offset..][0 .. 11 + 5 * p.count]);
-    const entry = &gradients[i];
+    const entry = &history.gradients[i];
     if (entry.* == null) {
-        entry.* = .{ .key = gradient_store.allocator().dupe(u8, key) catch unreachable, .kind = p.kind, .mode = p.mode };
+        entry.* = .{ .key = history.gradient_store.allocator().dupe(u8, key) catch unreachable, .kind = p.kind, .mode = p.mode };
         return;
     }
     const g = &entry.*.?;
@@ -189,10 +176,10 @@ fn cacheGradient(i: usize, p: *Source, stops: []const [2]f32, lo: [2]i32, hi: [2
         const width = u(@min(w, (@as(usize, @intCast(@max(0, hi[0]))) + 4095) >> 12)) - x;
         const height = u(@min(h, (@as(usize, @intCast(@max(0, hi[1]))) + 4095) >> 12)) - y;
         const pixels = width * height;
-        if (pixels == 0 or pixels > 4 * 1024 * 1024 - gradient_pixels) return;
-        g.rect = .{ x, y, width, gradient_pixels };
+        if (pixels == 0 or pixels > 4 * 1024 * 1024 - history.gradient_pixels) return;
+        g.rect = .{ x, y, width, history.gradient_pixels };
         g.height = height;
-        gradient_pixels += pixels;
+        history.gradient_pixels += pixels;
     }
     p.atlas = g.rect;
     p.height = g.height;
@@ -253,9 +240,39 @@ const Prefix = struct {
         return n;
     }
 };
-var prefix: Prefix = .{};
+
+// CPU cache indices and their Metal backing must have the same lifetime.
+pub const History = struct {
+    geometry: sw.GeometryStore = .{},
+    retained: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+    capacity: u32 = 0,
+    owner: ?[*]const Slot = null,
+    direct: []u16 = &.{},
+    occupied: u32 = 0,
+    grid: [2]usize = .{ 0, 0 },
+    previous: []bool = &.{},
+    previous_layout: ?[*]const Slot = null,
+    previous_size: [2]usize = .{ 0, 0 },
+    gradients: []?Gradient = &.{},
+    gradient_store: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+    gradient_pixels: u32 = 0,
+    gradient_owner: ?[*]const Slot = null,
+    prefix: Prefix = .{},
+
+    pub fn deinit(self: *History) void {
+        const a = std.heap.page_allocator;
+        self.retained.deinit(a);
+        a.free(self.direct);
+        a.free(self.previous);
+        self.gradient_store.deinit();
+        self.geometry.store.deinit();
+    }
+};
+
+var standalone: History = .{};
 
 pub const Plan = struct {
+    history: *History = &standalone,
     layout: ?[]const Slot = null,
     a: Alloc,
     edge_count: usize = 0,
@@ -290,9 +307,10 @@ pub const Plan = struct {
         s.shapes.items[s.shapes.items.len - 1].memo_hit = true;
     }
 
-    pub fn invalidateMemoMasks() void {
-        owner = null;
-        prefix.owner = null;
+    pub fn invalidateMemoMasks(s: *Plan) void {
+        const history = s.history;
+        history.owner = null;
+        history.prefix.owner = null;
     }
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
@@ -360,14 +378,15 @@ pub const Plan = struct {
     }
 
     pub fn resolve(s: *Plan, w: usize, h: usize, library: []const u8) []u8 {
+        const history = s.history;
         if (s.layout) |slots| if (slots.len != s.shapes.items.len) @panic("tiles: incomplete coverage plan");
         if (s.stack.items.len != 0) @panic("unbalanced tile clips");
         const out: []u8 = if (s.capture) s.a.alloc(u8, w * h * 4) catch unreachable else &[_]u8{};
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
         const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
-        if (reuse) prepare(s.layout.?, n, cols);
-        const frozen = if (reuse and w * h <= 1024 * 1024 and std.posix.getenv("SPIKE3_TILE_NO_PREFIX") == null) prefix.count(s) else 0;
+        if (reuse) prepare(history, s.layout.?, n, cols);
+        const frozen = if (reuse and w * h <= 1024 * 1024 and std.posix.getenv("SPIKE3_TILE_NO_PREFIX") == null) history.prefix.count(s) else 0;
         var binned = std.ArrayList(Edge).empty;
         var jobs = std.ArrayList(Job).empty;
         var ids = std.ArrayList(usize).empty;
@@ -379,13 +398,13 @@ pub const Plan = struct {
         // only shrink a paint's bounds. A subtractive clip cannot bound it.
         const Candidate = struct { paint: usize, shape: usize, lo: [2]i32, hi: [2]i32 };
         const shade_cache = reuse and std.posix.getenv("SPIKE3_TILE_NO_ATLAS") == null;
-        const reset = shade_cache and (gradient_owner != s.layout.?.ptr or gradients.len != sources.len);
+        const reset = shade_cache and (history.gradient_owner != s.layout.?.ptr or history.gradients.len != sources.len);
         if (reset) {
-            _ = gradient_store.reset(.free_all);
-            gradients = gradient_store.allocator().alloc(?Gradient, sources.len) catch unreachable;
-            @memset(gradients, null);
-            gradient_pixels = 0;
-            gradient_owner = s.layout.?.ptr;
+            _ = history.gradient_store.reset(.free_all);
+            history.gradients = history.gradient_store.allocator().alloc(?Gradient, sources.len) catch unreachable;
+            @memset(history.gradients, null);
+            history.gradient_pixels = 0;
+            history.gradient_owner = s.layout.?.ptr;
         }
         var visible = std.ArrayList(Candidate).empty;
         for (s.paints.items, sources, 0..) |p, *v, i| {
@@ -406,25 +425,25 @@ pub const Plan = struct {
                 next = clip.parent;
             }
             if (bound.lo[0] < bound.hi[0] and bound.lo[1] < bound.hi[1]) {
-                if (shade_cache) cacheGradient(i, v, s.stops.items, bound.lo, bound.hi, w, h);
+                if (shade_cache) cacheGradient(history, i, v, s.stops.items, bound.lo, bound.hi, w, h);
                 append(s.a, &visible, bound);
             }
         }
         const colors = reuse and std.posix.getenv("SPIKE3_TILE_NO_COLOR") == null;
         const live: []bool = if (colors) s.a.alloc(bool, n) catch unreachable else &[_]bool{};
         if (colors) {
-            if (previous_layout != s.layout.?.ptr or previous_size[0] != w or previous_size[1] != h) {
-                if (previous.len != 0) std.heap.page_allocator.free(previous);
-                previous = std.heap.page_allocator.alloc(bool, n) catch unreachable;
-                @memset(previous, true);
-                previous_size = .{ w, h };
-                previous_layout = s.layout.?.ptr;
+            if (history.previous_layout != s.layout.?.ptr or history.previous_size[0] != w or history.previous_size[1] != h) {
+                if (history.previous.len != 0) std.heap.page_allocator.free(history.previous);
+                history.previous = std.heap.page_allocator.alloc(bool, n) catch unreachable;
+                @memset(history.previous, true);
+                history.previous_size = .{ w, h };
+                history.previous_layout = s.layout.?.ptr;
             }
             @memset(live, false);
             for (visible.items) |v| {
                 if (!s.layout.?[v.shape].constant) markLive(live, cols, v.lo, v.hi);
             }
-        } else previous_layout = null;
+        } else history.previous_layout = null;
         // The compiler fixes painter order. Filter it once per active
         // tile row and keep that order across strip boundaries.
         const RowPaint = struct { paint: u32, shape: u32, left: i32, right: i32 };
@@ -445,7 +464,7 @@ pub const Plan = struct {
             append(s.a, &offsets, 0);
             if (s.strip_limit > 16384 or s.shapes.items.len > s.strip_limit) @panic("single tile budget");
             while (t < n and jobs.items.len + s.shapes.items.len <= s.strip_limit) : (t += 1) {
-                if (colors and !live[t] and !previous[t]) {
+                if (colors and !live[t] and !history.previous[t]) {
                     offsets.items[offsets.items.len - 1] |= keep;
                     append(s.a, &offsets, u(layers.items.len));
                     continue;
@@ -475,22 +494,22 @@ pub const Plan = struct {
                             if (reuse and (s.layout.?[id].fixed or m.memo_hit)) {
                                 const slot = 2 * u(id) + @as(u32, @intFromBool(m.odd));
                                 const key = Key{ .slot = slot, .x = x, .y = y };
-                                if (direct.len != 0) {
-                                    const cell = &direct[t * s.shapes.items.len * 2 + slot];
+                                if (history.direct.len != 0) {
+                                    const cell = &history.direct[t * s.shapes.items.len * 2 + slot];
                                     if (cell.* != 0) {
                                         m.job = cell.*;
                                         produce = false;
-                                    } else if (occupied < capacity) {
-                                        m.job = scratch + occupied;
-                                        occupied += 1;
+                                    } else if (history.occupied < history.capacity) {
+                                        m.job = scratch + history.occupied;
+                                        history.occupied += 1;
                                         cell.* = @intCast(m.job);
                                     }
-                                } else if (retained.get(key)) |index| {
+                                } else if (history.retained.get(key)) |index| {
                                     m.job = index;
                                     produce = false;
-                                } else if (retained.count() < capacity) {
-                                    m.job = scratch + retained.count();
-                                    retained.put(std.heap.page_allocator, key, m.job) catch unreachable;
+                                } else if (history.retained.count() < history.capacity) {
+                                    m.job = scratch + history.retained.count();
+                                    history.retained.put(std.heap.page_allocator, key, m.job) catch unreachable;
                                 }
                             }
                             if (produce) {
@@ -523,14 +542,14 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset), frozen }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (history.capacity == 0) 0 else scratch + history.capacity, history.gradient_pixels, @intFromBool(reset), frozen }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };
             total += jobs.items.len;
             refs += layers.items.len;
         }
-        if (colors) @memcpy(previous, live);
+        if (colors) @memcpy(history.previous, live);
         if (s.capture) std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edge_count, total, refs });
         return out;
     }
