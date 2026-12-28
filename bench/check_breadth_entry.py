@@ -1,4 +1,4 @@
-"""Probe repaired regions of Scoreboard and Data Viz in seven browser poses."""
+"""Probe repaired regions of Scoreboard, Data Viz and Spotify Kids in seven browser poses."""
 import argparse
 from pathlib import Path
 
@@ -66,6 +66,65 @@ def circle_strip(frames):
     return np.array(boxes)
 
 
+def bounds(mask):
+    y, x = np.where(mask)
+    if not len(x):
+        raise ValueError("missing ink")
+    return [x.min(), x.max(), y.min(), y.max()]
+
+
+def dashboard(frames):
+    result = []
+    for frame in frames:
+        green = frame[:, :, 1]
+        saturated = np.ptp(frame, axis=2) > 96
+        title = bounds(green[:65] > 170)
+        pie = bounds(saturated[299:, 200:])
+        rows = np.flatnonzero(saturated[315:436, 80:97].any(axis=1))
+        chips = np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
+        if len(chips) != 6:
+            raise ValueError("expected six separate legend swatches")
+        result.append(title + pie + [chip.mean() for chip in chips])
+    return np.array(result)
+
+
+def labels(frames):
+    # Ink above the columns and under the line, then overlay highlights
+    # on the blue bar. Plain white gradient paint overshoots the latter.
+    green = frames[:, :, :, 1]
+    return np.stack([(green[:, y:y+h, x:x+w] > threshold).sum(axis=(1, 2))
+                     for x, y, w, h, threshold in [(107, 94, 135, 5, 108),
+                                                    (260, 157, 150, 5, 108),
+                                                    (234, 185, 25, 32, 175)]])
+
+
+def cover(frames):
+    # Exclude the animated character below the album cover.
+    return np.array([bounds(frame[53:180, :, 1] > 79) for frame in frames])
+
+
+def compound_ink(frames):
+    # Stem in the artist name and upper dot of the elapsed time colon.
+    g = frames[:, :, :, 1]
+    return np.stack([g[:, 32:43, 270].max(axis=1), g[:, 430:439, 152].max(axis=1)])
+
+
+def wrists(frames):
+    # The dark cuffs are attached to the moving forearms by nested draw
+    # targets. Track both centroids through the dance, excluding the feet.
+    ink = (frames < [36, 50, 60]).all(axis=3)
+    positions = []
+    for frame in ink:
+        pair = []
+        for left in (164, 275):
+            y, x = np.where(frame[302:364, left:left + 55])
+            if not len(x):
+                raise ValueError("missing wristband")
+            pair.extend([x.mean(), y.mean()])
+        positions.append(pair)
+    return np.array(positions)
+
+
 def backdrop(frames):
     return frames[:, [15, 265], [250, 420]]
 
@@ -76,7 +135,9 @@ if __name__ == "__main__":
     parser.add_argument("--refs", type=Path)
     args = parser.parse_args()
     for name, probe, limit in [("superbowl", table, 1), ("superbowl", markers, 300),
-                               ("data_viz_demo", chart, 1),
+                               ("data_viz_demo", dashboard, 1), ("data_viz_demo", labels, 18),
+                               ("spotify_kids_demo", cover, 1), ("spotify_kids_demo", wrists, 1),
+                               ("spotify_kids_demo", compound_ink, 25), ("data_viz_demo", chart, 1),
                                ("data_viz_demo", circle_strip, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
