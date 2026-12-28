@@ -10,13 +10,13 @@ via pixel_oracle.py. Emits a scoreboard + a JSON rollup we can chase over time.
 Correctness = pixel_oracle verdict (PASS/FAIL with named failures).
 Speed = wall-clock koruc build (decode + walk + emit + backend), objects, verbs.
 """
-import json, os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, tempfile, time
 
-ROOT = "/Users/larsde/src/koru-rive"
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
 PY = "/Users/larsde/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3"
 RSVG = "rsvg-convert"
-TICK = "0"  # bind pose
+TICK = "1"  # First RAF advances by dt=0. Tick 0 has no rendered frame.
 
 # (riv path relative to ROOT, artboard name)
 MANIFEST = [
@@ -52,18 +52,21 @@ def svg_size():
     svg = open(os.path.join(ROOT, "spike3.svg")).read()
     m = re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', svg)
     if m:
-        return int(float(m.group(1))), int(float(m.group(2)))
+        return round(float(m.group(1))), round(float(m.group(2)))
     return 500, 500
 
 
 def ref_render(riv, ab, size):
-    env = dict(os.environ, RIVE_FIXTURE=os.path.join(ROOT, riv))
-    for attempt in range(3):
-        r = run(["node", "render_browser.mjs", "rive_canvas", TICK,
-                 "/tmp/bench_ref_t0.png", size, ab], cwd=os.path.join(ROOT, "oracle"), env=env)
-        if r.returncode == 0 and os.path.exists("/tmp/bench_ref_t0.png"):
-            return True
-        time.sleep(1)
+    # Read the first callback directly. An extra draw can change SM state.
+    with tempfile.TemporaryDirectory() as series:
+        env = dict(os.environ, RIVE_FIXTURE=os.path.join(ROOT, riv),
+                   RIVE_BROWSER_SERIES=series)
+        for attempt in range(3):
+            r = run(["node", "render_browser.mjs", "rive_canvas", TICK,
+                     "/tmp/bench_ref_t0.png", size, ab], cwd=os.path.join(ROOT, "oracle"), env=env)
+            if r.returncode == 0 and os.path.exists("/tmp/bench_ref_t0.png"):
+                return True
+            time.sleep(1)
     return False
 
 
@@ -139,12 +142,14 @@ def main():
     for riv, ab in MANIFEST:
         c = compile_fixture(riv, ab)
         name = os.path.basename(riv).replace(".riv", "")
-        verdict, fails = ("SKIP", [])
+        verdict, fails = ("SKIP" if c["ok"] else "BUILD_FAIL", [])
         if c["ok"] and c["verbs"] > 0:
             w, h = svg_size()
-            subprocess.run([RSVG, "-w", str(w), "-h", str(h), "-o", "/tmp/bench_ours_t0.png",
-                            os.path.join(ROOT, "spike3.svg")], check=True)
-            if ref_render(riv, ab, f"{w}x{h}"):
+            raster = subprocess.run([RSVG, "-w", str(w), "-h", str(h), "-o", "/tmp/bench_ours_t0.png",
+                            os.path.join(ROOT, "spike3.svg")])
+            if raster.returncode:
+                verdict = "SVG_FAIL"
+            elif ref_render(riv, ab, f"{w}x{h}"):
                 bg = backdrop_of("/tmp/bench_ref_t0.png")
                 verdict, fails = oracle("/tmp/bench_ref_t0.png", "/tmp/bench_ours_t0.png", bg)
             else:
@@ -169,6 +174,8 @@ def main():
         print("-" * 88)
         print(f"CORRECTNESS: {passed}/{len(graded)} pass "
               f"({sum(1 for r in rows if r['verdict']=='SKIP')} no-content, "
+              f"{sum(1 for r in rows if r['verdict']=='BUILD_FAIL')} build-fail, "
+              f"{sum(1 for r in rows if r['verdict']=='SVG_FAIL')} svg-fail, "
               f"{sum(1 for r in rows if r['verdict']=='REF_FAIL')} ref-fail)")
         print(f"SPEED: {len(rows)} scenes, {total_ms:.0f} ms total compile "
               f"({citable}/{len(rows)} citable -> {m1_path})")

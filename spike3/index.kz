@@ -7959,11 +7959,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     const ast = @import("ast");
 
     // ---- SVG serializer (local to the transform; needs `ast` in scope) -----
-    // The render-verb stream is renderer-neutral: the SAME straight-line verbs
-    // that target the Metal vocabulary serialize 1:1 to SVG (transform.push ->
-    // <g transform>, path.* -> d=, draw.* -> <path>). This is the "backend is
-    // swappable / the format is just a front-end" thesis made visible: each
-    // build drops a spike3.svg next to the binary.
+    // Static SVG projection of the emitted render verbs.
     const svg = struct {
         fn arg(args: []const ast.Arg, name: []const u8) ?[]const u8 {
             for (args) |a| if (std.mem.eql(u8, a.name, name)) return a.value;
@@ -7975,31 +7971,44 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             return std.fmt.allocPrint(alloc, "{d}", .{b}) catch unreachable;
         }
         fn kf(alloc: std.mem.Allocator, bindVals: *std.StringHashMap([]const u8), s: []const u8) []const u8 {
-            // Resolve runtime keyframe expressions to bind-pose literals.
-            // Whole-expr composites (rotation/scale transform.push args) are
-            // registered verbatim; the older forms are "A + __eval_N(clock)"
-            // (parent offset + local) and "__eval_N(clock)" (bare).
+            // Registered matrix terms, or a scalar call with optional parent offset.
             if (bindVals.get(s)) |v| return v;
-            if (std.mem.indexOf(u8, s, " + ")) |plus| {
-                const lhs = s[0..plus];
-                const rhs = s[plus + 3 ..];
-                if (std.mem.startsWith(u8, rhs, "__eval_")) {
-                    if (std.mem.indexOfScalar(u8, rhs, '(')) |end| {
-                        if (bindVals.get(rhs[0..end])) |bv| {
-                            const a = std.fmt.parseFloat(f64, lhs) catch return s;
-                            const b = std.fmt.parseFloat(f64, bv) catch return s;
-                            return std.fmt.allocPrint(alloc, "{d}", .{a + b}) catch return s;
-                        }
-                    }
+            const plus = std.mem.indexOf(u8, s, " + ");
+            const call = if (plus) |p| s[p + 3 ..] else s;
+            if (!std.mem.startsWith(u8, call, "__eval_")) return s;
+            const end = std.mem.indexOfScalar(u8, call, '(') orelse return s;
+            const value = bindVals.get(call[0..end]) orelse return s;
+            const offset = plus orelse return value;
+            const a = std.fmt.parseFloat(f64, s[0..offset]) catch return s;
+            const b = std.fmt.parseFloat(f64, value) catch return s;
+            return ff(alloc, a + b);
+        }
+        // paintAlpha and chainOpacityExpr emit products of literal and
+        // keyed factors. Resolve the entire product or leave it unsupported.
+        fn opacity(alloc: std.mem.Allocator, values: *std.StringHashMap([]const u8), expr: []const u8) []const u8 {
+            if (std.mem.indexOf(u8, expr, " * ") == null) return kf(alloc, values, expr);
+            var product: f64 = 1;
+            var factors = std.mem.splitSequence(u8, expr, " * ");
+            while (factors.next()) |raw| {
+                const factor = std.mem.trim(u8, raw, " ()");
+                // Solo and draw-target visibility use an exact slot test.
+                // Only fold the positive single-slot gate, never its inverse.
+                const suffix = ") @as(f64, 1.0) else @as(f64, 0.0";
+                if (std.mem.startsWith(u8, factor, "if (__eval_") and std.mem.endsWith(u8, factor, suffix)) {
+                    const predicate = factor[4 .. factor.len - suffix.len];
+                    const eq = std.mem.indexOf(u8, predicate, " == ") orelse return expr;
+                    const slot = std.fmt.parseFloat(f64, predicate[eq + 4 ..]) catch return expr;
+                    const selected = std.fmt.parseFloat(f64, kf(alloc, values, predicate[0..eq])) catch return expr;
+                    if (selected != slot) product = 0;
+                    continue;
                 }
-                return s;
+                const literal = if (std.mem.startsWith(u8, factor, "__eval_")) blk: {
+                    const lp = std.mem.indexOfScalar(u8, factor, '(') orelse return expr;
+                    break :blk values.get(factor[0..lp]) orelse return expr;
+                } else factor;
+                product *= std.fmt.parseFloat(f64, literal) catch return expr;
             }
-            if (std.mem.startsWith(u8, s, "__eval_")) {
-                if (std.mem.indexOfScalar(u8, s, '(')) |end| {
-                    if (bindVals.get(s[0..end])) |v| return v;
-                }
-            }
-            return s;
+            return ff(alloc, product);
         }
         fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
@@ -8021,6 +8030,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             }
 
             var d = std.ArrayList(u8).empty;
+            // pathMove starts a new path only after a paint. Consecutive
+            // paints reuse geometry, consecutive moves add contours.
+            var painted = false;
+            var groupStart: usize = 0;
+            var groupBody: usize = 0;
             var gradSeq: usize = 0;
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
@@ -8028,7 +8042,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 // *Blend draw twins share the base verb's SVG shape; the blend
                 // mode itself has no static-SVG equivalent here.
                 const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
+                // Hidden paints still consume the path. Avoid serializing
+                // their live vertex expressions into the static SVG.
+                if (std.mem.eql(u8, cat, "draw")) painted = true;
                 if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "push")) {
+                    groupStart = out.items.len;
                     const a = kf(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     const b = kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0");
                     const c = kf(alloc, bindVals, arg(inv.args, "c") orelse "0.0");
@@ -8036,12 +8054,21 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     const e = kf(alloc, bindVals, arg(inv.args, "e") orelse "0.0");
                     const g = kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
+                    groupBody = out.items.len;
                     d.clearRetainingCapacity();
                 } else if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "pop")) {
-                    out.appendSlice(alloc, "</g>\n") catch unreachable;
+                    // A clip-only transform has no SVG children. Its live
+                    // clip matrix must not leak into the document as Zig.
+                    if (groupBody != 0 and out.items.len == groupBody)
+                        out.shrinkRetainingCapacity(groupStart)
+                    else
+                        out.appendSlice(alloc, "</g>\n") catch unreachable;
+                    groupBody = 0;
                 } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "move")) {
                     const x = arg(inv.args, "x") orelse "0.0";
                     const y = arg(inv.args, "y") orelse "0.0";
+                    if (painted) d.clearRetainingCapacity();
+                    painted = false;
                     if (d.items.len > 0) d.appendSlice(alloc, " ") catch unreachable;
                     d.appendSlice(alloc, std.fmt.allocPrint(alloc, "M {s} {s}", .{ x, y }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "line")) {
@@ -8059,27 +8086,31 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "close")) {
                     d.appendSlice(alloc, " Z") catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "fill")) {
-                    const rr = byte(alloc, arg(inv.args, "r") orelse "0.0");
-                    const gg = byte(alloc, arg(inv.args, "g") orelse "0.0");
-                    const bb = byte(alloc, arg(inv.args, "b") orelse "0.0");
-                    const al = arg(inv.args, "a") orelse "1.0";
+                    const rr = byte(alloc, kf(alloc, bindVals, arg(inv.args, "r") orelse "0.0"));
+                    const gg = byte(alloc, kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0"));
+                    const bb = byte(alloc, kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0"));
+                    const al = opacity(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
+                    if ((std.fmt.parseFloat(f64, al) catch -1) == 0) continue;
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "stroke")) {
-                    const rr = byte(alloc, arg(inv.args, "r") orelse "0.0");
-                    const gg = byte(alloc, arg(inv.args, "g") orelse "0.0");
-                    const bb = byte(alloc, arg(inv.args, "b") orelse "0.0");
-                    const al = arg(inv.args, "a") orelse "1.0";
-                    const t = arg(inv.args, "thickness") orelse "1.0";
+                    const rr = byte(alloc, kf(alloc, bindVals, arg(inv.args, "r") orelse "0.0"));
+                    const gg = byte(alloc, kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0"));
+                    const bb = byte(alloc, kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0"));
+                    const al = opacity(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
+                    if ((std.fmt.parseFloat(f64, al) catch -1) == 0) continue;
+                    const t = kf(alloc, bindVals, arg(inv.args, "thickness") orelse "1.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"rgb({s},{s},{s})\" stroke-opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al, t }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "fillGradient")) {
-                    const opc = arg(inv.args, "opacity") orelse "1.0";
+                    defer gradSeq += 1;
+                    const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");
+                    if ((std.fmt.parseFloat(f64, opc) catch -1) == 0) continue;
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ d.items, gradSeq, opc }) catch unreachable) catch unreachable;
-                    gradSeq += 1;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "strokeGradient")) {
-                    const opc = arg(inv.args, "opacity") orelse "1.0";
-                    const t = arg(inv.args, "thickness") orelse "1.0";
+                    defer gradSeq += 1;
+                    const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");
+                    if ((std.fmt.parseFloat(f64, opc) catch -1) == 0) continue;
+                    const t = kf(alloc, bindVals, arg(inv.args, "thickness") orelse "1.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"url(#g{d})\" opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, gradSeq, opc, t }) catch unreachable) catch unreachable;
-                    gradSeq += 1;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "image")) {
                     const raw = arg(inv.args, "bytes") orelse "";
                     const href = if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') raw[1 .. raw.len - 1] else raw;
@@ -9454,7 +9485,12 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     var childBakes: []?BakeSmInfo = &.{};
     var bakedVals = std.AutoHashMap(u64, f64).init(allocator);
     defer bakedVals.deinit();
-    if (bakeClock >= 0.0) {
+    // The SVG captures advance(0), including entry transitions. Reuse
+    // the existing ordered bake without rewriting the compiled scene's
+    // static properties or its inactive-animation fallbacks.
+    const entryPose = bakeClock < 0.0;
+    if (entryPose) bakeInc = 0.0;
+    {
         var animDur = std.AutoHashMapUnmanaged(i64, f64){};
         for (tracks) |*tr2| {
             const lk2: u16 = if (tr2.prop_key & 0x8000 != 0) @as(u16, tr2.prop_key & 0xFF) else tr2.prop_key;
@@ -9462,7 +9498,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const aid2 = animLink.ids.get(ao2) orelse continue;
             if ((animDur.get(aid2) orelse 0.0) < tr2.duration) animDur.put(allocator, aid2, tr2.duration) catch {};
         }
-        simTicks = @as(i64, @intFromFloat(bakeClock));
+        simTicks = if (entryPose) 1 else @as(i64, @intFromFloat(bakeClock));
         if (smGraph) |g| rootBake = bakeSmInfo(allocator, g, smInputs, &animDur, simTicks, bakeInc);
         if (childSms.items.len > 0) {
             childBakes = allocator.alloc(?BakeSmInfo, childSms.items.len) catch unreachable;
@@ -9501,6 +9537,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         const list = entry.value_ptr.items;
         const evalName = std.fmt.allocPrint(allocator, "__eval_{d}", .{grpIdx}) catch unreachable;
         const fallback = list[0].bindLit;
+        var svgValue = fallback;
         const branch1 = !anySm or (rootTimeline != null and list[0].ab == @as(i64, @intCast(ab)));
         var code = std.ArrayList(u8).empty;
         if (branch1) {
@@ -9510,6 +9547,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const wrapperAnim = if (anySm) true else false;
             for (list) |te| {
                 const sampleTime = te.autoplayTime orelse continue;
+                if (std.mem.eql(u8, sampleTime, "s.timeline_time") or std.mem.indexOf(u8, sampleTime, "s.draw_seconds") != null)
+                    svgValue = ff(allocator, core.evalKf(kfByIdx.items[te.trackIdx], 0));
                 if (!anySm and rootTimeline != null) autoplayTracks.put(key, evalName) catch unreachable;
                 code.appendSlice(allocator, std.fmt.allocPrint(allocator, "fn {s}{s}(s: *Scene{s}) f64 {{ return __core.evalKf(&__kf_{d}, {s}); }}\n", .{ evalName, implArg, maskArg, te.trackIdx, sampleTime }) catch unreachable) catch unreachable;
                 if (memoEval) code.appendSlice(allocator, emitEvalCacheWrapper(allocator, evalName, grpIdx, wrapperAnim, null)) catch unreachable;
@@ -9614,7 +9653,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             // simulation (transitions may have fired and reset it).
             var bakeV: f64 = 0.0;
             var hasBakeV = false;
-            if (bakeClock >= 0.0) {
+            {
                 var bad = false;
                 var lastActive: i64 = -1;
                 var lastClk: f64 = 0.0;
@@ -9668,7 +9707,10 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     hasBakeV = true;
                 }
             }
-            if (hasBakeV) bakedVals.put(key, bakeV) catch {};
+            if (hasBakeV) {
+                if (entryPose) svgValue = ff(allocator, bakeV)
+                else bakedVals.put(key, bakeV) catch {};
+            }
 
             // __v must be declared iff an emitted line will reference it.
             // Layered writes need hasLayered; blend1d contrib blocks emit
@@ -9877,7 +9919,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         appItem.* = ast.Item{ .inline_code = ast.InlineCode{ .code = code.toOwnedSlice(allocator) catch unreachable, .location = flow.location, .module = allocator.dupe(u8, flow.module) catch unreachable } };
         appended.append(allocator, appItem.*) catch unreachable;
         trackEvals.put(key, evalName) catch unreachable;
-        bindVals.put(evalName, fallback) catch unreachable;
+        bindVals.put(evalName, svgValue) catch unreachable;
         evalSmK.put(key, list[0].smK) catch unreachable;
     }
 

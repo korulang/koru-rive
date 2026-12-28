@@ -1,0 +1,138 @@
+"""Check SVG and recorder entry poses, then compare ball motion with Canvas and WebGL.
+
+Run with Python, Pillow and numpy. Builds in a private directory so a previous
+spike3.svg or recorder output cannot satisfy a failed compilation.
+"""
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from xml.etree import ElementTree
+
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+BALL = ROOT / "rive-cpp/tests/unit_tests/assets/ball_test.riv"
+COUNT = 32  # dt=0, one 30-tick period and the first sample after wrap
+
+
+def setup(work):
+    config = json.loads((ROOT / "koru.json").read_text())
+    config["paths"] = {k: str((ROOT / v).resolve()) for k, v in config["paths"].items()}
+    (work / "koru.json").write_text(json.dumps(config))
+    (work / "rive").symlink_to(ROOT / "rive", target_is_directory=True)
+
+
+def compile_scene(work, fixture, artboard, driver):
+    (work / "linkage.kz").write_text(driver)
+    (work / "spike3.svg").unlink(missing_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPIKE3_") and k != "RIVE_INPUTS"}
+    env.update(SPIKE3_RIV=str(fixture), SPIKE3_AB=artboard, SPIKE3_FRAME_DIR=str(work))
+    exe = work / "record"
+    subprocess.run(["koruc", "build", "linkage.kz", "--build=recorder",
+                    "-O", "ReleaseFast", "-o", exe], env=env, cwd=work, check=True)
+    return exe, env, ElementTree.parse(work / "spike3.svg")
+
+
+def check_entry(work, name, board):
+    exe, env, svg = compile_scene(work, BALL.with_name(name + ".riv"), board,
+                                  (ROOT / "bench-gate.kz").read_text())
+    out = work / (name + ".jsonl")
+    subprocess.run([exe], cwd=work, env=dict(env, SPIKE3_OUT_REC=str(out)), check=True)
+    ops = [json.loads(line) for line in out.read_text().splitlines()]
+    paths = svg.findall(".//{*}path")
+    if name == "click_event":
+        # sm-1 enters red. The inactive static color is grey.
+        fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]
+        if fills != [[0.749, 0, 0, 0.8]] * 2:
+            raise ValueError(f"incorrect entry colors {fills}")
+        for path in (paths[1], paths[3]):
+            if path.get("fill") != "rgb(191,0,0)" or round(float(path.get("fill-opacity")), 4) != 0.8:
+                raise ValueError(f"incorrect SVG paint {path.attrib}")
+    elif name == "trim_path_linear":
+        # The full fill and the two open stroke contours share one transform.
+        cut = max(i for i, op in enumerate(ops) if op["op"] == "draw.fill")
+        stroke = [op for op in ops[cut + 1:] if op["op"] in ("path.move", "path.line")]
+        tokens = paths[-1].attrib["d"].split()
+        expected = [("M" if op["op"] == "path.move" else "L", op["x"], op["y"]) for op in stroke]
+        if len(tokens) != 36 or tokens[::3] != ["M"] + ["L"] * 6 + ["M"] + ["L"] * 4:
+            raise ValueError("expected two open trim contours of seven and five vertices")
+
+        # The recorder prints four decimals. Round the emitted decimal
+        # directly so 151.27835 does not round down through binary64.
+        def recorded(token):
+            return float(round(Decimal(token), 4))
+
+        actual = [(tokens[i], recorded(tokens[i+1]), recorded(tokens[i+2]))
+                  for i in range(0, len(tokens), 3)]
+        if len(expected) != 12 or actual != expected:
+            raise ValueError(f"incorrect trimmed stroke {actual}")
+    else:
+        matrix = [op["m"] for op in ops if op["op"] == "transform.push"][-1]
+        if matrix != [1, 0, 0, 1, 239.6667, 316.9970]:
+            raise ValueError(f"incorrect recorder entry transform {matrix}")
+    print(f"{name} entry checked")
+
+
+def compile_frames(work):
+    # Enter the SM at dt=0 before the first positive advance, as in the browser.
+    exe, env, svg = compile_scene(work, BALL, "Artboard", """~import std/io
+~import kr/spike3
+~kr/spike3:create(): s |> kr/spike3:advance(s, dt: 0.0) |> kr/spike3:frames(s) |> kr/spike3:free(s)
+""")
+    ball, = [g for g in svg.findall("{*}g")
+             if g.find("{*}path[@fill='rgb(38,84,255)']") is not None]
+    matrix = ball.attrib["transform"].removeprefix("matrix(").removesuffix(")")
+    entry = list(map(float, matrix.split()))
+    # rive-cpp dump, Artboard mount (91,100) x local (148.6667,216.9970).
+    if [round(x, 4) for x in entry] != [1, 0, 0, 1, 239.6667, 316.9970]:
+        raise ValueError(f"incorrect SVG entry transform {entry}")
+    subprocess.run([exe], env=dict(env, SPIKE3_FRAME_COUNT=str(COUNT - 1)),
+                   cwd=work, check=True)
+    result = [entry[-1]]
+    for i in range(COUNT - 1):
+        ops = [json.loads(line) for line in
+               (work / f"spike3-frame-{i}.ops.jsonl").read_text().splitlines()]
+        matrices = [op["m"] for op in ops if op["op"] == "transform.push"]
+        result.append(matrices[-1][-1])
+    return np.array(result)
+
+
+def reference(work, backend):
+    dest = work / backend
+    dest.mkdir()
+    # Default autoplay's empty one-shot root stops RAF after callback 31.
+    env = dict(os.environ, RIVE_FIXTURE=str(BALL), RIVE_BROWSER_SERIES=str(dest))
+    run = subprocess.run(["node", ROOT / "oracle/render_browser.mjs", backend,
+                          str(COUNT), dest / "last.png", "500", "Artboard", "State Machine 1"],
+                         check=True, env=env, capture_output=True, text=True)
+    counts = json.loads(run.stdout.splitlines()[-1])["cbCounts"]
+    if len(counts) != COUNT or not all(counts):
+        raise ValueError(f"{backend} missed callbacks {counts}")
+    centers = []
+    for tick in range(1, COUNT + 1):
+        with Image.open(dest / f"tick-{tick}.png") as im:
+            rgb = np.asarray(im.convert("RGB"), dtype=np.int16)
+        y, _ = np.where(rgb[:, :, 2] - rgb[:, :, 0] > 100)
+        centers.append((y.min() + y.max() + 1) / 2)
+    return np.array(centers)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        setup(work)
+        check_entry(work, "trim_path_linear", "New Artboard")
+        check_entry(work, "click_event", "art-2")
+        check_entry(work, "ball_test", "Artboard")
+        actual = compile_frames(work)
+        for backend in ("rive_canvas", "rive_webgl"):
+            expected = reference(work, backend)
+            error = abs(actual - expected)
+            if error.max() > 0.5:  # pixel bounds quantize centers to half-pixels
+                i = error.argmax()
+                raise ValueError(f"{backend} tick {i}: y={actual[i]}, browser={expected[i]}")
+            print(f"{backend} {COUNT} poses, maximum center error {error.max():.4f}px")
