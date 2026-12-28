@@ -262,16 +262,8 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
     uint k=offsets[i>>8], end=offsets[(i>>8)+1]&0x7fffffffu;
     if(k&0x80000000u) return; // previous output is still exact
     float4 base=0;
-    for(; k<end; ++k) {
-        Layer l=layers[k];
-        uint2 m=intersectMask(bits,clips,l,p);
-        if(!any(m!=0u)) continue;
-        float4 s=shade(paints[l.paint],float2(x,y)+0.5f,stops,data);
-        if(s.a==0) continue;
-        if(!all(m==uint2(~0u))) break;
-        base=compose(paints[l.paint],s,base);
-    }
     if(k<end) {
+        // Keep lanes with different first partial layers in one loop.
         // A paint has one source per pixel regardless of subpixel coverage.
         // Fork the accumulated color only when a clipped layer splits a group.
         uint2 remaining=~uint2(0u);
@@ -288,6 +280,10 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                 Paint paint=paints[l.paint];
                 float4 s=shade(paint,float2(x,y)+0.5f,stops,data);
                 if(s.a==0) continue;
+                if(n==1 && all(m==~uint2(0))){
+                    dst[0]=compose(paint,s,dst[0]);
+                    continue;
+                }
                 uint old=n;
                 for(uint t=0;t<old;++t) {
                     uint2 yes=group[t]&m, no=group[t]&~m;
@@ -310,9 +306,24 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                     dst[t]=compose(paint,s,dst[t]);
                 }
             }
-            // Reduce only a contiguous prefix in original binary32 order.
-            // Overflow subsets remain for the next batch. The earliest
-            // remaining bit always survives, so every batch advances.
+            // Uniform pixels bypass the rounding of 64 repeated additions.
+            if(sample==0 && n==1){sum=dst[0];break;}
+            // A complete partition permits fixed indexing in sample order.
+            // Inactive groups are zero. Never reassociate the additions.
+            if(sample==0 && all((group[0]|group[1]|group[2]|group[3])==~uint2(0))){
+                for(uint w=0;w<2;w++){
+                    for(uint b=0;b<32;b++){
+                        uint bit=1u<<b;
+                        float4 c=(group[0][w]&bit) ? dst[0] :
+                                 (group[1][w]&bit) ? dst[1] :
+                                 (group[2][w]&bit) ? dst[2] : dst[3];
+                        sum+=c/64.0f;
+                    }
+                }
+                break;
+            }
+            // Overflow keeps the earliest sample. Reduce the contiguous
+            // prefix and replay all layers for the remaining bits only.
             while(sample<64){
                 uint word=sample>>5, bit=1u<<(sample&31);
                 uint t=0;
