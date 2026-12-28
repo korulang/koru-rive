@@ -1,4 +1,4 @@
-"""Probe repaired regions of Scoreboard, Data Viz and Spotify Kids in seven browser poses."""
+"""Probe repaired regions of Scoreboard, Data Viz, Spotify Kids and Electrified Button in seven browser poses."""
 import argparse
 from pathlib import Path
 
@@ -71,6 +71,26 @@ def bounds(mask):
     if not len(x):
         raise ValueError("missing ink")
     return [x.min(), x.max(), y.min(), y.max()]
+
+
+def number_contrast(frames):
+    # Red channel through the purple bar. Compare the top highlight
+    # and a scan across both digits, away from the outer feather.
+    red = frames[:, :, :, 0]
+    return np.stack([red[:, 185, 300:310].mean(axis=1),
+                     red[:, 193, 316], red[:, 200, 289]])
+
+
+def electric(frames):
+    # Isolate the body at mid-height and both lightning strokes away from the sparks.
+    result = []
+    for frame in frames:
+        r, g, b = frame.transpose(2, 0, 1)
+        body = (b > 102) & (b - r > 72) & (g < 75)
+        hot = (r > 220) & (g < 190)
+        cold = (b > 230) & (r < 190)
+        result.append(bounds(body[244:254])[:2] + bounds(hot[222:260]) + bounds(cold[260:]))
+    return np.array(result)
 
 
 def dashboard(frames):
@@ -164,6 +184,8 @@ if __name__ == "__main__":
                                ("spotify_kids_demo", compound_ink, 25), ("spotify_kids_demo", fingers, 4),
                                ("data_viz_demo", chart, 1), ("data_viz_demo", pie_center, 2),
                                ("data_viz_demo", chart_fade, 2),
+                               ("data_viz_demo", number_contrast, 4),
+                               ("electrified_button_simple", electric, 2),
                                ("data_viz_demo", circle_strip, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
