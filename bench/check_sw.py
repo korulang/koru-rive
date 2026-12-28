@@ -22,7 +22,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, autoplay=False, target="sw", vm=None):
+def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, autoplay=False, target="sw", vm=None, profile=None):
     setup(work)
     if motion:
         # Save the dt=0 render before frames() advances the same scene.
@@ -37,6 +37,8 @@ def build(work, *, motion=False, fixture=BALL, board="Artboard", viewport=None, 
     exe = work / fixture.stem
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SPIKE3_", "RIVE_"))}
     env.update(SPIKE3_RIV=str(asset), SPIKE3_AB=board)
+    if profile is not None:
+        env["RIVE_EXPECT"] = profile
     # render_browser.mjs is unbound unless explicitly given a VM.
     if vm is None:
         env["SPIKE3_NOVMC"] = "1"
