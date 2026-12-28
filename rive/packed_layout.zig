@@ -331,3 +331,21 @@ pub fn pinnedRoot(st: anytype, parent: [2]f32) ?[4]f32 {
 pub fn targetWorld(box: [4]f64, size: [2]f64, ox: f64, oy: f64) [6]f64 {
     return .{ 1, 0, 0, 1, box[0] - size[0] * ox, box[1] - size[1] * oy };
 }
+
+// TransformConstraint.targetTransform applies the normalized anchor in
+// target space, before either source or destination space conversion.
+pub fn anchor(world: [6]f64, box: [4]f64, ox: f64, oy: f64) [6]f64 {
+    const x = box[2] * ox;
+    const y = box[3] * oy;
+    var m = world;
+    m[4] += world[0] * x + world[2] * y;
+    m[5] += world[1] * x + world[3] * y;
+    return m;
+}
+
+test "constraint target uses frame origin once and anchors in local axes" {
+    const box = [4]f64{ 70, 90, 30, 20 };
+    const m = targetWorld(box, .{ 100, 120 }, 0.5, 0.5);
+    try std.testing.expectEqual([6]f64{ 1, 0, 0, 1, 35, 50 }, anchor(m, box, 0.5, 1));
+    try std.testing.expectEqual([6]f64{ 0, 1, -1, 0, 0, 45 }, anchor(.{ 0, 1, -1, 0, 20, 30 }, box, 0.5, 1));
+}

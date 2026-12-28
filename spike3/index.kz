@@ -996,6 +996,7 @@ const SpineEntry = struct { solvedBox: bool = false, instance: Mat2, instIdx: us
 // at collection so the emitted __cw_ fns can run the ref algorithm verbatim.
 const IKLink = struct { root: usize, bones: []const usize, tip: usize, invert: bool };
 const ConsEnt = struct {
+    layoutTarget: bool = false,
     ik: ?IKLink = null,
     kind: u16,
     constraint: usize,
@@ -7252,7 +7253,13 @@ fn emitConsApply(alloc: std.mem.Allocator, dec: *const core.Decoded, trackEvals:
             }) catch unreachable) catch unreachable;
             return;
         }
-        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __transformWorld(m, {s}, {s}, {s}, {s});\n", .{ tgtW, src, dst, strength }) catch unreachable) catch unreachable;
+        const target = if (ce.layoutTarget) blk: {
+            const props = dec.objects[ce.constraint].props;
+            const x = kfExpr(trackEvals, alloc, ce.constraint, 372, "s", animStr) orelse ff(alloc, propF(props, 372, 0));
+            const y = kfExpr(trackEvals, alloc, ce.constraint, 373, "s", animStr) orelse ff(alloc, propF(props, 373, 0));
+            break :blk std.fmt.allocPrint(alloc, "__packed_layout.anchor({s}, __lrectL_{d}(s, anim), {s}, {s})", .{ tgtW, ce.tgt, x, y }) catch unreachable;
+        } else tgtW;
+        body.appendSlice(alloc, std.fmt.allocPrint(alloc, "    m = __transformWorld(m, {s}, {s}, {s}, {s});\n", .{ target, src, dst, strength }) catch unreachable) catch unreachable;
         return;
     }
     if (ce.kind == 87) {
@@ -12594,7 +12601,15 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         const tidx = slotToIdx(&dec, @intCast(conAb), tslot) orelse continue;
         if (dec.objects[tidx].type_key == 409 and layoutWorldRect(&dec, &cidx, tidx) != null) {
             lrtMark(&lrtState, tidx, false, true);
-            layoutTargets.put(tidx, {}) catch unreachable;
+            // A local source projects through the target parent's solved
+            // world too. lrtEnsure already emits the ancestor rectangles.
+            var owner = tidx;
+            while (dec.objects[owner].type_key == 409) {
+                layoutTargets.put(owner, {}) catch unreachable;
+                const parent = dec.objects[owner].parent_obj;
+                if (parent < 0) break;
+                owner = @intCast(parent);
+            }
         }
         if ((co.type_key == 83 or co.type_key == 89) and isAncestorOrSelf(&dec, tidx, cnode)) continue;
         if (co.type_key == 625) {
@@ -12629,6 +12644,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             .kind = @intCast(co.type_key),
             .constraint = constraint,
             .tgt = tidx,
+            .layoutTarget = layoutTargets.contains(tidx),
             .str = propF(co.props, 172, 1.0),
             .srcLocal = propU(co.props, 179, 0) == 1,
             .dstLocal = propU(co.props, 180, 0) == 1,

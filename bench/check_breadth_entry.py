@@ -40,6 +40,19 @@ def bars(frames):
     return np.array(boxes)
 
 
+def chart(frames):
+    # The constrained skin connects six columns. Ignoring the normalized
+    # origin shifts the entire series left by half a column.
+    boxes = []
+    for frame in frames:
+        crop = frame[73:160, 258:412]
+        y, x = np.where((np.ptp(crop, axis=2) > 90) & (crop.max(axis=2) > 120))
+        if not len(x):
+            raise ValueError("missing chart line")
+        boxes.append([x.min() + 258, x.max() + 258, y.min() + 73, y.max() + 73])
+    return np.array(boxes)
+
+
 def backdrop(frames):
     return frames[:, 15, 250]
 
@@ -50,6 +63,7 @@ if __name__ == "__main__":
     parser.add_argument("--refs", type=Path)
     args = parser.parse_args()
     for name, probe, limit in [("superbowl", table, 1), ("superbowl", markers, 300),
+                               ("data_viz_demo", chart, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
         check(args.work, args.refs or args.work, name, probe, limit)
