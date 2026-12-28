@@ -13,6 +13,7 @@ Speed = wall-clock koruc build (decode + walk + emit + backend), objects, verbs.
 import json, os, re, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, ROOT)
 KORUC = os.path.expanduser("~/src/koru/zig-out/bin/koruc")
 PY = "/Users/larsde/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/bin/python3"
 RSVG = "rsvg-convert"
@@ -74,9 +75,10 @@ def backdrop_of(png):
     import numpy as np
     from PIL import Image
     a = np.array(Image.open(png).convert("RGB"))
-    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
-    cols, counts = np.unique(border.reshape(-1, 3), axis=0, return_counts=True)
-    return tuple(int(x) for x in cols[counts.argmax()])
+    # pixel_oracle checks the frame mode. Border mode can disagree with
+    # the reference itself when foreground ink covers most of the canvas.
+    from oracle.pixel_oracle import modal_colour
+    return modal_colour(a)[0]
 
 
 def oracle(ref_png, ours_png, bg):
