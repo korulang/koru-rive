@@ -8,6 +8,11 @@ fn rect(f: *sw.Frame, x: f64, y: f64, w: f64, h: f64) void {
     f.close();
 }
 fn scene(f: *sw.Frame, flip: bool) void {
+    // Eight distinct layer stacks in one pixel force multiple batches.
+    for (1..8) |i| {
+        rect(f, 8, 8, @as(f64, @floatFromInt(i)) / 8, 1);
+        f.fill(0.2, 0.6, 0.9, 0.25, false);
+    }
     rect(f, -30, -30, 100, 100);
     rect(f, 3.5, 2, 12, 13);
     f.fill(1, 0, 0, 0.5, true);

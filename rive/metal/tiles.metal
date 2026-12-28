@@ -265,29 +265,54 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
         base=compose(paints[l.paint],s,base);
     }
     if(k<end) {
+        // A layer has one source per pixel. Partition the sample set by
+        // clipped membership, then shade each layer once per partition batch.
+        uint2 remaining=~uint2(0u);
         float4 sum=0;
-        // Samples with identical layer membership have identical color.
-        // Mark transitions, including the boundary between the two words.
-        uint2 changes=0;
-        for(uint j=k;j<end;++j) {
-            uint2 m=intersectMask(bits,clips,layers[j],p);
-            changes |= m ^ ((m<<1) | uint2(0u,m.x>>31));
-        }
-        changes.x |= 1u;
-        float4 dst=base;
-        for(uint sample=0;sample<64;++sample) {
-            if(changes[sample>>5] & (1u<<(sample&31))) {
-                dst=base;
-                for(uint j=k;j<end;++j) {
-                    Layer l=layers[j];
-                    uint2 m=intersectMask(bits,clips,l,p);
-                    if(!(m[sample>>5]&(1u<<(sample&31)))) continue;
-                    float4 s=shade(paints[l.paint],float2(x,y)+0.5f,stops,data);
-                    dst=compose(paints[l.paint],s,dst);
+        uint sample=0;
+        while(sample<64) {
+            uint2 group[4]={remaining};
+            uint n=1;
+            for(uint j=k;j<end;++j) {
+                uint2 m=intersectMask(bits,clips,layers[j],p);
+                uint old=n;
+                for(uint t=0;t<old;++t) {
+                    uint2 yes=group[t]&m, no=group[t]&~m;
+                    if(any(yes!=0u) && any(no!=0u)){
+                        group[t]=yes;
+                        if(n<4) group[n++]=no;
+                        else {
+                            // Keep the subset containing its earliest sample.
+                            uint2 both=yes|no;
+                            uint word=both.x ? 0 : 1;
+                            uint first=both[word]&(-both[word]);
+                            if(no[word]&first) group[t]=no;
+                        }
+                    }
                 }
             }
-            // Preserve the original binary32 reduction order.
-            sum+=dst/64.0f;
+            float4 dst[4]={base,base,base,base};
+            for(uint j=k;j<end;++j){
+                Layer l=layers[j];
+                uint2 m=intersectMask(bits,clips,l,p);
+                if(!any(m!=0u)) continue;
+                Paint paint=paints[l.paint];
+                float4 s=shade(paint,float2(x,y)+0.5f,stops,data);
+                for(uint t=0;t<n;++t)
+                    if(any((group[t]&m)!=0u)) dst[t]=compose(paint,s,dst[t]);
+            }
+            // Reduce only a contiguous prefix in original binary32 order.
+            // Overflow subsets remain for the next batch. The earliest
+            // remaining bit always survives, so every batch advances.
+            while(sample<64){
+                uint word=sample>>5, bit=1u<<(sample&31);
+                uint t=0;
+                while(t<n && !(group[t][word]&bit)) ++t;
+                if(t==n) break;
+                sum+=dst[t]/64.0f;
+                remaining[word]&=~bit;
+                ++sample;
+            }
         }
         base=sum;
     }
