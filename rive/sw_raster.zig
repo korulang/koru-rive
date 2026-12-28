@@ -83,6 +83,28 @@ const Geometry = struct {
     alloc: Allocator,
     edges: std.ArrayList(Edge) = .empty,
 
+    fn nearChord(p: Point, a: Point, b: Point) bool {
+        const d = b - a;
+        const len = @reduce(.Add, d * d);
+        const t = if (len == 0) 0 else std.math.clamp(@reduce(.Add, (p - a) * d) / len, 0, 1);
+        const err = p - (a + d * @as(Point, @splat(t)));
+        return @reduce(.Add, err * err) <= 1.0 / 4096.0;
+    }
+
+    fn curve(g: *Geometry, a: Point, b: Point, c: Point, d: Point, depth: u8) void {
+        if (nearChord(b, a, d) and nearChord(c, a, d)) return g.line(a, d);
+        if (depth == 24) @panic("sw: cubic subdivision limit");
+        const half: Point = @splat(0.5);
+        const ab = (a + b) * half;
+        const bc = (b + c) * half;
+        const cd = (c + d) * half;
+        const left = (ab + bc) * half;
+        const right = (bc + cd) * half;
+        const mid = (left + right) * half;
+        g.curve(a, ab, left, mid, depth + 1);
+        g.curve(mid, right, cd, d, depth + 1);
+    }
+
     fn line(g: *Geometry, a: Point, b: Point) void {
         const p = fixed(a);
         const q = fixed(b);
@@ -159,6 +181,29 @@ pub const Frame = struct {
     pub fn line(f: *Frame, x: f64, y: f64) void {
         f.path.append(f.alloc, .{ .line = .{ x, y } }) catch unreachable;
     }
+    pub fn cubic(f: *Frame, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) void {
+        f.path.append(f.alloc, .{ .cubic = .{ .{ x1, y1 }, .{ x2, y2 }, .{ x, y } } }) catch unreachable;
+    }
+
+    pub fn clip(f: *Frame, verbs: []const f64, pts: []const f64, local: bool, odd: bool) void {
+        f.path.clearRetainingCapacity();
+        f.painted = false;
+        var k: usize = 0;
+        for (verbs) |v| {
+            const n: usize = if (v == 0 or v == 1) 2 else if (v == 4) 6 else if (v == 5) 0 else @panic("sw: invalid clip verb");
+            if (k + n > pts.len) @panic("sw: short clip");
+            const p = pts[k..];
+            if (v == 0) f.move(p[0], p[1]) else if (v == 1) f.line(p[0], p[1]) else if (v == 4) f.cubic(p[0], p[1], p[2], p[3], p[4], p[5]) else f.close();
+            k += n;
+        }
+        if (k != pts.len) @panic("sw: extra clip coordinates");
+        f.raster(f.path.items, if (local) f.ctm() else identity, odd, null);
+        f.path.clearRetainingCapacity();
+    }
+    pub fn unclip(f: *Frame) void {
+        _ = f.clips.pop() orelse @panic("sw: clip.pop underflow");
+    }
+
     pub fn close(f: *Frame) void {
         f.path.append(f.alloc, .close) catch unreachable;
     }
@@ -191,7 +236,12 @@ pub const Frame = struct {
                 geo.line(cur, s);
                 cur = s;
             },
-            .cubic => @panic("sw: unsupported cubic"),
+            .cubic => |p| {
+                if (start == null) @panic("sw: missing move");
+                const end = map(m, p[2]);
+                geo.curve(cur, map(m, p[0]), map(m, p[1]), end, 0);
+                cur = end;
+            },
         };
         if (start) |s| geo.line(cur, s);
         const crossings = alloc.alloc(Cross, geo.edges.items.len) catch unreachable;
@@ -206,7 +256,7 @@ pub const Frame = struct {
             for (0..h) |y| geo.scan(strip[y * f.width ..][0..f.width], y0 + y, odd, crossings);
             for (0..cols) |tx| {
                 const index = ty * cols + tx;
-                const clip = if (parent) |tiles| tiles[index] else ClipTile.solid;
+                const parent_tile = if (parent) |tiles| tiles[index] else ClipTile.solid;
                 var mask: Mask = @splat(0);
                 var any: u64 = 0;
                 var all: u64 = full;
@@ -214,7 +264,7 @@ pub const Frame = struct {
                     for (0..@min(tile, f.width - tx * tile)) |x| {
                         const k = y * tile + x;
                         const i = y * f.width + tx * tile + x;
-                        const bits = strip[i] & switch (clip) {
+                        const bits = strip[i] & switch (parent_tile) {
                             .solid => full,
                             .empty => @as(u64, 0),
                             .mixed => |v| v[k],
@@ -306,4 +356,35 @@ test "parity hole and same-winding nonzero reuse" {
     try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255 }, f.resolve());
     f.fill(0, 1, 0, 1, false);
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255 }, f.resolve());
+}
+
+test "local clip keeps placement, repeated and complementary half clips, sibling restore" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 3, 1);
+    const verbs = &[_]f64{ 0, 1, 1, 1, 5 };
+    f.push(.{ 1, 0, 0, 1, 1, 0 });
+    f.clip(verbs, &.{ 0, 0, 0.5, 0, 0.5, 1, 0, 1 }, true, false);
+    f.pop();
+    f.clip(verbs, &.{ 1.5, 0, 2, 0, 2, 1, 1.5, 1 }, false, false);
+    rect(&f, 0, 0, 3, 1);
+    f.fill(1, 0, 0, 1, false);
+    f.unclip();
+    f.clip(verbs, &.{ 1, 0, 1.5, 0, 1.5, 1, 1, 1 }, false, false);
+    rect(&f, 0, 0, 3, 1);
+    f.fill(0, 1, 0, 0.5, false);
+    f.unclip();
+    f.unclip();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 255, 0, 64, 0, 0, 0, 0 }, f.resolve());
+}
+
+test "curved boundary with exact area by symmetry" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 1, 1);
+    f.move(0, 0);
+    f.cubic(0, 1, 1, 0, 1, 1);
+    f.line(1, 0);
+    f.fill(1, 1, 1, 1, false);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 128 }, f.resolve());
 }
