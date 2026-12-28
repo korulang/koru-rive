@@ -31,12 +31,22 @@ CASES.update({
 })
 
 
-# Extra artboard outside ListMain. Explicit opt-in until WebP is supported.
-DEFAULTS = tuple(CASES)
+# Bound ListItem exercises its hover listener even when the portrait is hidden.
 CASES['item'] = (12, 95, SM, 'pointermove:100,12@5;pointerdown:100,12@30;pointerup:100,12@32;pointermove:600,220@70')
+
+DEFAULTS = tuple(CASES)
+# WebGL 2.37 produces blank standalone portraits. Test Canvas directly.
+PORTRAITS = {f'pfp{i}': f'pfp {i}' for i in range(1, 9)}
+CASES.update({case: (12, 2, SM, '') for case in PORTRAITS})
+
+
+def backends(case):
+    return ('rive_canvas',) if case in PORTRAITS else ('rive_canvas', 'rive_webgl')
 
 
 def board(case):
+    if case in PORTRAITS:
+        return PORTRAITS[case]
     return 'ListItem' if case == 'item' else ROWS[CASES[case][0]-1]['artboard']
 
 
@@ -96,11 +106,17 @@ def score(work, case):
     previous = None
     for t in sorted(ticks(case)):
         raw = d/'spike3-frame-0.rgba' if t == 1 else d/'steps'/f'spike3-frame-{t-2}.rgba'
-        a, b = [premultiply(Image.open(d/mod/f'tick-{t}.png').convert('RGBA'))
-                for mod in ('rive_canvas', 'rive_webgl')]
+        refs = [premultiply(Image.open(d/mod/f'tick-{t}.png').convert('RGBA'))
+                for mod in backends(case)]
+        a = refs[0]
         c = premultiply(Image.frombytes('RGBA', SIZE, raw.read_bytes()))
-        agree = gap(a, b) <= 4
-        wrong = agree & (gap(a, c) > 8) & (gap(b, c) > 8)
+        wrong = gap(a, c) > 8
+        if case in PORTRAITS:
+            if (a[:, :, 3] > 0).sum() < 240000 or gap(a, c).mean() > .12:
+                raise ValueError(f'{case} blank reference or portrait mismatch at tick {t}')
+        else:
+            b = refs[1]
+            wrong &= (gap(a, b) <= 4) & (gap(b, c) > 8)
         if previous is None:
             previous = a, c
         scores.append([t, int(wrong.sum()), int((gap(previous[0], a) > 8).sum()),
@@ -125,7 +141,8 @@ NAMES = {1: {0: 'Off', 1: 'On'}, 2: {1: 'Open', 2: 'Closed'},
 # ceilings, not visual grades. Check the repaired intervals separately.
 LIMITS = dict(zip(map(str, range(1, 14)), [70, 90, 235, 1450, 2450, 1700, 700,
                                           4400, 620, 2600, 4600, 2900, 4100]))
-LIMITS.update(switch=490, lock=150, rocket=4600, electric=2400, drag=3000,
+LIMITS.update(dict.fromkeys(PORTRAITS, 240))
+LIMITS.update(item=600, switch=490, lock=150, rocket=4600, electric=2400, drag=3000,
               bullets=3100, zombie=5800, variants=5800, release=3000)
 
 
@@ -149,7 +166,7 @@ def validate(work, case):
         previous = current
     if previous is None or tick != n:
         raise ValueError(f'{case} incomplete candidate')
-    for backend in ('rive_canvas', 'rive_webgl'):
+    for backend in backends(case):
         lines = (d/backend/'log').read_text().splitlines()
         info = json.loads(lines[-1])
         clock = json.loads(next(line[6:] for line in lines if line.startswith('CLOCK ')))
@@ -171,6 +188,16 @@ def validate(work, case):
                 expected.append(f'{name}@{when}={value or "fire"}')
             if events != expected:
                 raise ValueError(events)
+            if case == 'item':
+                # The mounted portrait used to clip the entire sibling label.
+                # Probe its core and the strip exposed by the font-size change.
+                for t in (5, 6, 30, 32, 70, 71):
+                    ref = Image.open(d/backend/f'tick-{t}.png').convert('RGBA')
+                    raw = d/'steps'/f'spike3-frame-{t-2}.rgba'
+                    actual = Image.frombytes('RGBA', SIZE, raw.read_bytes())
+                    for xy in ((5, 156), (159, 156)):
+                        if actual.getpixel(xy) != ref.getpixel(xy):
+                            raise ValueError(f'item background at {xy} tick {t}')
             if case == 'rocket':
                 # A one-shot color track used to wrap one frame before Press exited.
                 for t in (93, 94):
@@ -211,7 +238,7 @@ if __name__ == '__main__':
             raise ValueError(asset)
         (work/case).mkdir()
         with ThreadPoolExecutor(2) as pool, tempfile.TemporaryDirectory(dir=work) as tmp:
-            refs = [pool.submit(browser, work, case, b) for b in ('rive_canvas', 'rive_webgl')]
+            refs = [pool.submit(browser, work, case, b) for b in backends(case)]
             exe = build(Path(tmp), fixture=asset, board=board(case), viewport=SIZE,
                         vm='ListItem' if case == 'item' else None,
                         autoplay=not sm, motion=True, target='tiles')
