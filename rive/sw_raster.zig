@@ -468,6 +468,46 @@ pub const Frame = struct {
         f.path.append(f.alloc, .{ .cubic = .{ .{ x1, y1 }, .{ x2, y2 }, .{ x, y } } }) catch unreachable;
     }
 
+    // The compiler supplies skin-world bind positions. Four byte weights
+    // select affine transforms, including the identity in slot zero.
+    pub const Mesh = struct {
+        bones: []const f64,
+        verts: []const f64,
+        indices: []const i64,
+        weights: []const f64,
+        triangles: []const i64,
+
+        fn deform(mesh: Mesh, alloc: Allocator) []Point {
+            const count = mesh.verts.len / 2;
+            if (mesh.verts.len % 2 != 0 or mesh.bones.len % 6 != 0 or mesh.indices.len != 4 * count or
+                mesh.weights.len != 4 * count or mesh.triangles.len % 3 != 0) @panic("sw: malformed mesh");
+            const points = alloc.alloc(Point, count) catch unreachable;
+            for (points, 0..) |*p, i| {
+                var m: Matrix = @splat(0);
+                for (i * 4..i * 4 + 4) |k| {
+                    const w = mesh.weights[k];
+                    if (w == 0) continue;
+                    const b = mesh.indices[k];
+                    if (b < 0 or b >= mesh.bones.len / 6 or !(w > 0 and w <= 255)) @panic("sw: invalid influence");
+                    const start: usize = @as(usize, @intCast(b)) * 6;
+                    for (&m, 0..) |*v, j| v.* += mesh.bones[start + j] * (w / 255);
+                }
+                p.* = map(m, .{ mesh.verts[2 * i], mesh.verts[2 * i + 1] });
+            }
+            for (mesh.triangles) |v| if (v < 0 or v >= count) @panic("sw: invalid triangle");
+            return points;
+        }
+    };
+
+    pub fn skinnedMesh(f: *Frame, mesh: Mesh) void {
+        const points = mesh.deform(f.alloc);
+        for (mesh.triangles, 0..) |v, i| {
+            const p = points[@intCast(v)];
+            if (i % 3 == 0) f.move(p[0], p[1]) else f.line(p[0], p[1]);
+            if (i % 3 == 2) f.close();
+        }
+    }
+
     pub fn image(f: *Frame, uri: []const u8, width: f64, height: f64, ox: f64, oy: f64, opacity: f64, fitted: bool, mode: i64, amount: f64) void {
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
@@ -984,4 +1024,24 @@ test "native image placement and fitted coverage retain premultiplied UVs" {
     g.image(uri, 2, 2, 0, 0, 0.5, true, 3, 0);
     g.pop();
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255, 0, 0, 64, 0, 0, 0, 0 }, g.resolve());
+}
+
+test "four bone slots deform a shared edge before one translucent fill" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 5, 2);
+    // (15*0 + 30*1 + 60*3 + 150*2)/255 = 2 pixels.
+    f.skinnedMesh(.{
+        .bones = &.{ 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 3, 0, 1, 0, 0, 1, 2, 0 },
+        .verts = &.{ 0, 0, 2, 0, 2, 2, 0, 2 },
+        .indices = &([_]i64{ 3, 1, 0, 2 } ** 4),
+        .weights = &([_]f64{ 150, 30, 15, 60 } ** 4),
+        .triangles = &.{ 0, 1, 2, 2, 3, 0 },
+    });
+    f.fill(1, 0, 0, 0.5, false);
+    const pixels = f.resolve();
+    for (0..10) |i| {
+        const expected: [4]u8 = if (i % 5 == 2 or i % 5 == 3) .{ 255, 0, 0, 128 } else @splat(0);
+        try std.testing.expectEqual(expected, pixels[4 * i ..][0..4].*);
+    }
 }
