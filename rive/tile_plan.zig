@@ -56,10 +56,15 @@ pub const Plan = struct {
     shapes: std.ArrayList(Shape) = .empty,
     paints: std.ArrayList(Paint) = .empty,
     stack: std.ArrayList(usize) = .empty,
-    stops: std.ArrayList(f32) = .empty,
+    stops: std.ArrayList([2]f32) = .empty,
     texels: std.ArrayList(u8) = .empty,
     verify: bool = false,
     reference: std.ArrayList([]sw.Edge) = .empty,
+
+    fn pair(s: *Plan, v: f64) void {
+        const high: f32 = @floatCast(v);
+        append(s.a, &s.stops, .{ high, @floatCast(v - high) });
+    }
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
         var sh = Shape{ .first = u(s.edges.items.len), .count = u(edges.len), .odd = odd, .subtract = subtract, .parent = s.stack.getLastOrNull(), .lo = @splat(1 << 29), .hi = @splat(-(1 << 29)) };
@@ -97,7 +102,11 @@ pub const Plan = struct {
             };
             for (&src.straight, c) |*d, v| d.* = @floatCast(v);
             for (&src.inv, p.inv) |*d, v| d.* = @floatCast(v);
-            for (p.stops) |v| append(s.a, &s.stops, @as(f32, @floatCast(v)));
+            if (p.kind >= 0) {
+                for (p.inv) |v| s.pair(v);
+                for ([_]f64{ p.start[0], p.start[1], p.end[0], p.end[1], p.opacity }) |v| s.pair(v);
+                for (p.stops) |v| s.pair(v);
+            }
             if (p.texture) |im| {
                 src.kind = 3;
                 src.offset = u(s.texels.items.len);

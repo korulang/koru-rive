@@ -56,6 +56,7 @@ pub fn compile(a: Alloc, source: Str) !Str {
 pub fn addTiles(b: *std.Build, exe: *std.Build.Step.Compile) void {
     const step = b.addSystemCommand(compiler(b.allocator));
     step.addArg("-fno-fast-math");
+    step.addArg("-ffp-contract=off");
     step.addFileArg(b.path("rive/metal/tiles.metal"));
     step.addArg("-o");
     exe.root_module.addAnonymousImport("tiles.metallib", .{ .root_source_file = step.addOutputFileArg("tiles.metallib") });

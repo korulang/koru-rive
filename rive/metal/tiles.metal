@@ -47,7 +47,63 @@ inline float4 fetch(Paint p, device const uchar *data, uint2 pos) {
     float a=p.count==4 ? data[k+3]/255.0f : 1;
     return float4(float3(data[k],data[k+1],data[k+2])*(a/255.0f),a);
 }
-inline float4 shade(Paint p,float2 xy,device const float *stops,device const uchar *data) {
+// Two-float arithmetic. Keep the residual of each coordinate and color
+// operation until SW would narrow to a binary32 blend operand.
+typedef float2 Pair;
+inline Pair splitAdd(Pair a,Pair b) {
+    float s=a.x+b.x, v=s-a.x;
+    float r=((a.x-(s-v))+(b.x-v))+(a.y+b.y);
+    float z=s+r;
+    return Pair(z,r-(z-s));
+}
+inline Pair product(Pair a,Pair b) {
+    float m=a.x*b.x;
+    float r=fma(a.x,b.x,-m)+(a.x*b.y+a.y*b.x);
+    float z=m+r;
+    return Pair(z,r-(z-m));
+}
+inline Pair quotient(Pair a,Pair b) {
+    float q=a.x/b.x;
+    Pair r=splitAdd(a,-product(b,Pair(q,0)));
+    return splitAdd(Pair(q,0),Pair(r.x/b.x,0));
+}
+inline Pair unit(Pair v) {
+    if(v.x<0 || (v.x==0 && v.y<0)) return Pair(0);
+    if(v.x>1 || (v.x==1 && v.y>0)) return Pair(1,0);
+    return v;
+}
+inline Pair localCoord(device const Pair *a,float2 xy) {
+    return splitAdd(splitAdd(product(a[0],Pair(xy.x,0)),product(a[2],Pair(xy.y,0))),a[4]);
+}
+inline float4 gradientColor(Paint p,float2 xy,device const Pair *a) {
+    if(!p.count) return 0;
+    Pair x=localCoord(a,xy),y=localCoord(a+1,xy);
+    Pair dx=splitAdd(a[8],-a[6]),dy=splitAdd(a[9],-a[7]);
+    Pair vx=splitAdd(x,-a[6]),vy=splitAdd(y,-a[7]);
+    Pair len=splitAdd(product(dx,dx),product(dy,dy));
+    Pair t=0;
+    if(p.kind==0 && len.x>1e-12f)
+        t=unit(quotient(splitAdd(product(vx,dx),product(vy,dy)),len));
+    if(p.kind==1 && len.x>1e-18f) {
+        Pair r=quotient(splitAdd(product(vx,vx),product(vy,vy)),len);
+        float h=sqrt(r.x);
+        if(h>0) t=unit(splitAdd(Pair(h,0),Pair(splitAdd(r,-product(Pair(h,0),Pair(h,0))).x/(2*h),0)));
+    }
+    if(p.kind==2) t=Pair(fract(atan2(y.x,x.x)/6.28318530718f),0);
+    device const Pair *s=a+11;
+    uint n=p.count;
+    while(n>1 && splitAdd(s[9],-t).x<0){s+=5;--n;}
+    Pair u=0;
+    bool lerp=n>1 && splitAdd(s[9],-s[4]).x>0;
+    if(lerp) u=unit(quotient(splitAdd(t,-s[4]),splitAdd(s[9],-s[4])));
+    Pair c[4];
+    for(int i=0;i<4;i++) c[i]=lerp ? splitAdd(s[i],product(splitAdd(s[i+5],-s[i]),u)) : s[i];
+    c[3]=product(c[3],a[10]);
+    if(p.mode==3 || p.mode==12)
+        for(int i=0;i<3;i++) c[i]=product(c[i],c[3]);
+    return float4(c[0].x,c[1].x,c[2].x,c[3].x);
+}
+inline float4 shade(Paint p,float2 xy,device const Pair *stops,device const uchar *data) {
     if(p.kind<0) return float4(p.straight);
     float2 q=float2(p.inv[0],p.inv[1])*xy.x+float2(p.inv[2],p.inv[3])*xy.y+float2(p.inv[4],p.inv[5]);
     if(p.kind==3) {
@@ -59,23 +115,7 @@ inline float4 shade(Paint p,float2 xy,device const float *stops,device const uch
                      mix(fetch(p,data,uint2(a.x,b.y)),fetch(p,data,b),t.x),t.y);
         return v.a==0 ? float4(0) : float4(v.rgb/v.a,v.a*p.opacity);
     }
-    if(!p.count) return 0;
-    float4 axis=p.axis;
-    float2 d=axis.zw-axis.xy, v=q-axis.xy;
-    float l=dot(d,d);
-    float t=p.kind==0 ? (l>1e-12f ? saturate(dot(v,d)/l) : 0) :
-            p.kind==1 ? (l>1e-18f ? saturate(sqrt(dot(v,v)/l)) : 0) :
-            fract(atan2(q.y,q.x)/6.28318530718f);
-    uint j=p.offset, n=p.count;
-    while(n>1 && stops[j+9]<t){j+=5;--n;}
-    float4 c=float4(stops[j],stops[j+1],stops[j+2],stops[j+3]);
-    if(n>1 && stops[j+9]>stops[j+4]) {
-        float u=saturate((t-stops[j+4])/(stops[j+9]-stops[j+4]));
-        float4 next=float4(stops[j+5],stops[j+6],stops[j+7],stops[j+8]);
-        c+=(next-c)*u;
-    }
-    c.a*=p.opacity;
-    return c;
+    return gradientColor(p,xy,stops+p.offset);
 }
 struct BlendParams { uint mode; float amt; uint inset; };
 static float blendLumC(float3 c) { return dot(c, float3(0.3, 0.59, 0.11)); }
@@ -146,7 +186,7 @@ static float4 blendCompose(BlendParams bp, float3 cs, float aS, float4 dst) {
 inline float4 compose(Paint p,float4 c,float4 dst) {
     if(c.a==0) return dst;
     if(p.mode==3 || p.mode==12) {
-        float4 src=p.kind<0 ? float4(p.rgba) : float4(c.rgb*c.a,c.a);
+        float4 src=p.kind<0 ? float4(p.rgba) : (p.kind==3 ? float4(c.rgb*c.a,c.a) : c);
         if(p.mode==12 && p.amount>0) src.a=0;
         return src+dst*(1-src.a);
     }
@@ -180,7 +220,7 @@ kernel void ordered(device const uint2 *bits [[buffer(0)]],
                     device const Paint *paints [[buffer(3)]],
                     device const uint *offsets [[buffer(4)]],
                     device uchar4 *out [[buffer(5)]],
-                    device const float *stops [[buffer(7)]],
+                    device const Pair *stops [[buffer(7)]],
                     device const uchar *data [[buffer(8)]],
                     constant uint4 &info [[buffer(6)]],
                     uint i [[thread_position_in_grid]]) {
