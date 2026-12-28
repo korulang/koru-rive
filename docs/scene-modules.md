@@ -69,8 +69,9 @@ the reader is still uncommitted, it allocates a fresh resolve and
 invalidates color reuse for that draw. The command retains the old
 texture. Normal playback needs no CPU pixel readback.
 
-Instances share compiled code, immutable layout and the backend's
-single-entry image cache (exact URI comparison and versioned upload).
+Instances share compiled code, immutable layout, device, queue and pipelines.
+Each history now has its own single-entry image cache, versioned upload,
+source textures, pending command ring and frame buffers.
 Even two copies of one module need separate evaluator memo tables.
 Two clocks can have identical paint epochs, evaluator IDs, animation
 masks and child ticks while sampling different root times. The 2,048
@@ -80,11 +81,29 @@ up to 80 MiB of retained masks plus 32 MiB of mask scratch for a full
 allocation, in addition to geometry, gradient and framebuffer storage.
 Call `free` to release instance history.
 
-Keep calls serial. A module still shares its temporary frame arena and
-plan, and the bridge shares queue submission state and transient uploads.
-Parallel scene encoding would need independent scratch and submission
-state plus ordered handoff to the host's canvas encoder. Mixing with
-batched canvas draws remains unverified.
+### Concurrent preparation
+
+Use `render` for a serial draw. To overlap distinct instances, follow
+[Twins](../embed/twins.kz). After advancing both, call
+`[parallel]prepare(s, f)` once per instance and pass each returned
+opaque integer to `present(ready, s, f, x, y, w, h)` in painter order.
+Use the same scene and frame for each pair. Never overlap operations
+on one instance, reuse a completion value or retain it across frames.
+The value identifies the instance and creates a compiler dependency.
+It cannot detect a stale frame. Keep the host frame live through all
+present calls. Batched canvas draws remain unverified.
+
+Koru's parallel producers (checked against main through `11e8a1fa3`)
+can carry this split. The original `render` mutates the same canvas
+encoder in both calls. The new threadsafe producer only reads the device
+and command buffer from the frame. It evaluates the instance, submits
+compute and drains that instance's ring. The compiler emits two
+`spawnWg` sites and waits before consuming each result. Its worker pool
+can fall back to inline execution. There is no hand-built scheduler.
+The [bridge](../rive/metal/tiles.m) initializes shared Metal resources
+once. Scratch, the active history pointer and profiling counters are
+thread-local. Persistent state follows the instance across workers.
+Only the host encodes rectangles into the shared render pass.
 
 ## Verification
 
@@ -139,7 +158,34 @@ started at 47,969 coverage jobs. At callback 31 each retained 2,466 of
 The Ball and Click callback 31 BMPs also matched the prior host byte
 for byte in both idle and pressed runs.
 
-### Serial cost
+### Concurrent cost
+
+Three alternating runs per mode on an M2 Pro, ReleaseFast, 180 callbacks
+each, dropping the first 30 of each run. The table pools the remaining
+450 callbacks per mode. `SPIKE3_INTERVAL=1` measures from the first
+worker's draw entry through the last rectangle encoding. This includes
+waits on the prior canvas reader, paint, packing and GPU completion.
+It excludes advance, initial scheduling, presentation and readback.
+
+| Two Echo draws | Median ms | p95 ms |
+|---|---:|---:|
+| Serial control (`--serial`) | 17.11 | 18.43 |
+| Koru parallel, one compute queue | 14.50 | 15.42 |
+| Experimental queue per instance | 14.65 | 15.61 |
+
+All 450 parallel callbacks overlapped and none of the serial callbacks
+did. Both panels at callback 31 matched the serial capture byte for byte,
+including the archived pre-change capture. The regression checks the
+generated submissions, the serial control and isolated clocks.
+
+Keep the shared queue. Median elapsed time fell 15%, still well above
+8.55 ms for one draw in the serial control. GPU work limits the gain.
+Separate diagnostic passes showed roughly 3.2 ms of membership and
+2.2–2.8 ms of composition per serial draw. Both scenes still run these
+kernels on one GPU. Concurrent intervals include contention and must
+not be summed. The timings do not guarantee a display cadence.
+
+### Earlier serial baseline
 
 On the M2 Pro, ReleaseFast, three 180-callback runs per mode, discarding
 the first 30 callbacks of each run, gave the following ranges. The first
@@ -156,5 +202,4 @@ excludes advance, presentation and screenshot readback.
 The earlier 2.84 ms single-scene figure does not predict this autoplay
 workload. Each embedded draw here took about 8–9 ms at the median.
 Serial rendering matters for two full-resolution Echos. The p95 already
-exceeds a 16.67 ms frame budget before presentation. This implementation
-accepts that limit. No parallel speedup was measured.
+exceeds a 16.67 ms frame budget before presentation. The concurrent measurements above supersede this baseline.
