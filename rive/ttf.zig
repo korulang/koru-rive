@@ -1,6 +1,5 @@
 // Minimal TrueType (glyf/loca) glyph-outline parser for Rive text. Handles
-// simple glyphs (compound glyphs and CFF/OTTO outlines are out of scope for
-// now). Big-endian per the TTF spec.
+// simple glyphs and translations of simple components. Big-endian per TTF.
 const std = @import("std");
 const Variation = @import("kerning.zig").Variation;
 const Grid = @import("kerning.zig").Grid;
@@ -541,21 +540,55 @@ pub const Outline = struct {
 };
 pub const Contour = struct { pts: []Pt };
 
-// Extract a simple glyph's contours. Returns null for compound glyphs.
+/// Flatten XY translations at compile time. Reject point attachments, transforms
+/// and recursive components as a unit rather than emitting a partial glyph.
 pub fn glyphOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator) ?Outline {
-    const d = font.data;
+    return readOutline(font, gid, alloc, true);
+}
+
+fn readOutline(font: *const Font, gid: u16, alloc: std.mem.Allocator, allow_components: bool) ?Outline {
+    if (gid >= font.num_glyphs) return null;
     const r = glyphRange(font, gid) orelse return null;
-    if (r.end <= r.start or r.start + 10 > d.len) return null;
+    if (r.end < r.start + 10 or font.glyf_off + r.end > font.data.len) return null;
+    const d = font.data[0 .. font.glyf_off + r.end];
     const gbase = font.glyf_off + r.start;
     const ncont = i16be(d, gbase);
-    if (ncont < 0) return null; // compound glyph
+    if (ncont < 0) {
+        if (!allow_components or ncont != -1) return null;
+        var contours: std.ArrayList(Contour) = .empty;
+        var pos = gbase + 10;
+        var count: usize = 0;
+        while (count < 64) : (count += 1) {
+            if (pos + 6 > d.len) return null;
+            const flags = u16be(d, pos);
+            if (flags & 2 == 0 or flags & 0xc8 != 0) return null;
+            const child = u16be(d, pos + 2);
+            const words = flags & 1 != 0;
+            if (words and pos + 8 > d.len) return null;
+            const x: i16 = if (words) i16be(d, pos + 4) else @as(i8, @bitCast(d[pos + 4]));
+            const y: i16 = if (words) i16be(d, pos + 6) else @as(i8, @bitCast(d[pos + 5]));
+            const part = readOutline(font, child, alloc, false) orelse return null;
+            for (part.contours) |c| {
+                for (c.pts) |*pt| {
+                    pt.x += @floatFromInt(x);
+                    pt.y += @floatFromInt(y);
+                }
+            }
+            contours.appendSlice(alloc, part.contours) catch return null;
+            if (flags & 0x20 == 0) return .{ .contours = contours.items };
+            pos += if (words) @as(usize, 8) else 6;
+        }
+        return null;
+    }
     if (ncont == 0) return .{ .contours = &.{} };
     const nc: usize = @intCast(ncont);
+    if (gbase + 12 + 2 * nc > d.len) return null;
     var ends = alloc.alloc(u16, nc) catch return null;
     var p: usize = gbase + 10;
     var k: usize = 0;
     while (k < nc) : (k += 1) {
         ends[k] = u16be(d, p);
+        if (k > 0 and ends[k] <= ends[k - 1]) return null;
         p += 2;
     }
     const npts: usize = @as(usize, ends[nc - 1]) + 1;
@@ -940,4 +973,31 @@ test "sparse point runs reject truncation, repeats and out-of-bounds indices" {
     try std.testing.expect(!Check.decode(&.{ 1, 0, 6, 0x80, 0x80 }, &d));
     try std.testing.expectEqual(@as(f32, 0), interpolate(4, 2, 2, 1, 3));
     try std.testing.expectEqual(@as(f32, 3), interpolate(4, 2, 2, 3, 3));
+}
+
+test "Inter Tight composes i and translates the second period in colon" {
+    const core = @import("rive_core.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, "rive-cpp/tests/unit_tests/assets/spotify_kids_demo.riv", 4 * 1024 * 1024);
+    const dec = core.decode(alloc, bytes) orelse return error.DecodeFailed;
+    for (dec.objects) |obj| {
+        if (obj.type_key != 106) continue;
+        for (obj.props) |prop| {
+            if (prop.key != 212 or prop.value != .bytes) continue;
+            const font = parse(prop.value.bytes) orelse continue;
+            const i = glyphOutline(&font, glyphIndex(&font, 'i').?, alloc) orelse return error.MissingOutline;
+            try std.testing.expectEqual(2, i.contours.len);
+            const colon = glyphOutline(&font, glyphIndex(&font, ':').?, alloc) orelse return error.MissingOutline;
+            try std.testing.expectEqual(2, colon.contours.len);
+            // fontTools glyf components are period (0,0) and period (0,809).
+            for (colon.contours[0].pts, colon.contours[1].pts) |a, b| {
+                try std.testing.expectEqual(a.x, b.x);
+                try std.testing.expectEqual(a.y + 809, b.y);
+            }
+            return;
+        }
+    }
+    return error.NoEmbeddedTrueTypeFont;
 }
