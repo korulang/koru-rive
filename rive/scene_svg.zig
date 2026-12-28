@@ -51,7 +51,9 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                 }
                 const literal = if (std.mem.startsWith(u8, factor, "__eval_")) blk: {
                     const lp = std.mem.indexOfScalar(u8, factor, '(') orelse return expr;
-                    break :blk values.get(factor[0..lp]) orelse return expr;
+                    // trim removed the closing parentheses of the call.
+                    const call = std.fmt.allocPrint(alloc, "{s})", .{factor}) catch unreachable;
+                    break :blk values.get(call) orelse values.get(factor[0..lp]) orelse return expr;
                 } else factor;
                 product *= std.fmt.parseFloat(f64, literal) catch return expr;
             }

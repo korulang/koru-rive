@@ -994,7 +994,7 @@ const DmatSpec = struct { followBase: ?[]const u8 = null, id: usize, idx: usize,
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
 // whether that chain carries transform keyframes. Stored outermost→innermost.
-const SpineEntry = struct { instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
+const SpineEntry = struct { instance: Mat2, instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
 // Transform-constraint record: constrained object index -> target object index
 // + strength + constraint kind (83=Transform, 87=Translation, 88=Scale, 89=Rotation) + the full
 // TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
@@ -5512,6 +5512,23 @@ fn bgCompose(alloc: std.mem.Allocator, parent: []const u8, local: []const u8) []
     return std.fmt.allocPrint(alloc, "__mm6({s}, {s})", .{ parent, local }) catch unreachable;
 }
 
+// Resolve the same mount crossings as bgMount for the static entry
+// projection. Runtime layout boxes require a live solve.
+fn textEntry(dec: *const core.Decoded, spine: []const SpineEntry, values: *const std.AutoHashMap(u64, f64), local: Mat2) ?Mat2 {
+    if (spine.len == 0) return null;
+    var world = spine[0].crossBase;
+    for (spine) |mount| {
+        if (mount.originRt != null) return null;
+        var instance = mount.instance;
+        if (mount.chainAnim) {
+            instance = worldMatB(dec, mount.instIdx, values);
+            if (mount.layout) |offset| instance = matMul(offset, instance);
+        }
+        world = matMul(matMul(world, instance), mount.origin);
+    }
+    return matMul(world, local);
+}
+
 fn bgMount(alloc: std.mem.Allocator, dec: *const core.Decoded, evals: *std.AutoHashMap(u64, []const u8), parent: ?[]const u8, mount: SpineEntry, instWm: Mat2, clock: []const u8) ?[]const u8 {
     // Start at the first scale track, using the baked prefix above it.
     // Later crossings retain their own parent mask and frame origin.
@@ -6128,7 +6145,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
                 // chain carries transform keyframes.
-                const sentry: SpineEntry = .{ .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
+                const sentry: SpineEntry = .{ .instance = instWm, .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
@@ -8936,6 +8953,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     defer bindVals.deinit();
 
     const TrkEntry = struct {
+        scrubAxis: ?usize = null,
         autoplayTime: ?[]const u8,
         trackIdx: usize,
         gateId: i64,
@@ -9149,6 +9167,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             }
             break :blk2 m;
         };
+        var scrubAxis: ?usize = null;
         var joystickDriven = false;
         const timeExpr = blk: {
             // joystick override keys on the owning animation's ORDINAL —
@@ -9158,6 +9177,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 if (animLink.ids.get(tr.owner)) |ord| {
                     if (ord >= 0 and tr.ab >= 0) {
                         if (joyAxis.get((@as(u64, @intCast(tr.ab)) << 32) | @as(u64, @intCast(ord)))) |ax| {
+                            scrubAxis = if (ax == 'x') 0 else 1;
                             joystickDriven = true;
                             break :blk std.fmt.allocPrint(allocator, "(s.joy_{c} + 1.0) / 2.0 * __kf_{d}.duration", .{ ax, trackCount }) catch "s.clock";
                         }
@@ -9267,7 +9287,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             drawTimeline = animObj;
             autoplayTime = std.fmt.allocPrint(allocator, "(@as(f64, s.draw_seconds * 30.0) / {s})", .{ff(allocator, tr.speed)}) catch unreachable;
         }
-        g.?.append(allocator, .{ .trackIdx = trackCount, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
+        g.?.append(allocator, .{ .trackIdx = trackCount, .scrubAxis = scrubAxis, .autoplayTime = autoplayTime, .gateId = gateId, .bindLit = bindLit, .baseLit = baseLit, .timeExpr = timeExpr, .smK = smK, .smL = smL, .blendMix = blendMix, .inBlend = inBlend, .blendRep = blendRep, .ab = tr.ab, .constVal = if (tr.keys.len == 1) tr.keys[0].value else 0.0 }) catch unreachable;
         kfByIdx.append(allocator, tr) catch {};
         trackCount += 1;
     }
@@ -11370,6 +11390,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         var joyNorm = std.ArrayList(u8).empty;
         var joyAnim = std.ArrayList(u8).empty;
         var joyCount: usize = 0;
+        var entryAxes = [2]?f64{ null, null };
         for (dec.objects, 0..) |*o, ji| {
             if (o.type_key != 148) continue;
             if (rootTimeline != null and owningArtboard(&dec, ji) != ab) continue;
@@ -11381,6 +11402,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const isY = propU(o.props, 302, 0) != 0;
             const dst = if (isX) "joy_x" else if (isY) "joy_y" else continue;
             if (kfExpr(&trackEvals, allocator, ji, if (isX) 299 else 300, "s", smAnimArg)) |je| {
+                const axis: usize = if (isX) 0 else 1;
+                entryAxes[axis] = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, je)) catch null;
                 joyAnim.appendSlice(allocator, std.fmt.allocPrint(allocator, "    s.{s} = {s};\n", .{ dst, je }) catch unreachable) catch unreachable;
             }
             // factorFrom: normalized = (pos - posMin) / size mapped to [-1,1]
@@ -11393,6 +11416,42 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             joyNorm.appendSlice(allocator, std.fmt.allocPrint(allocator, "    if (s.ptr_tick >= 0) {{ const __jl = {s} - ({s}); var __jn = (__jl - ({s})) * 2.0 / ({s}) - 1.0; if (__jn < -1.0) __jn = -1.0 else if (__jn > 1.0) __jn = 1.0; s.{s} = __jn; }}\n", .{ axisPtr, ff(allocator, axisPos), ff(allocator, left), ff(allocator, axisSize), dst }) catch unreachable) catch unreachable;
             joyCount += 1;
         }
+        // An unbound NestedRemapAnimation replaces the child clock after
+        // its machine tick. Keep samples keyed by the full mount call, as
+        // siblings can use the same evaluator at different times.
+        if (entryPose and smGraph != null) for (childNests.items, 0..) |slots, k| {
+            if (childBound.items[k] or slots.items.len != 1) continue;
+            const ns = slots.items[0];
+            if (ns.otype != 98 or owningArtboard(&dec, ns.srcIdx) != ab) continue;
+            var driver = [2]f64{ ns.time, ns.mix };
+            for ([_]u16{202, 200}, 0..) |prop, axis| {
+                const key = (@as(u64, ns.srcIdx) << 16) | prop;
+                const tracksForDriver = propTracks.get(key) orelse continue;
+                if (trackEvals.get(key)) |name| if (bindVals.get(name)) |v| {
+                    driver[axis] = std.fmt.parseFloat(f64, v) catch driver[axis];
+                };
+                for (tracksForDriver.items) |te| {
+                    // Joystick animations have forced root mask bits.
+                    if (te.gateId <= 0) continue;
+                    const normalized = ((entryAxes[te.scrubAxis orelse continue] orelse continue) + 1) / 2;
+                    const track = kfByIdx.items[te.trackIdx];
+                    driver[axis] = core.evalKf(track, normalized * track.duration);
+                    break;
+                }
+            }
+            if (driver[1] != 1) continue;
+            const child = childSms.items[k].abObj;
+            const ticks = driver[0] * animationTicks(&dec, child, ns.aid);
+            var remapGroups = propTracks.iterator();
+            while (remapGroups.next()) |group| {
+                for (group.value_ptr.items) |te| {
+                    if (te.ab != child or te.gateId != ns.aid or te.inBlend or te.smL != ns.layer) continue;
+                    const key = group.key_ptr.*;
+                    const call = kfExpr(&trackEvals, allocator, @intCast(key >> 16), @truncate(key), "s", childAnims.items[k].arg) orelse continue;
+                    bindVals.put(call, ff(allocator, core.evalKf(kfByIdx.items[te.trackIdx], ticks))) catch unreachable;
+                }
+            }
+        };
         if (holdWrites.items.len != 0) {
             scode.appendSlice(allocator, "fn __holdPose(s: *Scene, li: usize) void {\n") catch unreachable;
             scode.appendSlice(allocator, holdWrites.items) catch unreachable;
@@ -12347,6 +12406,17 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     defer draws.deinit(allocator);
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
+    // Keep sampled entry values separate from the runtime bind pose.
+    var textValues = bindMap.clone() catch unreachable;
+    defer textValues.deinit();
+    var textTracks = trackEvals.iterator();
+    while (textTracks.next()) |track| {
+        const prop = track.key_ptr.* & 0xffff;
+        if (prop < 13 or prop > 17) continue;
+        const sample = bindVals.get(track.value_ptr.*) orelse continue;
+        const number = std.fmt.parseFloat(f64, sample) catch continue;
+        textValues.put(track.key_ptr.*, number) catch unreachable;
+    }
     collectArtboard(&dec, &cidx, ab, ab, cfRoot, null, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState, null);
     // Use the live constraint solver's position and tangent together.
     // Its matrices are artboard-relative, so apply the viewport fit once.
@@ -14410,6 +14480,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 const live = if (dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
+                                const entry = if (live != null) textEntry(&dec, dc.spine, &textValues, wm) else null;
                                 for ([_][]const u8{ "a", "b", "c", "d", "e", "g" }, 0..) |name, j| {
                                     if (j >= 4 and keyedOffset != null) {
                                         const axis = j - 4;
@@ -14425,11 +14496,18 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                             break :blk xfTra(allocator, axes[axis], axes[axis + 2], wm[j], off[0], off[1]);
                                         };
                                         args[j + 1] = mkArg.f(allocator, name, translated);
+                                        if (entry) |matrix| {
+                                            const x = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, off[0])) catch continue;
+                                            const y = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, off[1])) catch continue;
+                                            const shift = if (keyedWorld) (if (axis == 0) x else y) else matrix[axis] * x + matrix[axis + 2] * y;
+                                            bindVals.put(translated, ff(allocator, matrix[j] + shift)) catch unreachable;
+                                        }
                                         continue;
                                     }
                                     const value = if (live) |expr|
                                         std.fmt.allocPrint(allocator, "{s}[{d}]", .{ expr, j }) catch unreachable
                                     else ff(allocator, wm[j]);
+                                    if (entry) |matrix| bindVals.put(value, ff(allocator, matrix[j])) catch unreachable;
                                     args[j + 1] = mkArg.f(allocator, name, value);
                                 }
                                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;

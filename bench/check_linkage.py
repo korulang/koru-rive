@@ -79,6 +79,48 @@ def check_entry(work, name, board):
         for group, matrix in zip((shadow, paint), pushes):
             attrs = group.get("transform").removeprefix("matrix(").removesuffix(")")
             np.testing.assert_allclose(list(map(float, attrs.split())), matrix, atol=0.0001, rtol=0)
+        # Pair the three mounted clock runs by their first contour, so
+        # changing paint visibility cannot silently shift the comparison.
+        starts = {(9.0999, 122.4023), (105.0112, 73.2023), (150.1229, 122.4023)}
+        recorded_runs = {}
+        for op in ops:
+            if op["op"] == "transform.push":
+                matrix = op["m"]
+            if op["op"] == "path.move" and (op["x"], op["y"]) in starts:
+                recorded_runs[op["x"], op["y"]] = matrix
+        if recorded_runs.keys() != starts:
+            raise ValueError("missing mounted text in recorder")
+        for group in svg.findall("{*}g"):
+            path = group.find("{*}path")
+            if path is None:
+                continue
+            x, y = map(float, path.get("d").split()[1:3])
+            start = next((pt for pt in recorded_runs
+                          if max(abs(x - pt[0]), abs(y - pt[1])) <= 0.00006), None)
+            if start in recorded_runs:
+                attrs = group.get("transform").removeprefix("matrix(").removesuffix(")")
+                np.testing.assert_allclose(list(map(float, attrs.split())), recorded_runs.pop(start),
+                                           atol=0.0001, rtol=0)
+        if recorded_runs:
+            raise ValueError(f"missing mounted text in SVG {recorded_runs}")
+        # Compare visible paint order and alpha at recorder precision.
+        visible = []
+        for op in ops:
+            verb = op["op"]
+            if not verb.startswith("draw.") or verb == "draw.image":
+                continue
+            alpha = op["opacity"] if "Gradient" in verb else op["rgba"][3]
+            if alpha > 0:
+                visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha))
+        if len(paths) != len(visible):
+            raise ValueError(f"{len(paths)} SVG paints for {len(visible)} visible recorder paints")
+        for path, (kind, gradient, alpha) in zip(paths, visible):
+            paint = path.get(kind, "none")
+            if paint == "none" or paint.startswith("url(") != gradient:
+                raise ValueError(f"expected {kind} gradient={gradient}, got {paint}")
+            actual = float(path.get("opacity", path.get(kind + "-opacity", "1")))
+            if abs(actual - alpha) > 0.000051:
+                raise ValueError(f"expected {alpha} opacity, got {actual}")
     elif name == "click_event":
         # sm-1 enters red. The inactive static color is grey.
         fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]
