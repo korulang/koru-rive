@@ -8054,8 +8054,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     const e = kf(alloc, bindVals, arg(inv.args, "e") orelse "0.0");
                     const g = kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
-                    groupBody = out.items.len;
-                    d.clearRetainingCapacity();
+                    groupBody = out.items.len; // Transform changes preserve the current path.
                 } else if (std.mem.eql(u8, cat, "transform") and std.mem.eql(u8, op, "pop")) {
                     // A clip-only transform has no SVG children. Its live
                     // clip matrix must not leak into the document as Zig.
@@ -15285,7 +15284,15 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                         xfLin(allocator, dc.base[axis], dc.base[axis + 2], dx, dy)
                     else
                         std.fmt.allocPrint(allocator, "({s}) * ({s}) + ({s}) * ({s})", .{args[1 + axis].value, dx, args[3 + axis].value, dy}) catch unreachable;
-                    args[5 + axis].value = std.fmt.allocPrint(allocator, "({s}) + ({s})", .{args[5 + axis].value, delta}) catch unreachable;
+                    const origin = args[5 + axis].value;
+                    const shifted = std.fmt.allocPrint(allocator, "({s}) + ({s})", .{origin, delta}) catch unreachable;
+                    args[5 + axis].value = shifted;
+                    // Apply constant artboard-space offsets to the same entry
+                    // translation used by the unshifted sibling paint.
+                    if (f.space_world and ox == null and oy == null) {
+                        const t = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, origin)) catch continue;
+                        bindVals.put(shifted, ff(allocator, t + dc.base[axis] * f.offX + dc.base[axis + 2] * f.offY)) catch unreachable;
+                    }
                 }
                 invs.append(allocator, mkInv.f(allocator, home, "transform.pop", args[0..1])) catch unreachable;
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;

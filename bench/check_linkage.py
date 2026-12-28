@@ -65,6 +65,20 @@ def check_entry(work, name, board):
         expected = (-draw["ox"] * draw["w"], -draw["oy"] * draw["h"], draw["w"], draw["h"], draw["o"])
         if placement != expected or placement != (-511, -445, 1022, 890, 1):
             raise ValueError(f"incorrect background image placement {placement}")
+        # The shadow and its sibling reuse one contour across pop/push.
+        if any(not path.get("d") for path in paths):
+            raise ValueError("transform change dropped painted geometry")
+        first = next(i for i, op in enumerate(ops)
+                     if op["op"] == "path.move" and (op["x"], op["y"]) == (1.635, 2.66))
+        pushes = [op["m"] for op in ops[first:] if op["op"] == "transform.push"][:2]
+        groups = [g for g in svg.findall("{*}g") if g.find("{*}path") is not None
+                  and g.find("{*}path").get("d").startswith("M 1.635 ")]
+        shadow, paint = groups[:2]
+        if shadow.find("{*}path").get("d") != paint.find("{*}path").get("d"):
+            raise ValueError("shadow geometry differs from sibling")
+        for group, matrix in zip((shadow, paint), pushes):
+            attrs = group.get("transform").removeprefix("matrix(").removesuffix(")")
+            np.testing.assert_allclose(list(map(float, attrs.split())), matrix, atol=0.0001, rtol=0)
     elif name == "click_event":
         # sm-1 enters red. The inactive static color is grey.
         fills = [op["rgba"] for op in ops if op["op"] == "draw.fill"][1:]
