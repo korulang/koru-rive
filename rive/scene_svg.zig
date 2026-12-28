@@ -76,6 +76,29 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             }
             out.writeAll(if (radial) "</radialGradient>" else "</linearGradient>") catch unreachable;
         }
+        // rive/shapes/paint/blend_mode.hpp. Amount only applies to
+        // additive (12), which has no equivalent parameter here.
+        fn blendStyle(args: []const ast.Arg) []const u8 {
+            const mode = std.fmt.parseInt(u8, arg(args, "blend") orelse return "", 10) catch return "";
+            return switch (mode) {
+                14 => " style=\"mix-blend-mode:screen\"",
+                15 => " style=\"mix-blend-mode:overlay\"",
+                16 => " style=\"mix-blend-mode:darken\"",
+                17 => " style=\"mix-blend-mode:lighten\"",
+                18 => " style=\"mix-blend-mode:color-dodge\"",
+                19 => " style=\"mix-blend-mode:color-burn\"",
+                20 => " style=\"mix-blend-mode:hard-light\"",
+                21 => " style=\"mix-blend-mode:soft-light\"",
+                22 => " style=\"mix-blend-mode:difference\"",
+                23 => " style=\"mix-blend-mode:exclusion\"",
+                24 => " style=\"mix-blend-mode:multiply\"",
+                25 => " style=\"mix-blend-mode:hue\"",
+                26 => " style=\"mix-blend-mode:saturation\"",
+                27 => " style=\"mix-blend-mode:color\"",
+                28 => " style=\"mix-blend-mode:luminosity\"",
+                else => "",
+            };
+        }
         pub fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
             // Contain the fractional artboard in the integer pixel viewport.
@@ -100,8 +123,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
                 const opRaw = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
-                // *Blend draw twins share the base verb's SVG shape; the blend
-                // mode itself has no static-SVG equivalent here.
+                const style = if (std.mem.endsWith(u8, opRaw, "Blend")) blendStyle(inv.args) else "";
                 const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
                 // Hidden paints still consume the path. Avoid serializing
                 // their live vertex expressions into the static SVG.
@@ -151,7 +173,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const bb = byte(alloc, kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0"));
                     const al = opacity(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, al) catch -1) == 0) continue;
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ style, d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "stroke")) {
                     const rr = byte(alloc, kf(alloc, bindVals, arg(inv.args, "r") orelse "0.0"));
                     const gg = byte(alloc, kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0"));
@@ -159,7 +181,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const al = opacity(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, al) catch -1) == 0) continue;
                     const t = kf(alloc, bindVals, arg(inv.args, "thickness") orelse "1.0");
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"rgb({s},{s},{s})\" stroke-opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, rr, gg, bb, al, t }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"none\" stroke=\"rgb({s},{s},{s})\" stroke-opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ style, d.items, rr, gg, bb, al, t }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.endsWith(u8, op, "AngularGradient")) {
                     // SVG 1.1 lacks sweep gradients. The skipped paint still
                     // owns an ID, even though it contributes no SVG stops.
@@ -168,13 +190,13 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     defer gradSeq += 1;
                     const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, opc) catch -1) == 0) continue;
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ d.items, gradSeq, opc }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ style, d.items, gradSeq, opc }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "strokeGradient")) {
                     defer gradSeq += 1;
                     const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, opc) catch -1) == 0) continue;
                     const t = kf(alloc, bindVals, arg(inv.args, "thickness") orelse "1.0");
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path d=\"{s}\" fill=\"none\" stroke=\"url(#g{d})\" opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ d.items, gradSeq, opc, t }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"none\" stroke=\"url(#g{d})\" opacity=\"{s}\" stroke-width=\"{s}\"/>\n", .{ style, d.items, gradSeq, opc, t }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "image")) {
                     const raw = arg(inv.args, "bytes") orelse "";
                     const href = if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') raw[1 .. raw.len - 1] else raw;
@@ -183,7 +205,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const x = imageOffset(iw, arg(inv.args, "ox") orelse unreachable);
                     const y = imageOffset(ih, arg(inv.args, "oy") orelse unreachable);
                     const alpha = opacity(alloc, bindVals, arg(inv.args, "o") orelse "1.0");
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image href=\"{s}\" x=\"{d}\" y=\"{d}\" width=\"{s}\" height=\"{s}\" opacity=\"{s}\"/>\n", .{ href, x, y, iw, ih, alpha }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<image{s} href=\"{s}\" x=\"{d}\" y=\"{d}\" width=\"{s}\" height=\"{s}\" opacity=\"{s}\"/>\n", .{ style, href, x, y, iw, ih, alpha }) catch unreachable) catch unreachable;
                 }
                 // clip.* verbs carry baked arrays and are handled by the clip
                 // rung; they are serialized as no-ops here.

@@ -105,16 +105,21 @@ def check_entry(work, name, board):
             raise ValueError(f"missing mounted text in SVG {recorded_runs}")
         # Compare visible paint order and alpha at recorder precision.
         visible = []
+        modes = {14: "screen", 15: "overlay", 17: "lighten", 18: "color-dodge",
+                 21: "soft-light", 24: "multiply"}
         for op in ops:
             verb = op["op"]
             if not verb.startswith("draw.") or verb == "draw.image":
                 continue
             alpha = op["opacity"] if "Gradient" in verb else op["rgba"][3]
             if alpha > 0:
-                visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha))
+                visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha, op.get("blend")))
         if len(paths) != len(visible):
             raise ValueError(f"{len(paths)} SVG paints for {len(visible)} visible recorder paints")
-        for path, (kind, gradient, alpha) in zip(paths, visible):
+        for path, (kind, gradient, alpha, blend) in zip(paths, visible):
+            expected_style = f"mix-blend-mode:{modes[blend]}" if blend else None
+            if path.get("style") != expected_style:
+                raise ValueError(f"incorrect SVG blend for {blend}")
             paint = path.get(kind, "none")
             if paint == "none" or paint.startswith("url(") != gradient:
                 raise ValueError(f"expected {kind} gradient={gradient}, got {paint}")
