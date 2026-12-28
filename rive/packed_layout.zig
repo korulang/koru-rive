@@ -281,3 +281,15 @@ test "fractional fills share the row in proportion to their weights" {
     try std.testing.expectApproxEqAbs(810.0 / 7.0, r[0], 1e-6);
     try std.testing.expectApproxEqAbs(405.0 / 7.0, r[2], 1e-6);
 }
+
+// Only fixed point dimensions can be normalized once at compile time.
+pub fn fixedBox(props: anytype, style: anytype) ?[2]f32 {
+    var size: [2]f32 = undefined;
+    for (0..2) |i| {
+        const k: u16 = @intCast(i);
+        if ((num(style, 655 + k) orelse 0) != 0 or (num(style, 607 + k) orelse 1) != 1) return null;
+        size[i] = num(props, 7 + k) orelse return null;
+        if (size[i] <= 0) return null;
+    }
+    return size;
+}

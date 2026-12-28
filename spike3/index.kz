@@ -13504,19 +13504,25 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 }
                 invs.append(allocator, mkInv.f(allocator, home, "transform.push", args)) catch unreachable;
             }
-            // Radii are in resolved local units. Runtime-sized backgrounds
-            // use a unit quad stretched by the transform, not local bounds.
-            const radii = if (dc.lwm == null and !selected) backgroundRadii(&dec, &cidx, i) else null;
+            // Build fixed corners before normalizing the live unit path.
+            const fixed = if (dc.lwm == null) [2]f32{ 1, 1 } else if (o.type_key == 409 and bg.unitRect != null and
+                !lrtHas(&lrtState, i, 7) and !lrtHas(&lrtState, i, 8))
+                @import("rive/packed_layout.zig").fixedBox(o.props, layoutStyleProps(&dec, &cidx, i)) else null;
+            const radii = if (fixed != null and !selected) backgroundRadii(&dec, &cidx, i) else null;
             var localVerbs: []const u8 = &bverb;
             var localPoints: []const V2 = &bpts;
             if (radii) |rr| {
                 var ring: [4]PV = undefined;
                 for (&ring, bpts, rr) |*v, pos, radius| {
-                    v.* = .{ .pos = pos, .is_cubic = false, .in_p = pos, .out_p = pos, .radius = radius };
+                    v.* = .{ .pos = .{ .x = pos.x * fixed.?[0], .y = pos.y * fixed.?[1] }, .is_cubic = false, .in_p = pos, .out_p = pos, .radius = radius };
                 }
                 var bgVerbs = std.ArrayList(u8).empty;
                 var bgPts = std.ArrayList(V2).empty;
                 buildPath(&ring, true, &bgVerbs, &bgPts, allocator);
+                if (dc.lwm != null) for (bgPts.items) |*pt| {
+                    pt.x /= fixed.?[0];
+                    pt.y /= fixed.?[1];
+                };
                 if (o.type_key == 409 and propB(o.props, 196, false)) {
                     const mask = LayoutClip{
                         .owner = .{ .idx = i, .spine = dc.spine },
