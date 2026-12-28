@@ -327,3 +327,7 @@ pub fn pinnedRoot(st: anytype, parent: [2]f32) ?[4]f32 {
     }
     return r;
 }
+
+pub fn targetWorld(box: [4]f64, size: [2]f64, ox: f64, oy: f64) [6]f64 {
+    return .{ 1, 0, 0, 1, box[0] - size[0] * ox, box[1] - size[1] * oy };
+}
