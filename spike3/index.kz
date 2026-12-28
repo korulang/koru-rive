@@ -1,13 +1,4 @@
-// spike3 — end-to-end static scene (Spike 3, v1: ellipse + solid fill).
-//
-// The transform decodes a .riv via rive_core, walks ONE artboard's static
-// shape tree, and emits straight-line render verbs (transform.push, path.move,
-// path.cubic, path.close, draw.fill, transform.pop) to the render vocabulary
-// in index.metal.kz. No keyframes, no state machines, no instance tree — the
-// degenerate static case that proves decode → walk → emit end to end.
-//
-// v1 scope: Shape -> (Ellipse | Rectangle | PointsPath) + Fill -> SolidColor.
-// Extend later to Stroke, gradients, clipping, and the full vertex set.
+// Decode the scene and lower its live draws to renderer-neutral verbs.
 
 ~[build == metal]part metal
 ~[build == macos]part metal
@@ -2844,6 +2835,41 @@ fn layoutStyleProps(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usiz
     return &.{};
 }
 
+// Intrinsic extent of a packed subtree. A fill child contributes its
+// contents, never the editor canvas extent. A fixed mount contributes the
+// original artboard extent. Stop before crossing unsupported layout modes.
+fn packedExtent(dec: *const core.Decoded, ci: *const ChildIndex, i: usize, axis: u16, depth: usize, mounted: *bool) f32 {
+    if (depth >= 32) return 0;
+    const obj = dec.objects[i];
+    if (obj.type_key == 452) {
+        const ab = resolveNestedArtboard(dec, i) orelse return 0;
+        // A fill mount has no intrinsic basis on this axis.
+        if (propU(obj.props, 667 + axis, 0) == 1) return 0;
+        mounted.* = true;
+        const size = propF(dec.objects[ab].props, 7 + axis, 0);
+        if (propU(obj.props, 667 + axis, 0) != 2) return propF(obj.props, 663 + axis, size);
+        const extent = packedExtent(dec, ci, ab, axis, depth + 1, mounted);
+        return if (extent > 0) extent else size;
+    }
+    if (obj.type_key == 134) return textBoxSize(dec, ci, i)[axis];
+    const st = layoutStyleProps(dec, ci, i);
+    if (propU(st, 655 + axis, 0) == 0 or propU(st, 604, 0) != 0)
+        return if (propU(st, 607 + axis, 1) == 2) 0 else propF(obj.props, 7 + axis, 0);
+    const alongMain = (propU(st, 598, 2) >= 2) == (axis == 0);
+    var extent: f32 = 0;
+    var seen = false;
+    for (ci.get(@intCast(i))) |child| {
+        const kid = dec.objects[child];
+        if (kid.type_key != 134 and !isFlexItemSpike(dec, ci, child)) continue;
+        if (propU(kid.props, 129, 0) & 1 != 0 or propU(layoutStyleProps(dec, ci, child), 597, 0) == 2) continue;
+        const w = packedExtent(dec, ci, child, axis, depth + 1, mounted);
+        if (alongMain and seen) extent += propF(st, 498 + axis, 0);
+        extent = if (alongMain) extent + w else @max(extent, w);
+        seen = true;
+    }
+    return extent + propF(st, 512 + axis * 2, 0) + propF(st, 513 + axis * 2, 0);
+}
+
 // Measure hug ancestors bottom-up for this bound text draw. A fixed text
 // box contributes its authored size, while an auto line contributes its
 // shaped extent. Absolute children never participate in the packed group.
@@ -3025,8 +3051,9 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         var cd0 = if (horiz) propF(ko.props, 8, 0) else propF(ko.props, 7, 0);
         if (ko.type_key == 452) {
             const cab = resolveNestedArtboard(dec, ki);
-            const aw = if (cab) |c| propF(dec.objects[c].props, 7, 0) else 0;
-            const ah = if (cab) |c| propF(dec.objects[c].props, 8, 0) else 0;
+            var mounted = false;
+            const aw = if (sw == 2) packedExtent(dec, cidx, ki, 0, 0, &mounted) else if (cab) |c| propF(dec.objects[c].props, 7, 0) else 0;
+            const ah = if (sh == 2) packedExtent(dec, cidx, ki, 1, 0, &mounted) else if (cab) |c| propF(dec.objects[c].props, 8, 0) else 0;
             const iw = propF(ko.props, 663, -1);
             const ih = propF(ko.props, 664, -1);
             md0 = if (horiz) (if (iw < 0) aw else iw) else (if (ih < 0) ah else ih);
@@ -3047,6 +3074,18 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
                 if (sh == 2) { hu = 1; if (horiz) cd0 = size[1] else md0 = size[1]; }
             }
         }
+        if (sw == 2 and ko.type_key == 409) {
+            var mounted = false;
+            const width = packedExtent(dec, cidx, ki, 0, 0, &mounted);
+            if (mounted and width > 0) {
+                wu = 1;
+                if (horiz) md0 = width else cd0 = width;
+                if (sh == 2) {
+                    const h = packedExtent(dec, cidx, ki, 1, 0, &mounted);
+                    if (horiz) cd0 = h else md0 = h;
+                }
+            }
+        }
         // Style-less child with no declared size defaults to fill — the
         // ArtboardComponentList has no 420 style of its own and must stretch
         // to its parent's content box.
@@ -3058,6 +3097,13 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
         if (listSizes.items.len == n) {
             ms = 0;
             md0 = listSizes.items[mDecl.items.len];
+        }
+        // A packed column shares space after reserving its mounted rows.
+        if (ms == 1 and wrapV != 1) {
+            var mounted = false;
+            const basis = if (!horiz and ko.type_key == 409 and propU(layoutStyleProps(dec, cidx, pidx), 655, 0) == 2) packedExtent(dec, cidx, ki, 1, 0, &mounted) else 0;
+            md0 = if (mounted) basis else 0;
+            totalFixedMain += md0;
         }
         const md = md0;
         const cd = cd0;
@@ -3170,7 +3216,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     // the group typically spans availMain and center/end shifts vanish).
     var groupMain = gapsTotal;
     for (mScale.items, 0..) |ms, k| {
-        groupMain += if (ms == 1) fillShare else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+        groupMain += if (ms == 1) fillShare + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
     }
     const mainShift = switch (mainAl) {
         1 => (availMain - groupMain) / 2,
@@ -3185,7 +3231,7 @@ fn flexChildRectMeasured(dec: *const core.Decoded, cidx: *const ChildIndex, chil
     for (kids.items, 0..) |ki, k| {
         const ms = mScale.items[k];
         const cs = cScale.items[k];
-        const mainSz = if (ms == 1) fillShare else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
+        const mainSz = if (ms == 1) fillShare + mDecl.items[k] else if (mUnit.items[k] == 2) mDecl.items[k] * availMain / 100 else mDecl.items[k];
         const crossSz = if (cs == 1) crossExtent else if (cUnit.items[k] == 2) cDecl.items[k] * crossExtent / 100 else cDecl.items[k];
         if (ki == child) {
             const crossShift = switch (crossAl) {
@@ -3968,9 +4014,10 @@ fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abO
         const boxH = propF(lco.props, 8, 0) - pad[2] - pad[3];
         const sw = propU(mo.props, 667, 0);
         const sh = propU(mo.props, 668, 0);
+        var measured = false;
         const fw = switch (sw) {
             1 => boxW,
-            2 => cw,
+            2 => packedExtent(dec, cidx, mi, 0, 0, &measured),
             else => blk: {
                 const iw = propF(mo.props, 663, -1);
                 if (iw < 0) break :blk cw;
@@ -3979,7 +4026,7 @@ fn mountedLayoutSizeSpike(dec: *const core.Decoded, cidx: *const ChildIndex, abO
         };
         const fh = switch (sh) {
             1 => boxH,
-            2 => ch,
+            2 => packedExtent(dec, cidx, mi, 1, 0, &measured),
             else => blk: {
                 const ih = propF(mo.props, 664, -1);
                 if (ih < 0) break :blk ch;
@@ -4231,6 +4278,11 @@ fn textLayoutOffset(dec: *const core.Decoded, cidx: *const ChildIndex, idx: usiz
     const leaf = dec.objects[label];
     if (leaf.type_key != 409 or leaf.parent_obj < 0) return null;
     const parent: usize = @intCast(leaf.parent_obj);
+    const style = layoutStyleProps(dec, cidx, label);
+    if (propU(style, 655, 0) == 1 and propU(style, 656, 0) == 1 and propU(text.props, 281, 0) == 2) {
+        const r = layoutWorldRect(dec, cidx, label) orelse return null;
+        return .{ r[0] + (r[2] - line.width) / 2, r[1] + (r[3] - line.ascent - line.below) / 2 };
+    }
     if (dec.objects[parent].type_key != 409) return null;
     var intrinsic = false;
     for (cidx.get(@intCast(label))) |ci| {
@@ -5283,8 +5335,10 @@ fn lrtKidRow(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap(u
         // content before reversing the row or aligning its text column.
         const flow = TextFlow{ .idx = std.math.maxInt(usize), .line = .{}, .row = null };
         const size = if (sw == 2 or sh == 2) flow.size(dec, cidx, ki, 0) else [2]f32{ 0, 0 };
+        var mounted = false;
+        const width = if (sw == 2) packedExtent(dec, cidx, ki, 0, 0, &mounted) else 0;
         const key = @as(u64, @intCast(ki)) << 16;
-        wS = if (sw == 2 and !lrtHas(lrt, ki, 7)) lrtSlot(lrt, alloc, key | 7, ff(alloc, size[0])) else lrtPropSlot(lrt, alloc, evals, dec, ki, 7, 0);
+        wS = if (sw == 2 and !lrtHas(lrt, ki, 7)) lrtSlot(lrt, alloc, key | 7, ff(alloc, if (width > 0) width else size[0])) else lrtPropSlot(lrt, alloc, evals, dec, ki, 7, 0);
         hS = if (sh == 2 and !lrtHas(lrt, ki, 8)) lrtSlot(lrt, alloc, key | 8, ff(alloc, size[1])) else lrtPropSlot(lrt, alloc, evals, dec, ki, 8, 0);
     }
     return .{ .idx = @intCast(ki), .sw = @floatFromInt(sw), .sh = @floatFromInt(sh), .wu = @floatFromInt(wu), .hu = @floatFromInt(hu), .hasStyle = @floatFromInt(@intFromBool(hasStyle)), .wS = wS, .hS = hS };
@@ -6089,7 +6143,9 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     // flex-centered vs ref (207,0); rive-cpp's own dump agrees
                     // with flex, so this is a runtime-vs-cpp divergence, not
                     // a layout math error). awt's mount carries 667/668=1.
-                    const declared = propByKey(o.props, 667) != null or propByKey(o.props, 668) != null;
+                    const stacked = ip >= 0 and propU(layoutStyleProps(dec, cidx, @intCast(ip)), 655, 0) == 2 and
+                        propU(layoutStyleProps(dec, cidx, @intCast(ip)), 598, 2) == 0;
+                    const declared = stacked or propByKey(o.props, 667) != null or propByKey(o.props, 668) != null;
                     const fr = if (declared) layoutWorldRect(dec, cidx, i) orelse .{ 0, 0, 0, 0 } else .{ 0, 0, 0, 0 };
                     var abp = ip;
                     var layoutChain = ip >= 0 and dec.objects[@intCast(ip)].type_key == 409;
