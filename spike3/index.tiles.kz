@@ -33,7 +33,7 @@ pub const TileRun = []const TileSegment;
     target.path.appendSlice(target.alloc, segments) catch unreachable;
 }
 
-// Only the dedicated benchmark driver can suppress frame capture.
+// Benchmark and drawable delivery both bypass frame capture.
 var tileBench = false;
 extern fn drainTiles() void;
 ~pub tor measureTiles { s: *Scene<instance> }
@@ -56,4 +56,18 @@ extern fn drainTiles() void;
     drainTiles();
     const ns = timer.read();
     std.debug.print("tiles warm={d} frames={d} drained_ns={d} ns_per_frame={d}\n", .{warm,n-warm,ns,ns/(n-warm)});
+}
+
+// Oshun paces callbacks by drawable availability. Ignore long suspensions.
+var liveClock: ?std.time.Timer = null;
+~pub tor liveTick { s: *Scene<instance> }
+~proc liveTick|zig {
+    const elapsed = if (liveClock) |*timer| timer.lap() else 0;
+    if (liveClock == null) liveClock = std.time.Timer.start() catch unreachable;
+    const dt = @as(f64, @floatFromInt(@min(elapsed, 100_000_000))) / 1e9;
+    tileBench = true;
+    defer tileBench = false;
+    _ = advance_event.handler(&.{ .s = s, .dt = dt });
+    _ = render_event.handler(&.{ .s = s });
+    drainTiles();
 }

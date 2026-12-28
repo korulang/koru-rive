@@ -68,3 +68,14 @@ pub fn addTiles(b: *std.Build, exe: *std.Build.Step.Compile) void {
     exe.linkFramework("Foundation");
     exe.linkSystemLibrary("objc");
 }
+
+pub fn addTileWindow(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    const step = b.addSystemCommand(compiler(b.allocator));
+    step.addFileArg(b.path("rive/metal/canvas.metal"));
+    step.addArg("-o");
+    exe.root_module.addAnonymousImport("tile-window.metallib", .{ .root_source_file = step.addOutputFileArg("window.metallib") });
+    const host = b.addSystemCommand(&.{ "xcrun", "clang", "-fobjc-arc", "-c" });
+    host.addFileArg(b.path("rive/metal/tile_window.m"));
+    host.addArg("-o");
+    exe.addObjectFile(host.addOutputFileArg("window.o"));
+}

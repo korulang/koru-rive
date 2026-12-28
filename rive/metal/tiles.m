@@ -29,6 +29,7 @@ static void dispatch(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineStat
 static id<MTLCommandBuffer> pending[3], frame;
 static id<MTLBuffer> bits, rgba, paints, stops, texels, atlas, prefix;
 static unsigned cursor;
+static unsigned sceneWidth, sceneHeight;
 static BOOL profile;
 static double coverMs, compositeMs, setupMs, encodeMs, submitMs;
 static size_t strips, jobsTotal, edgeLists, payload, kept;
@@ -82,6 +83,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
             coverMs=compositeMs=setupMs=encodeMs=submitMs=0;
             strips=jobsTotal=edgeLists=payload=kept=0;
             // Tracked writes on one queue preserve unchanged final tiles.
+            sceneWidth=info[0]; sceneHeight=info[3];
             size_t pixels=(size_t)info[0]*info[3]*4;
             if (!rgba || rgba.length!=pixels)
                 rgba = [device newBufferWithLength:pixels options:0];
@@ -178,4 +180,11 @@ void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t 
         }
         cursor=(cursor+1)%3;
     }
+}
+
+// Live presentation borrows the persistent straight-alpha resolve after drain.
+id<MTLBuffer> tileResolve(unsigned *w, unsigned *h) {
+    *w=sceneWidth;
+    *h=sceneHeight;
+    return rgba;
 }
