@@ -7,6 +7,7 @@
 
 const SwFrame = @import("rive/sw_raster.zig").Frame;
 var sw_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var sw_sources = @import("rive/sw_raster.zig").Sources{.alloc=std.heap.page_allocator};
 var sw_target: ?SwFrame = null;
 
 // Only the most recent successful flush can supply a frame.save.
@@ -32,6 +33,7 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 ~pub tor frame.flush { f: i64 }
 ~proc frame.flush|zig {
     _ = f;
+    if (sw_sources.active != null) @panic("sw: unclosed source");
     const rgba = swFrame().resolve();
     const path = swOutput();
     std.fs.cwd().writeFile(.{ .sub_path = path, .data = rgba }) catch @panic("sw: failed to write RGBA");
@@ -96,8 +98,7 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 
 ~pub tor script.releaseCanvas { id: usize }
 ~proc script.releaseCanvas|zig {
-    _ = id;
-    @panic("sw: unsupported script canvas");
+    sw_sources.release(id);
 }
 
 ~pub tor clip.pushLocalEvenOdd { f: i64, verbs: []f64, pts: []f64 }
@@ -133,14 +134,12 @@ fn finishScriptPath() void { @panic("sw: unsupported script path"); }
 
 ~pub tor script.beginSource { id: usize, w: u32, h: u32 }
 ~proc script.beginSource|zig {
-    _ = id; _ = w; _ = h;
-    @panic("sw: unsupported script.beginSource");
+    sw_sources.begin(swFrame(),id,w,h);
 }
 
 ~pub tor script.endSource { id: usize }
 ~proc script.endSource|zig {
-    _ = id;
-    @panic("sw: unsupported script.endSource");
+    sw_sources.end(swFrame(),id);
 }
 
 ~pub tor script.renderCanvas { draw: ScriptGpu.Draw, id: usize, opacity: f64, tick: f64 }
@@ -292,4 +291,10 @@ pub const BoundNumberRun = @import("rive/binding.zig").Run;
 ~proc draw.skinnedMesh|zig {
     _ = f;
     swFrame().skinnedMesh(.{.bones=boneMats,.verts=verts,.indices=widx,.weights=wval,.triangles=tris});
+}
+
+~pub tor draw.sourceMesh { f: i64, boneMats: []f64, verts: []f64, widx: []i64, wval: []f64, tris: []i64, uvs: []f64, id: usize }
+~proc draw.sourceMesh|zig {
+    _ = f;
+    sw_sources.draw(swFrame(),id,.{.bones=boneMats,.verts=verts,.indices=widx,.weights=wval,.triangles=tris},uvs);
 }

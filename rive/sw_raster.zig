@@ -508,6 +508,35 @@ pub const Frame = struct {
         }
     }
 
+    pub fn textureMesh(f: *Frame, mesh: Mesh, uvs: []const f64, texture: Image, opacity: f64, mode: i64, amount: f64) void {
+        if (uvs.len != mesh.verts.len) @panic("sw: missing mesh UVs");
+        var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer tmp.deinit();
+        const points = mesh.deform(tmp.allocator());
+        const m = f.ctm();
+        for (0..mesh.triangles.len / 3) |i| {
+            var p: [3]Point = undefined;
+            var uv: [3]Point = undefined;
+            for (0..3) |j| {
+                const idx: usize = @intCast(mesh.triangles[3 * i + j]);
+                p[j] = map(m, points[idx]);
+                uv[j] = .{ uvs[2 * idx], uvs[2 * idx + 1] };
+            }
+            // Interpolate UVs on the unsnapped triangle. The ordinary
+            // half-open winding scan assigns shared samples to one face.
+            const bary = inverse(triangleBasis(p)) orelse continue;
+            const paint = Paint{ .texture = texture, .inv = compose(triangleBasis(uv), bary), .opacity = opacity, .mode = mode, .amount = amount };
+            const path = [_]Segment{ .{ .move = p[0] }, .{ .line = p[1] }, .{ .line = p[2] }, .close };
+            f.raster(&path, identity, false, [1]Paint{paint}, false);
+        }
+    }
+
+    fn triangleBasis(points: [3]Point) Matrix {
+        const a = points[1] - points[0];
+        const b = points[2] - points[0];
+        return .{ a[0], a[1], b[0], b[1], points[0][0], points[0][1] };
+    }
+
     pub fn image(f: *Frame, uri: []const u8, width: f64, height: f64, ox: f64, oy: f64, opacity: f64, fitted: bool, mode: i64, amount: f64) void {
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
@@ -1044,4 +1073,93 @@ test "four bone slots deform a shared edge before one translucent fill" {
         const expected: [4]u8 = if (i % 5 == 2 or i % 5 == 3) .{ 255, 0, 0, 128 } else @splat(0);
         try std.testing.expectEqual(expected, pixels[4 * i ..][0..4].*);
     }
+}
+
+// A finished source owns its resolved bytes independently of the frame
+// arena. Source mesh consumption releases the ID after all triangles.
+pub const Sources = struct {
+    alloc: Allocator,
+    saved: ?Frame = null,
+    active: ?usize = null,
+    images: std.AutoHashMapUnmanaged(usize, Image) = .empty,
+
+    pub fn begin(s: *Sources, f: *Frame, id: usize, w: usize, h: usize) void {
+        if (s.active != null or f.transforms.items.len != 0 or f.clips.items.len != 0) @panic("sw: invalid source scope");
+        if (s.images.get(id)) |im| if (im.width != w or im.height != h) @panic("sw: source size changed");
+        s.saved = f.*;
+        s.active = id;
+        f.* = Frame.init(f.alloc, w, h);
+    }
+    pub fn end(s: *Sources, f: *Frame, id: usize) void {
+        if (s.active != id) @panic("sw: mismatched source end");
+        const data = f.resolve();
+        const entry = s.images.getOrPut(s.alloc, id) catch unreachable;
+        if (entry.found_existing) s.alloc.free(entry.value_ptr.pixels);
+        entry.value_ptr.* = .{ .width = f.width, .height = f.height, .channels = 4, .pixels = s.alloc.dupe(u8, data) catch unreachable };
+        f.* = s.saved.?;
+        s.saved = null;
+        s.active = null;
+    }
+    pub fn release(s: *Sources, id: usize) void {
+        if (s.active == id) @panic("sw: release of active source");
+        const entry = s.images.fetchRemove(id) orelse return;
+        s.alloc.free(entry.value.pixels);
+        if (s.images.count() == 0) {
+            s.images.deinit(s.alloc);
+            s.images = .empty;
+        }
+    }
+    pub fn draw(s: *Sources, f: *Frame, id: usize, mesh: Frame.Mesh, uvs: []const f64) void {
+        if (s.active == id) @panic("sw: source feedback");
+        const im = s.images.get(id) orelse @panic("sw: missing source");
+        defer s.release(id);
+        f.textureMesh(mesh, uvs, im, 1, 3, 0);
+    }
+};
+
+test "source redraw, affine UV orientation, diagonal ownership and release" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 3, 2);
+    var sources = Sources{ .alloc = std.testing.allocator };
+    for (0..2) |i| {
+        sources.begin(&f, 7, 2, 2);
+        if (i == 0) {
+            rect(&f, 0, 0, 2, 2);
+            f.fill(0, 1, 0, 1, false);
+        } else {
+            rect(&f, 0, 0, 2, 1);
+            f.fill(1, 0, 0, 0.5, false);
+            rect(&f, 0, 1, 1, 1);
+            f.fill(0, 0, 1, 0.5, false);
+        }
+        sources.end(&f, 7);
+    }
+    const mesh = Frame.Mesh{ .bones = &.{ 1, 0, 0, 1, 0, 0 }, .verts = &.{ 0, 0, 2, 0, 2, 2, 0, 2 }, .indices = &([_]i64{0} ** 16), .weights = &([_]f64{ 255, 0, 0, 0 } ** 4), .triangles = &.{ 0, 1, 2, 0, 3, 2, 0, 0, 0 } };
+    f.push(.{ 1, 0, 0, 1, 1, 0 });
+    sources.draw(&f, 7, mesh, &.{ 0, 1, 1, 1, 1, 0, 0, 0 });
+    f.pop();
+    try std.testing.expectEqual(@as(usize, 0), sources.images.count());
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 255, 128, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 128, 255, 0, 0, 128 }, f.resolve());
+}
+
+test "resolved sources survive frame teardown and release independently" {
+    var sources = Sources{ .alloc = std.testing.allocator };
+    {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var frame = Frame.init(arena.allocator(), 1, 1);
+        for (1..3) |id| {
+            sources.begin(&frame, id, 1, 1);
+            rect(&frame, 0, 0, 1, 1);
+            frame.fill(0, 1, 0, 1, false);
+            sources.end(&frame, id);
+        }
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, frame.resolve());
+    }
+    sources.release(1);
+    try std.testing.expect(!sources.images.contains(1));
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, sources.images.get(2).?.pixels);
+    sources.release(2);
+    try std.testing.expectEqual(@as(usize, 0), sources.images.count());
 }
