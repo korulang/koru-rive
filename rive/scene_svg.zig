@@ -119,6 +119,19 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             }
             out.writeAll("\"/></clipPath>") catch unreachable;
         }
+        // Apply after transparency culling, so hidden live coordinates
+        // never leak into a mask definition.
+        fn fillStyle(alloc: std.mem.Allocator, out: *std.ArrayList(u8), style: []const u8, inner: ?[2]f64, path: []const u8, seq: *usize) []const u8 {
+            const shift = inner orelse return style;
+            if (shift[0] == 0 and shift[1] == 0)
+                return std.fmt.allocPrint(alloc, " visibility=\"hidden\"{s}", .{style}) catch unreachable;
+            // Subtract the translated silhouette via a luminance mask.
+            // The painted path supplies the original clip.
+            const id = seq.*;
+            seq.* += 1;
+            out.writer(alloc).print("<mask id=\"m{d}\"><path fill=\"white\" d=\"{s}\"/><path fill=\"black\" transform=\"translate({d} {d})\" d=\"{s}\"/></mask>\n", .{ id, path, shift[0], shift[1], path }) catch unreachable;
+            return std.fmt.allocPrint(alloc, " mask=\"url(#m{d})\"{s}", .{ id, style }) catch unreachable;
+        }
         pub fn of(alloc: std.mem.Allocator, invs: []const ast.Invocation, abW: f32, abH: f32, gradDefs: []const u8, bindVals: *std.StringHashMap([]const u8)) []const u8 {
             var out = std.ArrayList(u8).empty;
             // Contain the fractional artboard in the integer pixel viewport.
@@ -140,7 +153,9 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             var groupStart: usize = 0;
             var groupBody: usize = 0;
             var gradSeq: usize = 0;
-            var emptyInner = false;
+            var inner: ?[2]f64 = null;
+            var axes = [4]f64{ 1, 0, 0, 1 };
+            var maskId: usize = 0;
             var clips = std.ArrayList(bool).empty;
             defer clips.deinit(alloc);
             for (invs) |inv| {
@@ -162,20 +177,25 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                 // from its bounds. Clipping that inverse to the original
                 // silhouette leaves no interior at zero blur and offset.
                 if (std.mem.eql(u8, cat, "feather")) {
-                    emptyInner = std.mem.eql(u8, opRaw, "pushInner");
-                    if (emptyInner) {
-                        for ([_][]const u8{ "strength", "offX", "offY" }) |key| {
-                            const expr = arg(inv.args, key) orelse unreachable;
-                            if ((std.fmt.parseFloat(f64, kf(alloc, bindVals, expr)) catch -1) != 0) emptyInner = false;
+                    inner = null;
+                    if (!std.mem.eql(u8, opRaw, "pushInner")) continue;
+                    var samples: [3]f64 = undefined;
+                    for ([_][]const u8{ "strength", "offX", "offY" }, &samples) |key, *v| {
+                        const expr = arg(inv.args, key) orelse unreachable;
+                        v.* = std.fmt.parseFloat(f64, kf(alloc, bindVals, expr)) catch std.math.nan(f64);
+                    }
+                    const strength, const x, const y = samples;
+                    if (strength != 0 or !std.math.isFinite(x + y)) continue;
+                    inner = .{ x, y };
+                    if (std.mem.eql(u8, arg(inv.args, "spaceWorld") orelse "", "1")) {
+                        const det = axes[0] * axes[3] - axes[1] * axes[2];
+                        if (!std.math.isFinite(det)) inner = null else if (det != 0) {
+                            inner = .{ (axes[3] * x - axes[2] * y) / det, (axes[0] * y - axes[1] * x) / det };
                         }
                     }
                     continue;
                 }
-                const blend = if (std.mem.endsWith(u8, opRaw, "Blend")) blendStyle(inv.args) else "";
-                const style = if (emptyInner and std.mem.startsWith(u8, opRaw, "fill"))
-                    std.fmt.allocPrint(alloc, " visibility=\"hidden\"{s}", .{blend}) catch unreachable
-                else
-                    blend;
+                const style: []const u8 = if (std.mem.endsWith(u8, opRaw, "Blend")) blendStyle(inv.args) else "";
                 const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
                 // Hidden paints still consume the path. Avoid serializing
                 // their live vertex expressions into the static SVG.
@@ -186,6 +206,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const b = kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0");
                     const c = kf(alloc, bindVals, arg(inv.args, "c") orelse "0.0");
                     const dd = kf(alloc, bindVals, arg(inv.args, "d") orelse "1.0");
+                    for (&axes, [_][]const u8{ a, b, c, dd }) |*axis, expr| axis.* = std.fmt.parseFloat(f64, expr) catch std.math.nan(f64);
                     const e = kf(alloc, bindVals, arg(inv.args, "e") orelse "0.0");
                     const g = kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0");
                     out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<g transform=\"matrix({s} {s} {s} {s} {s} {s})\">\n", .{ a, b, c, dd, e, g }) catch unreachable) catch unreachable;
@@ -225,7 +246,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     const bb = byte(alloc, kf(alloc, bindVals, arg(inv.args, "b") orelse "0.0"));
                     const al = opacity(alloc, bindVals, arg(inv.args, "a") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, al) catch -1) == 0) continue;
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ style, d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"rgb({s},{s},{s})\" fill-opacity=\"{s}\"/>\n", .{ fillStyle(alloc, &out, style, inner, d.items, &maskId), d.items, rr, gg, bb, al }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "stroke")) {
                     const rr = byte(alloc, kf(alloc, bindVals, arg(inv.args, "r") orelse "0.0"));
                     const gg = byte(alloc, kf(alloc, bindVals, arg(inv.args, "g") orelse "0.0"));
@@ -242,7 +263,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     defer gradSeq += 1;
                     const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");
                     if ((std.fmt.parseFloat(f64, opc) catch -1) == 0) continue;
-                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ style, d.items, gradSeq, opc }) catch unreachable) catch unreachable;
+                    out.appendSlice(alloc, std.fmt.allocPrint(alloc, "<path{s} d=\"{s}\" fill=\"url(#g{d})\" opacity=\"{s}\"/>\n", .{ fillStyle(alloc, &out, style, inner, d.items, &maskId), d.items, gradSeq, opc }) catch unreachable) catch unreachable;
                 } else if (std.mem.eql(u8, cat, "draw") and std.mem.eql(u8, op, "strokeGradient")) {
                     defer gradSeq += 1;
                     const opc = opacity(alloc, bindVals, arg(inv.args, "opacity") orelse "1.0");

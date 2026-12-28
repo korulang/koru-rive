@@ -5514,7 +5514,7 @@ fn bgCompose(alloc: std.mem.Allocator, parent: []const u8, local: []const u8) []
 
 // Resolve the same mount crossings as bgMount for the static entry
 // projection. Runtime layout boxes require a live solve.
-fn textEntry(dec: *const core.Decoded, spine: []const SpineEntry, values: *const std.AutoHashMap(u64, f64), local: Mat2) ?Mat2 {
+fn mountedEntry(dec: *const core.Decoded, spine: []const SpineEntry, values: *const std.AutoHashMap(u64, f64), local: Mat2) ?Mat2 {
     if (spine.len == 0) return null;
     var world = spine[0].crossBase;
     for (spine) |mount| {
@@ -12419,15 +12419,15 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     var bindMap = buildBindMap(&dec, allocator);
     defer bindMap.deinit();
     // Keep sampled entry values separate from the runtime bind pose.
-    var textValues = bindMap.clone() catch unreachable;
-    defer textValues.deinit();
-    var textTracks = trackEvals.iterator();
-    while (textTracks.next()) |track| {
+    var entryTransforms = bindMap.clone() catch unreachable;
+    defer entryTransforms.deinit();
+    var transformTracks = trackEvals.iterator();
+    while (transformTracks.next()) |track| {
         const prop = track.key_ptr.* & 0xffff;
         if (prop < 13 or prop > 17) continue;
         const sample = bindVals.get(track.value_ptr.*) orelse continue;
         const number = std.fmt.parseFloat(f64, sample) catch continue;
-        textValues.put(track.key_ptr.*, number) catch unreachable;
+        entryTransforms.put(track.key_ptr.*, number) catch unreachable;
     }
     collectArtboard(&dec, &cidx, ab, ab, cfRoot, null, allocator, &draws, clipSrcs.items, &trackEvals, clock, smAnimArg, null, null, childAnims.items, &.{}, &bindMap, &lrtState, null);
     // Use the live constraint solver's position and tangent together.
@@ -14496,7 +14496,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                                 const args = allocator.alloc(ast.Arg, 7) catch unreachable;
                                 args[0] = mkArg.f(allocator, "f", frame);
                                 const live = if (dc.textBase) |base| bgCompose(allocator, base, worldLitExpr(allocator, wm)) else null;
-                                const entry = if (live != null) textEntry(&dec, dc.spine, &textValues, wm) else null;
+                                const entry = if (live != null) mountedEntry(&dec, dc.spine, &entryTransforms, wm) else null;
                                 for ([_][]const u8{ "a", "b", "c", "d", "e", "g" }, 0..) |name, j| {
                                     if (j >= 4 and keyedOffset != null) {
                                         const axis = j - 4;
@@ -15008,6 +15008,17 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                             for (0..2) |axis| offset[axis] = std.fmt.allocPrint(allocator, "{s}[{d}] * ({s}) + {s}[{d}] * ({s})", .{ base, axis, dx, base, axis + 2, dy }) catch unreachable;
                         } else {
                             for (0..2) |axis| offset[axis] = xfLin(allocator, dc.base[axis], dc.base[axis + 2], dx, dy);
+                        }
+                    }
+                    // Project world directions through the mount only.
+                    // The SVG mask will undo the paint's full linear CTM.
+                    if (f.space_world) project: {
+                        const x = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, offXE orelse ff(allocator, f.offX))) catch break :project;
+                        const y = std.fmt.parseFloat(f64, svg.kf(allocator, &bindVals, offYE orelse ff(allocator, f.offY))) catch break :project;
+                        if (x == 0 and y == 0) break :project;
+                        const axes = if (dc.spine.len == 0) dc.base else mountedEntry(&dec, dc.spine, &entryTransforms, matIdent()) orelse break :project;
+                        for (0..2) |axis| {
+                            bindVals.put(offset[axis], ff(allocator, axes[axis] * x + axes[axis + 2] * y)) catch unreachable;
                         }
                     }
                     const rtArgs = allocator.alloc(ast.Arg, 7) catch unreachable;

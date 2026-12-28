@@ -144,6 +144,25 @@ def check_entry(work, name, board, autoplay=False):
             actual = float(path.get("opacity", path.get(kind + "-opacity", "1")))
             if abs(actual - alpha) > 0.000051:
                 raise ValueError(f"expected {alpha} opacity, got {actual}")
+        # A shifted inner fill subtracts its own silhouette. Unshifted
+        # masks have empty coverage and no translated path.
+        masked = [path for path in paths if path.get("mask")]
+        expected_masks = 0
+        shifted = False
+        for op in ops:
+            if op["op"] == "feather.pushInner":
+                shifted = op["strength"] == 0 and op["off"] != [0, 0]
+            elif op["op"] == "feather.pop":
+                shifted = False
+            elif shifted and op["op"].startswith("draw.fill"):
+                expected_masks += op.get("opacity", op.get("rgba", [0])[-1]) > 0
+        if len(masked) != expected_masks:
+            raise ValueError(f"{len(masked)} shifted masks for {expected_masks} paints")
+        for path in masked:
+            mask = svg.find(f".//{{*}}mask[@id='{path.get('mask')[5:-1]}']")
+            base, cut = list(mask)
+            if base.get("d") != path.get("d") or cut.get("d") != path.get("d"):
+                raise ValueError("inner mask lost its paint contour")
         gradients = [op for op in ops if "Gradient" in op["op"] and op["opacity"] > 0]
         refs = [path.get("stroke", path.get("fill")) for path in paths]
         for ref, draw in zip((v for v in refs if v.startswith("url(")), gradients):
