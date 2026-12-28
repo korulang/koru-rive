@@ -22,25 +22,38 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def build(work):
+def build(work, *, motion=False):
     setup(work)
-    shutil.copy(ROOT / "bench-gate.kz", work)
+    if motion:
+        # Save the dt=0 render before frames() advances the same scene.
+        (work / "bench-gate.kz").write_text("""~import std/io
+~import kr/spike3
+~kr/spike3:create(): s |> kr/spike3:advance(s, dt: 0.0) |> kr/spike3:render(s) |> kr/spike3:frame.save(dir: ".", index: 0) |> kr/spike3:frames(s) |> kr/spike3:free(s)
+""")
+    else:
+        shutil.copy(ROOT / "bench-gate.kz", work)
     asset = work / "input.riv"
     shutil.copy(BALL, asset)
     exe = work / "ball"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SPIKE3_", "RIVE_"))}
-    env.update(SPIKE3_RIV=str(asset), SPIKE3_AB="Artboard", SPIKE3_ROOT_PLAYBACK="autoplay")
+    env.update(SPIKE3_RIV=str(asset), SPIKE3_AB="Artboard")
+    if not motion:
+        env["SPIKE3_ROOT_PLAYBACK"] = "autoplay"
     run("koruc", "build", "bench-gate.kz", "--build=sw", "-O", "ReleaseFast",
         "-o", exe, cwd=work, env=env)
     asset.unlink()
     return exe
 
 
-def render(work, exe):
+def verify_sandbox():
     # Confirm the policy rejects the real fixture even by absolute path.
     probe = subprocess.run([*SANDBOX, "/bin/cat", BALL], capture_output=True)
     if not probe.returncode or probe.stdout or b"Operation not permitted" not in probe.stderr:
         raise RuntimeError(f"asset isolation failed: {probe.stderr!r}")
+
+
+def render(work, exe):
+    verify_sandbox()
     frames = []
     for attempt in range(2):
         dest = work / f"isolated-{attempt}"
