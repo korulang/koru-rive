@@ -156,6 +156,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             var inner: ?[2]f64 = null;
             var axes = [4]f64{ 1, 0, 0, 1 };
             var maskId: usize = 0;
+            var pendingClip: ?[]const u8 = null;
             var clips = std.ArrayList(bool).empty;
             defer clips.deinit(alloc);
             for (invs) |inv| {
@@ -167,7 +168,12 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     if (std.mem.startsWith(u8, opRaw, "push")) {
                         const id = bindVals.get(arg(inv.args, "verbs") orelse "");
                         clips.append(alloc, id != null) catch unreachable;
-                        if (id) |key| out.writer(alloc).print("<g clip-path=\"url(#c{s})\">\n", .{key}) catch unreachable;
+                        // A local clip is pushed under a temporary transform.
+                        // Its entry contour is in world coordinates, so open
+                        // the SVG scope after that transform has been popped.
+                        if (std.mem.startsWith(u8, opRaw, "pushLocal")) {
+                            pendingClip = id;
+                        } else if (id) |key| out.writer(alloc).print("<g clip-path=\"url(#c{s})\">\n", .{key}) catch unreachable;
                     } else if (std.mem.eql(u8, opRaw, "pop") and (clips.pop() orelse false)) {
                         out.appendSlice(alloc, "</g>\n") catch unreachable;
                     }
@@ -219,6 +225,10 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     else
                         out.appendSlice(alloc, "</g>\n") catch unreachable;
                     groupBody = 0;
+                    if (pendingClip) |key| {
+                        out.writer(alloc).print("<g clip-path=\"url(#c{s})\">\n", .{key}) catch unreachable;
+                        pendingClip = null;
+                    }
                 } else if (std.mem.eql(u8, cat, "path") and std.mem.eql(u8, op, "move")) {
                     const x = arg(inv.args, "x") orelse "0.0";
                     const y = arg(inv.args, "y") orelse "0.0";

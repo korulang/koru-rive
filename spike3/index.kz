@@ -6881,7 +6881,7 @@ fn firstTextPaint(dec: *const core.Decoded, cidx: *const ChildIndex, textIdx: us
 fn xfBindVal(e: ?[]const u8, staticV: f64, bindVals: *std.StringHashMap([]const u8)) f64 {
     const s = e orelse return staticV;
     const lp = std.mem.indexOfScalar(u8, s, '(') orelse return staticV;
-    const lit = bindVals.get(s[0..lp]) orelse return staticV;
+    const lit = bindVals.get(s) orelse bindVals.get(s[0..lp]) orelse return staticV;
     return std.fmt.parseFloat(f64, lit) catch staticV;
 }
 fn xfScalar(alloc: std.mem.Allocator, e: ?[]const u8, v: f64) []const u8 {
@@ -13234,6 +13234,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             var cPts = std.ArrayList(V2).empty;
             defer cPts.deinit(allocator);
             var live: ?[]const u8 = null;
+            var entryClip: ?[]V2 = null;
             var clipRanges = std.ArrayList(ClipRange).empty;
             defer clipRanges.deinit(allocator);
             var clipPaths = std.ArrayList(APt).empty;
@@ -13306,6 +13307,14 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                     if (mount.chainAnim or mount.originRt != null or chainHasCons(&dec, &consByNode, mount.instIdx)) break true;
                 } else false;
                 if (inverseSource != null and (movingMount or clipPaths.items.len > 0 or chainXformAnim(&trackEvals, &dec, srcIdx) or chainHasCons(&dec, &consByNode, srcIdx))) {
+                    // walkClip has already applied the source world. Retain
+                    // the entry contour before lowering to local coordinates
+                    // for the dynamic player. Deformed clips need live points.
+                    if (clipPaths.items.len == 0 and !chainHasCons(&dec, &consByNode, srcIdx)) {
+                        const points = allocator.dupe(V2, cPts.items) catch unreachable;
+                        for (points) |*pt| pt.* = xformV(pt.*, dc.base);
+                        entryClip = points;
+                    }
                     xformPts(&cPts, inverseSource.?);
                     cwExtra.put(srcIdx, {}) catch unreachable;
                     const mask = dc.anim orelse smAnimArg orelse "0";
@@ -13347,8 +13356,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             const pref = if (clipPaths.items.len != 0)
                 std.fmt.allocPrint(allocator, "__clip_pts_{d}({s}, {s})", .{clipCount, clock, dc.anim orelse smAnimArg orelse "0"}) catch unreachable
             else std.fmt.allocPrint(allocator, "&__clip_{d}_pts", .{clipCount}) catch unreachable;
-            if (!moving and clipPaths.items.len == 0) {
-                svg.worldClip(allocator, &gradDefs, clipCount, cVerbs.items, cPts.items, odd);
+            if ((!moving and clipPaths.items.len == 0) or entryClip != null) {
+                svg.worldClip(allocator, &gradDefs, clipCount, cVerbs.items, entryClip orelse cPts.items, odd);
                 bindVals.put(vref, std.fmt.allocPrint(allocator, "{d}", .{clipCount}) catch unreachable) catch unreachable;
             }
             clipCount += 1;

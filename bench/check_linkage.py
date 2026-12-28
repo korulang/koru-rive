@@ -70,6 +70,16 @@ def check_entry(work, name, board, autoplay=False):
         contour = svg.find(f".//{{*}}clipPath[@id='{ref[5:-1]}']/{{*}}path")
         if contour is None or not contour.get("d").startswith("M 842.194 452.73206"):
             raise ValueError("incorrect world-space screen clip")
+        if autoplay:
+            # The local moon clip survives the pop of its temporary
+            # transform. Its paint lives under a different transform.
+            moon, = [g for g in svg.findall(".//{*}g[@clip-path]")
+                     if any(p.get("d").startswith("M -1.2228903 ")
+                            for p in g.findall("./{*}g/{*}path"))]
+            clip_id = moon.get("clip-path")[5:-1]
+            clip = svg.find(f".//{{*}}clipPath[@id='{clip_id}']/{{*}}path")
+            if clip is None or not clip.get("d").startswith("M 500.62592 215.31233"):
+                raise ValueError("incorrect world-space moon clip")
         image, = svg.findall(".//{*}image")
         draw, = [op for op in ops if op["op"] == "draw.image"]
         placement = tuple(float(image.get(k, "0")) for k in ("x", "y", "width", "height", "opacity"))
