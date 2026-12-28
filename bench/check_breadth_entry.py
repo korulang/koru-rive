@@ -1,4 +1,4 @@
-"""Probe repaired regions of Scoreboard, Data Viz, Spotify Kids and Electrified Button in seven browser poses."""
+"""Probe repaired regions of the breadth corpus in seven browser poses."""
 import argparse
 from pathlib import Path
 
@@ -91,6 +91,35 @@ def electric(frames):
         cold = (b > 230) & (r < 190)
         result.append(bounds(body[244:254])[:2] + bounds(hot[222:260]) + bounds(cold[260:]))
     return np.array(result)
+
+
+def paragraph(frames):
+    lines = []
+    for frame in frames:
+        # The small type has little fully opaque ink. Track each line separately.
+        red = frame[:, :, 0]
+        rows = []
+        for top in (118, 126, 134, 142):
+            y, x = np.where(red[top:top + 7] < 205)
+            if not len(x):
+                raise ValueError("missing body line")
+            rows.extend([x.min(), x.max(), y.mean()])
+        lines.append(rows)
+    return np.array(lines)
+
+
+def drops(frames):
+    boxes = []
+    for frame in frames:
+        r, g, b = frame.transpose(2, 0, 1)
+        green = (r > 130) & (r < 210) & (g > 215) & (b < 65)
+        if green[410:, 370:].any():
+            raise ValueError("floor drops visible before first scale key")
+        # Six grouped ellipses. Only the lower tip of the fifth clears the disk.
+        for x, y, w, h in [(220, 178, 18, 14), (230, 211, 34, 46), (307, 204, 26, 28),
+                           (291, 231, 18, 22), (276, 286, 14, 12), (279, 309, 22, 26)]:
+            boxes.append(bounds(green[y:y + h, x:x + w]))
+    return np.array(boxes)
 
 
 def dashboard(frames):
@@ -187,6 +216,7 @@ if __name__ == "__main__":
                                ("data_viz_demo", number_contrast, 4),
                                ("electrified_button_simple", electric, 2),
                                ("data_viz_demo", circle_strip, 1),
+                               ("game_menu_ad_police_files", paragraph, 1), ("zombie_skins", drops, 1),
                                ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
         print(probe.__name__, end=" ")
         check(args.work, args.refs or args.work, name, probe, limit)
