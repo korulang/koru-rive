@@ -17,7 +17,7 @@ pub fn rect(comptime ct: Container, comptime kids: []const Kid, s: anytype, anim
     const padB = read(ct.padBS, s, anim);
     const cw = pw - padL - padR;
     const ch = ph - padT - padB;
-    if (cw <= 0 or ch <= 0) return .{ 0, 0, 0, 0 };
+    if (cw < 0 or ch < 0 or (cw == 0 and ch == 0)) return .{ 0, 0, 0, 0 };
     const availMain = if (horiz) cw else ch;
     const crossExtent = if (horiz) ch else cw;
     const gap = if (horiz) gapH else gapV;
@@ -175,4 +175,89 @@ test "Summary sides and ListItem margin use their selected animation tracks" {
     };
     try std.testing.expectEqual(@as(f64, 0), rect(list, &.{item}, menu, idle, 100, 40, 1, Slots.read)[0]);
     try std.testing.expectEqual(@as(f64, 20), rect(list, &.{item}, menu, click, 100, 40, 1, Slots.read)[0]);
+}
+
+pub fn fitScale(fit: u64, x: f32, y: f32) [2]f32 {
+    const k = switch (fit) {
+        1 => @min(x, y),
+        2 => @max(x, y),
+        3 => x,
+        4 => y,
+        5 => 1,
+        6 => @min(1, x, y),
+        else => return .{ x, y },
+    };
+    return .{ k, k };
+}
+
+pub fn leafBody(a: std.mem.Allocator, parent: i64, node: []const u8, off: [2]f32, w: f32, h: f32, ox: f32, oy: f32, ax: f32, ay: f32) []const u8 {
+    return std.fmt.allocPrint(a,
+        \\    const r = __lrectL_{d}(s,anim);
+        \\    return __packed_layout.contain(r,{s},.{{{d},{d}}},.{{{d},{d}}},.{{{d},{d}}},.{{{d},{d}}});
+    , .{ parent, node, off[0], off[1], w, h, ox, oy, ax, ay }) catch unreachable;
+}
+
+pub fn contain(r: [4]f64, node: [6]f64, off: [2]f64, size: [2]f64, origin: [2]f64, alignment: [2]f64) [6]f64 {
+    const scale = @min(r[2] / size[0], r[3] / size[1]);
+    var m = node;
+    for (0..2) |i| {
+        const shift = (r[i + 2] - size[i] * scale) * (1 + alignment[i]) / 2 + origin[i] * size[i] * scale;
+        m[4] += node[2 * i] * shift;
+        m[5] += node[2 * i + 1] * shift;
+        m[4 + i] += r[i] - off[i];
+    }
+    for (m[0..4]) |*v| v.* *= scale;
+    return m;
+}
+
+fn num(props: anytype, key: u16) ?f32 {
+    for (props) |p| if (p.key == key) return switch (p.value) {
+        .uint => |v| @floatFromInt(v),
+        .dbl => |v| v,
+        else => null,
+    };
+    return null;
+}
+
+// Absolute boxes use the live containing block without joining its flex row.
+pub fn emitAbsolute(out: anytype, pre: []const u8, props: anytype, style: anytype) !void {
+    try out.print("    const p = {s}(s,anim);\n", .{pre});
+    for (0..2) |i| {
+        const k: u16 = @intCast(i);
+        try out.print("    const a{d} = __packed_layout.absoluteAxis(p[{d}],p[{d}],{d},{d},", .{ i, i, i + 2, num(props, 7 + k) orelse 0, num(style, 607 + k) orelse 1 });
+        for (0..2) |side| {
+            const edge: u16 = @intCast(2 * i + side);
+            const unit = num(style, 621 + edge);
+            const value = num(style, 516 + edge);
+            if (unit != null or value != null) try out.print(".{{{d},{d}}}", .{ value orelse 0, unit orelse 1 }) else try out.writeAll("null");
+            try out.writeAll(if (side == 0) "," else ");\n");
+        }
+    }
+    try out.writeAll("    return .{a0[0],a1[0],a0[1],a1[1]};\n}\n");
+}
+
+pub fn absoluteAxis(pos: f64, span: f64, size: f64, unit: f64, leading: ?[2]f64, trailing: ?[2]f64) [2]f64 {
+    const start = if (leading) |e| if (e[1] == 2) span * e[0] / 100 else e[0] else 0;
+    const end = if (trailing) |e| if (e[1] == 2) span * e[0] / 100 else e[0] else 0;
+    const length = if (unit == 2) span * size / 100 else if (leading != null and trailing != null and size == 0) @max(0, span - start - end) else size;
+    return .{ pos + if (leading == null and trailing != null) span - end - length else start, length };
+}
+
+test "bottom-pinned zero-height overlay keeps its overflowing leaf centered" {
+    const Slots = struct {
+        fn read(i: u32, _: void, _: u64) f64 {
+            return ([_]f64{ 0, 2, 7, 171.82422, 134.83203 })[i];
+        }
+    };
+    const holder = Container{ .dir = 1, .algn = 2, .gapHS = 0, .gapVS = 0, .padLS = 0, .padRS = 0, .padTS = 0, .padBS = 0 };
+    const child = Kid{ .idx = 1, .sw = 0, .sh = 0, .wu = 1, .hu = 1, .hasStyle = 1, .wS = 3, .hS = 4, .display = 0, .margin = 0 };
+    const x = absoluteAxis(10, 88, 100, 2, .{ 0, 1 }, .{ 0, 1 });
+    const y = absoluteAxis(20, 73, 0, 1, null, .{ 0, 1 });
+    var r = rect(holder, &.{child}, {}, 0, x[1], y[1], 1, Slots.read);
+    r[0] += x[0];
+    r[1] += y[0];
+    const m = contain(r, .{ 1, 0, 0, 1, 0, 30 }, .{ 0, 0 }, .{ 200, 200 }, .{ 0, 0 }, .{ 0, 0 });
+    try std.testing.expectApproxEqAbs(0.67416015, m[0], 1e-6);
+    try std.testing.expectApproxEqAbs(54, m[4] + 100 * m[0], 1e-6);
+    try std.testing.expectApproxEqAbs(55.583985, m[5] + 100 * m[3], 1e-6);
 }

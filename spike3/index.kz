@@ -989,7 +989,7 @@ const DmatSpec = struct { followBase: ?[]const u8 = null, id: usize, idx: usize,
 // artboard to a draw — the instance node, the child artboard's frame origin,
 // the PARENT artboard's anim mask (gates the instance's own chain), and
 // whether that chain carries transform keyframes. Stored outermost→innermost.
-const SpineEntry = struct { instance: Mat2, instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
+const SpineEntry = struct { solvedBox: bool = false, instance: Mat2, instIdx: usize, origin: Mat2, anim: ?[]const u8, chainAnim: bool, originRt: ?[]const u8 = null, crossBase: Mat2, layout: ?Mat2 };
 // Transform-constraint record: constrained object index -> target object index
 // + strength + constraint kind (83=Transform, 87=Translation, 88=Scale, 89=Rotation) + the full
 // TransformComponentConstraint/TransformSpaceConstraint prop set, decoded once
@@ -3417,28 +3417,9 @@ fn layoutPathSizeOverride(dec: *const core.Decoded, cidx: *const ChildIndex, sha
 fn imageFitLocalMat(dec: *const core.Decoded, idx: usize, base: [2]f32, box: [2]f32, imgW: f32, imgH: f32, controlSized: bool) Mat2 {
     const lw = box[0];
     const lh = box[1];
-    var sx: f32 = 1;
-    var sy: f32 = 1;
-    if (controlSized) {
-        sx = lw / imgW;
-        sy = lh / imgH;
-    } else {
-        const fit = propU(dec.objects[idx].props, 974, 0);
-        switch (fit) {
-            1 => { const s = @min(lw / imgW, lh / imgH); sx = s; sy = s; }, // contain
-            2 => { const s = @max(lw / imgW, lh / imgH); sx = s; sy = s; }, // cover
-            3 => { sx = lw / imgW; sy = lw / imgW; }, // fitWidth
-            4 => { sx = lh / imgH; sy = lh / imgH; }, // fitHeight
-            5 => {}, // none
-            6 => { // scaleDown
-                var s = @min(lw / imgW, lh / imgH);
-                if (s > 1) s = 1;
-                sx = s;
-                sy = s;
-            },
-            else => { sx = lw / imgW; sy = lh / imgH; }, // resize(0)/fill(7)
-        }
-    }
+    const scale = @import("rive/packed_layout.zig").fitScale(if (controlSized) 0 else propU(dec.objects[idx].props, 974, 0), lw / imgW, lh / imgH);
+    const sx = scale[0];
+    const sy = scale[1];
     var offX: f32 = 0;
     var offY: f32 = 0;
     if (!controlSized) {
@@ -5427,6 +5408,11 @@ fn lrtEmitRect(lrt: *LrtState, alloc: std.mem.Allocator, evals: *std.AutoHashMap
     } else if (po.type_key == 409) {
         lrtEmitContainer(lrt, alloc, evals, dec, cidx, pi, out);
         const pre = if (variant == 0) std.fmt.allocPrint(alloc, "__lrect_{d}", .{pi}) catch unreachable else std.fmt.allocPrint(alloc, "__lrectL_{d}", .{pi}) catch unreachable;
+        const st = layoutStyleProps(dec, cidx, idx);
+        if (propU(st, 597, 0) == 2) {
+            @import("rive/packed_layout.zig").emitAbsolute(out.writer(alloc), pre, dec.objects[idx].props, st) catch unreachable;
+            return;
+        }
         out.appendSlice(alloc, std.fmt.allocPrint(alloc, "    const pr = {s}(s, anim);\n    const r = __flex_{d}(s, anim, pr[2], pr[3], {d});\n    if (r[2] <= 0 or r[3] <= 0) return .{{ 0, 0, 0, 0 }};\n    return .{{ pr[0] + r[0], pr[1] + r[1], r[2], r[3] }};\n}}\n", .{ pre, pi, idx }) catch unreachable) catch unreachable;
     } else {
         out.appendSlice(alloc, "    _ = s; _ = anim;\n    return .{ 0, 0, 0, 0 };\n}\n") catch unreachable;
@@ -6119,21 +6105,19 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                     childAnim = ca.arg;
                     break;
                 }
-                // Flex-mounted NestedArtboardLayout(452): the mount IS the
-                // flex item, so its border box (flexWorldRect, in the owning
-                // artboard's layout space) is the mounted artboard's layout
-                // bounds — MOUNTLAYOUT lw/lh in rive-cpp. The child's origin
-                // point lands on the box's origin point: instWm translates
-                // box.xy into parent content-local coords (layout space minus
-                // the parent artboard's own frame-origin offset) and the
-                // frame origin uses the LAYOUT w/h, not authored —
-                // artboard.cpp:3347 layoutWidth()*originX(). Content stays
-                // authored-scale (layout size never rescales artboard
-                // content). An empty authored box can open during playback.
+                // A 452 owns its flex box. A leaf instead fits inside its
+                // parent's resolved box and retains the node transform.
                 var flexBox: ?[4]f32 = null;
                 var mountRtName: ?[]const u8 = null;
                 var mountBgRt: ?[]const u8 = null;
                 var mountOccurrence: ?usize = null;
+                if (o.type_key == 451 and ip >= 0 and dec.objects[@intCast(ip)].type_key == 409 and
+                    propU(o.props, 538, 0) == 1 and cw > 0 and ch > 0 and
+                    !selfChainXformAnim(evals, dec, i) and lrtNeeded(lrt, evals, dec, cidx, i, rootAb)) {
+                    lrtMark(lrt, @intCast(ip), false, true);
+                    const node = worldLitExpr(alloc, worldMatB(dec, i, bindMap));
+                    mountRtName = lrtAddFn(lrt, alloc, @import("rive/packed_layout.zig").leafBody(alloc, ip, node, abOrgOff, cw, ch, ox, oy, propF(o.props, 644, 0), propF(o.props, 645, 0)));
+                }
                 if (o.type_key == 452) {
                     // Flex-mount path requires DECLARED participation: the
                     // instance scale-type overrides (667/668). Mounts without
@@ -6218,7 +6202,7 @@ fn collectArtboard(dec: *const core.Decoded, cidx: *const ChildIndex, abIdx: usi
                 // artboard's frame origin, THIS level's anim mask (gates the
                 // instance chain in the parent artboard), and whether that
                 // chain carries transform keyframes.
-                const sentry: SpineEntry = .{ .instance = instWm, .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
+                const sentry: SpineEntry = .{ .solvedBox = flexBox != null, .instance = instWm, .instIdx = i, .origin = origin, .anim = anim, .chainAnim = selfChainXformAnim(evals, dec, i), .originRt = mountRtName, .crossBase = baseMat, .layout = layout };
                 const childSpine = alloc.alloc(SpineEntry, spine.len + 1) catch unreachable;
                 @memcpy(childSpine[0..spine.len], spine);
                 childSpine[spine.len] = sentry;
@@ -15929,6 +15913,11 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
                 }
                 const om = se.origin;
                 dcode.appendSlice(allocator, std.fmt.allocPrint(allocator, "    m = __mmul([6]f64{{ {s}, {s}, {s}, {s}, {s}, {s} }}, m);\n", .{ ff(allocator, om[0]), ff(allocator, om[1]), ff(allocator, om[2]), ff(allocator, om[3]), ff(allocator, om[4]), ff(allocator, om[5]) }) catch unreachable) catch unreachable;
+                // Static layout mounts store placement in the solved instance.
+                if (se.solvedBox and !se.chainAnim) {
+                    dw.print("    m = __mmul({s}, m);\n", .{worldLitExpr(allocator, se.instance)}) catch unreachable;
+                    continue;
+                }
                 var sn: i64 = @intCast(se.instIdx);
                 var sdepth: usize = 0;
                 while (sn >= 0 and sdepth < 32) : (sdepth += 1) {
