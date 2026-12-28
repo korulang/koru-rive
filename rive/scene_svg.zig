@@ -32,7 +32,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
         }
         // paintAlpha and chainOpacityExpr emit products of literal and
         // keyed factors. Resolve the entire product or leave it unsupported.
-        fn opacity(alloc: std.mem.Allocator, values: *std.StringHashMap([]const u8), expr: []const u8) []const u8 {
+        pub fn opacity(alloc: std.mem.Allocator, values: *std.StringHashMap([]const u8), expr: []const u8) []const u8 {
             if (std.mem.indexOf(u8, expr, " * ") == null) return kf(alloc, values, expr);
             var product: f64 = 1;
             var factors = std.mem.splitSequence(u8, expr, " * ");
@@ -54,7 +54,7 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
                     // trim removed the closing parentheses of the call.
                     const call = std.fmt.allocPrint(alloc, "{s})", .{factor}) catch unreachable;
                     break :blk values.get(call) orelse values.get(factor[0..lp]) orelse return expr;
-                } else factor;
+                } else values.get(factor) orelse factor;
                 product *= std.fmt.parseFloat(f64, literal) catch return expr;
             }
             return ff(alloc, product);
