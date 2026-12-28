@@ -70,7 +70,7 @@ pub const Token = struct {
     source: ?usize = null,
     name: []const u8 = "",
 };
-pub const Op = struct { tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
+pub const Op = struct { pattern: []const u8 = "", tokens: []const Token = &.{}, id: u16, flag: u32 = 0, args: [4]f32 = @splat(0), anim: usize = 0 };
 pub const Plan = struct { sources: []const Source = &.{}, edges: []const Edge = &.{}, ops: []const Op = &.{}, animations: usize = 0 };
 pub const Transformer = struct {
     ctx: *anyopaque,
@@ -202,6 +202,19 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
             if (input.kind == .trigger or input.kind == .index) return decimal(x, 0, 1);
             if (input.kind != .number) return null;
             return decimal(x, @intFromFloat(y), op.flag);
+        },
+        530 => {
+            if (reverse) return input;
+            if (input.kind != .string) return Value.string("");
+            if (op.pattern.len == 0 or y <= @as(f32, @floatFromInt(input.len))) return input;
+            if (y > input.buf.len) return null;
+            var out = Value{ .kind = .string, .len = @intFromFloat(y) };
+            const count = out.len - input.len;
+            const start = if (op.flag == 1) 0 else count;
+            @memcpy(out.buf[start..][0..input.len], input.text());
+            const pad = if (op.flag == 1) input.len else 0;
+            for (out.buf[pad..][0..count], 0..) |*ch, i| ch.* = op.pattern[i % op.pattern.len];
+            return out;
         },
         531 => {
             if (input.kind != .string) return null;
@@ -745,4 +758,18 @@ test "trigger observation, first-frame reverse, coalescing and no feedback" {
         try std.testing.expectEqual(n + 1, convert(.{ .id = 504 }, .{ .kind = .trigger, .n = n }, false, &.{}, 0, true, &.{}).?.n);
         try std.testing.expectEqual(1 - n, convert(.{ .id = 535 }, Value.boolean(i != 0), true, &.{}, 0, true, &.{}).?.n);
     }
+}
+
+test "string pad repeats a byte pattern to length without truncating the input" {
+    var op = Op{ .id = 530, .pattern = "0", .args = .{ 2, 0, 0, 0 } };
+    const v = Value.string("7").?;
+    try std.testing.expectEqualStrings("07", convert(op, v, false, &.{}, 0, false, &.{}).?.text());
+    try std.testing.expectEqualStrings("7", convert(op, v, true, &.{}, 0, false, &.{}).?.text());
+    try std.testing.expectEqualStrings("123", convert(op, Value.string("123").?, false, &.{}, 0, false, &.{}).?.text());
+    op.flag = 1;
+    op.pattern = "ab";
+    op.args[0] = 4;
+    try std.testing.expectEqualStrings("7aba", convert(op, v, false, &.{}, 0, false, &.{}).?.text());
+    op.args[0] = 81;
+    try std.testing.expect(convert(op, v, false, &.{}, 0, false, &.{}) == null);
 }

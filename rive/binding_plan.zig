@@ -525,6 +525,11 @@ pub const Builder = struct {
                 op.anim = b.animations;
                 b.animations += 1;
             },
+            530 => {
+                op.args[0] = @floatFromInt(u(o, 743, 1));
+                op.pattern = bytes(o, 744);
+                op.flag = @truncate(u(o, 745, 0));
+            },
             532 => op.flag = @truncate(u(o, 746, 1)),
             568 => {
                 const model = u(o, 816, none);
@@ -740,7 +745,9 @@ pub fn emit(w: anytype, p: live.Plan) !void {
     for (p.ops) |o| {
         try w.print(".{{.id={d},.flag={d},.anim={d},.args=.{{", .{ o.id, o.flag, o.anim });
         for (o.args) |x| try w.print("{d},", .{x});
-        try w.writeAll("},.tokens=&.{");
+        try w.writeAll("},");
+        if (o.pattern.len != 0) try w.print(".pattern=\"{f}\",", .{std.zig.fmtString(o.pattern)});
+        try w.writeAll(".tokens=&.{");
         for (o.tokens) |t| try w.print(".{{.id={d},.code={d},.n={d},.argc={d},.source={?d},.name=\"{f}\"}},", .{ t.id, t.code, t.n, t.argc, t.source, std.zig.fmtString(t.name) });
         try w.writeAll("}},\n");
     }
