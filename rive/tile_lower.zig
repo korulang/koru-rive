@@ -172,3 +172,49 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
     }
     @panic("tiles: unsupported dynamic scene topology");
 }
+
+// Bake authored constants once. Live transforms can change device sigma.
+pub fn kernels(a: std.mem.Allocator, calls: anytype) []const u8 {
+    var code = std.ArrayList(u8).empty;
+    const out = code.writer(a);
+    out.writeAll("const __kernels = [_]@import(\"rive/gaussian.zig\").Entry{") catch unreachable;
+    var seen = std.AutoHashMap(u64, void).init(a);
+    defer seen.deinit();
+    const Basis = [4]f64;
+    var transforms = std.ArrayList(?Basis).empty;
+    defer transforms.deinit(a);
+    for (calls) |call| {
+        const seg = call.path.segments;
+        if (seg.len != 2) continue;
+        const basis: ?Basis = if (transforms.items.len == 0) .{ 1, 0, 0, 1 } else transforms.getLast();
+        if (std.mem.eql(u8, seg[0], "transform")) {
+            if (std.mem.eql(u8, seg[1], "pop")) {
+                _ = transforms.pop();
+            } else if (std.mem.eql(u8, seg[1], "push")) {
+                const next: ?Basis = blk: {
+                    const m = basis orelse break :blk null;
+                    var n: Basis = undefined;
+                    for ("abcd", 0..) |key, i| {
+                        n[i] = for (call.args) |arg| {
+                            if (std.mem.eql(u8, arg.name, &.{key})) break std.fmt.parseFloat(f64, arg.value) catch break :blk null;
+                        } else break :blk null;
+                    }
+                    break :blk .{ m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3] };
+                };
+                transforms.append(a, next) catch unreachable;
+            }
+            continue;
+        }
+        if (!std.mem.eql(u8, seg[0], "feather")) continue;
+        const m = basis orelse continue;
+        const scale = @sqrt(@max(m[0] * m[0] + m[1] * m[1], m[2] * m[2] + m[3] * m[3]));
+        for (call.args) |arg| {
+            if (!std.mem.eql(u8, arg.name, "strength")) continue;
+            const s = scale * (std.fmt.parseFloat(f64, arg.value) catch continue);
+            if (!(s > 0 and s <= 4096) or (seen.getOrPut(@bitCast(s)) catch unreachable).found_existing) continue;
+            out.print(".{{.strength={d},.weights=&@import(\"rive/gaussian.zig\").kernel({d})}},", .{ s, s }) catch unreachable;
+        }
+    }
+    out.writeAll("};\n") catch unreachable;
+    return code.items;
+}

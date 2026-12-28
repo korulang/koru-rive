@@ -50,3 +50,20 @@ test "an image can have fixed geometry with live opacity" {
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, ".fixed=true,.constant=false,") != null);
     try std.testing.expect(std.mem.indexOf(u8, lines.next().?, ".fixed=true,.constant=true,") != null);
 }
+
+test "bake device-space Gaussian kernels only for literal transform chains" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const push = comptime call("transform", "push", &.{
+        .{ .name = "a", .value = "0" },       .{ .name = "b", .value = "2" },
+        .{ .name = "c", .value = "-2" },      .{ .name = "d", .value = "0" },
+        .{ .name = "e", .value = "live(s)" },
+    });
+    const blur = comptime call("feather", "outer", &.{.{ .name = "strength", .value = "2.5" }});
+    const code = @import("tile_lower.zig").kernels(arena.allocator(), &[_]Call{
+        push,                                                                         push, blur, blur, comptime call("transform", "pop", &.{}),
+        comptime call("transform", "push", &.{.{ .name = "a", .value = "live(s)" }}), blur,
+    });
+    try std.testing.expectEqual(1, std.mem.count(u8, code, ".kernel("));
+    try std.testing.expect(std.mem.indexOf(u8, code, ".kernel(10)") != null);
+}
