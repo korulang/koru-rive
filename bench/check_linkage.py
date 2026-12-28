@@ -105,20 +105,27 @@ def check_entry(work, name, board, autoplay=False):
                                            atol=0.0001, rtol=0)
         if recorded_runs:
             raise ValueError(f"missing mounted text in SVG {recorded_runs}")
-        # Compare visible paint order and alpha at recorder precision.
+        # Compare positive-alpha paint order and alpha at recorder precision.
         visible = []
         modes = {14: "screen", 15: "overlay", 17: "lighten", 18: "color-dodge",
                  21: "soft-light", 24: "multiply"}
+        empty_inner = False
         for op in ops:
             verb = op["op"]
+            if verb == "feather.pushInner":
+                empty_inner = op["strength"] == 0 and op["off"] == [0, 0]
+            elif verb == "feather.pop":
+                empty_inner = False
             if not verb.startswith("draw.") or verb == "draw.image":
                 continue
             alpha = op["opacity"] if "Gradient" in verb else op["rgba"][3]
             if alpha > 0:
-                visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha, op.get("blend")))
+                visible.append(("stroke" if "stroke" in verb else "fill", "Gradient" in verb, alpha, op.get("blend"), empty_inner))
         if len(paths) != len(visible):
             raise ValueError(f"{len(paths)} SVG paints for {len(visible)} visible recorder paints")
-        for path, (kind, gradient, alpha, blend) in zip(paths, visible):
+        for path, (kind, gradient, alpha, blend, empty) in zip(paths, visible):
+            if (path.get("visibility") == "hidden") != (empty and kind == "fill"):
+                raise ValueError("incorrect inner feather coverage")
             expected_style = f"mix-blend-mode:{modes[blend]}" if blend else None
             if path.get("style") != expected_style:
                 raise ValueError(f"incorrect SVG blend for {blend}")

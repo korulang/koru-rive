@@ -120,10 +120,28 @@ pub fn Serializer(comptime ast: type, comptime ff: anytype) type {
             var groupStart: usize = 0;
             var groupBody: usize = 0;
             var gradSeq: usize = 0;
+            var emptyInner = false;
             for (invs) |inv| {
                 const cat = if (inv.path.segments.len > 0) inv.path.segments[0] else "";
                 const opRaw = if (inv.path.segments.len > 1) inv.path.segments[1] else "";
-                const style = if (std.mem.endsWith(u8, opRaw, "Blend")) blendStyle(inv.args) else "";
+                // Feather::rebuildInnerPath subtracts the offset silhouette
+                // from its bounds. Clipping that inverse to the original
+                // silhouette leaves no interior at zero blur and offset.
+                if (std.mem.eql(u8, cat, "feather")) {
+                    emptyInner = std.mem.eql(u8, opRaw, "pushInner");
+                    if (emptyInner) {
+                        for ([_][]const u8{ "strength", "offX", "offY" }) |key| {
+                            const expr = arg(inv.args, key) orelse unreachable;
+                            if ((std.fmt.parseFloat(f64, kf(alloc, bindVals, expr)) catch -1) != 0) emptyInner = false;
+                        }
+                    }
+                    continue;
+                }
+                const blend = if (std.mem.endsWith(u8, opRaw, "Blend")) blendStyle(inv.args) else "";
+                const style = if (emptyInner and std.mem.startsWith(u8, opRaw, "fill"))
+                    std.fmt.allocPrint(alloc, " visibility=\"hidden\"{s}", .{blend}) catch unreachable
+                else
+                    blend;
                 const op = if (std.mem.endsWith(u8, opRaw, "Blend")) opRaw[0 .. opRaw.len - 5] else opRaw;
                 // Hidden paints still consume the path. Avoid serializing
                 // their live vertex expressions into the static SVG.
