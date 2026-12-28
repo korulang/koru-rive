@@ -54,7 +54,7 @@ static void retire(unsigned i) {
 void drainTiles(void) {
     for (unsigned i=0;i<3;i++) retire(i);
 }
-void renderTiles(Span library, const Span *data, const unsigned *info,
+void renderTiles(Span library, const Span *data, const unsigned *info, uint64_t version,
                  void *output, void *masks) {
     @autoreleasepool {
         if (!queue) {
@@ -97,7 +97,14 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             }
             paints=upload(data[4]);
             stops=upload(data[6]);
-            texels=upload(data[7]);
+            // Only a complete, immutable decoded entry has a version.
+            // A mixed payload is always copied before the host arena resets.
+            static uint64_t resident;
+            if (!version || version!=resident) {
+                texels=upload(data[7]);
+                resident=version;
+                if(profile) payload+=data[7].len;
+            }
         }
         id<MTLCommandBuffer> cb=frame;
         // The immutable suffix survives strip and frame boundaries. Tracked
@@ -113,7 +120,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             jobsTotal+=jobs;
             for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[6*i+3];
             payload+=data[0].len+data[1].len+data[2].len+data[3].len+data[5].len;
-            if(!info[2]) payload+=data[4].len+data[6].len+data[7].len;
+            if(!info[2]) payload+=data[4].len+data[6].len;
             t=nowMs();
         }
         if (jobs) {

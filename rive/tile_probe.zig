@@ -67,6 +67,7 @@ pub fn main() !void {
     }
     try checkRetention(a);
     try checkGradient(a);
+    try checkImages(a);
     std.debug.print("PASS masks and RGBA both orders\n", .{});
 }
 
@@ -119,5 +120,22 @@ fn checkGradient(a: std.mem.Allocator) !void {
             if (i == 5) f.pop();
         }
         try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(32, 16, @embedFile("tiles.metallib")));
+    }
+}
+
+// A second image can evict a borrowed decode before the strip submits.
+fn checkImages(a: std.mem.Allocator) !void {
+    const red: []const u8 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const blue: []const u8 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+    for ([_][]const u8{ red, red, red, blue, blue }, [_][]const u8{ red, red, blue, blue, red }) |left, right| {
+        var host = sw.Frame.init(a, 16, 8);
+        var gpu = sw.Frame.init(a, 16, 8);
+        var plan = @import("tile_plan.zig").Plan{ .a = a };
+        gpu.plan = &plan;
+        for ([_]*sw.Frame{ &host, &gpu }) |f| {
+            f.image(left, 8, 8, 0, 0, 1, false, 3, 1);
+            f.image(right, 8, 8, -1, 0, 1, false, 3, 1);
+        }
+        try std.testing.expectEqualSlices(u8, host.resolve(), plan.resolve(16, 8, @embedFile("tiles.metallib")));
     }
 }

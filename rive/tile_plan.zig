@@ -6,11 +6,14 @@ const Image = @import("sw_image.zig");
 
 // Single-entry cache owned by the process-wide tiles backend. Compare the
 // complete URI, including for callers that reuse a mutable byte buffer.
-// emit copies pixels into the frame payload before another image can evict.
+// Borrow the first cached image until submission. Eviction flushes its
+// bytes into the frame before freeing them. Metal owns its own copy.
 const CachedImage = struct { uri: []const u8, image: Image };
 var cached: ?CachedImage = null;
 
-pub fn tileImage(tmp: Alloc, uri: []const u8) !Image {
+var image_version: u64 = 0;
+
+pub fn tileImage(plan: *Plan, tmp: Alloc, uri: []const u8) !Image {
     if (cached) |entry| if (std.mem.eql(u8, entry.uri, uri)) return entry.image;
     var image = try Image.decode(tmp, uri);
     if (uri.len + image.pixels.len > 16 * 1024 * 1024) return image;
@@ -21,9 +24,11 @@ pub fn tileImage(tmp: Alloc, uri: []const u8) !Image {
         return image;
     };
     if (cached) |old| {
+        plan.materialize();
         a.free(old.uri);
         a.free(old.image.pixels);
     }
+    image_version += 1;
     cached = .{ .uri = key, .image = image };
     return image;
 }
@@ -36,7 +41,7 @@ const Span = extern struct {
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 };
-extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [7]u32, out: ?[*]u8, masks: ?[*]u64) void;
+extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [7]u32, version: u64, out: ?[*]u8, masks: ?[*]u64) void;
 const Edge = [5]i32;
 const Job = [6]u32;
 
@@ -196,10 +201,18 @@ pub const Plan = struct {
     stack: std.ArrayList(usize) = .empty,
     stops: std.ArrayList([2]f32) = .empty,
     texels: std.ArrayList(u8) = .empty,
+    borrowed: ?[]const u8 = null,
     capture: bool = true,
     verify: bool = false,
     strip_limit: usize = 16384,
     reference: std.ArrayList([]sw.Edge) = .empty,
+
+    fn materialize(s: *Plan) void {
+        if (s.borrowed) |pixels| {
+            s.texels.appendSlice(s.a, pixels) catch unreachable;
+            s.borrowed = null;
+        }
+    }
 
     fn pair(s: *Plan, v: f64) void {
         const high: f32 = @floatCast(v);
@@ -268,9 +281,15 @@ pub const Plan = struct {
                     src.inv[k] = @floatCast(v * dim);
                 }
                 src.kind = 3;
-                src.offset = u(s.texels.items.len);
                 src.count = u(im.channels);
-                s.texels.appendSlice(s.a, im.pixels) catch unreachable;
+                if (s.texels.items.len == 0 and cached != null and im.pixels.ptr == cached.?.image.pixels.ptr) {
+                    s.borrowed = im.pixels;
+                    src.offset = 0;
+                } else {
+                    s.materialize();
+                    src.offset = u(s.texels.items.len);
+                    s.texels.appendSlice(s.a, im.pixels) catch unreachable;
+                }
             }
             append(s.a, &s.paints, .{ .shape = id, .source = src });
         }
@@ -413,7 +432,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.borrowed orelse s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity, gradient_pixels, @intFromBool(reset) }, if (s.borrowed != null) image_version else 0, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

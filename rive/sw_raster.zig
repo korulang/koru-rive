@@ -773,7 +773,7 @@ pub const Frame = struct {
     pub fn image(f: *Frame, uri: []const u8, width: f64, height: f64, ox: f64, oy: f64, opacity: f64, fitted: bool, mode: i64, amount: f64) void {
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
-        const im = (if (f.plan != null) @import("tile_plan.zig").tileImage(tmp.allocator(), uri) else Image.decode(tmp.allocator(), uri)) catch |err| std.debug.panic("sw: image decode {s}", .{@errorName(err)});
+        const im = (if (f.plan != null) @import("tile_plan.zig").tileImage(f.plan.?, tmp.allocator(), uri) else Image.decode(tmp.allocator(), uri)) catch |err| std.debug.panic("sw: image decode {s}", .{@errorName(err)});
         f.path.clearRetainingCapacity();
         f.painted = false;
         const w = if (width > 0) width else @as(f64, @floatFromInt(im.width));
