@@ -708,3 +708,34 @@ The ledger records loadavg before/after per run but NOT intra-run
 bursts — a 5-min average cannot see a 30s spike. When ratios look
 impossible for the diff's blast radius, check what else was running
 before theorizing about the code.
+
+---
+
+## Final chapter — campaign close (2026-12-28)
+
+The war ended by measurement, not by exhaustion of effort. Closing state:
+
+**What was achieved.** echo_show_demo: 1.92× → ~1.2–1.4× of rive-cpp wall time
+(final ratio unmeasured under clean conditions). Byte-exact correctness on
+every landed step; correctness 17/17 at every gate. The mechanisms, in order
+of size: validity-token clip buffer (−45% GPU), transform-factored clip
+geometry cache (91.8% hit), deferred clip preparation, plus grind wins.
+Broad field: koru ahead of cpp on the majority of fixtures.
+
+**Why it ended.** The encoder census measured the structural truth: koru
+issues 1,162 draw calls per echo frame against cpp's 92 — 12.6×. The
+merge-run census then proved the interleaving is semantically forced:
+zero adjacent merges legal on 310/310 measured frames; the clip-stack
+dependency chain IS the coverage machine's mathematics. Closing the
+remaining gap requires replacing the coverage submission architecture —
+months of work to reach parity with the thing being copied. The owner
+declined. The renderer is structurally sound, structurally sequential,
+and the difference is now measured exactly rather than suspected.
+
+**What a future revival should read first.** docs/encoder-economics-verdict.md
+and docs/merge-run-census.md in koru-rive-perfbench (branch perf-suite),
+then docs/cpp-submission-economics.md for the reference machine's shape.
+The compile-time batching advantage for koru-native content — where the
+compiler sees the whole scene statically — was never the bottleneck here
+and remains unexplored; echo is runtime data, and the war was fought on
+the runtime engine's terms.
