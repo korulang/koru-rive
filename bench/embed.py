@@ -21,7 +21,16 @@ def emit(work, name, asset, board, width, height, autoplay=False):
     out.unlink(missing_ok=True)
     subprocess.run(['koruc','build','bench-gate.kz','--deep-check','--build=tiles','-O','ReleaseFast'],
                    env=env, cwd=work, check=True)
-    out.replace(work/f'{name}.zig')
+    publish(work,name,work)
+
+
+def publish(source, name, work):
+    if not name.isidentifier() or name in ('output_emitted','backend','backend_output_emitted'):
+        raise ValueError('invalid scene module name')
+    setup(work)
+    tmp = work/f'{name}.zig.tmp'
+    shutil.copyfile(source/'output_emitted.zig', tmp)
+    tmp.replace(work/f'{name}.zig')
     template = (ROOT/'embed/module.kz.in').read_text()
     (work/'scenes'/f'{name}.kz').write_text(template.replace('@SCENE@',name))
 
