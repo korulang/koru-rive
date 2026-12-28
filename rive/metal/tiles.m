@@ -70,7 +70,7 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             composite = pipeline(lib,@"ordered");
             fprintf(stderr,"Metal device %s\n", device.name.UTF8String);
         }
-        size_t jobs=data[1].len/20, tiles=data[5].len/4-1;
+        size_t jobs=data[1].len/24, tiles=data[5].len/4-1;
         double t=profile ? nowMs() : 0;
         if (!info[2] || masks) {
             retire(cursor);
@@ -88,14 +88,17 @@ void renderTiles(Span library, const Span *data, const unsigned *info,
             texels=upload(data[7]);
         }
         id<MTLCommandBuffer> cb=frame;
-        if (!bits || bits.length < jobs*2048)
-            bits=[device newBufferWithLength:MAX(16,jobs*2048) options:MTLResourceStorageModeShared];
+        // The immutable suffix survives strip and frame boundaries. Tracked
+        // commands on the same queue publish first-use writes before reads.
+        size_t bytes=MAX(jobs,info[4])*2048;
+        if (!bits || bits.length < bytes)
+            bits=[device newBufferWithLength:MAX(16,bytes) options:MTLResourceStorageModeShared];
         if (!bits || !rgba || !cb) abort();
         if(profile) {
             setupMs+=nowMs()-t;
             ++strips;
             jobsTotal+=jobs;
-            for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[5*i+3];
+            for(size_t i=0;i<jobs;i++) edgeLists+=((const unsigned*)data[1].ptr)[6*i+3];
             payload+=data[1].len+data[2].len+data[3].len+data[5].len;
             if(!info[2]) payload+=data[0].len+data[4].len+data[6].len+data[7].len;
             t=nowMs();

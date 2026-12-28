@@ -36,9 +36,28 @@ const Span = extern struct {
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 };
-extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [4]u32, out: ?[*]u8, masks: ?[*]u64) void;
+extern fn renderTiles(lib: Span, data: [*]const Span, info: *const [5]u32, out: ?[*]u8, masks: ?[*]u64) void;
 const Edge = [5]i32;
-const Job = [5]u32;
+const Job = [6]u32;
+
+// One closed layout per compiled renderer. Slots are stable across instances.
+// Scratch occupies the first 16K mask tiles. The immutable suffix is filled
+// on first demand, so initially invisible paints need no speculative work.
+const scratch = 16384;
+const max_retained = 32768;
+const Key = struct { slot: u32, x: u32, y: u32 };
+var retained: std.AutoHashMapUnmanaged(Key, u32) = .empty;
+var capacity: u32 = 0;
+var owner: ?[*]const Slot = null;
+fn prepare(slots: []const Slot, tiles: usize) void {
+    if (owner == slots.ptr) return;
+    owner = slots.ptr;
+    retained.clearRetainingCapacity();
+    var fixed: usize = 0;
+    for (slots) |slot| fixed += @intFromBool(slot.fixed);
+    capacity = u(@min(max_retained, fixed * tiles));
+}
+
 const Layer = [4]u32;
 const Band = struct { first: u32, count: u32 };
 const Shape = struct {
@@ -78,7 +97,7 @@ fn u(n: usize) u32 {
 fn append(a: Alloc, list: anytype, v: std.meta.Elem(@TypeOf(list.items))) void {
     list.append(a, v) catch unreachable;
 }
-pub const Slot = struct { ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
+pub const Slot = struct { fixed: bool = false, ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
 pub const Plan = struct {
     layout: ?[]const Slot = null,
     a: Alloc,
@@ -170,6 +189,8 @@ pub const Plan = struct {
         const out: []u8 = if (s.capture) s.a.alloc(u8, w * h * 4) catch unreachable else &[_]u8{};
         const cols = (w + 15) / 16;
         const n = cols * ((h + 15) / 16);
+        const reuse = !s.verify and s.layout != null and std.posix.getenv("SPIKE3_TILE_NO_REUSE") == null;
+        if (reuse) prepare(s.layout.?, n);
         // An edge can contribute winding anywhere to its right, but only
         // within [ay,by). Share that exact conservative list across a row.
         const rows = (h + 15) / 16;
@@ -242,9 +263,22 @@ pub const Plan = struct {
                         if (m.tile != t) {
                             m.tile = t;
                             m.job = u(jobs.items.len);
-                            const band = m.bands[y / 16];
-                            append(s.a, &jobs, .{ x, y, band.first, band.count, @intFromBool(m.odd) });
-                            if (s.verify) append(s.a, &ids, id);
+                            var produce = true;
+                            if (reuse and s.layout.?[id].fixed) {
+                                const key = Key{ .slot = u(id), .x = x, .y = y };
+                                if (retained.get(key)) |index| {
+                                    m.job = index;
+                                    produce = false;
+                                } else if (retained.count() < capacity) {
+                                    m.job = scratch + retained.count();
+                                    retained.put(std.heap.page_allocator, key, m.job) catch unreachable;
+                                }
+                            }
+                            if (produce) {
+                                const band = m.bands[y / 16];
+                                append(s.a, &jobs, .{ x, y, band.first, band.count, @intFromBool(m.odd), m.job });
+                                if (s.verify) append(s.a, &ids, id);
+                            }
                         }
                         if (id == sh.shape) own = m.job else append(s.a, &clips, m.job | (if (m.subtract) @as(u32, 1 << 31) else 0));
                         next = m.parent;
@@ -254,7 +288,7 @@ pub const Plan = struct {
                 append(s.a, &offsets, u(layers.items.len));
             }
             const raw = if (s.verify) s.a.alloc(u64, jobs.items.len * 256) catch unreachable else null;
-            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h) }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
+            renderTiles(Span.of(library), &.{ Span.of(binned.items), Span.of(jobs.items), Span.of(clips.items), Span.of(layers.items), Span.of(sources), Span.of(offsets.items), Span.of(s.stops.items), Span.of(s.texels.items) }, &.{ u(w), u(cols), u(start), u(h), if (capacity == 0) 0 else scratch + capacity }, if (s.capture) out.ptr else null, if (raw) |r| r.ptr else null);
             if (raw) |r| for (jobs.items, ids.items, 0..) |j, id, k| {
                 sw.verifyMask(s.reference.items[id], j[0], j[1], j[4] != 0, r[256 * k ..][0..256]);
             };

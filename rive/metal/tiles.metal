@@ -4,12 +4,13 @@ using namespace metal;
 // Each job owns one immutable 16x16 membership mask. Edges are oriented
 // towards increasing y. Include crossings left of the tile in winding.
 struct Edge { int ax,ay,bx,by,delta; };
-struct Job { uint x,y,start,count,odd; };
+struct Job { uint x,y,start,count,odd,target; };
 kernel void membership(device const Edge *edges [[buffer(0)]],
                        device const Job *jobs [[buffer(1)]],
                        device uint2 *bits [[buffer(2)]],
                        uint i [[thread_position_in_grid]]) {
     Job job = jobs[i >> 8];
+    uint dest = job.target*256 + (i & 255);
     int x = int(job.x + (i & 15)) * 4096 + 256;
     int y = int(job.y + ((i >> 4) & 15)) * 4096 + 256;
     // A crossing to the left of every sample contributes a constant
@@ -29,7 +30,7 @@ kernel void membership(device const Edge *edges [[buffer(0)]],
     }
     if (uniformPixel) {
         bool inside=job.odd ? (winding&1)!=0 : winding!=0;
-        bits[i]=uint2(inside ? ~0u : 0u);
+        bits[dest]=uint2(inside ? ~0u : 0u);
         return;
     }
     uint2 mask = 0;
@@ -48,7 +49,7 @@ kernel void membership(device const Edge *edges [[buffer(0)]],
             if(job.odd ? (w[col]&1)!=0 : w[col]!=0) b |= 1u<<col;
         mask[row>>2] |= b<<((row&3)*8);
     }
-    bits[i]=mask;
+    bits[dest]=mask;
 }
 
 struct Layer { uint shape, first, count, paint; };

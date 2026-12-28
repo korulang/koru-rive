@@ -76,6 +76,10 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
     const out = code.writer(a);
     var stack = std.ArrayList(usize).empty;
     defer stack.deinit(a);
+    var transforms = std.ArrayList(bool).empty;
+    defer transforms.deinit(a);
+    var path_fixed = true;
+    var painted = false;
     var count: usize = 0;
     tryWrite: {
         out.writeAll("const __tileLayout = [_]@import(\"rive/tile_plan.zig\").Slot{\n") catch unreachable;
@@ -83,6 +87,38 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
             const seg = call.path.segments;
             if (seg.len != 2) break :tryWrite;
             const is = std.mem.eql;
+            // Track device geometry separately from paint and clip ancestry.
+            // Unknown expressions (including animation bindings) stay live.
+            const placed = transforms.getLastOrNull() orelse true;
+            var literal = true;
+            var arrays = true;
+            var shifted = true;
+            for (call.args) |arg| {
+                if (is(u8, arg.name, "f")) continue;
+                if (is(u8, arg.name, "verbs") or is(u8, arg.name, "pts")) {
+                    arrays = arrays and (std.mem.startsWith(u8, arg.value, "&__clip_") or std.mem.startsWith(u8, arg.value, "&__feather_")) and
+                        std.mem.indexOfAny(u8, arg.value, " .[()+-*/") == null;
+                }
+                if (is(u8, arg.name, "bytes") and std.mem.startsWith(u8, arg.value, "\"data:image/")) continue;
+                if (is(u8, arg.name, "o") or is(u8, arg.value, "false") or is(u8, arg.value, "true")) continue;
+                _ = std.fmt.parseFloat(f64, arg.value) catch {
+                    if (is(u8, arg.name, "offX") or is(u8, arg.name, "offY")) shifted = false;
+                    literal = false;
+                    continue;
+                };
+            }
+            if (is(u8, seg[0], "transform")) {
+                if (is(u8, seg[1], "push")) transforms.append(a, placed and literal) catch unreachable else _ = transforms.pop().?;
+                continue;
+            }
+            if (is(u8, seg[0], "path")) {
+                if (is(u8, seg[1], "move")) {
+                    if (painted) path_fixed = true;
+                    painted = false;
+                }
+                path_fixed = path_fixed and literal and (is(u8, seg[1], "move") or is(u8, seg[1], "line") or is(u8, seg[1], "cubic") or is(u8, seg[1], "close"));
+                continue;
+            }
             const mask = is(u8, seg[0], "clip");
             const feather = is(u8, seg[0], "feather");
             if ((mask or feather) and is(u8, seg[1], "pop")) {
@@ -95,10 +131,18 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
             if (!mask and !inner and !paint) continue;
             var parent = stack.getLastOrNull() orelse 0;
             for (0..@as(usize, if (inner) 2 else 1)) |i| {
-                out.print(".{{.ordinal={d},.parent={d},.role=.{s}}},\n", .{ ordinal, parent, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
+                const fixed = if (mask)
+                    arrays and (placed or !std.mem.startsWith(u8, seg[1], "pushLocal"))
+                else if (inner)
+                    arrays and placed and (i == 0 or shifted)
+                else
+                    placed and ((path_fixed and std.mem.startsWith(u8, seg[1], "fill")) or (literal and is(u8, seg[1], "image")));
+                out.print(".{{.ordinal={d},.parent={d},.fixed={},.role=.{s}}},\n", .{ ordinal, parent, fixed, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
                 count += 1;
                 parent = count;
             }
+            painted = paint;
+            if (!paint) path_fixed = true;
             if (!paint) stack.append(a, count) catch unreachable;
         }
         if (stack.items.len != 0) @panic("tile compile unbalanced clips");
