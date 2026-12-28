@@ -267,54 +267,86 @@ const Stroke = struct {
         if (s.join == 0 and denom >= 0.125)
             s.triangle(p + a, p + scale(a + b, 1 / denom), p + b);
     }
-    fn contour(s: Stroke, points: []const Point, closed: bool) void {
-        if (points.len < 2) return;
-        var first: ?Point = null;
-        var prev: Point = undefined;
-        const edges = if (closed) points.len else points.len - 1;
-        for (0..edges) |i| {
-            var a = points[i];
-            var b = points[(i + 1) % points.len];
-            const d = b - a;
-            const len = @sqrt(@reduce(.Add, d * d));
-            if (len == 0) continue;
-            const dir = scale(d, 1 / len);
-            if (first != null) s.corner(a, prev, dir) else {
-                first = dir;
-                if (!closed and s.cap == 1) s.disc(a);
-                if (!closed and s.cap == 2) a -= scale(dir, s.half);
-            }
-            if (!closed and i + 2 == points.len) {
-                if (s.cap == 1) s.disc(b);
-                if (s.cap == 2) b += scale(dir, s.half);
-            }
-            const n = normal(dir, s.half);
-            s.triangle(a + n, b + n, b - n);
-            s.triangle(a + n, b - n, a - n);
-            prev = dir;
+    const Chain = struct {
+        style: Stroke,
+        start: Point,
+        cur: Point,
+        first: ?Point = null,
+        last: Point = undefined,
+
+        fn strip(c: *Chain, p: Point, u: Point, q: Point, v: Point) void {
+            const s = c.style;
+            const a = normal(u, s.half);
+            const b = normal(v, s.half);
+            s.triangle(p + a, p - a, q + b);
+            s.triangle(p - a, q + b, q - b);
         }
-        if (closed and first != null) s.corner(points[0], prev, first.?);
-    }
+        fn begin(c: *Chain, u: Point) void {
+            if (c.first == null) c.first = u else if (@reduce(.Add, c.last * u) < 1 - 1e-14) c.style.corner(c.cur, c.last, u);
+        }
+        fn line(c: *Chain, q: Point) void {
+            const d = q - c.cur;
+            const len = @sqrt(@reduce(.Add, d * d));
+            if (len == 0) return;
+            const u = scale(d, 1 / len);
+            c.begin(u);
+            c.strip(c.cur, u, q, u);
+            c.cur = q;
+            c.last = u;
+        }
+        fn curve(c: *Chain, b: Point, d: Point, q: Point, depth: u8) void {
+            const m = c.style.basis;
+            const a = c.cur;
+            const size = @sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]);
+            // Tighten the sampler's 1/4 pixel sagitta to 1/64 here.
+            var buf = @import("stroke_samples.zig").Samples{};
+            if (buf.buildCurve(.{ a, b, d, q }, size * 16, c.style.half, true)) |samples| {
+                c.begin(samples[0].direction);
+                for (samples[0 .. samples.len - 1], samples[1..]) |p, r| c.strip(p.point, p.direction, r.point, r.direction);
+                c.cur = q;
+                c.last = samples[samples.len - 1].direction;
+                return;
+            }
+            // Collinear curves, reversals and spans exceeding sample capacity.
+            if (Geometry.nearChord(map(m, b), map(m, a), map(m, q)) and Geometry.nearChord(map(m, d), map(m, a), map(m, q))) return c.line(q);
+            if (depth == 24) @panic("sw: cubic stroke subdivision limit");
+            const ab = scale(a + b, 0.5);
+            const bd = scale(b + d, 0.5);
+            const dq = scale(d + q, 0.5);
+            const l = scale(ab + bd, 0.5);
+            const r = scale(bd + dq, 0.5);
+            c.curve(ab, l, scale(l + r, 0.5), depth + 1);
+            c.curve(r, dq, q, depth + 1);
+        }
+        fn finish(c: *Chain, closed: bool) void {
+            const first = c.first orelse return;
+            const s = c.style;
+            if (closed) {
+                c.line(c.start);
+                s.corner(c.start, c.last, first);
+            } else if (s.cap == 1) {
+                s.disc(c.start);
+                s.disc(c.cur);
+            } else if (s.cap == 2) {
+                c.strip(c.start - scale(first, s.half), first, c.start, first);
+                c.strip(c.cur, c.last, c.cur + scale(c.last, s.half), c.last);
+            }
+            c.first = null;
+        }
+    };
     fn expand(s: Stroke, path: []const Segment, measure: Matrix) void {
-        var points: std.ArrayList(Point) = .empty;
+        var chain: ?Chain = null;
         for (path) |seg| switch (seg) {
             .move => |p| {
-                s.contour(points.items, false);
-                points.clearRetainingCapacity();
-                points.append(s.geo.alloc, map(measure, p)) catch unreachable;
-            },
-            .line => |p| {
+                if (chain) |*c| c.finish(false);
                 const q = map(measure, p);
-                const prev = points.getLastOrNull() orelse @panic("sw: missing stroke move");
-                if (@reduce(.Or, prev != q)) points.append(s.geo.alloc, q) catch unreachable;
+                chain = .{ .style = s, .start = q, .cur = q };
             },
-            .close => {
-                s.contour(points.items, true);
-                if (points.items.len > 0) points.shrinkRetainingCapacity(1);
-            },
-            .cubic => @panic("sw: unsupported cubic stroke"),
+            .line => |p| chain.?.line(map(measure, p)),
+            .cubic => |p| chain.?.curve(map(measure, p[0]), map(measure, p[1]), map(measure, p[2]), 0),
+            .close => if (chain) |*c| c.finish(true),
         };
-        s.contour(points.items, false);
+        if (chain) |*c| c.finish(false);
     }
 };
 
@@ -847,4 +879,21 @@ test "multiply sees per-sample backdrop through a gradient stroke" {
     f.strokePaint(.{ .kind = 0, .end = .{ 2, 0 }, .stops = &.{ 0, 1, 0, 1, 0, 0, 0, 1, 1, 1 }, .mode = 24 }, 1, 0, 0);
     // Red times cyan is black on the left half, transparent backdrop elsewhere.
     try std.testing.expectEqualSlices(u8, &.{ 0, 96, 32, 255, 0, 64, 191, 255 }, f.resolve());
+}
+
+test "cubic strip has tangent butt ends and no authored interior joins" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var baseline: []const u8 = undefined;
+    for (0..3) |join| {
+        var f = Frame.init(arena.allocator(), 16, 16);
+        f.move(2, 12);
+        f.cubic(2, 0, 14, 0, 14, 12);
+        f.stroke(.{ 1, 0, 0, 0.5 }, 2, @intCast(join), 0);
+        const rgba = f.resolve();
+        if (join == 0) baseline = rgba else try std.testing.expectEqualSlices(u8, baseline, rgba);
+        try std.testing.expectEqual(@as(u8, 128), rgba[(3 * 16 + 8) * 4 + 3]);
+        try std.testing.expectEqual(@as(u8, 0), rgba[(12 * 16 + 2) * 4 + 3]);
+        for (0..256) |i| try std.testing.expect(rgba[i * 4 + 3] <= 128);
+    }
 }
