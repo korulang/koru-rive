@@ -12,6 +12,58 @@ const Point = @Vector(2, f64);
 const Matrix = [6]f64;
 const identity: Matrix = .{ 1, 0, 0, 1, 0, 0 };
 const Segment = union(enum) { move: Point, line: Point, cubic: [3]Point, close };
+pub const Paint = struct {
+    rgba: [4]f64 = .{ 0, 0, 0, 0 },
+    kind: i64 = -1,
+    opacity: f64 = 1,
+    start: Point = .{ 0, 0 },
+    end: Point = .{ 0, 0 },
+    rotation: f64 = 0,
+    stops: []const f64 = &.{},
+    inv: Matrix = identity,
+
+    fn prepare(p: Paint, m: Matrix) Paint {
+        if (p.kind == -1) return p;
+        if (p.stops.len % 5 != 0) @panic("sw: malformed gradient stops");
+        var result = p;
+        var placement = m;
+        if (p.kind == 2) {
+            const c = @cos(p.rotation);
+            const s = @sin(p.rotation);
+            const x = p.end[0];
+            const y = p.end[1];
+            if (x == 0 or y == 0) result.opacity = 0;
+            placement = compose(m, .{ c * x, s * x, -s * y, c * y, p.start[0], p.start[1] });
+        }
+        result.inv = inverse(placement) orelse identity;
+        return result;
+    }
+
+    fn sample(p: *const Paint, pos: Point) [4]f64 {
+        if (p.kind == -1) return p.rgba;
+        if (p.stops.len == 0) return @splat(0);
+        const local = map(p.inv, pos);
+        const d = p.end - p.start;
+        const q = local - p.start;
+        const len2 = @reduce(.Add, d * d);
+        const t = std.math.clamp(switch (p.kind) {
+            0 => if (len2 > 1e-12) @reduce(.Add, q * d) / len2 else 0,
+            1 => if (len2 > 1e-18) @sqrt(@reduce(.Add, q * q) / len2) else 0,
+            2 => @mod(std.math.atan2(local[1], local[0]) / std.math.tau, 1.0),
+            else => @panic("sw: invalid gradient kind"),
+        }, 0, 1);
+        var stops = p.stops;
+        while (stops.len >= 10 and stops[9] < t) stops = stops[5..];
+        var c = stops[0..4].*;
+        if (stops.len >= 10 and stops[9] > stops[4]) {
+            const u = std.math.clamp((t - stops[4]) / (stops[9] - stops[4]), 0, 1);
+            for (&c, 0..) |*v, i| v.* += u * (stops[i + 5] - v.*);
+        }
+        c[3] *= p.opacity;
+        return c;
+    }
+};
+
 const Pixel = struct {
     base: Color = clear,
     samples: ?*[64]Color = null,
@@ -283,6 +335,10 @@ pub const Frame = struct {
     }
 
     pub fn stroke(f: *Frame, rgba: [4]f64, width: f64, join: i64, cap: i64) void {
+        f.strokePaint(.{ .rgba = rgba }, width, join, cap);
+    }
+
+    pub fn strokePaint(f: *Frame, paint: Paint, width: f64, join: i64, cap: i64) void {
         defer f.stroke_base = null;
         f.painted = true;
         if (width <= 0) return;
@@ -294,8 +350,7 @@ pub const Frame = struct {
         const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return, f.ctm()) else identity;
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
-        const a = rgba[3];
-        f.cover(&geo, false, [1]Color{.{ @floatCast(rgba[0] * a), @floatCast(rgba[1] * a), @floatCast(rgba[2] * a), @floatCast(a) }});
+        f.cover(&geo, false, [1]Paint{paint.prepare(f.ctm())});
     }
 
     pub fn init(alloc: Allocator, w: usize, h: usize) Frame {
@@ -355,12 +410,14 @@ pub const Frame = struct {
     // static, so each sample receives straight-line ordered source-over.
     pub fn fillGroup(f: *Frame, comptime count: usize, colors: [count][4]f64, odd: bool) void {
         if (count == 0) @compileError("empty fill group");
-        var paints: [count]Color = undefined;
-        inline for (colors, 0..) |c, i| {
-            const a = c[3];
-            paints[i] = .{ @floatCast(c[0] * a), @floatCast(c[1] * a), @floatCast(c[2] * a), @floatCast(a) };
-        }
+        var paints: [count]Paint = undefined;
+        inline for (colors, 0..) |c, i| paints[i] = .{ .rgba = c };
         f.raster(f.path.items, f.ctm(), odd, paints);
+        f.painted = true;
+    }
+
+    pub fn fillPaint(f: *Frame, paint: Paint, odd: bool) void {
+        f.raster(f.path.items, f.ctm(), odd, [1]Paint{paint.prepare(f.ctm())});
         f.painted = true;
     }
 
@@ -427,7 +484,14 @@ pub const Frame = struct {
                             .mixed => |v| v[k],
                         };
                         if (paints.len != 0) {
-                            inline for (paints) |color| f.pixels[y0 * f.width + i].paint(bits, color, f.alloc);
+                            if (bits == 0) continue;
+                            const center: Point = .{ @as(f64, @floatFromInt(tx * tile + x)) + 0.5, @as(f64, @floatFromInt(y0 + y)) + 0.5 };
+                            inline for (paints) |paint| {
+                                const c = paint.sample(center);
+                                const a = c[3];
+                                const color: Color = .{ @floatCast(c[0] * a), @floatCast(c[1] * a), @floatCast(c[2] * a), @floatCast(a) };
+                                f.pixels[y0 * f.width + i].paint(bits, color, f.alloc);
+                            }
                         } else {
                             mask[k] = bits;
                             any |= bits;
@@ -702,4 +766,24 @@ test "shared coverage preserves serial order through translucent clipped paints"
     }
     try std.testing.expectEqualSlices(u8, results[0], results[1]);
     try std.testing.expect(!std.mem.eql(u8, results[0], results[2]));
+}
+
+test "gradient stops, opacity, collapsed axes and inverse angular placement" {
+    var p = Paint{ .kind = 0, .end = .{ 2, 0 }, .opacity = 0.5, .stops = &.{ 1, 0, 0, 0, 0, 0, 0, 1, 1, 0.5, 0, 1, 0, 1, 0.5, 1, 1, 1, 1, 1 } };
+    try std.testing.expectEqual([4]f64{ 0.5, 0, 0.5, 0.25 }, p.sample(.{ 0.5, 0 }));
+    try std.testing.expectEqual([4]f64{ 0, 0, 1, 0.5 }, p.sample(.{ 1, 0 }));
+    try std.testing.expectEqual([4]f64{ 0.5, 1, 0.5, 0.5 }, p.sample(.{ 1.5, 0 }));
+    p.end = .{ 0, 0 };
+    for (0..2) |k| {
+        p.kind = @intCast(k);
+        try std.testing.expectEqual([4]f64{ 1, 0, 0, 0 }, p.sample(.{ 3, 4 }));
+    }
+    p.kind = 2;
+    p.start = .{ 1, 2 };
+    p.end = .{ 2, 3 };
+    p.rotation = std.math.pi / 2.0;
+    p = p.prepare(.{ 2, 0, 0, 2, 4, 1 });
+    try std.testing.expectEqual([4]f64{ 0.5, 1, 0.5, 0.5 }, p.sample(.{ 12, 5 }));
+    p.stops = &.{};
+    try std.testing.expectEqual([4]f64{ 0, 0, 0, 0 }, p.sample(.{ 0, 0 }));
 }
