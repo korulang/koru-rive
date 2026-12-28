@@ -564,6 +564,7 @@ fn geometryMemo(f: *Frame) ?*Memo {
     const plan = f.plan orelse return null;
     const slots = plan.layout orelse return null;
     if (layout_owner != slots.ptr) {
+        @import("tile_plan.zig").Plan.invalidateMemoMasks();
         _ = store.reset(.free_all);
         space = 32 * 1024 * 1024;
         entries = store.allocator().alloc(Memo, slots.len) catch unreachable;
@@ -664,7 +665,7 @@ pub const Frame = struct {
         const memo = geometryMemo(f);
         if (memo) |entry| {
             if (entry.matches(f.path.items) and std.meta.eql(entry.placement, placement))
-                return f.plan.?.emit(entry.edges, false, [1]Paint{paint.prepare(f.ctm())}, false);
+                return f.plan.?.emitMemo(entry.edges, false, [1]Paint{paint.prepare(f.ctm())}, false);
         }
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
@@ -869,7 +870,7 @@ pub const Frame = struct {
         if (memo) |entry| {
             if (entry.matches(path) and entry.placement.width == 0) {
                 if (std.meta.eql(entry.placement.matrix, m))
-                    return f.plan.?.emit(entry.edges, odd, paints, subtract);
+                    return f.plan.?.emitMemo(entry.edges, odd, paints, subtract);
                 var fast = Geometry{ .alloc = f.alloc };
                 if (entry.replay(&fast, m))
                     return f.plan.?.emit(fast.edges.items, odd, paints, subtract);

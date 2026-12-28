@@ -44,7 +44,9 @@ const Job = [6]u32;
 // Scratch occupies the first 16K mask tiles. The immutable suffix is filled
 // on first demand, so initially invisible paints need no speculative work.
 const scratch = 16384;
-const max_retained = 32768;
+// At most 80 MiB of retained masks. Fixed producers are eligible on
+// first use. Others must first hit the slot's immutable device-edge memo.
+const max_retained = 40960;
 const Key = struct { slot: u32, x: u32, y: u32 };
 var retained: std.AutoHashMapUnmanaged(Key, u32) = .empty;
 var capacity: u32 = 0;
@@ -53,9 +55,7 @@ fn prepare(slots: []const Slot, tiles: usize) void {
     if (owner == slots.ptr) return;
     owner = slots.ptr;
     retained.clearRetainingCapacity();
-    var fixed: usize = 0;
-    for (slots) |slot| fixed += @intFromBool(slot.fixed);
-    capacity = u(@min(max_retained, fixed * tiles));
+    capacity = u(@min(max_retained, slots.len * tiles));
 }
 
 // The ordered queue owns one persistent output. Only tiles free of live
@@ -88,6 +88,7 @@ const Shape = struct {
     tile: ?usize = null,
     job: u32 = 0,
     bands: []Band = &.{},
+    memo_hit: bool = false,
 };
 const Paint = struct { shape: usize, source: Source };
 const Source = extern struct {
@@ -132,6 +133,17 @@ pub const Plan = struct {
     fn pair(s: *Plan, v: f64) void {
         const high: f32 = @floatCast(v);
         append(s.a, &s.stops, .{ high, @floatCast(v - high) });
+    }
+
+    // Only the exact, immutable device-edge entry is eligible. A replay
+    // with a different matrix still needs fresh GPU membership.
+    pub fn emitMemo(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
+        s.emit(edges, odd, paints, subtract);
+        s.shapes.items[s.shapes.items.len - 1].memo_hit = true;
+    }
+
+    pub fn invalidateMemoMasks() void {
+        retained.clearRetainingCapacity();
     }
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
@@ -301,8 +313,8 @@ pub const Plan = struct {
                             m.tile = t;
                             m.job = u(jobs.items.len);
                             var produce = true;
-                            if (reuse and s.layout.?[id].fixed) {
-                                const key = Key{ .slot = u(id), .x = x, .y = y };
+                            if (reuse and (s.layout.?[id].fixed or m.memo_hit)) {
+                                const key = Key{ .slot = 2 * u(id) + @as(u32, @intFromBool(m.odd)), .x = x, .y = y };
                                 if (retained.get(key)) |index| {
                                     m.job = index;
                                     produce = false;
