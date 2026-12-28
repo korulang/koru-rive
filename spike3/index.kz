@@ -8039,6 +8039,9 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     if (forceEnv) |fe| {
         w.writer(alloc).print("    if (s.has_debug and std.posix.getenv(\"{s}\") != null) return std.fmt.parseFloat(f64, std.posix.getenv(\"{s}\").?) catch 1.0;\n", .{ fe, fe }) catch unreachable;
     }
+    // The pose mutates throughout advance, including between parent and
+    // child samples. Only a stable paint pass can reuse evaluator values.
+    w.writer(alloc).print("    if (s.advancing) return {s};\n", .{implCall}) catch unreachable;
     w.writer(alloc).print("    const __t: u64 = if (s.child_ticks) |__ct| @as(u64, @bitCast(__ct)) else 0;\n    const __i = @as(usize, @intCast((({s} *% 0x9E3779B97F4A7C15) ^ (__t *% 0xD6E8FEB86659FD93)) >> 53)) ^ ({d} & 2047);\n", .{ animKey, grpIdx }) catch unreachable;
     w.writer(alloc).print("    if (s.paint.epoch != 0 and __ec_stamp[__i] == s.paint.epoch and __ec_id[__i] == {d} and __ec_anim[__i] == {s} and __ec_ticks[__i] == __t) return __ec_val[__i];\n", .{ grpIdx, animKey }) catch unreachable;
     w.writer(alloc).print("    const __v = {s};\n    __ec_val[__i] = __v;\n    __ec_anim[__i] = {s};\n    __ec_ticks[__i] = __t;\n    __ec_id[__i] = {d};\n    __ec_stamp[__i] = s.paint.epoch;\n    return __v;\n}}\n", .{ implCall, animKey, grpIdx }) catch unreachable;
@@ -10633,7 +10636,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             eventFields.writer(allocator).print(",\n    ev_layers_{d}: [{d}]__events.Layer = @splat(.{{}}), ev_counts_{d}: [{d}]u64 = @splat(0)", .{ instance, cs.graph.layers, instance, stats.slots }) catch unreachable;
         }
         flowFields(allocator,&dec,&cidx,ab,&sc);
-        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const CompiledScene = struct {{ layout:__Layout=.{{}}, layout_time:f32=0, clock: f64, f: i64, script_opacity: f64 = 1.0, playback_started: bool = false, adv_ticks: i64 = 0, child_ticks: ?f64 = null, child_board: ?*const __vector.BackgroundBoard = null, has_debug: bool = true, has_schedule: bool = true, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_flags: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixease: [{d}]?__core.Ease = @splat(null), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
+        sc.appendSlice(allocator, std.fmt.allocPrint(allocator, "pub const CompiledScene = struct {{ layout:__Layout=.{{}}, layout_time:f32=0, clock: f64, f: i64, script_opacity: f64 = 1.0, playback_started: bool = false, advancing: bool = false, adv_ticks: i64 = 0, child_ticks: ?f64 = null, child_board: ?*const __vector.BackgroundBoard = null, has_debug: bool = true, has_schedule: bool = true, sm_state: [{d}]i64 = @splat(-1), sm_anim: [{d}]i64 = @splat(-1), sm_state_time: [{d}]f64 = @splat(0.0), sm_anim_mask: u64 = 0, sm_mix: [{d}]f64 = @splat(0.0), sm_mix_flags: [{d}]u8 = @splat(0), sm_fanim: [{d}]i64 = @splat(-1), sm_fanmw: [{d}]f64 = @splat(1.0), sm_mixease: [{d}]?__core.Ease = @splat(null), sm_mixw: [{d}]f64 = @splat(1.0), sm_mixt: [{d}]f64 = @splat(0.0), sm_fanimt: [{d}]f64 = @splat(0.0)", .{ nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers, nLayers }) catch unreachable) catch unreachable;
         sc.appendSlice(allocator, std.fmt.allocPrint(allocator, ", scripts: [{d}]*__vector.Instance = undefined", .{scriptCount}) catch unreachable) catch unreachable;
         if (bindingBuilder.scripts.items.len != 0) {
             sc.writer(allocator).print(", conv_hooks: [{d}]__live.ScriptHook = undefined", .{bindingBuilder.scripts.items.len}) catch unreachable;
@@ -10833,6 +10836,8 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
             \\    s.step(dt,dt);
             \\}
             \\fn step(s: *@This(), dt: f64, script_dt: f64) void {
+            \\    s.advancing = true;
+            \\    defer s.advancing = false;
             \\    const playback_dt = if (s.playback_started) dt else 0;
             \\    const effective_script_dt = if (s.playback_started) script_dt else 0;
             \\    s.playback_started = true;
