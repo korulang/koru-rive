@@ -13,7 +13,9 @@ const Point = @Vector(2, f64);
 const Matrix = [6]f64;
 const identity: Matrix = .{ 1, 0, 0, 1, 0, 0 };
 const Segment = union(enum) { move: Point, line: Point, cubic: [3]Point, close };
+const Image = @import("sw_image.zig");
 pub const Paint = struct {
+    texture: ?Image = null,
     rgba: [4]f64 = .{ 0, 0, 0, 0 },
     mode: i64 = 3,
     amount: f64 = 0,
@@ -43,6 +45,10 @@ pub const Paint = struct {
     }
 
     fn sample(p: *const Paint, pos: Point) [4]f64 {
+        if (p.texture) |im| {
+            const uv = map(p.inv, pos);
+            return im.sample(uv[0], uv[1], p.opacity);
+        }
         if (p.kind == -1) return p.rgba;
         if (p.stops.len == 0) return @splat(0);
         const local = map(p.inv, pos);
@@ -460,6 +466,30 @@ pub const Frame = struct {
     }
     pub fn cubic(f: *Frame, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64) void {
         f.path.append(f.alloc, .{ .cubic = .{ .{ x1, y1 }, .{ x2, y2 }, .{ x, y } } }) catch unreachable;
+    }
+
+    pub fn image(f: *Frame, uri: []const u8, width: f64, height: f64, ox: f64, oy: f64, opacity: f64, fitted: bool, mode: i64, amount: f64) void {
+        var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer tmp.deinit();
+        const im = Image.decode(tmp.allocator(), uri) catch |err| std.debug.panic("sw: image decode {s}", .{@errorName(err)});
+        f.path.clearRetainingCapacity();
+        f.painted = false;
+        const w = if (width > 0) width else @as(f64, @floatFromInt(im.width));
+        const h = if (height > 0) height else @as(f64, @floatFromInt(im.height));
+        const m = f.ctm();
+        const inv = inverse(m) orelse return;
+        const paint = Paint{ .texture = im, .inv = compose(.{ 1 / w, 0, 0, 1 / h, ox, oy }, inv), .opacity = opacity, .mode = mode, .amount = amount };
+        var placement = m;
+        if (fitted and m[1] == 0 and m[2] == 0 and m[0] > 0 and m[3] > 0) {
+            const a = map(m, .{ -ox * w, -oy * h });
+            const b = map(m, .{ w - ox * w, h - oy * h });
+            const x = @floor(a[0] + 0.5);
+            const y = @floor(a[1] + 0.5);
+            rect(f, x, y, @floor(b[0] + 0.5) - x, @floor(b[1] + 0.5) - y);
+            placement = identity;
+        } else rect(f, -ox * w, -oy * h, w, h);
+        f.raster(f.path.items, placement, false, [1]Paint{paint}, false);
+        f.path.clearRetainingCapacity();
     }
 
     pub fn clip(f: *Frame, verbs: []const f64, pts: []const f64, local: bool, odd: bool) void {
@@ -937,4 +967,21 @@ test "inner offset preserves parent and distinguishes local from world" {
         try std.testing.expectEqual(@as(u8, if (i == 0) 255 else 0), pixels[11]);
         try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255, 0, 0, 0, 0 }, pixels[16..]);
     }
+}
+
+test "native image placement and fitted coverage retain premultiplied UVs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Top row red and fully transparent green. Bottom blue and white.
+    const uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAF0lEQVR4nAXBAQEAAACCIPo/2kAkRhUHPN4G+/eGpGgAAAAASUVORK5CYII=";
+    var f = Frame.init(arena.allocator(), 3, 2);
+    f.push(.{ 1, 0, 0, 1, 2, 1 });
+    f.image(uri, 0, 0, 0.5, 0.5, 1, false, 3, 0);
+    f.pop();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255 }, f.resolve());
+    var g = Frame.init(arena.allocator(), 3, 1);
+    g.push(.{ 1, 0, 0, 1, 0.5, 0 });
+    g.image(uri, 2, 2, 0, 0, 0.5, true, 3, 0);
+    g.pop();
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 255, 0, 0, 64, 0, 0, 0, 0 }, g.resolve());
 }
