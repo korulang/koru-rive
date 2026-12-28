@@ -50,7 +50,9 @@ fn u(n: usize) u32 {
 fn append(a: Alloc, list: anytype, v: std.meta.Elem(@TypeOf(list.items))) void {
     list.append(a, v) catch unreachable;
 }
+pub const Slot = struct { ordinal: usize, parent: usize, role: enum { paint, clip, subtract } };
 pub const Plan = struct {
+    layout: ?[]const Slot = null,
     a: Alloc,
     edges: std.ArrayList(Edge) = .empty,
     shapes: std.ArrayList(Shape) = .empty,
@@ -68,6 +70,13 @@ pub const Plan = struct {
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
         var sh = Shape{ .first = u(s.edges.items.len), .count = u(edges.len), .odd = odd, .subtract = subtract, .parent = s.stack.getLastOrNull(), .lo = @splat(1 << 29), .hi = @splat(-(1 << 29)) };
+        if (s.layout) |slots| {
+            const slot = slots[s.shapes.items.len];
+            const expected: ?usize = if (slot.parent == 0) null else slot.parent - 1;
+            if (expected != sh.parent or (slot.role == .paint) != (paints.len != 0) or (slot.role == .subtract) != subtract)
+                std.debug.panic("tiles: coverage topology changed at verb {d}", .{slot.ordinal});
+            sh.parent = expected;
+        }
         for (edges) |e| {
             var packed_edge: Edge = undefined;
             for (0..2) |axis| {
@@ -126,6 +135,7 @@ pub const Plan = struct {
     }
 
     pub fn resolve(s: *Plan, w: usize, h: usize, library: []const u8) []u8 {
+        if (s.layout) |slots| if (slots.len != s.shapes.items.len) @panic("tiles: incomplete coverage plan");
         if (s.stack.items.len != 0) @panic("unbalanced tile clips");
         const out = s.a.alloc(u8, w * h * 4) catch unreachable;
         const cols = (w + 15) / 16;

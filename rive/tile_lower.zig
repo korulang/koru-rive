@@ -68,3 +68,43 @@ pub fn lower(comptime ast: type, allocator: std.mem.Allocator, owned: []const as
     }
     return planned;
 }
+
+// Freeze the mask ancestry of a closed straight-line scene. Each clip has
+// its own slot, including the two operands of an inner exclusion.
+pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
+    var code = std.ArrayList(u8).empty;
+    const out = code.writer(a);
+    var stack = std.ArrayList(usize).empty;
+    defer stack.deinit(a);
+    var count: usize = 0;
+    tryWrite: {
+        out.writeAll("const __tileLayout = [_]@import(\"rive/tile_plan.zig\").Slot{\n") catch unreachable;
+        for (calls, 0..) |call, ordinal| {
+            const seg = call.path.segments;
+            if (seg.len != 2) break :tryWrite;
+            const is = std.mem.eql;
+            const mask = is(u8, seg[0], "clip");
+            const feather = is(u8, seg[0], "feather");
+            if ((mask or feather) and is(u8, seg[1], "pop")) {
+                _ = stack.pop() orelse @panic("tile compile clip underflow");
+                continue;
+            }
+            const inner = feather and is(u8, seg[1], "pushInner");
+            const paint = is(u8, seg[0], "draw") and !is(u8, seg[1], "skinnedMesh");
+            if (is(u8, seg[0], "script")) break :tryWrite;
+            if (!mask and !inner and !paint) continue;
+            var parent = stack.getLastOrNull() orelse 0;
+            for (0..@as(usize, if (inner) 2 else 1)) |i| {
+                out.print(".{{.ordinal={d},.parent={d},.role=.{s}}},\n", .{ ordinal, parent, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
+                count += 1;
+                parent = count;
+            }
+            if (!paint) stack.append(a, count) catch unreachable;
+        }
+        if (stack.items.len != 0) @panic("tile compile unbalanced clips");
+        out.writeAll("};\n") catch unreachable;
+        std.debug.print("tile static layout {d} slots\n", .{count});
+        return code.toOwnedSlice(a) catch unreachable;
+    }
+    @panic("tiles: unsupported dynamic scene topology");
+}

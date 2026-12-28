@@ -440,16 +440,22 @@ pub const Frame = struct {
         f.strokePaint(.{ .rgba = rgba }, width, join, cap);
     }
 
+    // A collapsed draw has an empty footprint but still owns its slot
+    // in the compiler's ordinal and ancestry table.
+    fn emptyDraw(f: *Frame) void {
+        if (f.plan) |p| p.emit(&.{}, false, [1]Paint{.{}}, false);
+    }
+
     pub fn strokePaint(f: *Frame, paint: Paint, width: f64, join: i64, cap: i64) void {
         defer f.stroke_base = null;
         f.painted = true;
-        if (width <= 0) return;
+        if (width <= 0) return f.emptyDraw();
         if (join < 0 or join > 2 or cap < 0 or cap > 2) @panic("sw: unknown stroke style");
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
         var geo = Geometry{ .alloc = tmp.allocator() };
         const basis = f.stroke_base orelse f.ctm();
-        const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return, f.ctm()) else identity;
+        const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return f.emptyDraw(), f.ctm()) else identity;
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
         f.cover(&geo, false, [1]Paint{paint.prepare(f.ctm())}, false);
@@ -560,7 +566,7 @@ pub const Frame = struct {
         const w = if (width > 0) width else @as(f64, @floatFromInt(im.width));
         const h = if (height > 0) height else @as(f64, @floatFromInt(im.height));
         const m = f.ctm();
-        const inv = inverse(m) orelse return;
+        const inv = inverse(m) orelse return f.emptyDraw();
         const paint = Paint{ .texture = im, .inv = compose(.{ 1 / w, 0, 0, 1 / h, ox, oy }, inv), .opacity = opacity, .mode = mode, .amount = amount };
         var placement = m;
         if (fitted and m[1] == 0 and m[2] == 0 and m[0] > 0 and m[3] > 0) {
