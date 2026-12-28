@@ -1,10 +1,10 @@
 # Rung 3 · Compiling a scene for Metal
 
-**Design for Lars’s review · baseline f283c62 · no implementation authorized by this document**
+**Design baseline f283c62 · experimental implementation selected by `--build=tiles`**
 
 I recommend testing **independent sample masks followed by ordered compute compositing**. The compiler assigns every paint its position and every silhouette its own storage identity. A GPU worker can calculate a cloud edge while another calculates the moon behind it. Only the worker writing their common pixel needs to know which comes first.
 
-The first funding decision is a census and a small GPU experiment, roughly 2–3 weeks. Stop there if exact coverage, memory or measured cost rules this out. The biggest risk is trading a CPU submission bottleneck for GPU bandwidth and repeated work on partial pixels.
+The first milestones are a census and a small GPU experiment. Stop there if exact coverage, memory or measured cost rules this out. The biggest risk is trading a CPU submission bottleneck for GPU bandwidth and repeated work on partial pixels.
 
 ## What the compiler can change
 
@@ -103,7 +103,7 @@ New work includes dependency analysis, generated slot writers, buffer ABI valida
 
 ## Decisions for Lars
 
-Recommendations below are proposals. Each fork changes cost or the meaning of a result.
+Lars authorized the recommended options. The existing Metal path remains the production control.
 
 | When | Decision | Recommendation and reason to reconsider |
 |---|---|---|
@@ -122,20 +122,33 @@ On failure record the first differing ordinal and pixel, slots, quantized edges,
 
 Independently use the unchanged browser oracle, paired visual inspection and same-build librsvg at representable entry poses. Report exact unequal counts, channel deltas, alpha, region errors and browser disagreement separately. Preserve known external differences including the missing angular panel, trim sampling and miter residual, and Echo SVG backdrop dithering. An SW match establishes fidelity to SW. It cannot turn a browser discrepancy into a pass.
 
-| Stage | One engineer, working days | Evidence required before proceeding |
-|---|---:|---|
-| 0 · Plan census | 3–5 | Reconcile every Echo paint, path version, clip ancestry and effect against full-precision calls on autoplay and machine. Count proven static paths, device edges, dynamic slots, tile references, depth, fan-out, mask bytes and estimated strip counts. Exercise two instances with different trims and one late point edit. Stop if ordering or capacity is unaccounted for. |
-| 1 · Coverage experiment | 7–10 | Direct solid verbs, hole, reversed translucent overlap, repeated and complementary half clips, A/B/pop/A, offscreen enclosing contour and partial last tile. Require exact SW bytes and raw bits. A wrong scalar product must fail both half tests. Price an Echo-derived overlap workload with actual geometry distributions. **Review cost and memory before funding the rest.** |
-| 2 · First compiled animation | 5–8 | Source-free ball entry and 32 poses with [motion checks](../bench/check_sw_motion.py), both browsers, wrap and centroid. Force a contour across a captured clip after transform pop. Entry alone misses this defect. |
-| 3 · Geometry and paints | 12–20 | click_event art-2 fill/stroke overlap, parity, cubic strokes, gradients including the mathematical angular sweep, fractional additive amounts, trim_path_linear, dash, hello_world outlines and a bound number run. Compare all bytes and isolate precision failures before proceeding. |
-| 4 · Echo | 10–18 | PNG, shifted inner exclusion and live mounts. Repeat [Echo’s 32 poses](../bench/check_sw_echo.py) against SW and both browsers, including phase, clock, grille, moon, rain and sky. Reject a delayed series and a frozen clip. Grade unbound machine separately at matching ticks. |
-| 5 · Submission and adoption review | 5–10 | Repeat all gates with caches on/off and multiple flights. Compare CPU, GPU, wall, startup, memory and build costs under matched conditions. Keep the experimental path isolated if the gain is absent. |
-| Separate extension | 5–10 for source and skin probes | Verify four-weight deformation, UV flip, single diagonal ownership, source redraw and release against SW. Encoded mesh mip selection, arbitrary scripts and positive blur lack equivalent full SW proof. No general estimate. |
+| Stage | Evidence required before proceeding |
+|---|---|
+| 0 · Plan census | Reconcile every Echo paint, path version, clip ancestry and effect against full-precision calls on autoplay and machine. Count proven static paths, device edges, dynamic slots, tile references, depth, fan-out, mask bytes and estimated strip counts. Exercise two instances with different trims and one late point edit. Stop if ordering or capacity is unaccounted for. |
+| 1 · Coverage experiment | Direct solid verbs, hole, reversed translucent overlap, repeated and complementary half clips, A/B/pop/A, offscreen enclosing contour and partial last tile. Require exact SW bytes and raw bits. A wrong scalar product must fail both half tests. Price an Echo-derived overlap workload with actual geometry distributions. **Review cost and memory before funding the rest.** |
+| 2 · First compiled animation | Source-free ball entry and 32 poses with [motion checks](../bench/check_sw_motion.py), both browsers, wrap and centroid. Force a contour across a captured clip after transform pop. Entry alone misses this defect. |
+| 3 · Geometry and paints | click_event art-2 fill/stroke overlap, parity, cubic strokes, gradients including the mathematical angular sweep, fractional additive amounts, trim_path_linear, dash, hello_world outlines and a bound number run. Compare all bytes and isolate precision failures before proceeding. |
+| 4 · Echo | PNG, shifted inner exclusion and live mounts. Repeat [Echo’s 32 poses](../bench/check_sw_echo.py) against SW and both browsers, including phase, clock, grille, moon, rain and sky. Reject a delayed series and a frozen clip. Grade unbound machine separately at matching ticks. |
+| 5 · Submission and adoption review | Repeat all gates with caches on/off and multiple flights. Compare CPU, GPU, wall, startup, memory and build costs under matched conditions. Keep the experimental path isolated if the gain is absent. |
+| Separate extension | Verify four-weight deformation, UV flip, single diagonal ownership, source redraw and release against SW. Encoded mesh mip selection, arbitrary scripts and positive blur lack equivalent full SW proof. |
 
-Stages 0–5 total **42–71 engineer-days** assuming no architecture restart or software emulation of transcendental functions. The first two stages are the proposed commitment. [Positive blur calibration](rung3-sw-raster-design.md#calibration-results-after-milestone-e) still needs a measurable nonzero step response. Keep the explicit unsupported result until then.
+[Positive blur calibration](rung3-sw-raster-design.md#calibration-results-after-milestone-e) still needs a measurable nonzero step response. Keep the explicit unsupported result until then.
 
 ### Timing discipline
 
 Rebuild the current control at the same revision. Run Echo Main_Artboard at 1024×884, 1/30 s, unbound machine 0, separately from animation 0. Confirm visible work, inputs and tick alignment before pricing. Prebuild and alternate control/candidate/candidate/control and reverse blocks of 320 frames, summarize frames 10–319, repeat and report paired distributions, load and thermal drift. Reject blocks with load jumps over three points. Keep readback and detailed instrumentation out of timing. Drain both paths identically. Report legacy MSAA1 separately if no quality-matched control exists.
 
 Count actual API sends in diagnostic runs, including compute dispatches, bindings, barriers, encoder starts, uploads, masks, repairs and commits. Measure preparation, encode, GPU duration, drained wall, peak resident and transient bytes, cold creation, binary size and compiler time separately. Require repeatable wall improvement beyond run variability with intact correctness before promotion. Fewer draws alone cannot carry that decision.
+
+## Experimental backend verification
+
+Select `--build=tiles` for the headless Metal path. [Compiler lowering](../rive/tile_lower.zig) packs literal contours and emits fixed paint and mask ancestry. [Host preparation](../rive/tile_plan.zig) evaluates live edges and builds bounded tile lists. [Metal](../rive/metal/tiles.metal) produces the membership bits and consumes them in order. The [synchronous host](../rive/metal/tiles.m) uses one command buffer per strip and copies back straight RGBA8. This first implementation still rebuilds device geometry and bins each frame. It has no resident static mask cache or multi-flight scheduling.
+
+Run from the repository root on a Metal Mac. Give each fixture a fresh evidence directory.
+
+- `bash bench/check_tile_probe.sh` verifies raw membership bits and resolved bytes.
+- `python3 bench/check_tiles.py ball_test NEW_DIRECTORY --motion` builds both arms and compares two isolated runs per arm. Repeat for `echo_show_demo` with `--motion`, then with `--motion --machine`.
+- Run the same command without motion for `click_event`, `hello_world`, `gradients` and `trim_path_linear`.
+- `bash bench/check_tile_effects.sh TRIM_DIRECTORY/tiles` runs independent dash, trim and bound-digit cases with the generated handlers. These direct tests supply their own geometry outside the fixture’s fixed layout.
+
+The 8×8 sample profile and exact SW gate apply throughout. Current limits include positive blur, dynamic child and script topology, offscreen sources and encoded texture meshes. Keep production Metal selected for existing consumers pending a separate adoption decision.
