@@ -388,3 +388,31 @@ test "curved boundary with exact area by symmetry" {
     f.fill(1, 1, 1, 1, false);
     try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 128 }, f.resolve());
 }
+
+test "ball mount clip survives pop and cuts moving geometry on all four sides" {
+    // The real ball stays inside. Exercise its emitted local clip with a
+    // different paint CTM, including a fully rejected and a fully inside pose.
+    const origins = [_][2]usize{ .{ 60, 200 }, .{ 80, 200 }, .{ 200, 90 }, .{ 200, 200 }, .{ 380, 200 }, .{ 200, 390 } };
+    for (origins) |origin| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var f = Frame.init(arena.allocator(), 500, 500);
+        f.push(.{ 1, 0, 0, 1, 91, 100 });
+        f.clip(&.{ 0, 1, 1, 1, 5 }, &.{ 0, 0, 300, 0, 300, 300, 0, 300 }, true, false);
+        f.pop();
+        f.push(.{ 1, 0, 0, 1, @floatFromInt(origin[0]), @floatFromInt(origin[1]) });
+        rect(&f, 0, 0, 24, 24);
+        f.fill(0, 0, 1, 1, false);
+        f.pop();
+        f.unclip();
+        const out = f.resolve();
+        for (0..500) |y| {
+            for (0..500) |x| {
+                const inside = x >= 91 and x < 391 and y >= 100 and y < 400;
+                const painted = x >= origin[0] and x < origin[0] + 24 and y >= origin[1] and y < origin[1] + 24;
+                const expected: [4]u8 = if (inside and painted) .{ 0, 0, 255, 255 } else @splat(0);
+                try std.testing.expectEqual(expected, out[(y * 500 + x) * 4 ..][0..4].*);
+            }
+        }
+    }
+}
