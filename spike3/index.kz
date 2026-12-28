@@ -6267,6 +6267,7 @@ fn isClipContour(key: u64) bool {
 // Playback and evaluator arity are separate. A standalone timeline has
 // no machine mask, but its first sample can already move a bound contour.
 const SkinPlayback = struct {
+    constraints: *const std.AutoHashMap(usize, std.ArrayList(ConsEnt)),
     machine: bool,
     root: usize,
     tracks: *const std.AutoHashMap(u64, []const u8),
@@ -6279,8 +6280,12 @@ const SkinPlayback = struct {
         defer alloc.free(skin.bones);
         // The inverse shape world, tendon worlds and source vertices are
         // the three inputs of the live points evaluator.
-        if (selfChainXformAnim(self.tracks, dec, shape)) return true;
-        for (skin.bones) |bone| if (selfChainXformAnim(self.tracks, dec, bone.idx)) return true;
+        // A keyed target can move a whole chain without a single key on
+        // the bones. Follow the same constraint graph as the world emitter.
+        if (selfChainXformAnim(self.tracks, dec, shape) or chainHasCons(dec, self.constraints, shape)) return true;
+        for (skin.bones) |bone| {
+            if (selfChainXformAnim(self.tracks, dec, bone.idx) or chainHasCons(dec, self.constraints, bone.idx)) return true;
+        }
         for (verts) |v| if (vertHasAnim(self.tracks, v.vobj, v.vtype)) return true;
         return false;
     }
@@ -8951,7 +8956,6 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
     // Only keys actually sampled by standalone autoplay can wake a skin.
     var autoplayTracks = std.AutoHashMap(u64, []const u8).init(allocator);
     defer autoplayTracks.deinit();
-    const skinPlayback = SkinPlayback{ .machine = anySm, .root = ab, .tracks = &autoplayTracks };
     // P1 per-state timebase: animId -> owning SM layer. state_times[layer]
     // is the per-state clock (reset on entry, += dt*30); eval fns select it
     // by baked expr instead of the global s.clock.
@@ -12681,6 +12685,7 @@ fn emitEvalCacheWrapper(alloc: std.mem.Allocator, evalName: []const u8, grpIdx: 
         cworldNeed.put(cnode, {}) catch {};
         cworldNeed.put(tidx, {}) catch {};
     }
+    const skinPlayback = SkinPlayback{ .machine = anySm, .root = ab, .tracks = &autoplayTracks, .constraints = &consByNode };
     var vpathSpecs = std.ArrayList(VpathSpec).empty;
     defer vpathSpecs.deinit(allocator);
     // Trim and dash mutate the current path. Replay the original for each paint.
