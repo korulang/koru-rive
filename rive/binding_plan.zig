@@ -297,7 +297,7 @@ pub const Builder = struct {
         }
         return null;
     }
-    fn expression(b: *Builder, ix: usize) !?[]const live.Token {
+    fn expression(b: *Builder, ctx: usize, ix: usize) !?[]const live.Token {
         var queue: std.ArrayList(live.Token) = .empty;
         var ops: std.ArrayList(live.Token) = .empty;
         const Prec = struct {
@@ -310,7 +310,16 @@ pub const Builder = struct {
             }
         };
         for (b.d.objects[ix + 1 ..], ix + 1..) |item, i| {
-            if (item.type_key == 447) return null;
+            if (item.type_key == 447) {
+                // A binding immediately after a literal supplies its live value.
+                if (i == ix + 1 or b.d.objects[i - 1].type_key != 543 or
+                    u(item, 586, none) != 777 or u(item, 660, none) != none or
+                    u(item, 587, 0) & ~@as(u64, 16) != 0) return null;
+                const src = (try b.resolve(ctx, bytes(item, 588), u(item, 587, 0) & 16 != 0, false)) orelse return null;
+                if (b.sources.items[src].initial.kind != .number) return null;
+                queue.items[queue.items.len - 1].source = src;
+                continue;
+            }
             if (item.type_key < 538 or item.type_key > 545) break;
             if (i - ix > 64) return null;
             var t = live.Token{ .id = @intCast(item.type_key) };
@@ -465,7 +474,7 @@ pub const Builder = struct {
                 return true;
             },
             536 => {
-                op.tokens = (try b.expression(ix)) orelse return false;
+                op.tokens = (try b.expression(ctx, ix)) orelse return false;
                 op.flag = @truncate(u(o, 887, 0));
                 op.anim = b.animations;
                 b.animations += 1;
@@ -925,4 +934,38 @@ test "scoreboard and dashboard cubic converters ease at a quarter duration" {
         }
         try std.testing.expectEqual(expected, count);
     }
+}
+
+test "Spotify seconds groups pad both live formula results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = std.fs.cwd().readFileAlloc(a, "rive-cpp/tests/unit_tests/assets/spotify_kids_demo.riv", 16 << 20) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    const d = core.decode(a, data).?;
+    var b = try Builder.init(a, &d);
+    const p = try b.compile(d.artboards[1], 0);
+    var clock = live.Clock{};
+    const g = live.Graph{
+        .plan = p,
+        .sources = try a.alloc(live.Cell, p.sources.len),
+        .targets = try a.alloc(live.Target, p.edges.len),
+        .motions = try a.alloc(live.Motion, p.animations),
+        .clock = &clock,
+    };
+    g.reset();
+    g.advance(0);
+    const current = g.edge(0, 1589, 268).?;
+    const left = g.edge(0, 1599, 268).?;
+    // Set the clock after initial reverse bindings have run.
+    try std.testing.expect(g.set("Current Time Seconds", live.Value.number(7)));
+    g.advance(0);
+    try std.testing.expectEqualStrings("07", g.targets[current].value.text());
+    try std.testing.expectEqualStrings("19", g.targets[left].value.text());
+    try std.testing.expect(g.set("Current Time Seconds", live.Value.number(21)));
+    g.advance(0);
+    try std.testing.expectEqualStrings("21", g.targets[current].value.text());
+    try std.testing.expectEqualStrings("05", g.targets[left].value.text());
 }

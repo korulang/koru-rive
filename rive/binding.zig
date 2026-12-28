@@ -287,7 +287,7 @@ fn convert(op: Op, input: Value, reverse: bool, motions: []Motion, dt: f32, firs
 }
 // A formula's postfix program is compiled once. Evaluation has no heap
 // allocations and never shares random values between scene instances.
-fn formula(op: Op, x: f32, random: f32) ?Value {
+fn formula(op: Op, x: f32, random: f32, sources: []const Cell) ?Value {
     var stack: [64]f32 = undefined;
     var size: usize = 0;
     for (op.tokens) |token| {
@@ -302,7 +302,7 @@ fn formula(op: Op, x: f32, random: f32) ?Value {
         if (size >= stack.len) return null;
         const v: f32 = switch (token.id) {
             545 => x,
-            543 => token.n,
+            543 => if (token.source) |src| @floatCast(sources[src].value.n) else token.n,
             541 => arithmetic(a[0], a[1], token.code, false) orelse return null,
             542 => switch (token.code) {
                 16 => if (n == 0) random else if (n == 1) a[0] * random else a[0] + (a[1] - a[0]) * random,
@@ -457,7 +457,7 @@ pub const Graph = struct {
                     m.seeded = true;
                     m.version = g.sources[e.source].version;
                 }
-                v = formula(op, @floatCast(v.n), @floatCast(m.current)) orelse return null;
+                v = formula(op, @floatCast(v.n), @floatCast(m.current), g.sources) orelse return null;
             } else if (op.id == 177) {
                 v = template(op, &v, g.sources) orelse return null;
             } else if (op.id == 629) {
@@ -531,9 +531,13 @@ pub const Graph = struct {
             if (t.done and e.flags & 4 != 0) continue;
             const s = &g.sources[e.source];
             var animated = false;
-            for (g.plan.ops[e.first..][0..e.count]) |op| if (op.id == 534 or op.id == 177) {
-                animated = true;
-            };
+            for (g.plan.ops[e.first..][0..e.count]) |op| {
+                if (op.id == 534 or op.id == 177) animated = true;
+                // A bound operand may change independently of the edge source.
+                if (op.id == 536) for (op.tokens) |token| {
+                    if (token.source != null) animated = true;
+                };
+            }
             if (e.forward() and (!t.done or t.seen != s.version or animated)) {
                 if (e.initial.kind == .trigger) {
                     if (t.done and t.seen != s.version) t.value.n += 1;
