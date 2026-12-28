@@ -31,13 +31,44 @@ CAVEATS = [
     "offscreen MTLTexture at fixtures.tsv w x h; Fit.Contain/Center root "
     "transform (matches koru cfScale/cfTx/cfTy and browser Layout)",
     "dt=1/30s every frame; frames < warmup excluded from stats",
-    "default view model bound (player path); BENCH_NO_VM only if row "
-    "bind_vm=1",
+    "no view model bound (all benching rows bind_vm=0; BENCH_NO_VM=1)",
+    "scene per fixture = pixel-verified best match vs oracle reference "
+    "(scoreboard _ref.png within16); see scene_map. hide_test and "
+    "blend_test_inputs run sm:0 — every cpp animationAt() scene mismatches "
+    "the oracle pixels there (animation ordering differs from rive.js "
+    "animationByIndex)",
+    "interlock=rasterOrdering, msaaSampleCount=0 (verified empirically via "
+    "RenderContext::frameInterlockMode on M2 Pro) — analytic AA, no MSAA",
+    "text_keyed_font renders blank in rive-cpp (unsupported object types "
+    "544/543/538 at import) — its numbers measure an empty frame",
     "fixtures.tsv cenv is koru compile-time; cpp renderer has no equivalent "
     "lever — mesh/tessellation path is renderer-default",
     "engine = worktree rive-cpp checkout (renderer.rive_cpp_rev), "
     "independent of the pinned koru-rive commit",
 ]
+
+# Per-fixture scene selector for CPP_METAL_SCENE, chosen by pixel diff vs
+# the oracle reference (see ledger tag cppmetal-v2). anim:N =
+# animationAt(N), sm:N = stateMachineAt(N), oracle = animationAt(0).
+SCENE_MAP = {
+    "echo_show_demo": "oracle",
+    "jellyfish_test": "oracle",
+    "ball_test": "oracle",
+    "clip_anim_nodes": "oracle",
+    "clip_tests": "oracle",
+    "path_effect_feathers": "oracle",
+    "stroke_name_test": "oracle",
+    "library_text_image": "oracle",
+    "text_keyed_font": "oracle",
+    "hosted_font_file": "oracle",
+    "collapsing_elements": "oracle",
+    "off_road_car": "oracle",
+    "group_effect": "oracle",
+    "stacked_path_effects": "oracle",
+    "hide_test": "sm:0",
+    "tape": "oracle",
+    "blend_test_inputs": "sm:0",
+}
 
 ASSETS_REL = os.path.join("rive-cpp", "tests", "unit_tests", "assets")
 BUILD_REL = os.path.join("bench", "build-cpp-metal.sh")
@@ -98,6 +129,8 @@ def run_once(exe, riv, row, frames, warmup, rundir, env_extra):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("SPIKE3_")}
     env.update(env_extra)
+    scene = SCENE_MAP.get(row["name"], "oracle")
+    env["CPP_METAL_SCENE"] = scene
     cmd = [exe, riv, row["ab"] or "-", row["w"], row["h"], str(frames)]
     la0, t0 = loadavg(), time.time()
     r = subprocess.run(cmd, env=env, capture_output=True, text=True,
@@ -193,8 +226,8 @@ def main():
                 name = row["name"]
                 riv = os.path.join(wt_assets, row["riv"])
                 rundir = os.path.join(rawdir, f"{name}-r{run_idx}")
-                env_extra = {"BENCH_NO_VM": "1"} \
-                    if row["bind_vm"] == "1" else {}
+                env_extra = {} if row["bind_vm"] == "1" \
+                    else {"BENCH_NO_VM": "1"}
                 try:
                     res = run_once(exe, riv, row, args.frames, args.warmup,
                                    rundir, env_extra)
@@ -213,6 +246,7 @@ def main():
                     "w": int(row["w"]), "h": int(row["h"]),
                     "fb": f"{row['w']}x{row['h']}",
                     "artboard": row["ab"] or "-",
+                    "scene": SCENE_MAP.get(name, "oracle"),
                     "riv": row["riv"],
                     "cenv_koru_only": row["cenv"],
                     "renderer": {
