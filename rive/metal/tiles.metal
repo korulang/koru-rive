@@ -12,6 +12,26 @@ kernel void membership(device const Edge *edges [[buffer(0)]],
     Job job = jobs[i >> 8];
     int x = int(job.x + (i & 15)) * 4096 + 256;
     int y = int(job.y + ((i >> 4) & 15)) * 4096 + 256;
+    // A crossing to the left of every sample contributes a constant
+    // only if it spans all eight rows. Partial y spans (including
+    // horizontal contour boundaries) still require the exact test.
+    int winding = 0;
+    bool uniformPixel = true;
+    for (uint k=job.start; k<job.start+job.count; ++k) {
+        Edge e=edges[k];
+        if (e.by<=y || e.ay>y+3584 || min(e.ax,e.bx)>x+3584) continue;
+        if (e.ay<=y && e.by>y+3584 && max(e.ax,e.bx)<=x) {
+            winding+=e.delta;
+        } else {
+            uniformPixel=false;
+            break;
+        }
+    }
+    if (uniformPixel) {
+        bool inside=job.odd ? (winding&1)!=0 : winding!=0;
+        bits[i]=uint2(inside ? ~0u : 0u);
+        return;
+    }
     uint2 mask = 0;
     for (int row=0; row<8; ++row, y+=512) {
         int w[8] = {};
