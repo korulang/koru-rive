@@ -44,6 +44,10 @@ def prepare(work, env, optimize):
     if optimize:
         run(work,env,'zig','build','--build-file','build_backend.zig','-Doptimize=ReleaseFast',
             '--prefix','opt','--summary','all')
+    preview_plan(work)
+
+
+def preview_plan(work):
     # Keep the generated dependencies (including cached Metal and ObjC steps).
     # Only change the final executable's codegen policy for preview.
     src = (work/'build_output.zig').read_text()
@@ -52,7 +56,9 @@ def prepare(work, env, optimize):
         if src.count(anchor) != 1:
             raise RuntimeError('unknown koruc build output format')
         src = src.replace(anchor,anchor+'\n        '+extra)
-    (work/'preview.zig').write_text(src)
+    path = work/'preview.zig'
+    if not path.exists() or path.read_text() != src:
+        path.write_text(src)
 
 
 def build(args):
@@ -70,15 +76,17 @@ def build(args):
     identity = fingerprint(work)
     stamp = work/'prepared.json'
     compiled = 'opt/bin/backend' if args.optimize_backend else 'zig-out/bin/backend'
-    expected = [identity,compiled]
+    def expected():
+        inputs = [compiled, 'compiler_env.json', 'program.ast.json', 'preview.zig']
+        return [identity, compiled, *[hashlib.sha256((work/p).read_bytes()).hexdigest() for p in inputs]]
     generated = work/'output_emitted.zig'
     if args.prepare:
         stamp.unlink(missing_ok=True)
         prepare(work,env,args.optimize_backend)
         if identity != fingerprint(work):
             raise RuntimeError('compiler inputs changed during preparation')
-        stamp.write_text(json.dumps(expected))
-    elif not stamp.exists() or json.loads(stamp.read_text()) != expected:
+        stamp.write_text(json.dumps(expected()))
+    elif not stamp.exists() or json.loads(stamp.read_text()) != expected():
         raise SystemExit('missing or stale compiler workspace, rerun with --prepare')
     ready = time.perf_counter()
     # Content, not timestamp. Build only self-contained assets here.
@@ -94,10 +102,20 @@ def build(args):
             run(work,env,work/compiled)
         last.write_text(json.dumps(receipt()))
     emitted = time.perf_counter()
+    target = work
     if args.module:
-        embed.publish(work,args.module,args.destination.resolve())
-    else:
-        run(work,env,'zig','build','--build-file','preview.zig','-Doptimize=Debug','--summary','all')
+        target = args.destination.resolve()
+        if target == work:
+            raise ValueError('host and scene workspaces must be separate')
+        if args.relink:
+            interface = (ROOT/'embed/module.kz.in').read_text().replace('@SCENE@',args.module)
+            if (target/'scenes'/f'{args.module}.kz').read_text() != interface or (
+                    f'@import("{args.module}.zig")' not in (target/'output_emitted.zig').read_text()):
+                raise ValueError('host imports changed, rebuild with embed.py')
+            preview_plan(target)
+        embed.publish(work,args.module,target)
+    if not args.module or args.relink:
+        run(target,env,'zig','build','--build-file','preview.zig','-Doptimize=Debug','--summary','all')
     end = time.perf_counter()
     print(f'setup={ready-start:.3f} emit={emitted-ready:.3f} finish={end-emitted:.3f} total={end-start:.3f}')
 
@@ -114,7 +132,10 @@ if __name__ == '__main__':
     p.add_argument('--optimize-backend',action='store_true')
     p.add_argument('--module')
     p.add_argument('--destination',type=Path)
+    p.add_argument('--relink',action='store_true')
     args = p.parse_args()
+    if args.relink and not args.module:
+        p.error('--relink requires --module')
     if bool(args.module) != bool(args.destination):
         p.error('--module and --destination go together')
     build(args)

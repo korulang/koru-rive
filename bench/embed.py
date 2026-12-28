@@ -27,10 +27,14 @@ def emit(work, name, asset, board, width, height, autoplay=False):
 def publish(source, name, work):
     if not name.isidentifier() or name in ('output_emitted','backend','backend_output_emitted'):
         raise ValueError('invalid scene module name')
-    setup(work)
+    if not (work/'scenes').is_dir():
+        raise ValueError('expected a host workspace initialized by embed.py')
     tmp = work/f'{name}.zig.tmp'
-    shutil.copyfile(source/'output_emitted.zig', tmp)
-    tmp.replace(work/f'{name}.zig')
+    target = work/f'{name}.zig'
+    emitted = (source/'output_emitted.zig').read_bytes()
+    if not target.exists() or target.read_bytes() != emitted:
+        tmp.write_bytes(emitted)
+        tmp.replace(target)
     template = (ROOT/'embed/module.kz.in').read_text()
     (work/'scenes'/f'{name}.kz').write_text(template.replace('@SCENE@',name))
 
