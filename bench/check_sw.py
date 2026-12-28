@@ -22,7 +22,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def build(work, *, motion=False):
+def build(work, *, motion=False, fixture=BALL, board="Artboard"):
     setup(work)
     if motion:
         # Save the dt=0 render before frames() advances the same scene.
@@ -33,10 +33,10 @@ def build(work, *, motion=False):
     else:
         shutil.copy(ROOT / "bench-gate.kz", work)
     asset = work / "input.riv"
-    shutil.copy(BALL, asset)
-    exe = work / "ball"
+    shutil.copy(fixture, asset)
+    exe = work / fixture.stem
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SPIKE3_", "RIVE_"))}
-    env.update(SPIKE3_RIV=str(asset), SPIKE3_AB="Artboard")
+    env.update(SPIKE3_RIV=str(asset), SPIKE3_AB=board)
     if not motion:
         env["SPIKE3_ROOT_PLAYBACK"] = "autoplay"
     run("koruc", "build", "bench-gate.kz", "--build=sw", "-O", "ReleaseFast",
@@ -45,34 +45,31 @@ def build(work, *, motion=False):
     return exe
 
 
-def verify_sandbox():
+def verify_sandbox(fixture=BALL):
     # Confirm the policy rejects the real fixture even by absolute path.
-    probe = subprocess.run([*SANDBOX, "/bin/cat", BALL], capture_output=True)
+    probe = subprocess.run([*SANDBOX, "/bin/cat", fixture], capture_output=True)
     if not probe.returncode or probe.stdout or b"Operation not permitted" not in probe.stderr:
         raise RuntimeError(f"asset isolation failed: {probe.stderr!r}")
 
 
-def render(work, exe):
-    verify_sandbox()
+def render(work, exe, fixture=BALL, size=SIZE):
+    verify_sandbox(fixture)
     frames = []
     for attempt in range(2):
         dest = work / f"isolated-{attempt}"
         dest.mkdir()
         run(*SANDBOX, exe, cwd=dest, env={})
         frames.append((dest / "spike3.rgba").read_bytes())
-    if frames[0] != frames[1] or len(frames[0]) != 4 * SIZE[0] * SIZE[1]:
+    if frames[0] != frames[1] or len(frames[0]) != 4 * size[0] * size[1]:
         raise ValueError("non-repeatable or incomplete RGBA output")
     print("repeatable isolated RGBA", hashlib.sha256(frames[0]).hexdigest())
-    image = Image.frombytes("RGBA", SIZE, frames[0])
-    if image.getpixel((240, 317)) != (38, 84, 255, 255) or image.getpixel((450, 450)) != (49, 49, 49, 255):
-        raise ValueError("unexpected ball or backdrop")
+    image = Image.frombytes("RGBA", size, frames[0])
     path = work / "sw_t0.png"
     image.save(path)
     return path
 
 
-def check(work):
-    ours = render(work, build(work))
+def references(work, fixture, board, size):
     refs = [work / "svg_t0.png"]
     run("rsvg-convert", work / "spike3.svg", "-o", refs[0])
     for backend in ("rive_canvas", "rive_webgl"):
@@ -80,21 +77,35 @@ def check(work):
         series.mkdir()
         ref = work / (backend + "_t0.png")
         result = run("node", ROOT / "oracle/render_browser.mjs", backend, "1", ref,
-                     "500x500", "Artboard", capture_output=True, text=True,
-                     env=dict(os.environ, RIVE_FIXTURE=str(BALL), RIVE_BROWSER_SERIES=str(series)))
+                     f"{size[0]}x{size[1]}", board, capture_output=True, text=True,
+                     env=dict({k: v for k, v in os.environ.items() if not k.startswith("RIVE_")},
+                              RIVE_FIXTURE=str(fixture), RIVE_BROWSER_SERIES=str(series)))
         meta = json.loads(result.stdout.splitlines()[-1])
         print(meta)
         if meta["cbCounts"] != [1] or meta["errors"] or ref.read_bytes() != (series / "tick-1.png").read_bytes():
             raise ValueError("invalid entry reference")
         refs.append(ref)
-    failures = []
-    actual = np.asarray(Image.open(ours), dtype=np.int16)
+    return refs
+
+
+def check(work):
+    ours = render(work, build(work))
+    image = Image.open(ours)
+    if image.getpixel((240, 317)) != (38, 84, 255, 255) or image.getpixel((450, 450)) != (49, 49, 49, 255):
+        raise ValueError("unexpected ball or backdrop")
+    refs = references(work, BALL, "Artboard", SIZE)
+    actual = np.asarray(image, dtype=np.int16)
     # Entry geometry from the independent placement and outline checks.
     # Also require exact bytes away from the one-pixel circumference band.
     # The standard pixel oracle below still grades the entire frame.
     y, x = np.indices(actual.shape[:2])
     radius = np.hypot(x + 0.5 - 239.6667, y + 0.5 - 316.9970)
     flat = np.abs(radius - 78.3333) > 1
+    compare(ours, refs, actual, flat)
+
+
+def compare(ours, refs, actual, flat):
+    failures = []
     for ref in refs:
         expected = np.asarray(Image.open(ref).convert("RGBA"), dtype=np.int16)
         diff = abs(actual - expected)
