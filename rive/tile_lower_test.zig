@@ -25,10 +25,15 @@ test "paint parameters do not move masks and world offsets do not freeze local p
         comptime call("transform", "pop", &.{}),
         comptime call("path", "move", &.{.{ .name = "x", .value = "live(s)" }}),
         comptime call("draw", "fill", &.{}),
+        comptime call("path", "move", &.{.{ .name = "x", .value = "0" }}),
+        comptime call("draw", "stroke", &.{.{ .name = "thickness", .value = "9" }}),
+        comptime call("draw", "stroke", &.{.{ .name = "thickness", .value = "live(s)" }}),
+        comptime call("path", "worldStroke", &.{.{ .name = "a", .value = "live(s)" }}),
+        comptime call("draw", "stroke", &.{.{ .name = "thickness", .value = "9" }}),
     });
     var lines = std.mem.splitScalar(u8, code, '\n');
     _ = lines.next();
-    for ([_]bool{ true, false, false, true, false }) |fixed| {
+    for ([_]bool{ true, false, false, true, false, true, false, false }) |fixed| {
         try std.testing.expect(std.mem.indexOf(u8, lines.next().?, if (fixed) ".fixed=true," else ".fixed=false,") != null);
     }
 }

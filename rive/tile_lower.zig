@@ -80,6 +80,8 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
     defer transforms.deinit(a);
     var path_fixed = true;
     var painted = false;
+    // worldStroke may override the current matrix until the next stroke.
+    var stroke_basis_fixed = true;
     var count: usize = 0;
     tryWrite: {
         out.writeAll("const __tileLayout = [_]@import(\"rive/tile_plan.zig\").Slot{\n") catch unreachable;
@@ -112,6 +114,10 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
                 continue;
             }
             if (is(u8, seg[0], "path")) {
+                if (is(u8, seg[1], "worldStroke")) {
+                    stroke_basis_fixed = placed and literal;
+                    continue;
+                }
                 if (is(u8, seg[1], "move")) {
                     if (painted) path_fixed = true;
                     painted = false;
@@ -129,6 +135,9 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
             const paint = is(u8, seg[0], "draw") and !is(u8, seg[1], "skinnedMesh");
             if (is(u8, seg[0], "script")) break :tryWrite;
             if (!mask and !inner and !paint) continue;
+            const stroke = paint and std.mem.startsWith(u8, seg[1], "stroke");
+            const outline = stroke and path_fixed and stroke_basis_fixed and literal;
+            if (stroke) stroke_basis_fixed = true;
             var parent = stack.getLastOrNull() orelse 0;
             for (0..@as(usize, if (inner) 2 else 1)) |i| {
                 const fixed = if (mask)
@@ -136,7 +145,7 @@ pub fn layout(a: std.mem.Allocator, calls: anytype) []const u8 {
                 else if (inner)
                     arrays and placed and (i == 0 or shifted)
                 else
-                    placed and ((path_fixed and std.mem.startsWith(u8, seg[1], "fill")) or (literal and is(u8, seg[1], "image")));
+                    placed and (outline or (path_fixed and std.mem.startsWith(u8, seg[1], "fill")) or (literal and is(u8, seg[1], "image")));
                 out.print(".{{.ordinal={d},.parent={d},.fixed={},.role=.{s}}},\n", .{ ordinal, parent, fixed, if (paint) "paint" else if (i == 1) "subtract" else "clip" }) catch unreachable;
                 count += 1;
                 parent = count;
