@@ -3,6 +3,11 @@
 
 extern id<MTLBuffer> tileResolve(unsigned *w, unsigned *h);
 static id<MTLCommandBuffer> reader;
+static double viewportWidth, viewportHeight;
+void tileViewport(double *width, double *height) {
+    *width=viewportWidth;
+    *height=viewportHeight;
+}
 static id<MTLRenderPipelineState> pipeline;
 
 // Canvas and tiles have separate queues. Finish the previous drawable's
@@ -41,6 +46,8 @@ void presentTiles(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cmd,
     d.usage=MTLTextureUsageShaderRead;
     id<MTLTexture> scene=[pixels newTextureWithDescriptor:d offset:0 bytesPerRow:w*4];
     if (!scene) abort();
+    viewportWidth=width;
+    viewportHeight=height;
     float scale=fminf(width/w,height/h);
     vector_float4 rect={scale*w/width,scale*h/height,0,0}, crop={0,0,1,1}, tint={1,1,1,1};
     [enc setRenderPipelineState:pipeline];
