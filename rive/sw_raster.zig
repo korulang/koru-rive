@@ -416,3 +416,29 @@ test "ball mount clip survives pop and cuts moving geometry on all four sides" {
         }
     }
 }
+
+test "even-odd local hole, empty child, sibling and restored parent across tiles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var f = Frame.init(arena.allocator(), 36, 1);
+    const box = [_]f64{ 0, 1, 1, 1, 5 };
+    f.push(.{ 1, 0, 0, 1, 1, 0 });
+    f.clip(&(box ++ box), &.{ 0, 0, 34, 0, 34, 1, 0, 1, 14, 0, 17, 0, 17, 1, 14, 1 }, true, true);
+    f.pop();
+    f.clip(&.{}, &.{}, false, false);
+    rect(&f, 0, 0, 36, 1);
+    f.fill(0, 0, 1, 1, false);
+    f.unclip();
+    f.clip(&box, &.{ 0, 0, 20, 0, 20, 1, 0, 1 }, false, false);
+    rect(&f, 0, 0, 36, 1);
+    f.fill(1, 0, 0, 1, false);
+    f.unclip();
+    rect(&f, 20, 0, 16, 1);
+    f.fill(0, 1, 0, 1, false);
+    f.unclip();
+    const pixels = f.resolve();
+    for (0..36) |x| {
+        const expected: [4]u8 = if (x == 0 or x == 35 or (x >= 15 and x < 18)) @splat(0) else if (x < 20) .{ 255, 0, 0, 255 } else .{ 0, 255, 0, 255 };
+        try std.testing.expectEqual(expected, pixels[x * 4 ..][0..4].*);
+    }
+}
