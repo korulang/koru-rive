@@ -160,3 +160,71 @@ Click's half stayed identical. Original and restored snapshots both
 matched the ReleaseFast pair at maxdiff zero. The host reuses the
 unchanged Click source and the generated host entry. Zig still sees
 both imports during native compilation.
+
+## Echo coordinate audit and preview contract
+
+Replaying the same parsed program, Echo bytes and settings with the
+Debug and ReleaseFast **compiler backends** reproduced exactly two
+literal differences before compiling the player. Both encode the same
+outgoing X handle. This audit used Zig 0.15.2 on arm64 macOS 26.5.1.
+
+The mirrored cubic vertex is slot 186 in the artboard at decoded index
+2927. The X property key is at file offset 2880820 (zero-based).
+Properties 24, 82 and 83 have binary32 bits 0xc28370d8, 0x3f861346
+and 0x41c2eab0. [vertOut](../spike3/index.kz#L7636) computes
+`x + cos(rotation) * distance` in f32, matching
+[Rive's mirrored vertex formula](../rive-cpp/src/shapes/cubic_mirrored_vertex.cpp#L12).
+
+| Stage | Debug | ReleaseFast |
+|---|---|---|
+| Darwin math call | cosf and sinf | paired __sincosf_stret |
+| Cosine bits | 0x3effe1d8 | 0x3effe1d9 |
+| Product bits | 0x4142d3ba | 0x4142d3bb |
+| Sum bits | 0xc2562cc2 | 0xc2562cc1 |
+| Printed decimal | -53.54371 | -53.543705 |
+
+The first difference comes from combining sine and cosine evaluation.
+Disassemble the backend with `xcrun llvm-objdump -d` and resolve the
+call stubs with `xcrun llvm-objdump --macho --indirect-symbols`.
+Debug's spike3.vertOut calls the two scalar functions. ReleaseFast
+inlines this into spike3.fileVert and calls the paired function. Both
+use separate fmul and fadd. Calling Darwin cosf and __sincosf directly
+with the recorded rotation reproduced the table. Explicit fmaf with
+the scalar cosine would give 0xc2562cc1, so comparing only the final
+values could falsely suggest contraction.
+
+An independent 72-digit decimal cosine series through degree 66 on
+the exact input floats gives 0.49976994225393148826 and an ideal X of
+-53.54370645975489600624. The omitted series tail is below 1e-95
+before decimal arithmetic rounding. The scalar cosine is 0.5430 ULP
+low and the paired cosine 0.4570 ULP high. After separate product and
+sum rounding the Debug X is 0.6138 ULP low and the optimized X 0.3862
+ULP high. The latter is the nearest binary32. Their distance is exactly
+one binary32 ULP here, 2^-18 local units. [Formatting](../spike3/index.kz#L6652)
+preserves each f32 on round-trip, but these arrays take f64 literals,
+whose distance is about 0.000005 local units. Neither number is a
+general bound on other coordinates, transforms or raster differences.
+
+**Why the pixels agree.** In this emission, __clip_pts_108 copies
+__feather_107_pts and immediately overwrites all 26 scalars with the
+live path. The second literal is the fallback in __compute_vpts_18
+when [the live builder](../spike3/index.kz#L16383) returns a count
+other than 13. The authored first vertex has zero radius. Three
+cubics and the closing cubic give 1 + 9 + 3 points. The last vertex
+cannot coincide with the first along the authored tracks (X ranges
+from about -20.27 to -17.04 versus approximately zero), so the
+degenerate-close shortcut does not apply. The live f64 expressions
+are identical. A temporary entry-frame check changed the first
+literal to -7777 and replaced the fallback with a panic. It completed
+with the archived Echo RGBA hash.
+
+**Contract.** Preview reuses the selected scene inputs and Koru
+lowering with a stripped Debug LLVM player. The optional optimized
+compiler backend changes math lowering as shown above. The six
+archived poses, edited Echo and paired-window checks require exact
+pixels, with no numerical tolerance. A new mismatch needs investigation.
+These checks establish no blanket source, executable, floating-point,
+timing or pixel equivalence across arbitrary poses, assets or platforms.
+Use the ordinary ReleaseFast player build for production verification.
+Omit --optimize-backend during preparation and replay to retain the
+ordinary compiler backend for source comparisons.
