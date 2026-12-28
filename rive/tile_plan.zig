@@ -77,9 +77,35 @@ fn markLive(live: []bool, cols: usize, lo: [2]i32, hi: [2]i32) void {
 
 const Layer = [4]u32;
 const Band = struct { first: u32, count: u32 };
+// Stored with the exact device geometry, never reused for a transformed
+// replay. The memo arena bounds this addition to at most one 20-byte
+// record per remembered software edge.
+pub const PackedEdges = struct {
+    edges: []const Edge,
+    lo: [2]i32 = @splat(1 << 29),
+    hi: [2]i32 = @splat(-(1 << 29)),
+
+    fn init(a: Alloc, edges: []const sw.Edge) PackedEdges {
+        const result = a.alloc(Edge, edges.len) catch unreachable;
+        var sh = PackedEdges{ .edges = result };
+        for (edges, result) |e, *dest| {
+            var packed_edge: Edge = undefined;
+            for (0..2) |axis| {
+                if (@abs(e.a[axis]) >= 1 << 29 or @abs(e.b[axis]) >= 1 << 29) @panic("tile coordinate range");
+                packed_edge[axis] = @intCast(e.a[axis]);
+                packed_edge[axis + 2] = @intCast(e.b[axis]);
+                sh.lo[axis] = @min(sh.lo[axis], packed_edge[axis], packed_edge[axis + 2]);
+                sh.hi[axis] = @max(sh.hi[axis], packed_edge[axis], packed_edge[axis + 2]);
+            }
+            packed_edge[4] = e.delta;
+            dest.* = packed_edge;
+        }
+        return sh;
+    }
+};
+
 const Shape = struct {
-    first: u32,
-    count: u32,
+    edges: []const Edge,
     odd: bool,
     subtract: bool,
     parent: ?usize,
@@ -123,7 +149,7 @@ pub const Slot = struct { constant: bool = false, fixed: bool = false, ordinal: 
 pub const Plan = struct {
     layout: ?[]const Slot = null,
     a: Alloc,
-    edges: std.ArrayList(Edge) = .empty,
+    edge_count: usize = 0,
     shapes: std.ArrayList(Shape) = .empty,
     paints: std.ArrayList(Paint) = .empty,
     stack: std.ArrayList(usize) = .empty,
@@ -141,8 +167,9 @@ pub const Plan = struct {
 
     // Only the exact, immutable device-edge entry is eligible. A replay
     // with a different matrix still needs fresh GPU membership.
-    pub fn emitMemo(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
-        s.emit(edges, odd, paints, subtract);
+    pub fn emitMemo(s: *Plan, allocator: Alloc, cache: *?PackedEdges, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
+        if (cache.* == null) cache.* = PackedEdges.init(allocator, edges);
+        s.emitPacked(cache.*.?, edges, odd, paints, subtract);
         s.shapes.items[s.shapes.items.len - 1].memo_hit = true;
     }
 
@@ -151,7 +178,11 @@ pub const Plan = struct {
     }
 
     pub fn emit(s: *Plan, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
-        var sh = Shape{ .first = u(s.edges.items.len), .count = u(edges.len), .odd = odd, .subtract = subtract, .parent = s.stack.getLastOrNull(), .lo = @splat(1 << 29), .hi = @splat(-(1 << 29)) };
+        s.emitPacked(PackedEdges.init(s.a, edges), edges, odd, paints, subtract);
+    }
+
+    fn emitPacked(s: *Plan, geometry: PackedEdges, edges: []const sw.Edge, odd: bool, paints: anytype, subtract: bool) void {
+        var sh = Shape{ .edges = geometry.edges, .odd = odd, .subtract = subtract, .parent = s.stack.getLastOrNull(), .lo = geometry.lo, .hi = geometry.hi };
         if (s.layout) |slots| {
             const slot = slots[s.shapes.items.len];
             const expected: ?usize = if (slot.parent == 0) null else slot.parent - 1;
@@ -159,18 +190,7 @@ pub const Plan = struct {
                 std.debug.panic("tiles: coverage topology changed at verb {d}", .{slot.ordinal});
             sh.parent = expected;
         }
-        for (edges) |e| {
-            var packed_edge: Edge = undefined;
-            for (0..2) |axis| {
-                if (@abs(e.a[axis]) >= 1 << 29 or @abs(e.b[axis]) >= 1 << 29) @panic("tile coordinate range");
-                packed_edge[axis] = @intCast(e.a[axis]);
-                packed_edge[axis + 2] = @intCast(e.b[axis]);
-                sh.lo[axis] = @min(sh.lo[axis], packed_edge[axis], packed_edge[axis + 2]);
-                sh.hi[axis] = @max(sh.hi[axis], packed_edge[axis], packed_edge[axis + 2]);
-            }
-            packed_edge[4] = e.delta;
-            append(s.a, &s.edges, packed_edge);
-        }
+        s.edge_count += edges.len;
         const id = s.shapes.items.len;
         append(s.a, &s.shapes, sh);
         if (s.verify) append(s.a, &s.reference, s.a.dupe(sw.Edge, edges) catch unreachable);
@@ -320,7 +340,7 @@ pub const Plan = struct {
                                     const bottom = top + 65536;
                                     const first_edge = u(binned.items.len);
                                     if (m.hi[1] > top and m.lo[1] < bottom) {
-                                        for (s.edges.items[m.first..][0..m.count]) |e| {
+                                        for (m.edges) |e| {
                                             if (e[1] < bottom and e[3] > top) append(s.a, &binned, e);
                                         }
                                     }
@@ -349,7 +369,7 @@ pub const Plan = struct {
             refs += layers.items.len;
         }
         if (colors) @memcpy(previous, live);
-        if (s.capture) std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edges.items.len, total, refs });
+        if (s.capture) std.debug.print("TILES shapes={d} paints={d} edges={d} masks={d} refs={d}\n", .{ s.shapes.items.len, s.paints.items.len, s.edge_count, total, refs });
         return out;
     }
 };
