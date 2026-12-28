@@ -216,6 +216,12 @@ inline float4 compose(Paint p,float4 c,float4 dst) {
         if(p.mode==12 && p.amount>0) src.a=0;
         return src+dst*(1-src.a);
     }
+    // Screen over an opaque destination has straight RGB already.
+    // Keep blendB's arithmetic order and the original alpha sum.
+    if(p.mode==14 && dst.a==1) {
+        float3 b=dst.rgb+c.rgb-dst.rgb*c.rgb;
+        return float4(c.a*b+(1-c.a)*dst.rgb,c.a+(1-c.a));
+    }
     return blendCompose(BlendParams{p.mode,p.amount,0},c.rgb,c.a,dst);
 }
 

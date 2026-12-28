@@ -32,6 +32,11 @@ fn scene(f: *sw.Frame, flip: bool) void {
     rect(f, 0, 0, 20, 20);
     if (flip) f.fillGroup(2, .{ .{ 1, 0, 0, 0.25 }, .{ 0, 0, 1, 0.5 } }, false) else f.fillGroup(2, .{ .{ 0, 0, 1, 0.5 }, .{ 1, 0, 0, 0.25 } }, false);
     f.unclip();
+    // Screen across an opaque/translucent boundary within one pixel.
+    rect(f, 17, 0, 1.5, 2);
+    f.fill(0.25, 0.75, 0.5, 1, false);
+    rect(f, 17, 0, 2, 2);
+    f.fillPaint(.{ .rgba = .{ 0.75, 0.5, 0.25, 0.5 }, .mode = 14 }, false);
     f.inner(verbs, a, .{ 1.25, 0 }, true);
     for (14..29) |mode| {
         rect(f, 0, 0, 19, 18);
