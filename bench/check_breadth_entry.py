@@ -1,0 +1,55 @@
+"""Probe repaired regions of Scoreboard and Data Viz in seven browser poses."""
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from check_breadth_motion import check
+
+
+def table(frames):
+    # Blank leading cell spans two shares. Find the five visible columns
+    # from the ink in all three rows, without relying on font edge coverage.
+    columns = []
+    for frame in frames:
+        ink = (255 - frame[246:261, 225:285].mean(axis=2)).sum(axis=0)
+        x = np.flatnonzero(ink > 120) + 225
+        groups = np.split(x, np.flatnonzero(np.diff(x) > 1) + 1)
+        if len(groups) != 5:
+            raise ValueError(f"expected five visible columns, found {x}")
+        columns.append([group.mean() for group in groups])
+    return np.array(columns)
+
+
+def markers(frames):
+    # Green-channel deficit measures red marker coverage. These small
+    # cutouts exclude both the score digits and the expanding celebration.
+    return np.stack([(255 - frames[:, 247:253, x - 3:x + 4, 1]).sum(axis=(1, 2))
+                     for x in (209, 364)])
+
+
+def bars(frames):
+    boxes = []
+    for frame in frames:
+        for x0, x1, y0, y1 in [(75, 245, 70, 164), (70, 427, 175, 228)]:
+            crop = frame[y0:y1, x0:x1]
+            y, x = np.where((crop.max(axis=2) > 125) & (np.ptp(crop, axis=2) > 90))
+            if not len(x):
+                raise ValueError("missing bar series")
+            boxes.append([x.min() + x0, x.max() + x0, y.min() + y0, y.max() + y0])
+    return np.array(boxes)
+
+
+def backdrop(frames):
+    return frames[:, 15, 250]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--refs", type=Path)
+    args = parser.parse_args()
+    for name, probe, limit in [("superbowl", table, 1), ("superbowl", markers, 300),
+                               ("data_viz_demo", bars, 2), ("data_viz_demo", backdrop, 1)]:
+        print(probe.__name__, end=" ")
+        check(args.work, args.refs or args.work, name, probe, limit)

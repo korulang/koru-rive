@@ -1,5 +1,7 @@
 # Motion follow-up on Metal tiles
 
+[Later entry fixes and remaining Data Viz constraints](breadth-entry.md)
+
 The [previous sweep](breadth-fixes.md) reached 5/13 visually correct. The same unbound 500 × 500 sample now reaches **7/13**. Both motion cases pass visual review across the seven poses. The three changed rows are below. Counts use the [original browser consensus rule](breadth-census.md).
 
 | File | Previous worst | Outliers by pose, beginning at entry | Verdict |
