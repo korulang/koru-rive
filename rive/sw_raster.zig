@@ -1,5 +1,5 @@
 //! Headless coverage for direct spike3 calls. Geometry stays local until paint.
-//! All allocations belong to one frame arena.
+//! Only the compiled tile backend retains geometry across frames.
 const std = @import("std");
 const vector = @import("vector_script.zig");
 const Allocator = std.mem.Allocator;
@@ -369,6 +369,57 @@ pub fn verifyMask(edges: []Edge, x: usize, y: usize, odd: bool, actual: *const M
     }
 }
 
+// One bounded store for the current compiled layout. A slot identifies
+// the producer, not its live inputs. Compare the actual path and matrices
+// before reusing device edges, even for compiler-proven fixed masks.
+const Placement = struct {
+    matrix: Matrix,
+    measure: Matrix = identity,
+    width: f64 = 0,
+    join: i64 = 0,
+    cap: i64 = 0,
+};
+const Memo = struct {
+    path: ?[]const Segment = null,
+    placement: Placement = undefined,
+    edges: []const Edge = &.{},
+
+    fn matches(self: *const Memo, path: []const Segment) bool {
+        const prior = self.path orelse return false;
+        if (prior.len != path.len) return false;
+        for (prior, path) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+
+    fn remember(self: *Memo, path: []const Segment, placement: Placement, edges: []const Edge) void {
+        if (self.path != null) return;
+        const bytes = std.mem.sliceAsBytes(path).len + std.mem.sliceAsBytes(edges).len;
+        if (bytes > space) return;
+        space -= bytes;
+        self.path = store.allocator().dupe(Segment, path) catch unreachable;
+        self.placement = placement;
+        self.edges = store.allocator().dupe(Edge, edges) catch unreachable;
+    }
+};
+const Slot = @import("tile_plan.zig").Slot;
+var layout_owner: ?[*]const Slot = null;
+var store = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var space: usize = 0;
+var entries: []Memo = &.{};
+
+fn geometryMemo(f: *Frame) ?*Memo {
+    const plan = f.plan orelse return null;
+    const slots = plan.layout orelse return null;
+    if (layout_owner != slots.ptr) {
+        _ = store.reset(.free_all);
+        space = 32 * 1024 * 1024;
+        entries = store.allocator().alloc(Memo, slots.len) catch unreachable;
+        @memset(entries, .{});
+        layout_owner = slots.ptr;
+    }
+    return &entries[plan.shapes.items.len];
+}
+
 pub const Frame = struct {
     plan: ?*@import("tile_plan.zig").Plan = null,
     stroke_base: ?Matrix = null,
@@ -456,8 +507,15 @@ pub const Frame = struct {
         var geo = Geometry{ .alloc = tmp.allocator() };
         const basis = f.stroke_base orelse f.ctm();
         const measure = if (f.stroke_base != null) compose(inverse(basis) orelse return f.emptyDraw(), f.ctm()) else identity;
+        const placement = Placement{ .matrix = basis, .measure = measure, .width = width, .join = join, .cap = cap };
+        const memo = geometryMemo(f);
+        if (memo) |entry| {
+            if (entry.matches(f.path.items) and std.meta.eql(entry.placement, placement))
+                return f.plan.?.emit(entry.edges, false, [1]Paint{paint.prepare(f.ctm())}, false);
+        }
         const style = Stroke{ .geo = &geo, .basis = basis, .half = width / 2, .join = join, .cap = cap };
         style.expand(f.path.items, measure);
+        if (memo) |entry| entry.remember(f.path.items, placement, geo.edges.items);
         f.cover(&geo, false, [1]Paint{paint.prepare(f.ctm())}, false);
     }
 
@@ -649,6 +707,12 @@ pub const Frame = struct {
     }
 
     fn raster(f: *Frame, path: []const Segment, m: Matrix, odd: bool, paints: anytype, subtract: bool) void {
+        const placement = Placement{ .matrix = m };
+        const memo = geometryMemo(f);
+        if (memo) |entry| {
+            if (entry.matches(path) and std.meta.eql(entry.placement, placement))
+                return f.plan.?.emit(entry.edges, odd, paints, subtract);
+        }
         var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer tmp.deinit();
         const alloc = tmp.allocator();
@@ -680,6 +744,7 @@ pub const Frame = struct {
             },
         };
         if (start) |s| geo.line(cur, s);
+        if (memo) |entry| entry.remember(path, placement, geo.edges.items);
         f.cover(&geo, odd, paints, subtract);
     }
 
