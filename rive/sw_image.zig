@@ -1,4 +1,4 @@
-// Frame-owned, noninterlaced 8-bit truecolor PNG. No platform drawing APIs.
+// Frame-owned, noninterlaced 8/16-bit truecolor PNG. No platform drawing APIs.
 const std = @import("std");
 const Image = @This();
 width: usize,
@@ -27,7 +27,8 @@ pub fn decode(alloc: std.mem.Allocator, uri: []const u8) !Image {
     const w: usize = word(raw[16..]);
     const h: usize = word(raw[20..]);
     if (w == 0 or h == 0 or w > 8192 or h > 8192) return error.InvalidDimensions;
-    if (raw[24] != 8 or raw[26] != 0 or raw[27] != 0 or raw[28] != 0) return error.UnsupportedPng;
+    const depth = raw[24];
+    if ((depth != 8 and depth != 16) or raw[26] != 0 or raw[27] != 0 or raw[28] != 0) return error.UnsupportedPng;
     const n: usize = switch (raw[25]) {
         2 => 3,
         6 => 4,
@@ -41,22 +42,25 @@ pub fn decode(alloc: std.mem.Allocator, uri: []const u8) !Image {
         if (len > rest.len - 12 or std.hash.Crc32.hash(rest[4 .. 8 + len]) != word(rest[8 + len ..])) return error.InvalidChunk;
         const tag = rest[4..8];
         if (std.mem.eql(u8, tag, "IEND")) break;
-        if (std.mem.eql(u8, tag, "IDAT")) try compressed.appendSlice(alloc, rest[8 .. 8 + len]) else if (std.mem.eql(u8, tag, "tRNS") or std.mem.eql(u8, tag, "iCCP") or std.mem.eql(u8, tag, "acTL")) return error.UnsupportedPng;
+        // iCCP is ancillary. Check framing and CRC above, but leave samples
+        // in their encoded space. ICC color management is outside this decoder.
+        if (std.mem.eql(u8, tag, "IDAT")) try compressed.appendSlice(alloc, rest[8 .. 8 + len]) else if (std.mem.eql(u8, tag, "tRNS") or std.mem.eql(u8, tag, "acTL")) return error.UnsupportedPng;
         rest = rest[len + 12 ..];
     }
     var input = std.Io.Reader.fixed(compressed.items);
     const flate = std.compress.flate;
     var z = flate.Decompress.init(&input, .zlib, try alloc.alloc(u8, flate.max_window_len));
-    const stride = w * n;
+    const bpp = n * (depth / 8);
+    const stride = w * bpp;
     const pixels = try alloc.alloc(u8, stride * h);
     for (0..h) |y| {
         const filter = try z.reader.takeByte();
         const row = pixels[y * stride ..][0..stride];
         try z.reader.readSliceAll(row);
         for (row, 0..) |*v, x| {
-            const a = if (x >= n) row[x - n] else 0;
+            const a = if (x >= bpp) row[x - bpp] else 0;
             const b = if (y > 0) pixels[(y - 1) * stride + x] else 0;
-            const c = if (y > 0 and x >= n) pixels[(y - 1) * stride + x - n] else 0;
+            const c = if (y > 0 and x >= bpp) pixels[(y - 1) * stride + x - bpp] else 0;
             v.* +%= switch (filter) {
                 0 => @as(u8, 0),
                 1 => a,
@@ -68,7 +72,16 @@ pub fn decode(alloc: std.mem.Allocator, uri: []const u8) !Image {
         }
     }
     if (z.reader.takeByte()) |_| return error.ExtraData else |err| if (err != error.EndOfStream) return err;
-    return .{ .width = w, .height = h, .channels = n, .pixels = pixels };
+    // Filters see both bytes of the preceding sample and previous row.
+    // Compact only after unfiltering, rounding 0...65535 to 0...255.
+    const out = pixels[0 .. w * h * n];
+    if (depth == 16) {
+        for (out, 0..) |*v, i| {
+            const sample16: u32 = std.mem.readInt(u16, pixels[i * 2 ..][0..2], .big);
+            v.* = @intCast((sample16 + 128) / 257);
+        }
+    }
+    return .{ .width = w, .height = h, .channels = n, .pixels = out };
 }
 const V = @Vector(4, f64);
 fn texel(im: Image, x: usize, y: usize) V {
@@ -92,4 +105,14 @@ pub fn sample(im: Image, u: f64, v: f64, opacity: f64) [4]f64 {
     const p = mix(mix(im.texel(i, j), im.texel(k, j), t), mix(im.texel(i, l), im.texel(k, l), t), y - @floor(y));
     if (p[3] == 0) return @splat(0);
     return .{ p[0] / p[3], p[1] / p[3], p[2] / p[3], p[3] * opacity };
+}
+
+test "profiled RGBA16 unfilters Sub and Up before reducing precision" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const im = try decode(arena.allocator(), "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACEAYAAAAiJtFnAAAAGGlDQ1Bwcm9maWxlAAB4nMtMz8svSk0BAAu2AumGHBaHAAAAF0lEQVR4nGNk+P+foaHh/39GKGBiRAMAkaYFGPaLxhUAAAAASUVORK5CYII=");
+    try std.testing.expectEqualSlices(u8, &.{
+        1, 254, 128, 255, 1, 0, 129, 0,
+        1, 0,   129, 0,   2, 1, 130, 1,
+    }, im.pixels);
 }
